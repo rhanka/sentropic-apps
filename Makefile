@@ -39,7 +39,7 @@ $(PACKAGE_TARGETS): check-env
 $(TEST_TARGETS): check-env
 	@$(RUN_NODE) sh -ec '\
 		if [ -f "apps/$$1/package.json" ]; then (cd "apps/$$1" && npm ci); fi; \
-		if [ -n "$$SCOPE" ]; then set -- "$$SCOPE"; \
+		if [ -n "$$SCOPE" ]; then set -f; set -- $$SCOPE; set +f; \
 		else set -- apps/"$$1"/tests/$$2.test.*; \
 			if [ ! -f "$$1" ]; then printf "%s: scaffold has no matching tests yet\n" "$$1"; exit 0; fi; \
 		fi; \
@@ -51,7 +51,8 @@ $(MANIFEST_TARGETS): check-env
 	if [ -d "$$directory" ]; then \
 		find "$$directory" -type f \( -name kustomization.yaml -o -name kustomization.yml -o -name Kustomization \) | \
 		while IFS= read -r manifest; do \
-			docker run --rm --env ENV --mount "type=bind,source=$(REPO_ROOT),target=/repo,readonly" \
+			docker run --rm --env ENV --user "$$(id -u):$$(id -g)" \
+				--mount "type=bind,source=$(REPO_ROOT),target=/repo,readonly" \
 				--workdir /repo "$(KUSTOMIZE_IMAGE)" build "$$(dirname "$$manifest")"; \
 		done; \
 	fi

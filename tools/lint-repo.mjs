@@ -12,6 +12,7 @@ const pinned = /^.+@sha256:[a-f0-9]{64}$/;
 const python = /^(?:python(?:[23](?:\.\d+)?)?|pip(?:[23](?:\.\d+)?)?|uv|uvx)$/i;
 const attribution = /^\s*(?:co-authored-by|claude-session|generated-by)\s*:|generated\s+(?:with|by)\s+\[?(?:ai\b|claude|codex|gemini|antigravity|mistral\s+vibe|vibe|muse|copilot|cursor)|claude\.com\/claude-code|claude\.ai\/code\/session_|🤖/i;
 const secretKey = /(?:^|[-_])(?:password|passwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?)(?:$|[-_])/i;
+const secretMetadataSuffix = /_(?:ENDPOINT|URL|TTL|TTL_SECONDS|NAME|REF|FILE|PATH|ISSUER)$/i;
 let violations = 0;
 
 function report(path, rule, message) {
@@ -144,13 +145,19 @@ function checkDockerfile(path, content) {
   }
 }
 
-function raw(value) {
-  if (value === null || value === undefined || typeof value === 'object') return false;
-  return String(value).trim() !== '' &&
-    !/^(?:\$\{[^}:]+(?::-)?\}|\$[A-Za-z_]\w*|\$\{\{\s*secrets\.[\w.-]+\s*\}\}|\{\{\s*[^{}]+\s*\}\})$/.test(String(value).trim());
+function isSecretKey(key) {
+  return secretKey.test(key) && !secretMetadataSuffix.test(key);
 }
 
-function checkManifest(path, object) {
+function raw(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return false;
+  const text = String(value).trim();
+  return text !== '' &&
+    !/^(?:\$\{[^}:]+(?::-)?\}|\$[A-Za-z_]\w*|\{\{\s*[^{}]+\s*\}\})$/.test(text) &&
+    !/^\$\{\{(?:[^'}]|'(?:[^']|'')*'(?!')|\}(?!\}))+\}\}$/.test(text);
+}
+
+function checkManifest(path, object, field) {
   if (!object || typeof object !== 'object') return;
   if (object.kind === 'Secret') {
     for (const values of [object.data, object.stringData]) {
@@ -171,7 +178,7 @@ function checkManifest(path, object) {
     }
   }
 
-  if (secretKey.test(object.name ?? '') && raw(object.value)) {
+  if (isSecretKey(object.name ?? '') && raw(object.value)) {
     report(path, 'raw-secret', 'secret environment variable must use a reference');
   }
   for (const [key, value] of Object.entries(object)) {
@@ -179,19 +186,20 @@ function checkManifest(path, object) {
     if (key === 'uses' && typeof value === 'string' && value.startsWith('docker://')) checkImage(path, value.slice(9));
     if ((key === 'run' || key === 'command' || key === 'entrypoint') && typeof value === 'string') checkShell(path, value);
     if ((key === 'command' || key === 'entrypoint') && Array.isArray(value)) checkWords(path, [...value], false);
-    if (secretKey.test(key) && raw(value) && !['type', 'kind', 'name', 'key'].includes(key)) {
+    const oidcPermission = field === 'permissions' && key === 'id-token' && value === 'write';
+    if (isSecretKey(key) && raw(value) && !oidcPermission && !['type', 'kind', 'name', 'key'].includes(key)) {
       report(path, 'raw-secret', 'secret key must use a reference');
     }
     if (key === 'environment' && Array.isArray(value)) {
       for (const entry of value) {
         if (typeof entry !== 'string') continue;
         const [name, ...parts] = entry.split('=');
-        if (secretKey.test(name) && raw(parts.join('='))) {
+        if (isSecretKey(name) && raw(parts.join('='))) {
           report(path, 'raw-secret', 'secret environment variable must use a reference');
         }
       }
     }
-    checkManifest(path, value);
+    checkManifest(path, value, key);
   }
 }
 
@@ -210,14 +218,14 @@ function scan(directory) {
     if (ignored.has(entry.name)) continue;
     const absolute = join(directory, entry.name);
     const path = relative(root, absolute);
-    // The pipeline fixtures exercise the CLI as separate repository roots.
-    if (path === 'apps/remote/tests/fixtures/pipeline') continue;
     if (entry.isDirectory()) {
       scan(absolute);
       continue;
     }
     const name = entry.name;
     if (/\.py$/i.test(name)) report(path, 'python-file', 'Python file is forbidden');
+    // Fixture content may deliberately violate policy when scanned as part of the repository.
+    if (/(?:^|\/)tests\/fixtures\//.test(path)) continue;
     if (!entry.isFile()) continue;
     if (!/^(?:GNUmakefile|[Mm]akefile(?:\..*)?|Dockerfile(?:\..*)?|Containerfile(?:\..*)?|Kustomization|.*\.(?:mk|sh|ya?ml|json|[cm]?[jt]sx?))$/.test(name)) continue;
 
@@ -245,7 +253,7 @@ function scan(directory) {
 }
 
 scan(root);
-if (readFileSync(0, 'utf8').split(/\r?\n/).some((line) => attribution.test(line))) {
+if (!process.stdin.isTTY && readFileSync(0, 'utf8').split(/\r?\n/).some((line) => attribution.test(line))) {
   report('commit message', 'attribution', 'AI attribution is forbidden');
 }
 if (violations) process.exitCode = 1;
