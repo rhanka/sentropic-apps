@@ -1,0 +1,287 @@
+import { createCipheriv, createDecipheriv, createHash, createSecretKey, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type OidcSessionPort, type SiteSession } from '../ports.ts';
+
+const CLIENT_ID = 'pages';
+const PREAUTH_COOKIE = '__Host-pages_preauth';
+const SESSION_COOKIE = '__Host-pages_session';
+const PREAUTH_SECONDS = 600;
+const SESSION_SECONDS = 168 * 60 * 60;
+const IV_LENGTH = 12;
+const TAG_LENGTH = 16;
+
+type Preauth = {
+  state: string;
+  nonce: string;
+  code_verifier: string;
+  return_to: string;
+  exp: number;
+};
+
+type OidcOptions = {
+  siteOrigin: string;
+  issuer?: string;
+  sessionEncryptionKey: Uint8Array;
+  adminEmails?: string;
+  now?: () => number;
+};
+
+/** The site router can translate this error from session() into a 400 response. */
+export class DuplicateCookieError extends Error {
+  readonly status = 400;
+  readonly code = 'duplicate_cookie';
+
+  constructor() {
+    super('duplicate_cookie');
+  }
+}
+
+function readCookies(request: Request) {
+  const cookies = new Map<string, string>();
+  for (const pair of (request.headers.get('cookie') ?? '').split(';')) {
+    const equals = pair.indexOf('=');
+    if (equals < 0) continue;
+    const name = pair.slice(0, equals).trim();
+    if (cookies.has(name)) return null;
+    cookies.set(name, pair.slice(equals + 1).trim());
+  }
+  return cookies;
+}
+
+function cookie(name: string, value = '', maxAge = 0) {
+  return `${name}=${value}; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAge}`;
+}
+
+function reject(headers: Headers, status: number, code: string) {
+  return Response.json({ code }, { status, headers });
+}
+
+function redirect(headers: Headers, location: string) {
+  headers.set('Location', location);
+  return new Response(null, { status: 302, headers });
+}
+
+function authRoute(
+  method: 'GET' | 'POST',
+  handle: (request: Request, cookies: Map<string, string>, headers: Headers) => Response | Promise<Response>,
+  clearCookie?: string,
+) {
+  return async (request: Request) => {
+    const headers = new Headers({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+    if (request.method !== method) {
+      headers.set('Allow', method);
+      return reject(headers, 405, 'method_not_allowed');
+    }
+    if (clearCookie) headers.append('Set-Cookie', cookie(clearCookie));
+    const cookies = readCookies(request);
+    if (!cookies) return reject(headers, 400, 'duplicate_cookie');
+    return handle(request, cookies, headers);
+  };
+}
+
+function isRelativePath(path: string) {
+  return path.startsWith('/') && !path.startsWith('//') && !/[\\\u0000-\u001f\u007f-\u009f]/u.test(path);
+}
+
+function safeReturnTo(value: string | null, origin: string) {
+  if (!value || !isRelativePath(value)) return '/';
+  try {
+    const target = new URL(value, origin);
+    // Dot segment normalization can turn a same-origin pathname into a network-path reference.
+    if (target.origin === origin && isRelativePath(target.pathname) && isRelativePath(decodeURIComponent(target.pathname))) {
+      return target.pathname + target.search + target.hash;
+    }
+  } catch {
+    return '/';
+  }
+  return '/';
+}
+
+function oidcUrl(value: unknown) {
+  if (typeof value !== 'string') throw new Error('Missing OIDC endpoint');
+  const url = new URL(value);
+  const loopback = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if ((!loopback && url.protocol !== 'https:') || url.username || url.password || url.hash) {
+    throw new Error('Invalid OIDC URL');
+  }
+  return url;
+}
+
+export function createOidcSession(options: OidcOptions): OidcSessionPort {
+  const site = new URL(options.siteOrigin);
+  if (site.protocol !== 'https:' || site.href !== `${site.origin}/`) throw new Error('Expected an HTTPS site origin');
+  const siteOrigin = site.origin;
+  const issuer = (options.issuer ?? 'https://auth.sent-tech.ca').replace(/\/$/, '');
+  const issuerUrl = oidcUrl(issuer);
+  if (issuerUrl.search) throw new Error('Invalid OIDC issuer');
+  if (options.sessionEncryptionKey.byteLength !== 32) throw new Error('SESSION_ENCRYPTION_KEY must be 32 bytes');
+  const key = createSecretKey(options.sessionEncryptionKey);
+  const adminEmails = new Set((options.adminEmails ?? '').split(',').map((email) => email.trim().toLowerCase()).filter(Boolean));
+  const now = options.now ?? Date.now;
+  const nowSeconds = () => Math.floor(now() / 1000);
+  const callbackUri = siteOrigin + OAUTH_CALLBACK_PATH;
+  const logoutDoneUri = siteOrigin + LOGOUT_DONE_PATH;
+
+  function aad(name: string) {
+    return Buffer.from(`${name}:${siteOrigin}`);
+  }
+
+  function seal(name: string, data: Preauth | SiteSession) {
+    const iv = randomBytes(IV_LENGTH);
+    const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_LENGTH });
+    cipher.setAAD(aad(name));
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(data), 'utf8'), cipher.final()]);
+    return Buffer.concat([iv, ciphertext, cipher.getAuthTag()]).toString('base64url');
+  }
+
+  function open<T extends { exp: number }>(name: string, value: string | undefined): T | null {
+    if (!value) return null;
+    const bytes = Buffer.from(value, 'base64url');
+    if (bytes.length <= IV_LENGTH + TAG_LENGTH || bytes.toString('base64url') !== value) return null;
+    try {
+      const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, IV_LENGTH), { authTagLength: TAG_LENGTH });
+      decipher.setAAD(aad(name));
+      decipher.setAuthTag(bytes.subarray(-TAG_LENGTH));
+      const plaintext = Buffer.concat([decipher.update(bytes.subarray(IV_LENGTH, -TAG_LENGTH)), decipher.final()]);
+      const data: T = JSON.parse(plaintext.toString('utf8'));
+      return Number.isSafeInteger(data?.exp) && data.exp > nowSeconds() ? data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function endpoint(value: unknown) {
+    const url = oidcUrl(value);
+    if (url.protocol !== 'https:' && url.origin !== issuerUrl.origin) throw new Error('Invalid OIDC endpoint');
+    return url;
+  }
+
+  async function discover() {
+    const response = await fetch(`${issuer}/.well-known/openid-configuration`, {
+      redirect: 'error', signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new Error('OIDC discovery failed');
+    const metadata = await response.json();
+    if (metadata.issuer !== issuer) throw new Error('OIDC discovery issuer mismatch');
+    return {
+      authorize: endpoint(metadata.authorization_endpoint),
+      token: endpoint(metadata.token_endpoint),
+      jwks: createRemoteJWKSet(endpoint(metadata.jwks_uri)),
+      endSession: endpoint(metadata.end_session_endpoint),
+    };
+  }
+
+  let discovery: ReturnType<typeof discover> | undefined;
+  function provider() {
+    return discovery ??= discover().catch((error: unknown) => {
+      discovery = undefined;
+      throw error;
+    });
+  }
+
+  async function exchange(code: string, pending: Preauth): Promise<SiteSession> {
+    const { token, jwks } = await provider();
+    const response = await fetch(token, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code', code, redirect_uri: callbackUri,
+        code_verifier: pending.code_verifier, client_id: CLIENT_ID,
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new Error('OIDC token exchange failed');
+    const { id_token: idToken } = await response.json();
+    if (typeof idToken !== 'string') throw new Error('Missing ID token');
+    const { payload } = await jwtVerify(idToken, jwks, {
+      algorithms: ['EdDSA'], issuer, audience: CLIENT_ID, requiredClaims: ['exp', 'sub', 'nonce'], currentDate: new Date(now()),
+    });
+    if (payload.nonce !== pending.nonce || typeof payload.sub !== 'string' || !payload.sub) {
+      throw new Error('Invalid ID token identity');
+    }
+    return {
+      iss: issuer,
+      sub: payload.sub,
+      email: typeof payload.email === 'string' ? payload.email : '',
+      emailVerified: payload.email_verified === true,
+      name: typeof payload.name === 'string' ? payload.name : '',
+      exp: nowSeconds() + SESSION_SECONDS,
+    };
+  }
+
+  return {
+    login: authRoute('GET', async (request, _cookies, headers) => {
+      let url: URL;
+      try {
+        url = new URL((await provider()).authorize);
+      } catch {
+        return reject(headers, 502, 'oidc_unavailable');
+      }
+      const pending: Preauth = {
+        state: randomBytes(32).toString('base64url'),
+        nonce: randomBytes(32).toString('base64url'),
+        code_verifier: randomBytes(48).toString('base64url'),
+        return_to: safeReturnTo(new URL(request.url).searchParams.get('return_to'), siteOrigin),
+        exp: nowSeconds() + PREAUTH_SECONDS,
+      };
+      for (const [name, value] of Object.entries({
+        response_type: 'code', client_id: CLIENT_ID, redirect_uri: callbackUri, scope: 'openid profile email',
+        state: pending.state, nonce: pending.nonce,
+        code_challenge: createHash('sha256').update(pending.code_verifier).digest('base64url'),
+        code_challenge_method: 'S256',
+      })) url.searchParams.set(name, value);
+      url.searchParams.delete('prompt');
+      headers.append('Set-Cookie', cookie(PREAUTH_COOKIE, seal(PREAUTH_COOKIE, pending), PREAUTH_SECONDS));
+      return redirect(headers, url.href);
+    }),
+
+    callback: authRoute('GET', async (request, cookies, headers) => {
+      const pending = open<Preauth>(PREAUTH_COOKIE, cookies.get(PREAUTH_COOKIE));
+      const query = new URL(request.url).searchParams;
+      const state = Buffer.from(query.get('state') ?? '');
+      const expectedState = Buffer.from(pending?.state ?? '');
+      const responseIssuer = query.get('iss');
+      if (!pending || query.getAll('state').length !== 1 || state.length !== expectedState.length ||
+          !timingSafeEqual(state, expectedState) || query.getAll('iss').length > 1 ||
+          (responseIssuer !== null && responseIssuer !== issuer)) {
+        return reject(headers, 400, 'invalid_callback');
+      }
+      if (query.has('error')) return redirect(headers, pending.return_to);
+      const code = query.get('code');
+      if (!code || query.getAll('code').length !== 1) return reject(headers, 400, 'invalid_callback');
+      try {
+        const session = await exchange(code, pending);
+        headers.append('Set-Cookie', cookie(SESSION_COOKIE, seal(SESSION_COOKIE, session), SESSION_SECONDS));
+        return redirect(headers, pending.return_to);
+      } catch {
+        return reject(headers, 400, 'invalid_callback');
+      }
+    }, PREAUTH_COOKIE),
+
+    logout: authRoute('POST', async (request, _cookies, headers) => {
+      if (request.headers.get('origin') !== siteOrigin || request.headers.get('sec-fetch-site') !== 'same-origin') {
+        return reject(headers, 403, 'origin_forbidden');
+      }
+      headers.append('Set-Cookie', cookie(SESSION_COOKIE));
+      try {
+        const url = new URL((await provider()).endSession);
+        url.searchParams.set('client_id', CLIENT_ID);
+        url.searchParams.set('post_logout_redirect_uri', logoutDoneUri);
+        return Response.json({ url: url.href }, { headers });
+      } catch {
+        return reject(headers, 502, 'oidc_unavailable');
+      }
+    }),
+
+    logoutDone: authRoute('GET', (_request, _cookies, headers) => redirect(headers, '/')),
+
+    async session(request) {
+      const cookies = readCookies(request);
+      if (!cookies) throw new DuplicateCookieError();
+      const session = open<SiteSession>(SESSION_COOKIE, cookies.get(SESSION_COOKIE));
+      if (!session || session.iss !== issuer) return null;
+      return { ...session, admin: session.emailVerified && adminEmails.has(session.email.toLowerCase()) };
+    },
+  };
+}
