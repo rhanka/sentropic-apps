@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pages
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pages
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pages
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pages
+          # The deploy workflow replaces this digest in the selected overlay.
+          image: ghcr.io/rhanka/sentropic-apps-pages@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 25m, memory: 64Mi }
+            limits: { cpu: 200m, memory: 192Mi }
+          envFrom:
+            - configMapRef: { name: pages-v0 }
+            - secretRef: { name: pages-session }
+            - secretRef: { name: pages-s3-writer }
+            - secretRef: { name: pages-s3-reader }
+            - secretRef: { name: pages-admin }
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: pages.sent-tech.ca
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: pages.sent-tech.ca

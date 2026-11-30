@@ -1,0 +1,61 @@
+import { readFile } from 'node:fs/promises';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
+const build = new URL('../../dist/', import.meta.url);
+export const pageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const assets = new Map([
+  ['/shell.js', 'text/javascript; charset=utf-8'],
+  ['/shell.css', 'text/css; charset=utf-8'],
+]);
+
+export function createShell(siteOrigin: string, rawBase: string, mode: 'pg0' | 'v0' = 'pg0') {
+  const site = new URL(siteOrigin);
+  const rawHost = `${rawBase}${site.port ? ':' + site.port : ''}`;
+  const rawOrigin = (id: string) => `https://${id}.${rawHost}`;
+  const csp = (id?: string) => `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src ${id ? rawOrigin(id) : "'none'"}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
+
+  function artifactId(host = ''): string | undefined {
+    const suffix = '.' + (mode === 'v0' ? rawHost : site.host);
+    const label = host.endsWith(suffix) ? host.slice(0, -suffix.length) : '';
+    return pageIdPattern.test(label) ? label : undefined;
+  }
+
+  async function render(path: string, id?: string): Promise<Response | undefined> {
+    const page = id && pageIdPattern.test(id) ? id : undefined;
+    if (path === '/' || (mode === 'v0' && page && path === `/p/${page}`)) {
+      const headers = {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': csp(page),
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      return new Response(`<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pages</title>
+<link rel="stylesheet" href="/shell.css">
+<body data-mode="${page ? 'artifact' : 'site'}"${mode === 'v0' && page ? ` data-artifact-id="${page}"` : ''}>
+<script type="module" src="/shell.js"></script>
+</body>
+</html>`, { headers });
+    }
+    const type = assets.get(path);
+    if (!type) return;
+    const bytes = await readFile(new URL(path.slice(1), build));
+    return new Response(bytes, { headers: { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff' } });
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+    if (mode !== 'pg0' || req.method !== 'GET') return false;
+    const id = artifactId(req.headers.host);
+    if (!id && req.headers.host !== site.host) return false;
+    const path = req.url?.split('?', 1)[0] ?? '';
+    const response = await render(path, id);
+    if (!response) return false;
+    res.writeHead(response.status, Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
+    return true;
+  }
+
+  return { handle, artifactId, rawOrigin, render, csp };
+}

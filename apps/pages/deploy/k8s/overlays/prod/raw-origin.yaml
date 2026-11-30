@@ -1,0 +1,29 @@
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: pages-raw
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: HostRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[.]pages-raw[.]sent-tech[.]ca$`)
+      services:
+        - name: pages-static
+          port: 80
+          passHostHeader: true
+      middlewares:
+        - name: pages-raw-permissions
+  tls:
+    secretName: pages-raw-tls
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: pages-raw-tls
+spec:
+  secretName: pages-raw-tls
+  dnsNames: ['*.pages-raw.sent-tech.ca']
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: letsencrypt-prod

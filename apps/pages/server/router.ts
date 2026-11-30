@@ -1,0 +1,423 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
+import { assetMime, bundleError } from '../core/src/ports/profile.ts';
+import { pageIdPattern, type createShell } from '../shell/svelte/host.ts';
+import { noncePattern, readerCookieAge, type ReaderGrantVerifier } from './reader-grant.ts';
+import {
+  LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type CommentsPort, type OidcSessionPort, type PageComment,
+  type PageMetadata, type PageStorePort, type ReaderTicketIssuerPort, type ReleaseFile, type ReleaseReaderPort,
+  type SiteActor, type ZipReaderPort,
+} from './ports.ts';
+import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
+import { ZIP_LIMITS } from './adapters/zip.ts';
+
+const rawControls = new Set(['auth', '_session', 'api', 'upload', 'comments', 'admin']);
+const nonceCookie = '__Host-artifacts_nonce';
+const grantCookie = '__Host-artifacts_grant';
+const personal = 'personal';
+const jsonLimit = 64 * 1024;
+
+export const permissionsPolicy = 'publickey-credentials-get=(), publickey-credentials-create=()';
+export const rawCsp = (site: string) => `sandbox allow-scripts allow-same-origin; default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors ${site}`;
+
+const bridge = `const parentOrigin = document.querySelector('meta[name="pages-parent-origin"]').content;
+let nonce;
+let used = false;
+window.addEventListener('message', async ({ source, origin, data }) => {
+  if (source !== window.parent || origin !== parentOrigin || used || !nonce ||
+      data?.type !== 'reader-ticket' || Object.keys(data).length !== 3 ||
+      data.flowId !== nonce || typeof data.ticketId !== 'string') return;
+  used = true;
+  try {
+    const response = await fetch('/_reader/activate', {
+      method: 'POST',
+      headers: { 'X-Artifact-Activation': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ flowId: data.flowId, ticketId: data.ticketId }),
+    });
+    if (!response.ok) throw new Error('Activation failed.');
+    window.parent.postMessage({ type: 'reader-active' }, parentOrigin);
+  } catch {
+    window.parent.postMessage({ type: 'reader-failed', code: 'activation_failed' }, parentOrigin);
+  }
+});
+const response = await fetch('/_reader/nonce');
+if (response.ok) {
+  const result = await response.json();
+  if (typeof result.nonce === 'string' && /^[A-Za-z0-9_-]{43}$/.test(result.nonce)) {
+    nonce = result.nonce;
+    window.parent.postMessage({ type: 'reader-nonce', nonce }, parentOrigin);
+  }
+}
+`;
+
+const errorResponse = (status: number, code: string) => Response.json({ code }, { status });
+const notFound = () => errorResponse(404, 'not_found');
+const unauthorized = () => errorResponse(401, 'unauthorized');
+const forbidden = () => errorResponse(403, 'forbidden');
+const noContent = () => new Response(null, { status: 204 });
+
+export class RequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string) {
+    super(code);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const storeErrors = new Map<string, number>([
+  ['duplicate_cookie', 400], ['invalid_text', 400], ['forbidden', 403], ['unverified', 403],
+  ['page_not_found', 404], ['comment_not_found', 404], ['page_limit', 409], ['rate_limited', 429],
+]);
+
+export function errorFor(cause: unknown): Response {
+  if (cause instanceof RequestError) return errorResponse(cause.status, cause.code);
+  if (cause instanceof Error && 'code' in cause && typeof cause.code === 'string') {
+    const status = storeErrors.get(cause.code);
+    if (status) return errorResponse(status, cause.code);
+  }
+  return errorResponse(500, 'internal_error');
+}
+
+type Route = { req: IncomingMessage; origin: string; target: string; path: string };
+
+const sameOrigin = ({ req, origin }: Route) =>
+  req.headers.origin === origin && req.headers['sec-fetch-site'] === 'same-origin';
+
+const mutation = (method: string | undefined) => method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+
+function webRequest({ req, origin, target }: Route) {
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (typeof value === 'string') headers.set(name, value);
+  }
+  return new Request(origin + target, { method: req.method, headers });
+}
+
+function checkLength(req: IncomingMessage, limit: number) {
+  if (Number(req.headers['content-length']) > limit) throw new RequestError(413, 'body_too_large');
+}
+
+async function body(req: IncomingMessage, limit: number) {
+  checkLength(req, limit);
+  const chunks: Buffer[] = [];
+  let length = 0;
+  // Keep the socket open long enough to send 413 when a chunk crosses the cap.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    length += chunk.length;
+    if (length > limit) throw new RequestError(413, 'body_too_large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, length);
+}
+
+async function json(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const bytes = await body(req, jsonLimit);
+  try {
+    const value: unknown = JSON.parse(bytes.toString('utf8'));
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Malformed JSON and a body of the wrong shape have the same response.
+  }
+  throw new RequestError(400, 'invalid_json');
+}
+
+function query({ target, origin }: Route) {
+  return new URL(origin + target).searchParams;
+}
+
+function pageId(value: unknown) {
+  if (typeof value !== 'string' || !pageIdPattern.test(value)) throw new RequestError(400, 'invalid_page_id');
+  return value;
+}
+
+function rawCookie(name: string, value: string, age = readerCookieAge) {
+  return `${name}=${value}; Secure; HttpOnly; Path=/; SameSite=None; Partitioned; Max-Age=${age}`;
+}
+
+function readCookie(req: IncomingMessage, name: string) {
+  const values = req.headers.cookie?.split(';').map((pair) => pair.trim()).filter((pair) => pair.startsWith(`${name}=`));
+  return values?.length === 1 ? values[0].slice(name.length + 1) : '';
+}
+
+function rawSegments(path: string) {
+  try {
+    return path.slice(1).split('/').map(decodeURIComponent);
+  } catch {
+    return [];
+  }
+}
+
+function releaseMime(segments: string[]) {
+  if (rawControls.has(segments[0]) || segments.some((segment) => /[/:\u0080-\u009f]/u.test(segment))) return '';
+  const basename = segments.at(-1);
+  const mime = basename?.includes('.') ? assetMime(basename) : '';
+  return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
+}
+
+export function createRawRouter(site: string, reader: ReleaseReaderPort, verifier: ReaderGrantVerifier) {
+  async function activate(route: Route, id: string) {
+    if (!sameOrigin(route) || route.req.headers['x-artifact-activation'] !== '1') return forbidden();
+    const { flowId, ticketId } = await json(route.req);
+    const nonce = readCookie(route.req, nonceCookie);
+    if (flowId !== nonce || typeof ticketId !== 'string') return forbidden();
+    const grant = verifier.redeem(ticketId, id, nonce);
+    if (!grant) return forbidden();
+    const headers = new Headers();
+    headers.append('Set-Cookie', rawCookie(nonceCookie, '', 0));
+    headers.append('Set-Cookie', rawCookie(grantCookie, grant));
+    return new Response(null, { status: 204, headers });
+  }
+
+  function newNonce() {
+    const nonce = randomBytes(32).toString('base64url');
+    return Response.json({ nonce }, { headers: { 'Set-Cookie': rawCookie(nonceCookie, nonce) } });
+  }
+
+  async function releaseFile(route: Route, id: string, segments: string[]) {
+    if (route.req.method !== 'GET') return notFound();
+    const mime = releaseMime(segments);
+    if (!mime) return notFound();
+    const releaseId = verifier.verifyGrant(readCookie(route.req, grantCookie), id);
+    if (!releaseId) return unauthorized();
+    const file = await reader.getFile(id, releaseId, segments.join('/'));
+    if (!file) return notFound();
+    return new Response(Buffer.from(file.bytes), { headers: { 'Content-Type': mime } });
+  }
+
+  return async (route: Route, id: string) => {
+    const segments = rawSegments(route.path);
+    if (rawControls.has(segments[0])) return notFound();
+    if (route.req.headersDistinct['sec-fetch-dest']?.includes('document')) return forbidden();
+    switch (`${route.req.method} ${route.path}`) {
+      case 'GET /_reader/bridge': return new Response(
+        `<!doctype html><meta charset="utf-8"><meta name="pages-parent-origin" content="${site}"><script type="module" src="/_reader/bridge.js"></script>`,
+        { headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+      );
+      case 'GET /_reader/bridge.js': return new Response(bridge, { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } });
+      case 'GET /_reader/nonce': return newNonce();
+      case 'POST /_reader/activate': return activate(route, id);
+      default: return releaseFile(route, id, segments);
+    }
+  };
+}
+
+type ConsentStore = {
+  has(page: PageMetadata, actor: SiteActor): Promise<boolean>;
+  grant(page: PageMetadata, actor: SiteActor): Promise<void>;
+};
+
+type SiteOptions = {
+  shell: ReturnType<typeof createShell>;
+  auth: OidcSessionPort;
+  pages: PageStorePort;
+  zip: ZipReaderPort;
+  comments: CommentsPort;
+  tickets: ReaderTicketIssuerPort;
+  consent: ConsentStore;
+  ready: () => Promise<unknown>;
+  uploadAttemptsPerHour: number;
+};
+
+export const consentKey = (prefix: string, page: PageMetadata, actor: SiteActor) =>
+  `${pagePrefix(prefix, page.id)}/consents/${page.releaseId}/${userKeyFor(actor.iss, actor.sub)}.json`;
+
+const browserComment = ({ id, authorName, text }: PageComment) => ({ id, author: authorName, text });
+
+export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, consent, ready, uploadAttemptsPerHour }: SiteOptions) {
+  const uploads = new Map<string, number[]>();
+  const pageWrites = new Map<string, Promise<void>>();
+  let pruneAt = 0;
+
+  function countUpload(actor: SiteActor) {
+    const now = Date.now();
+    const hour = 60 * 60 * 1000;
+    const cutoff = now - hour;
+    if (now >= pruneAt) {
+      for (const [user, stamps] of uploads) if (stamps.at(-1)! <= cutoff) uploads.delete(user);
+      pruneAt = now + hour;
+    }
+    const key = userKeyFor(actor.iss, actor.sub);
+    const recent = (uploads.get(key) ?? []).filter((stamp) => stamp > cutoff);
+    if (recent.length >= uploadAttemptsPerHour) throw new RequestError(429, 'rate_limited');
+    uploads.set(key, [...recent, now]);
+  }
+
+  async function requirePage(input: unknown) {
+    const id = pageId(input);
+    const page = await pages.getPage(id);
+    if (!page) throw new RequestError(404, 'page_not_found');
+    if (page.id !== id || typeof page.releaseId !== 'string') throw new RequestError(500, 'internal_error');
+    assertSafeId('release id', page.releaseId);
+    return page;
+  }
+
+  function writePage(input: unknown, write: (id: string) => Promise<Response>) {
+    const id = pageId(input);
+    // Consent and comments share the page prefix that takedown removes.
+    const result = (pageWrites.get(id) ?? Promise.resolve()).then(() => write(id));
+    const settled = result.then(() => {}, () => {});
+    pageWrites.set(id, settled);
+    return result.finally(() => {
+      if (pageWrites.get(id) === settled) pageWrites.delete(id);
+    });
+  }
+
+  async function upload(route: Route, actor: SiteActor) {
+    if (!actor.emailVerified) return forbidden();
+    countUpload(actor);
+    checkLength(route.req, ZIP_LIMITS.maxRequestBytes);
+    const title = query(route).get('title')?.trim();
+    if (!title || title.length > 200) return errorResponse(400, 'invalid_title');
+    const format = route.req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+    if (format !== 'text/html' && format !== 'application/zip') return errorResponse(415, 'unsupported_media_type');
+    const bytes = await body(route.req, ZIP_LIMITS.maxRequestBytes);
+    let files: ReleaseFile[];
+    try {
+      files = format === 'application/zip'
+        ? await zip.read(bytes)
+        : [{ path: 'index.html', mime: 'text/html', size: bytes.length, bytes }];
+    } catch {
+      return errorResponse(400, 'invalid_bundle');
+    }
+    if (bundleError(files, true) || files.some(({ path }) => !releaseMime(path.split('/')))) {
+      return errorResponse(400, 'invalid_bundle');
+    }
+    const id = randomUUID();
+    await pages.publishPage({
+      id, title, createdAt: new Date().toISOString(), releaseId: randomUUID(),
+      ownerIss: actor.iss, ownerSub: actor.sub, ownerEmail: actor.email, ownerName: actor.name,
+      files: files.map(({ path, size, mime }) => ({ path, size, mime })),
+    }, files);
+    return Response.json({ artifactId: id, url: `${route.origin}/p/${id}` }, { status: 201 });
+  }
+
+  async function readerGate(route: Route, actor: SiteActor) {
+    const page = await requirePage(query(route).get('pageId'));
+    return Response.json({
+      consentRequired: !await consent.has(page, actor), releaseId: page.releaseId, targetOrigin: shell.rawOrigin(page.id),
+    });
+  }
+
+  async function grantConsent(route: Route, actor: SiteActor) {
+    const { pageId, releaseId } = await json(route.req);
+    return writePage(pageId, async (id) => {
+      const page = await requirePage(id);
+      if (releaseId !== page.releaseId) return forbidden();
+      await consent.grant(page, actor);
+      return noContent();
+    });
+  }
+
+  async function activate(route: Route, actor: SiteActor) {
+    const input = await json(route.req);
+    const page = await requirePage(input.artifactId);
+    const targetOrigin = shell.rawOrigin(page.id);
+    const { nonce } = input;
+    if (input.releaseId !== page.releaseId || input.targetOrigin !== targetOrigin || input.channel !== 'stable' ||
+        typeof nonce !== 'string' || !noncePattern.test(nonce) || !await consent.has(page, actor)) return forbidden();
+    const ticketId = await tickets.mint({ pageId: page.id, releaseId: page.releaseId, nonce });
+    return Response.json({ flowId: nonce, ticketId, targetOrigin });
+  }
+
+  async function listComments(route: Route) {
+    const page = await requirePage(query(route).get('pageId'));
+    return Response.json((await comments.listComments(page.id)).map(browserComment));
+  }
+
+  async function postComment(route: Route, actor: SiteActor) {
+    if (!actor.emailVerified) return forbidden();
+    const { target, text } = await json(route.req);
+    if (!target || typeof target !== 'object' || !('kind' in target) || target.kind !== 'artifact' ||
+        !('id' in target) || typeof text !== 'string') return errorResponse(400, 'invalid_comment');
+    return writePage(target.id, async (id) => {
+      await requirePage(id);
+      return Response.json(browserComment(await comments.postComment(id, actor, text)), { status: 201 });
+    });
+  }
+
+  async function deleteComment(route: Route, actor: SiteActor) {
+    const { pageId, commentId } = await json(route.req);
+    if (typeof commentId !== 'string' || !pageIdPattern.test(commentId)) return errorResponse(400, 'invalid_comment_id');
+    return writePage(pageId, async (id) => {
+      await requirePage(id);
+      await comments.deleteComment(id, commentId, actor);
+      return noContent();
+    });
+  }
+
+  async function listPages(route: Route, actor: SiteActor) {
+    const { workspaceRef } = await json(route.req);
+    if (workspaceRef !== undefined && workspaceRef !== personal) return forbidden();
+    return Response.json(await pages.listPages(actor));
+  }
+
+  async function deletePage(route: Route, actor: SiteActor) {
+    const { artifactId, workspaceRef } = await json(route.req);
+    if (workspaceRef !== undefined && workspaceRef !== personal) return forbidden();
+    return writePage(artifactId, async (id) => {
+      await pages.deletePage(id, actor);
+      return noContent();
+    });
+  }
+
+  async function readiness() {
+    try {
+      await ready();
+      return Response.json({ status: 'ready' });
+    } catch {
+      return errorResponse(503, 'storage_unavailable');
+    }
+  }
+
+  async function pageShell(route: Route, id: string, actor: SiteActor | null) {
+    if (!actor) return new Response(null, {
+      status: 302, headers: { Location: `/auth/login?${new URLSearchParams({ return_to: route.path })}` },
+    });
+    await requirePage(id);
+    return await shell.render(route.path, id) ?? notFound();
+  }
+
+  return async (route: Route) => {
+    const method = route.req.method;
+    const path = route.path;
+    if (mutation(method) && !sameOrigin(route)) return errorResponse(403, 'origin_forbidden');
+    switch (path) {
+      case '/auth/login': return auth.login(webRequest(route));
+      case OAUTH_CALLBACK_PATH: return auth.callback(webRequest(route));
+      case '/auth/logout': return auth.logout(webRequest(route));
+      case LOGOUT_DONE_PATH: return auth.logoutDone(webRequest(route));
+    }
+    if (method === 'GET') {
+      if (path === '/healthz') return Response.json({ status: 'ok' });
+      if (path === '/readyz') return readiness();
+      const rendered = await shell.render(path);
+      if (rendered) return rendered;
+    }
+
+    const id = path.startsWith('/p/') ? path.slice(3) : '';
+    const actor = await auth.session(webRequest(route));
+    if (method === 'GET' && pageIdPattern.test(id)) return pageShell(route, id, actor);
+    const endpoint = `${method} ${path}`;
+    switch (endpoint) {
+      case 'GET /auth/me': return actor ? Response.json({
+        displayName: actor.name, email: actor.email, approved: actor.emailVerified, admin: actor.admin,
+      }) : unauthorized();
+      case 'GET /api/workspaces_list': return actor ? Response.json([{ ref: personal, name: 'Personal workspace', canPublish: actor.emailVerified }]) : unauthorized();
+      case 'POST /api/artifacts_list': return actor ? listPages(route, actor) : unauthorized();
+      case 'POST /api/artifacts_delete': return actor ? deletePage(route, actor) : unauthorized();
+      case 'POST /upload/publish': return actor ? upload(route, actor) : unauthorized();
+      case 'GET /reader-gate': return actor ? readerGate(route, actor) : unauthorized();
+      case 'POST /reader-consents/grant': return actor ? grantConsent(route, actor) : unauthorized();
+      case 'POST /reader-activation': return actor ? activate(route, actor) : unauthorized();
+      case 'GET /comments/thread': return actor ? listComments(route) : unauthorized();
+      case 'POST /comments/thread': return actor ? postComment(route, actor) : unauthorized();
+      case 'POST /comments/delete': return actor ? deleteComment(route, actor) : unauthorized();
+      case 'GET /admin/pages': return actor?.admin ? Response.json(await pages.listAllPages(actor)) : forbidden();
+      case 'POST /admin/pages/delete': return actor?.admin ? deletePage(route, actor) : forbidden();
+      default: return notFound();
+    }
+  };
+}
