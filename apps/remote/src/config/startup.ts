@@ -1,0 +1,126 @@
+import { remoteMounts } from '../ports/remote.ts';
+
+type Environment = Readonly<Record<string, string | undefined>>;
+
+const secretReferenceKeys = [
+  'REMOTE_OIDC_CLIENT_SECRET_REF',
+  'REMOTE_SESSION_KEY_REF',
+  'REMOTE_REFRESH_NONCE_KEY_REF',
+  'REMOTE_DB_URL_REF',
+  'REMOTE_DB_MIGRATION_URL_REF',
+  'REMOTE_AUDIT_APPEND_URL_REF',
+  'REMOTE_AUDIT_APPEND_CREDENTIAL_REF',
+] as const;
+
+const configKeys = new Set([
+  'REMOTE_PUBLIC_ORIGIN',
+  'REMOTE_MESH_ID',
+  'REMOTE_OIDC_ISSUER',
+  'REMOTE_OIDC_CLIENT_ID',
+  'REMOTE_OIDC_REDIRECT_URI',
+  'REMOTE_MAX_ENROLMENT_AGE_DAYS',
+  'REMOTE_EDGE_CLIENT_IP_MODE',
+  ...secretReferenceKeys,
+]);
+
+type SecretReferences = Readonly<Record<(typeof secretReferenceKeys)[number], string>>;
+
+export interface RemoteAuthorityBinding {
+  readonly serviceId: 'remote';
+  readonly meshId: 'remote-preprod' | 'remote-prod';
+  readonly endpoint: string;
+}
+
+export interface RemoteConfig extends RemoteAuthorityBinding {
+  readonly publicOrigin: string;
+  readonly oidcIssuer: string;
+  readonly oidcClientId: string;
+  readonly oidcRedirectUri: string;
+  readonly maxEnrolmentAgeDays: number;
+  readonly edgeClientIpMode: 'unavailable';
+  readonly secretRefs: SecretReferences;
+}
+
+function invalid(key: string, reason: string): never {
+  throw new Error('Invalid Remote configuration: ' + key + ' ' + reason);
+}
+
+function required(env: Environment, key: string): string {
+  const value = env[key];
+  if (!value || /[\s\x00-\x1f\x7f]/u.test(value)) {
+    invalid(key, 'must be nonempty and contain no whitespace or control characters');
+  }
+  return value;
+}
+
+function httpsUrl(value: string, key: string): URL {
+  const url = URL.parse(value);
+  if (!value.startsWith('https://') || /[\\?#]/u.test(value) ||
+      !url || url.username || url.password ||
+      (value !== url.href && value + '/' !== url.href)) {
+    invalid(key, 'must be a canonical HTTPS URL without credentials, query, or fragment');
+  }
+  return url;
+}
+
+export function readRemoteConfig(env: Environment): RemoteConfig {
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined &&
+        (key === 'TRUSTED_PROXY_CIDRS' || (key.startsWith('REMOTE_') && !configKeys.has(key)))) {
+      invalid(key, 'is unsupported');
+    }
+  }
+
+  const meshId = required(env, 'REMOTE_MESH_ID');
+  if (meshId !== 'remote-preprod' && meshId !== 'remote-prod') {
+    invalid('REMOTE_MESH_ID', 'must identify the preprod or prod mesh');
+  }
+  const publicOrigin = required(env, 'REMOTE_PUBLIC_ORIGIN');
+  const expectedOrigin = meshId === 'remote-preprod'
+    ? 'https://preprod.remote.sent-tech.ca'
+    : 'https://remote.sent-tech.ca';
+  if (publicOrigin !== expectedOrigin) {
+    invalid('REMOTE_PUBLIC_ORIGIN', 'must match the origin for REMOTE_MESH_ID');
+  }
+
+  const oidcIssuer = required(env, 'REMOTE_OIDC_ISSUER');
+  httpsUrl(oidcIssuer, 'REMOTE_OIDC_ISSUER');
+  const oidcRedirectUri = required(env, 'REMOTE_OIDC_REDIRECT_URI');
+  const redirect = httpsUrl(oidcRedirectUri, 'REMOTE_OIDC_REDIRECT_URI');
+  if (redirect.href !== oidcRedirectUri || redirect.origin !== publicOrigin ||
+      !redirect.pathname.startsWith(remoteMounts.siteLogin.path + '/') ||
+      redirect.pathname === remoteMounts.siteLogin.stepUp.path) {
+    invalid('REMOTE_OIDC_REDIRECT_URI', 'must identify a canonical callback under the tier login mount');
+  }
+
+  const age = env.REMOTE_MAX_ENROLMENT_AGE_DAYS ?? '90';
+  const maxEnrolmentAgeDays = Number(age);
+  if (!/^[0-9]+$/u.test(age) || maxEnrolmentAgeDays < 7 || maxEnrolmentAgeDays > 365) {
+    invalid('REMOTE_MAX_ENROLMENT_AGE_DAYS', 'must be a whole number from 7 to 365');
+  }
+  const edgeClientIpMode = env.REMOTE_EDGE_CLIENT_IP_MODE ?? 'unavailable';
+  if (edgeClientIpMode !== 'unavailable') {
+    invalid('REMOTE_EDGE_CLIENT_IP_MODE', 'must be unavailable');
+  }
+
+  const secretRefs = Object.fromEntries(secretReferenceKeys.map((key) => {
+    const name = required(env, key);
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(name)) {
+      invalid(key, 'must be a lowercase secret reference name');
+    }
+    return [key, name];
+  })) as SecretReferences;
+
+  return Object.freeze({
+    serviceId: 'remote',
+    meshId,
+    endpoint: 'wss://' + new URL(publicOrigin).host + remoteMounts.trunk,
+    publicOrigin,
+    oidcIssuer,
+    oidcClientId: required(env, 'REMOTE_OIDC_CLIENT_ID'),
+    oidcRedirectUri,
+    maxEnrolmentAgeDays,
+    edgeClientIpMode,
+    secretRefs: Object.freeze(secretRefs),
+  });
+}
