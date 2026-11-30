@@ -54,6 +54,10 @@ type RawIngress = Manifest & {
   };
 };
 
+type SiteIngress = Manifest & {
+  spec: { rules?: { host?: string }[]; defaultBackend?: unknown };
+};
+
 function readRender(tier: string): Manifest[] {
   assert.ok(renderDir);
   const yaml = readFileSync(join(renderDir, tier + '.yaml'), 'utf8');
@@ -177,8 +181,9 @@ for (const [tier, expected] of Object.entries(tiers)) {
 
     const rawIngress = resource<RawIngress>(docs, 'IngressRoute');
     assert.equal(rawIngress.apiVersion, 'traefik.io/v1alpha1');
+    assert.equal(rawIngress.metadata.name, 'pages-content');
     const middleware = resource(docs, 'Middleware');
-    assert.equal(middleware.metadata.name, 'pages-raw-permissions');
+    assert.equal(middleware.metadata.name, 'pages-content-permissions');
     assert.deepEqual(middleware.spec, {
       headers: { customResponseHeaders: { 'Permissions-Policy': rawPermissions } },
     });
@@ -188,19 +193,21 @@ for (const [tier, expected] of Object.entries(tiers)) {
     const [route] = rawIngress.spec.routes;
     assert.equal(route.kind, 'Rule');
     assert.deepEqual(route.services, [{ name: workload, port: servicePort, passHostHeader: true }]);
-    assert.deepEqual(route.middlewares, [{ name: 'pages-raw-permissions' }]);
+    assert.deepEqual(route.middlewares, [{ name: 'pages-content-permissions' }]);
     const match = /^HostRegexp\(\x60([^\x60]+)\x60\)$/.exec(route.match);
     assert.ok(match, 'Raw origin needs a HostRegexp rule');
     const host = new RegExp(match[1]);
     assert.ok(host.test(uuid + '.' + raw));
     const otherRaw = tier === 'prod' ? tiers.preprod.raw : tiers.prod.raw;
-    for (const denied of [raw, site, 'preview.' + raw, uuid + '.nested.' + raw,
-      uuid + '.' + otherRaw, uuid + '.' + raw + '.invalid', uuid + '.' + raw.replaceAll('.', '-')]) {
+    for (const denied of [site, otherRaw, 'x.' + raw, 'a'.repeat(36) + '.' + raw, uuid + '.a.' + raw, uuid + '.' + otherRaw,
+      uuid + '.' + raw + '.invalid', uuid + '.' + raw.replaceAll('.', '-'),
+      uuid + '.' + raw.replace('pages.', 'pages-raw.')]) {
       assert.equal(host.test(denied), false, denied);
     }
 
     const certificate = resource(docs, 'Certificate');
     assert.equal(certificate.apiVersion, 'cert-manager.io/v1');
+    assert.equal(certificate.metadata.name, rawTls);
     assert.deepEqual(certificate.spec, {
       dnsNames: ['*.' + raw],
       issuerRef: { group: 'cert-manager.io', kind: 'ClusterIssuer', name: 'letsencrypt-prod' },
@@ -217,3 +224,28 @@ for (const [tier, expected] of Object.entries(tiers)) {
     });
   });
 }
+
+test('preprod.pages.sent-tech.ca matches no v0 prod overlay rule', {
+  skip: !renderDir && 'Run the dedicated Pages manifest target to supply Kustomize output',
+}, () => {
+  const docs = readRender('prod');
+  const preprod = tiers.preprod.site;
+  const siteIngresses = docs.filter((doc): doc is SiteIngress => doc.kind === 'Ingress');
+  const contentIngresses = docs.filter((doc): doc is RawIngress => doc.kind === 'IngressRoute');
+  assert.ok(siteIngresses.length && contentIngresses.length);
+  for (const { metadata, spec } of siteIngresses) {
+    assert.equal(spec.defaultBackend, undefined, metadata.name);
+    for (const { host } of spec.rules ?? []) {
+      assert.ok(host, `Hostless production ingress rule in ${metadata.name}`);
+      assert.notEqual(host, preprod);
+      assert.notEqual(host, '*.' + preprod.slice(preprod.indexOf('.') + 1));
+    }
+  }
+  for (const { spec } of contentIngresses) {
+    for (const { match } of spec.routes) {
+      const pattern = /^HostRegexp\(\x60([^\x60]+)\x60\)$/.exec(match);
+      assert.ok(pattern, `Unexpected production ingress route rule ${match}`);
+      assert.equal(new RegExp(pattern[1]).test(preprod), false, match);
+    }
+  }
+});

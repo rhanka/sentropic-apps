@@ -50,9 +50,10 @@ test('routes probes and shell by exact Host and redacts request data on storage 
   assert.equal(s3.requests.length, 0);
   assert.equal((await call('/readyz')).status, 200);
   assert.deepEqual(s3.requests, [{ op: 'LIST', key: 'preprod/pages/.readiness/', accessKey: 'writer' }]);
-  for (const host of [rawBase, `x.${rawBase}`, `${randomUUID()}.pages-raw.sent-tech.ca`, 'preprod.pages.sent-tech.ca:443']) {
-    assert.equal((await call('/healthz', { host })).status, 404);
+  for (const host of ['pages.sent-tech.ca', `x.${rawBase}`, 'preprod.pages.sent-tech.ca:443']) {
+    assert.equal((await call('/healthz', { host })).status, 404, host);
   }
+  assert.equal((await call('/_reader/bridge')).status, 404);
   const home = await call('/');
   assert.match(String(home.headers['content-security-policy']), /frame-src 'none'/);
   assert.match(String(home.headers['permissions-policy']), /publickey-credentials-get=\(\)/);
@@ -112,15 +113,21 @@ test('publishes, reads and moderates via the adapters and never reads S3 for inv
 
 test('uses only its configured production hosts and readiness prefix', async (t) => {
   const host = 'pages.sent-tech.ca';
-  const raw = 'pages-raw.sent-tech.ca';
-  const { call, s3 } = await start(t, { PUBLIC_URL: `https://${host}`, PAGES_RAW_BASE: raw, S3_PREFIX: 'prod' });
+  const id = randomUUID();
+  const { call, s3 } = await start(t, { PUBLIC_URL: `https://${host}`, PAGES_RAW_BASE: host, S3_PREFIX: 'prod' });
   assert.equal((await call('/healthz')).status, 404);
   assert.equal((await call('/readyz', { host })).status, 200);
   assert.deepEqual(s3.requests, [{ op: 'LIST', key: 'prod/pages/.readiness/', accessKey: 'writer' }]);
-  const bridge = await call('/_reader/bridge', { host: `${randomUUID()}.${raw}` });
+  const bridge = await call('/_reader/bridge', { host: `${id}.${host}` });
   assert.equal(bridge.status, 200);
   assert.ok(String(bridge.headers['content-security-policy']).endsWith(`frame-ancestors https://${host}`));
-  assert.equal((await call('/_reader/bridge', { host: `${randomUUID()}.${rawBase}` })).status, 404);
+  for (const denied of [
+    host, rawBase, `x.${host}`, `${'a'.repeat(36)}.${host}`, `${id}.a.${host}`, `${id}.${rawBase}`,
+    'pages-raw.sent-tech.ca', `${id}.pages-raw.sent-tech.ca`,
+    'preprod.pages-raw.sent-tech.ca', `${id}.preprod.pages-raw.sent-tech.ca`,
+  ]) {
+    assert.equal((await call('/_reader/bridge', { host: denied })).status, 404, denied);
+  }
 });
 
 test('publishes a ZIP with root HTML and CSS as one release', async (t) => {

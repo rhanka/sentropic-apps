@@ -10,12 +10,12 @@ const assets = new Map([
 
 export function createShell(siteOrigin: string, rawBase: string, mode: 'pg0' | 'v0' = 'pg0') {
   const site = new URL(siteOrigin);
-  const rawHost = `${rawBase}${site.port ? ':' + site.port : ''}`;
+  const rawHost = mode === 'v0' ? site.host : `${rawBase}${site.port ? ':' + site.port : ''}`;
   const rawOrigin = (id: string) => `https://${id}.${rawHost}`;
   const csp = (id?: string) => `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src ${id ? rawOrigin(id) : "'none'"}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
 
   function artifactId(host = ''): string | undefined {
-    const suffix = '.' + (mode === 'v0' ? rawHost : site.host);
+    const suffix = '.' + site.host;
     const label = host.endsWith(suffix) ? host.slice(0, -suffix.length) : '';
     return pageIdPattern.test(label) ? label : undefined;
   }

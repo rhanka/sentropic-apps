@@ -14,9 +14,9 @@ type AppOptions = {
   log?: (message: string) => void;
 };
 
-const tiers = new Map([
-  ['https://pages.sent-tech.ca', 'pages-raw.sent-tech.ca'],
-  ['https://preprod.pages.sent-tech.ca', 'preprod.pages-raw.sent-tech.ca'],
+const siteOrigins = new Set([
+  'https://pages.sent-tech.ca',
+  'https://preprod.pages.sent-tech.ca',
 ]);
 
 const secretNames = [
@@ -51,13 +51,13 @@ async function send(req: IncomingMessage, res: ServerResponse, response: Respons
 
 export function createPagesServer({ env = process.env, s3Fetch = fetch, log = console.error }: AppOptions = {}) {
   const site = env.PUBLIC_URL ?? '';
-  const rawBase = tiers.get(site);
-  if (!rawBase || env.PAGES_RAW_BASE !== rawBase) throw new Error('Invalid Pages tier origins');
+  if (!siteOrigins.has(site)) throw new Error('Invalid Pages tier origins');
+  const siteHost = new URL(site).host;
+  if (env.PAGES_RAW_BASE !== siteHost) throw new Error('Invalid Pages tier origins');
   if (!env.OIDC_ISSUER || (env.OIDC_CLIENT_ID ?? 'pages') !== 'pages' || (env.SESSION_TTL_HOURS ?? '168') !== '168') {
     throw new Error('Invalid Pages OIDC configuration');
   }
-  const siteHost = new URL(site).host;
-  const shell = createShell(site, rawBase, 'v0');
+  const shell = createShell(site, siteHost, 'v0');
 
   function adapters() {
     try {
