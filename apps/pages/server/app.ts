@@ -20,7 +20,8 @@ const tiers = new Map([
 ]);
 
 const secretNames = [
-  'SESSION_ENCRYPTION_KEY', 'READER_TICKET_HMAC_KEY', 'ADMIN_EMAILS', 'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET',
+  'SESSION_ENCRYPTION_KEY', 'PREVIOUS_SESSION_ENCRYPTION_KEY', 'READER_TICKET_HMAC_KEY', 'ADMIN_EMAILS',
+  'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET',
   'S3_WRITER_ACCESS_KEY', 'S3_WRITER_SECRET_KEY', 'S3_READER_ACCESS_KEY', 'S3_READER_SECRET_KEY',
 ];
 
@@ -63,6 +64,8 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       const auth = createOidcSession({
         siteOrigin: site, issuer: env.OIDC_ISSUER, adminEmails: env.ADMIN_EMAILS,
         sessionEncryptionKey: secretKey('SESSION_ENCRYPTION_KEY', env.SESSION_ENCRYPTION_KEY),
+        previousSessionEncryptionKey: env.PREVIOUS_SESSION_ENCRYPTION_KEY === undefined ? undefined :
+          secretKey('PREVIOUS_SESSION_ENCRYPTION_KEY', env.PREVIOUS_SESSION_ENCRYPTION_KEY),
       });
       const { issuer: tickets, verifier } = createReaderGrant(secretKey('READER_TICKET_HMAC_KEY', env.READER_TICKET_HMAC_KEY));
       const { writer, reader, prefix } = createS3ClientsFromEnv(env, (input, init) =>

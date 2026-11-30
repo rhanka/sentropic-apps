@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { Account, ArtifactScope, Asset, Workspace } from '../../../core/src/ports/pages.ts';
+  import type { ArtifactScope, Asset, Workspace } from '../../../core/src/ports/pages.ts';
   import { bundleError } from '../../../core/src/ports/profile.ts';
-  import { pages, siteLogin } from './api.ts';
+  import { loginUrl, pages, siteLogin, type SiteAccount } from './api.ts';
+  import PersonalPages from './PersonalPages.svelte';
 
   let loaded = $state(false);
-  let account = $state<Account | null>(null);
+  let account = $state<SiteAccount | null>(null);
   let workspaces = $state<Workspace[]>([]);
   let workspaceRef = $state('');
   let title = $state('');
@@ -32,9 +33,16 @@
 
   onMount(() => {
     void run(async () => {
-      account = await siteLogin.siteAccount();
-      if (account?.approved) workspaces = (await pages.workspaces_list()).filter((workspace) => workspace.canPublish);
-      loaded = true;
+      try {
+        account = await siteLogin.siteAccount();
+      } catch {
+        error = 'Impossible de vérifier votre connexion.';
+      } finally {
+        loaded = true;
+      }
+      if (account?.approved && account.admin === undefined) {
+        workspaces = (await pages.workspaces_list()).filter((workspace) => workspace.canPublish);
+      }
     });
   });
 
@@ -86,7 +94,10 @@
   }
 </script>
 
-<main>
+{#if account && account.admin !== undefined}
+  <PersonalPages {account} />
+{:else}
+<main lang={loaded && !account ? 'fr' : undefined}>
   <h1>Pages</h1>
   {#if account}
     <p>{account.displayName} · {account.email}</p>
@@ -114,7 +125,7 @@
       {/if}
     </section>
   {:else if loaded && !account}
-    <a href="/auth/login">Sign in</a>
+    <a href={loginUrl()}>Se connecter</a>
   {:else if account?.approved && workspaces.length}
     <form onsubmit={prepare}>
       <h2>Publish a page</h2>
@@ -133,3 +144,4 @@
     <p>Publishing access is unavailable for this account.</p>
   {/if}
 </main>
+{/if}
