@@ -17,6 +17,11 @@ async function json<T>(path: string, body?: object): Promise<T> {
   return response.json();
 }
 
+async function mutate(path: string, body: object): Promise<void> {
+  const response = await send(path, body);
+  if (!response.ok) throw new Error(`Pages request failed (${response.status}).`);
+}
+
 async function session<T>(path: string): Promise<T | null> {
   const response = await send(path);
   if (response.status === 401) return null;
@@ -31,6 +36,8 @@ export const siteLogin: SiteLoginPort = {
 
 export const pages: PagesApiPort = {
   workspaces_list: () => json('/api/workspaces_list'),
+  artifacts_list: (input) => json('/api/artifacts_list', input),
+  artifacts_delete: (input) => mutate('/api/artifacts_delete', input),
   artifacts_ensure: (input) => json('/api/artifacts_ensure', input),
   artifacts_create_upload_page: (input) => json('/api/artifacts_create_upload_page', input),
   artifacts_list_assets: (input) => json('/api/artifacts_list_assets', input),
@@ -43,4 +50,5 @@ export const pages: PagesApiPort = {
   activateReader: (input) => json('/reader-activation', input),
   listComments: () => json('/comments/thread'),
   postComment: (input) => json('/comments/thread', input),
+  deleteComment: (input) => mutate('/comments/delete', input),
 };

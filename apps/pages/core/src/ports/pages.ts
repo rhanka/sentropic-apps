@@ -23,6 +23,7 @@ export type ReaderActivation = {
 export type ReaderTicket = { flowId: string; ticketId: string; targetOrigin: string };
 export type Comment = { id: string; author: string; text: string };
 export type CommentTarget = { kind: 'artifact'; id: string };
+export type PageSummary = { id: string; title: string; createdAt: string };
 
 export interface SiteLoginPort {
   siteAccount(): Promise<Account | null>;
@@ -31,6 +32,8 @@ export interface SiteLoginPort {
 
 export interface PagesApiPort {
   workspaces_list(): Promise<Workspace[]>;
+  artifacts_list(input: { workspaceRef: WorkspaceRef }): Promise<PageSummary[]>;
+  artifacts_delete(input: ArtifactScope): Promise<void>;
   artifacts_ensure(input: { workspaceRef: WorkspaceRef; title: string }): Promise<{ artifactId: string }>;
   artifacts_create_upload_page(input: ArtifactScope): Promise<{ url: string }>;
   artifacts_list_assets(input: ArtifactScope): Promise<Asset[]>;
@@ -40,13 +43,7 @@ export interface PagesApiPort {
   activateReader(input: ReaderActivation): Promise<ReaderTicket>;
   listComments(): Promise<Comment[]>;
   postComment(input: { target: CommentTarget; text: string }): Promise<Comment>;
-}
-
-export type PageSummary = { id: string; title: string; createdAt: string };
-
-export interface PagesV0ApiPort {
-  listPages(): Promise<PageSummary[]>;
-  deletePage(pageId: string): Promise<void>;
+  deleteComment(input: { commentId: string }): Promise<void>;
 }
 
 export function canComment(session: ArtifactSession): boolean {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { maxFileBytes, zipEntriesError, type ZipEntry } from '../core/src/ports/profile.ts';
-import { OAUTH_CALLBACK_PATH, LOGOUT_DONE_PATH } from '../core/src/ports/server.ts';
+import { OAUTH_CALLBACK_PATH, LOGOUT_DONE_PATH } from '../server/ports.ts';
 
 const index = { path: 'index.html', size: 1 };
 

@@ -3,193 +3,216 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import {
-  apexAddressTypes, artifactId, handoffQuery, routes, secretNames, tiers, trunk,
-} from './fixtures/manifests/contract.ts';
+import { parseEnv } from 'node:util';
+import { rawPermissions, secretKeys, tiers, uuid } from './fixtures/manifests/v0-contract.ts';
 
 const { parseAllDocuments } = createRequire('/tmp/repo-lint/package.json')('yaml');
 const renderDir = process.env.PAGES_RENDERED_MANIFESTS;
-const stagedRequest = new URL('../deploy/requests/sentropic-pages.md', import.meta.url);
 
-type Document = {
+type Manifest = {
+  apiVersion: string;
   kind: string;
-  metadata: { name: string; namespace: string };
+  metadata: { name: string; namespace: string; annotations?: unknown };
+  spec: unknown;
+  data?: unknown;
 };
-type Route = {
-  kind: string;
-  match: string;
-  services: { name: string; port: number; passHostHeader?: boolean; namespace?: string }[];
-  middlewares?: { name: string }[];
-  observability?: { accessLogs?: boolean; tracing?: boolean };
-};
-type Ingress = Document & {
+
+type Deployment = Manifest & {
   spec: {
-    entryPoints: string[];
-    routes: Route[];
-    tls: { secretName: string; domains: { main: string }[] };
+    replicas: number;
+    strategy: unknown;
+    selector: unknown;
+    template: {
+      metadata: { labels: unknown };
+      spec: {
+        automountServiceAccountToken: boolean;
+        securityContext: unknown;
+        volumes?: unknown;
+        initContainers?: unknown;
+        containers: {
+          image: string;
+          ports: unknown;
+          securityContext: unknown;
+          resources: unknown;
+          env?: unknown;
+          envFrom: unknown;
+          volumeMounts?: unknown;
+          volumeDevices?: unknown;
+          livenessProbe: { httpGet: unknown };
+          readinessProbe: { httpGet: unknown };
+        }[];
+      };
+    };
   };
 };
-type DnsRecord = { name: string; type: string };
-type Pod = {
-  automountServiceAccountToken: boolean;
-  securityContext: unknown;
-  containers: {
-    name: string;
-    image: string;
-    securityContext: unknown;
-    env: unknown[];
-    ports: unknown[];
-  }[];
-  volumes?: { persistentVolumeClaim?: unknown }[];
-};
-type Deployment = Document & {
-  spec: { replicas: number; strategy: unknown; template: { spec: Pod } };
+
+type RawIngress = Manifest & {
+  spec: {
+    entryPoints: string[];
+    tls: unknown;
+    routes: { kind: string; match: string; services: unknown; middlewares: unknown }[];
+  };
 };
 
-function readYaml(value: string) {
-  return parseAllDocuments(value).map((document: { errors: unknown[]; toJS(): unknown }) => {
+function readRender(tier: string): Manifest[] {
+  assert.ok(renderDir);
+  const yaml = readFileSync(join(renderDir, tier + '.yaml'), 'utf8');
+  return parseAllDocuments(yaml).map((document: { errors: unknown[]; toJS(): Manifest }) => {
     assert.deepEqual(document.errors, []);
     return document.toJS();
   });
 }
 
-function resource<T extends Document>(docs: Document[], kind: string, name?: string): T {
-  const found = docs.filter((doc) => doc.kind === kind && (!name || doc.metadata.name === name));
-  assert.equal(found.length, 1, kind + ' ' + (name ?? ''));
-  return found[0] as T;
+function resource<T extends Manifest = Manifest>(docs: Manifest[], kind: string): T {
+  const found = docs.find((doc) => doc.kind === kind);
+  assert.ok(found, 'Missing ' + kind);
+  return found as T;
 }
 
-// The staged rules use conjunctions of these Traefik matchers. Fail on unfamiliar syntax.
-function matches(rule: string, host: string, target: string, method: string): boolean {
-  const path = new URL(target, 'https://' + host).pathname;
-  return rule.split(' && ').every((term) => {
-    const parts = /^(!?)(Host|HostRegexp|Path|PathRegexp|Method)\(`([^`]+)`\)$/.exec(term);
-    assert.ok(parts, 'Unrecognized Traefik matcher: ' + term);
-    const [, negate, matcher, pattern] = parts;
-    const matchers = {
-      Host: () => host === pattern,
-      HostRegexp: () => new RegExp(pattern).test(host),
-      Path: () => path === pattern,
-      PathRegexp: () => new RegExp(pattern).test(path),
-      Method: () => method === pattern,
-    };
-    const match = matchers[matcher as keyof typeof matchers]();
-    return negate ? !match : match;
-  });
+function runtimeConfig(tier: string, { site, raw, issuer }: typeof tiers.prod) {
+  return {
+    PUBLIC_URL: 'https://' + site,
+    PAGES_RAW_BASE: raw,
+    OIDC_ISSUER: issuer,
+    OIDC_CLIENT_ID: 'pages',
+    S3_PREFIX: tier,
+    SESSION_TTL_HOURS: '168',
+  };
 }
 
-function route(ingresses: Ingress[], host: string, path: string, method: string) {
-  const hits = ingresses.flatMap(({ spec }) => spec.routes).filter((rule) => matches(rule.match, host, path, method));
-  assert.ok(hits.length <= 1, 'Ambiguous routes for ' + host + path.split('?')[0]);
-  return hits[0];
-}
-
-function checkDns(records: DnsRecord[]) {
-  for (const { raw } of Object.values(tiers)) {
-    assert.ok(!records.some(({ name, type }) =>
-      name.toLowerCase().replace(/\.$/u, '') === raw && apexAddressTypes.includes(type.toUpperCase())),
-    'Address record on raw apex ' + raw);
-  }
-}
-
-test('staged DNS intent reserves both raw apexes', () => {
-  const plan = /^\x60\x60\x60yaml\n([\s\S]+?)^\x60\x60\x60$/m.exec(readFileSync(stagedRequest, 'utf8'));
-  assert.ok(plan, 'Missing DNS record plan');
-  const [records] = readYaml(plan[1]) as DnsRecord[][];
-  checkDns(records);
-  assert.deepEqual(records.filter(({ type }) => apexAddressTypes.includes(type)).map(({ name }) => name).sort(),
-    Object.values(tiers).flatMap(({ site, raw }) => [site, '*.' + site, '*.' + raw]).sort());
-  for (const { raw } of Object.values(tiers)) {
-    assert.ok(records.some(({ name, type }) => name === '_psl.' + raw && type === 'TXT'));
-    for (const type of apexAddressTypes) {
-      assert.throws(() => checkDns([...records, { name: raw + '.', type }]), /Address record on raw apex/);
-    }
-  }
+test('v0 environment example lists runtime variables with empty values', () => {
+  const env = parseEnv(readFileSync(new URL('../deploy/v0.env.example', import.meta.url), 'utf8'));
+  const keys = [...Object.keys(runtimeConfig('prod', tiers.prod)), ...Object.values(secretKeys).flat()];
+  assert.deepEqual(env, Object.fromEntries(keys.map((key) => [key, ''])));
 });
 
-for (const [tier, { site, raw }] of Object.entries(tiers)) {
-  test(tier + ' Kustomize render satisfies the Pages edge and workload contract', {
-    skip: !renderDir && 'Run the dedicated Pages manifest target to supply Kustomize output',
-  }, () => {
-    assert.ok(renderDir);
-    const docs = readYaml(readFileSync(join(renderDir, tier + '.yaml'), 'utf8')) as Document[];
-    assert.ok(docs.every(({ metadata }) => metadata.namespace === 'sentropic-apps-pages-' + tier));
-    assert.deepEqual(docs.map(({ kind }) => kind).sort(),
-      ['ConfigMap', 'Deployment', 'IngressRoute', 'IngressRoute', 'IngressRoute', 'Middleware', 'Middleware', 'Service']);
+test('OIDC example registers only the public production client', () => {
+  const env = parseEnv(readFileSync(new URL('../deploy/oauth-client.env.example', import.meta.url), 'utf8'));
+  assert.deepEqual(env, {
+    OAUTH_CLIENT_ID: 'pages',
+    OAUTH_CLIENT_NAME: 'Pages',
+    OAUTH_CLIENT_REDIRECT_URIS: 'https://pages.sent-tech.ca/auth/oauth/callback,https://pages.sent-tech.ca/auth/logout/done',
+    OAUTH_CLIENT_TOKEN_AUTH: 'none',
+    OAUTH_CLIENT_SCOPES: 'openid,profile,email',
+    OAUTH_CLIENT_GRANT_TYPES: 'authorization_code',
+    OAUTH_CLIENT_REQUIRE_TENANT: 'false',
+  });
+});
 
-    const deployment = resource<Deployment>(docs, 'Deployment', 'pages-shell');
+for (const [tier, expected] of Object.entries(tiers)) {
+  const { namespace, workload, servicePort, site, raw, siteTls, rawTls } = expected;
+  const selector = { 'app.kubernetes.io/name': workload };
+  const skip = !renderDir && 'Run the dedicated Pages manifest target to supply Kustomize output';
+
+  test(tier + ' v0 uses one digest-pinned pod with named Secrets in the existing namespace', { skip }, () => {
+    const docs = readRender(tier);
+    assert.deepEqual(docs.map(({ kind }) => kind).sort(), [
+      'Certificate', 'ConfigMap', 'Deployment', 'Ingress', 'IngressRoute', 'Middleware', 'NetworkPolicy', 'Service',
+    ]);
+    for (const doc of docs) assert.equal(doc.metadata.namespace, namespace, doc.kind);
+
+    const deployment = resource<Deployment>(docs, 'Deployment');
+    assert.equal(deployment.metadata.name, workload);
+    assert.deepEqual(deployment.spec.selector, { matchLabels: selector });
+    assert.deepEqual(deployment.spec.template.metadata.labels, selector);
     assert.equal(deployment.spec.replicas, 1);
     assert.deepEqual(deployment.spec.strategy, { type: 'Recreate' });
+
     const pod = deployment.spec.template.spec;
     assert.equal(pod.automountServiceAccountToken, false);
     assert.deepEqual(pod.securityContext, {
       runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: 'RuntimeDefault' },
     });
+    assert.equal(pod.volumes, undefined);
+    assert.equal(pod.initContainers, undefined);
     assert.equal(pod.containers.length, 1);
-    assert.ok(!pod.volumes?.some(({ persistentVolumeClaim }) => persistentVolumeClaim));
-    const [shell] = pod.containers;
-    assert.equal(shell.name, 'pages-shell');
-    assert.equal(shell.image, 'ghcr.io/rhanka/sentropic-apps-pages@sha256:' + '0'.repeat(64));
-    assert.deepEqual(shell.securityContext, {
+    const [container] = pod.containers;
+    assert.equal(container.image, 'ghcr.io/rhanka/sentropic-apps-pages@sha256:' + '0'.repeat(64));
+    assert.deepEqual(container.securityContext, {
       readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] },
     });
-    assert.deepEqual(shell.env, ['PAGES_SITE_ORIGIN', 'PAGES_RAW_BASE'].map((name) => ({
-      name, valueFrom: { configMapKeyRef: { name: 'pages-hosts', key: name } },
-    })));
-    const config = resource<Document & { data: Record<string, string> }>(docs, 'ConfigMap', 'pages-hosts');
-    assert.equal(config.data.PAGES_SITE_ORIGIN, 'https://' + site);
-    assert.equal(config.data.PAGES_RAW_BASE, raw);
-    assert.deepEqual(shell.ports, [{ name: 'http', containerPort: 8080 }]);
-    const service = resource<Document & { spec: unknown }>(docs, 'Service', 'pages-shell');
-    assert.deepEqual(service.spec, {
-      type: 'ClusterIP', selector: { 'app.kubernetes.io/name': 'pages-shell' },
-      ports: [{ name: 'http', port: 8080, targetPort: 'http' }],
+    assert.deepEqual(container.resources, {
+      requests: { cpu: '25m', memory: '64Mi' },
+      limits: { cpu: '200m', memory: '192Mi' },
+    });
+    assert.deepEqual(container.ports, [{ name: 'http', containerPort: 8080 }]);
+    assert.equal(container.volumeMounts, undefined);
+    assert.equal(container.volumeDevices, undefined);
+    const probe = { port: 'http', httpHeaders: [{ name: 'Host', value: site }] };
+    assert.deepEqual(container.livenessProbe.httpGet, { ...probe, path: '/healthz' });
+    assert.deepEqual(container.readinessProbe.httpGet, { ...probe, path: '/readyz' });
+
+    const config = resource(docs, 'ConfigMap');
+    assert.deepEqual(config.data, runtimeConfig(tier, expected));
+    assert.equal(container.env, undefined, 'Use ConfigMap and Secret references for runtime configuration');
+    assert.deepEqual(container.envFrom, [
+      { configMapRef: { name: config.metadata.name } },
+      ...Object.keys(secretKeys).map((name) => ({ secretRef: { name } })),
+    ]);
+  });
+
+  test(tier + ' v0 routes site and UUID raw hosts to the same local Service over TLS', { skip }, () => {
+    const docs = readRender(tier);
+    const service = resource(docs, 'Service');
+    assert.equal(service.metadata.name, workload);
+    assert.deepEqual(service.spec, { selector, ports: [{ port: servicePort, targetPort: 8080 }] });
+
+    const ingress = resource(docs, 'Ingress');
+    assert.equal(ingress.metadata.name, workload);
+    assert.deepEqual(ingress.metadata.annotations, {
+      'cert-manager.io/cluster-issuer': 'letsencrypt-prod',
+      'traefik.ingress.kubernetes.io/router.entrypoints': 'websecure',
+      'traefik.ingress.kubernetes.io/router.tls': 'true',
+    });
+    assert.deepEqual(ingress.spec, {
+      ingressClassName: 'traefik',
+      rules: [{ host: site, http: { paths: [{
+        path: '/',
+        pathType: 'Prefix',
+        backend: { service: { name: workload, port: { number: servicePort } } },
+      }] } }],
+      tls: [{ hosts: [site], secretName: siteTls }],
     });
 
-    const hosts = { site, artifact: artifactId + '.' + site, raw: artifactId + '.' + raw };
-    const tlsNames = { site, artifact: '*.' + site, raw: '*.' + raw };
-    const ingressNames = { site: 'pages-site', artifact: 'pages-artifact-page', raw: 'pages-raw-artifact' };
-    const families = ['site', 'artifact', 'raw'] as const;
-    const ingresses = families.map((family) => resource<Ingress>(docs, 'IngressRoute', ingressNames[family]));
-    for (const [index, family] of families.entries()) {
-      const { spec } = ingresses[index];
-      assert.deepEqual(spec.entryPoints, ['websecure']);
-      assert.deepEqual(spec.tls, { secretName: secretNames[family], domains: [{ main: tlsNames[family] }] });
-      assert.ok(spec.routes.every(({ kind }) => kind === 'Rule'));
-      for (const [method, path, expected] of routes[family]) {
-        const hit = route(ingresses, hosts[family], path, method);
-        if (expected === 404) assert.equal(hit, undefined, family + ' ' + method + ' ' + path.split('?')[0]);
-        else assert.deepEqual(hit?.services, [{ name: expected, port: 8080, passHostHeader: true }]);
-      }
+    const rawIngress = resource<RawIngress>(docs, 'IngressRoute');
+    assert.equal(rawIngress.apiVersion, 'traefik.io/v1alpha1');
+    const middleware = resource(docs, 'Middleware');
+    assert.equal(middleware.metadata.name, 'pages-raw-permissions');
+    assert.deepEqual(middleware.spec, {
+      headers: { customResponseHeaders: { 'Permissions-Policy': rawPermissions } },
+    });
+    assert.deepEqual(rawIngress.spec.entryPoints, ['websecure']);
+    assert.deepEqual(rawIngress.spec.tls, { secretName: rawTls });
+    assert.equal(rawIngress.spec.routes.length, 1);
+    const [route] = rawIngress.spec.routes;
+    assert.equal(route.kind, 'Rule');
+    assert.deepEqual(route.services, [{ name: workload, port: servicePort, passHostHeader: true }]);
+    assert.deepEqual(route.middlewares, [{ name: 'pages-raw-permissions' }]);
+    const match = /^HostRegexp\(\x60([^\x60]+)\x60\)$/.exec(route.match);
+    assert.ok(match, 'Raw origin needs a HostRegexp rule');
+    const host = new RegExp(match[1]);
+    assert.ok(host.test(uuid + '.' + raw));
+    const otherRaw = tier === 'prod' ? tiers.preprod.raw : tiers.prod.raw;
+    for (const denied of [raw, site, 'preview.' + raw, uuid + '.nested.' + raw,
+      uuid + '.' + otherRaw, uuid + '.' + raw + '.invalid', uuid + '.' + raw.replaceAll('.', '-')]) {
+      assert.equal(host.test(denied), false, denied);
     }
 
-    for (const base of [site, raw]) {
-      for (const label of ['preview', artifactId + '.nested', artifactId + '-extra']) {
-        for (const path of ['/', '/_session/accept', '/__reader/app/mesh.echo']) {
-          assert.equal(route(ingresses, label + '.' + base, path, 'GET'), undefined);
-        }
-      }
-    }
-    assert.equal(route(ingresses, raw, '/', 'GET'), undefined);
-    const other = tier === 'prod' ? tiers.preprod : tiers.prod;
-    for (const host of [other.site, artifactId + '.' + other.site, artifactId + '.' + other.raw]) {
-      assert.equal(route(ingresses, host, '/', 'GET'), undefined);
-    }
+    const certificate = resource(docs, 'Certificate');
+    assert.equal(certificate.apiVersion, 'cert-manager.io/v1');
+    assert.deepEqual(certificate.spec, {
+      dnsNames: ['*.' + raw],
+      issuerRef: { group: 'cert-manager.io', kind: 'ClusterIssuer', name: 'letsencrypt-prod' },
+      secretName: rawTls,
+    });
 
-    const accept = route(ingresses, hosts.artifact, '/_session/accept' + handoffQuery, 'GET');
-    assert.deepEqual(accept?.observability, { accessLogs: false, tracing: false });
-    const upgrade = route(ingresses, site, trunk.path, 'GET');
-    assert.deepEqual(upgrade?.middlewares, [{ name: 'pages-trunk-no-compression' }]);
-    const middleware = resource<Document & { spec: unknown }>(docs, 'Middleware', 'pages-trunk-no-compression');
-    assert.deepEqual(middleware.spec, { headers: { customRequestHeaders: { 'Sec-WebSocket-Extensions': '' } } },
-      'Strip ' + trunk.compressionOffer + ' while leaving WebSocket frames unbuffered');
-    assert.ok(trunk.binaryBytes >= 32_772);
-    for (const rawRoute of ingresses[2].spec.routes) {
-      assert.deepEqual(rawRoute.middlewares, [{ name: 'pages-raw-permissions' }]);
-    }
-    const permissions = resource<Document & { spec: unknown }>(docs, 'Middleware', 'pages-raw-permissions');
-    assert.deepEqual(permissions.spec, {
-      headers: { customResponseHeaders: { 'Permissions-Policy': 'publickey-credentials-get=(), publickey-credentials-create=()' } },
+    assert.deepEqual(resource(docs, 'NetworkPolicy').spec, {
+      podSelector: { matchLabels: selector },
+      policyTypes: ['Ingress'],
+      ingress: [{
+        from: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'traefik' } } }],
+        ports: [{ protocol: 'TCP', port: 8080 }],
+      }],
     });
   });
 }
