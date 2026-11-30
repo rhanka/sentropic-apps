@@ -17,6 +17,18 @@ textarea { min-height: 5rem; }
 button { padding: .45rem .75rem; }
 a { color: #145b50; }
 section > a { display: block; margin-block: .7rem; }
-.published-page { display: block; width: 100%; height: 70vh; border: 1px solid #b4bcba; background: white; }
-[aria-label="Comments"] { padding-left: 1.25rem; }
-[aria-label="Comments"] p { margin-top: .2rem; white-space: pre-wrap; }
+.published-page { display: block; width: 100%; height: 70vh; margin-top: .75rem; border: 1px solid #b4bcba; background: white; }
+.comments { padding-left: 1.25rem; }
+.comments li + li { margin-top: .75rem; }
+.comments p { margin: .2rem 0 .5rem; white-space: pre-wrap; }
+.account-bar, .page-actions, nav[aria-label="Liste des pages"] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+.account-bar { justify-content: space-between; }
+.page-list { list-style: none; padding: 0; }
+.page-list li { border-top: 1px solid #b4bcba; padding: .7rem 0; }
+.page-actions { margin-top: .4rem; }
+button[aria-pressed="true"] { background: #145b50; color: white; }

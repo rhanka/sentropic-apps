@@ -29,6 +29,7 @@ export function controlReaderBridge(
   active: () => void,
   failed: () => void,
 ): (event: MessageEvent) => Promise<void> {
+  let currentSource: Window | undefined;
   let phase: 'nonce' | 'activating' | 'ack' = 'nonce';
   let lastActivation = -Infinity;
   return async (event) => {
@@ -36,6 +37,10 @@ export function controlReaderBridge(
     if (!source || event.source !== source || event.origin !== state.targetOrigin) return;
     const message = readMessage(event.data);
     if (!message) return;
+    if (source !== currentSource) {
+      currentSource = source;
+      phase = 'nonce';
+    }
     if (message.type !== 'reader-nonce') {
       if (phase !== 'ack') return;
       phase = 'nonce';
@@ -49,10 +54,12 @@ export function controlReaderBridge(
     lastActivation = now;
     try {
       const ticket = await api.activateReader({ ...state, nonce: message.nonce });
+      if (bridge()?.contentWindow !== source) return;
       if (ticket.targetOrigin !== state.targetOrigin) throw new Error('Reader origin mismatch');
       phase = 'ack';
       source.postMessage({ type: 'reader-ticket', flowId: ticket.flowId, ticketId: ticket.ticketId }, state.targetOrigin);
     } catch {
+      if (bridge()?.contentWindow !== source) return;
       phase = 'nonce';
       failed();
     }

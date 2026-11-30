@@ -1,4 +1,20 @@
-import type { PagesApiPort, SiteLoginPort } from '../../../core/src/ports/pages.ts';
+import type { Account, ArtifactSession, PageSummary, PagesApiPort, SiteLoginPort } from '../../../core/src/ports/pages.ts';
+
+export type SiteAccount = Account & { admin?: boolean };
+export const artifactId = typeof document === 'undefined' ? undefined : document.body.dataset.artifactId;
+const pageQuery = artifactId ? '?' + new URLSearchParams({ pageId: artifactId }) : '';
+
+class RequestError extends Error {
+  constructor(readonly status: number, readonly code?: string) {
+    super(`Pages request failed (${status}).`);
+  }
+}
+
+async function check(response: Response) {
+  if (response.ok) return;
+  const error = await response.json().catch(() => null);
+  throw new RequestError(response.status, error?.code);
+}
 
 async function send(path: string, body?: object): Promise<Response> {
   return fetch(path, {
@@ -13,13 +29,13 @@ async function send(path: string, body?: object): Promise<Response> {
 
 async function json<T>(path: string, body?: object): Promise<T> {
   const response = await send(path, body);
-  if (!response.ok) throw new Error(`Pages request failed (${response.status}).`);
+  await check(response);
   return response.json();
 }
 
 async function mutate(path: string, body: object): Promise<void> {
   const response = await send(path, body);
-  if (!response.ok) throw new Error(`Pages request failed (${response.status}).`);
+  await check(response);
 }
 
 async function session<T>(path: string): Promise<T | null> {
@@ -29,9 +45,48 @@ async function session<T>(path: string): Promise<T | null> {
   return response.json();
 }
 
-export const siteLogin: SiteLoginPort = {
-  siteAccount: () => session('/auth/me'),
-  artifactSession: () => session('/_session/me'),
+export const siteLogin = {
+  siteAccount: () => session<SiteAccount>('/auth/me'),
+  artifactSession: () => session<ArtifactSession>('/_session/me'),
+} satisfies SiteLoginPort;
+
+export function loginUrl() {
+  return '/auth/login?' + new URLSearchParams({ return_to: location.pathname });
+}
+
+export async function logout() {
+  const { url } = await json<{ url: string }>('/auth/logout', {});
+  location.assign(url);
+}
+
+export function pageError(cause: unknown, fallback: string, messages: Record<string, string> = {}) {
+  if (!(cause instanceof RequestError)) return fallback;
+  if (cause.status === 401) return 'Votre session a expiré. Reconnectez-vous.';
+  return (cause.code && messages[cause.code]) || fallback;
+}
+
+export const v0Pages = {
+  async publish(title: string, file: File) {
+    const extension = /\.(html|zip)$/i.exec(file.name)?.[1].toLowerCase();
+    if (!extension) throw new Error('Choisissez un fichier .html ou .zip.');
+    try {
+      const response = await fetch('/upload/publish?' + new URLSearchParams({ title }), {
+        method: 'POST', credentials: 'same-origin', body: file,
+        headers: { 'Content-Type': extension === 'zip' ? 'application/zip' : 'text/html' },
+      });
+      await check(response);
+      return await response.json() as { artifactId: string; url: string };
+    } catch (cause) {
+      throw new Error(pageError(cause, 'Impossible de publier la page.', {
+        page_limit: 'Votre compte a atteint le nombre maximal de pages. Supprimez une page pour en publier une autre.',
+        rate_limited: 'Votre compte a atteint la limite d’envois par heure. Réessayez plus tard.',
+        body_too_large: 'Le fichier dépasse la limite de 16 Mio.',
+        invalid_bundle: 'Fichier invalide. Le ZIP doit contenir un index.html à la racine. Chaque fichier est limité à 4 Mio.',
+      }));
+    }
+  },
+  all: () => json<PageSummary[]>('/admin/pages'),
+  delete: (artifactId: string) => mutate('/admin/pages/delete', { artifactId }),
 };
 
 export const pages: PagesApiPort = {
@@ -42,13 +97,17 @@ export const pages: PagesApiPort = {
   artifacts_create_upload_page: (input) => json('/api/artifacts_create_upload_page', input),
   artifacts_list_assets: (input) => json('/api/artifacts_list_assets', input),
   artifacts_publish_bundle_v2: (input) => json('/api/artifacts_publish_bundle_v2', input),
-  readerGate: () => json('/reader-gate'),
+  readerGate: () => json('/reader-gate' + pageQuery),
   grantReaderConsent: async () => {
     const response = await send('/reader-consents/grant', {});
     if (!response.ok) throw new Error('Reader consent could not be saved.');
   },
   activateReader: (input) => json('/reader-activation', input),
-  listComments: () => json('/comments/thread'),
+  listComments: () => json('/comments/thread' + pageQuery),
   postComment: (input) => json('/comments/thread', input),
-  deleteComment: (input) => mutate('/comments/delete', input),
+  deleteComment: (input) => mutate('/comments/delete', artifactId ? { ...input, pageId: artifactId } : input),
 };
+
+export function grantPageConsent(releaseId: string) {
+  return artifactId ? mutate('/reader-consents/grant', { pageId: artifactId, releaseId }) : pages.grantReaderConsent();
+}
