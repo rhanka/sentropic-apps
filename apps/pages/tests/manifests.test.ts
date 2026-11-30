@@ -82,7 +82,8 @@ function runtimeConfig(tier: string, { site, raw, issuer }: typeof tiers.prod) {
 
 test('v0 environment example lists runtime variables with empty values', () => {
   const env = parseEnv(readFileSync(new URL('../deploy/v0.env.example', import.meta.url), 'utf8'));
-  const keys = [...Object.keys(runtimeConfig('prod', tiers.prod)), ...Object.values(secretKeys).flat()];
+  // PREVIOUS_SESSION_ENCRYPTION_KEY is optional: set only during a session key rotation.
+  const keys = [...Object.keys(runtimeConfig('prod', tiers.prod)), ...Object.values(secretKeys).flat(), 'PREVIOUS_SESSION_ENCRYPTION_KEY'];
   assert.deepEqual(env, Object.fromEntries(keys.map((key) => [key, ''])));
 });
 
