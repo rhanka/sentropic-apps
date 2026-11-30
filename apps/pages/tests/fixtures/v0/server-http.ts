@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
 
 export const site = 'https://preprod.pages.sent-tech.ca';
-export const rawBase = 'preprod.pages-raw.sent-tech.ca';
+export const rawBase = 'preprod.pages.sent-tech.ca';
 export const nonceName = '__Host-artifacts_nonce';
 export const grantName = '__Host-artifacts_grant';
 
@@ -47,6 +47,7 @@ export const sameOrigin = (origin: string) => ({ Origin: origin, 'Sec-Fetch-Site
 export function cookie(headers: IncomingHttpHeaders, name: string) {
   const value = headers['set-cookie']?.find((entry) => entry.startsWith(`${name}=`));
   assert.ok(value, `Missing cookie ${name}`);
+  assert.doesNotMatch(value, /;\s*Domain=/i);
   return value.split(';', 1)[0];
 }
 
@@ -82,6 +83,7 @@ export async function publishReadComment(call: Client, session: string) {
   assert.equal(page.status, 200);
   assert.ok(page.body.includes(`data-artifact-id="${artifactId}"`));
   assert.ok(String(page.headers['content-security-policy']).includes(`frame-src ${targetOrigin};`));
+  assert.match(String(page.headers['content-security-policy']), /frame-ancestors 'none';/);
   const gatePath = `/reader-gate?pageId=${artifactId}`;
   const gate = await call(gatePath, { headers: { Cookie: session } });
   const { consentRequired, releaseId } = JSON.parse(gate.body);
