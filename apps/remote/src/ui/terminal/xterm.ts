@@ -46,7 +46,11 @@ export const createXterm: MountTerminal = (host, callbacks) => {
   resize.observe(host);
 
   // onData also carries device responses. Only source input from DOM events.
-  terminal.onKey(({ key, domEvent }) => { if (domEvent.isTrusted) callbacks.key(key); });
+  terminal.onKey(({ key, domEvent }) => {
+    if (!domEvent.isTrusted) return;
+    domEvent.preventDefault();
+    callbacks.key(key);
+  });
   const events = new AbortController();
   const textarea = terminal.textarea!;
   textarea.setAttribute('aria-label', 'Terminal keyboard');

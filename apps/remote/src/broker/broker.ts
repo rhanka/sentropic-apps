@@ -186,9 +186,23 @@ export class RemoteBroker {
     this.#expire();
     const { meshId, tenantId, userId, enrolmentRef, nodeId } = attachment;
     const key = JSON.stringify([meshId, tenantId, userId, enrolmentRef, nodeId]);
+    if (!this.#accepting) {
+      socket.close('draining');
+      return undefined;
+    }
+    for (const stale of this.#nodes.values()) {
+      if (stale.link || stale.key === key || stale.attachment.nodeId !== nodeId ||
+          !sameScope(stale.attachment, attachment)) continue;
+      for (const channel of stale.channels) {
+        this.#sendChannel(channel, { t: 'term.exit', ch: channel.ch, sid: channel.sid });
+        this.#remove(channel);
+      }
+      this.#readModel.removeAttachment(stale.attachment);
+      this.#nodes.delete(stale.key);
+    }
     let node = this.#nodes.get(key);
-    if (!this.#accepting || (!node && this.#nodes.size >= maxNodes)) {
-      socket.close(this.#accepting ? 'protocol-error' : 'draining');
+    if (!node && this.#nodes.size >= maxNodes) {
+      socket.close('protocol-error');
       return undefined;
     }
     node ??= { key, attachment: { meshId, tenantId, userId, enrolmentRef, nodeId }, revision: 0, channels: new Set() };
@@ -417,14 +431,8 @@ export class RemoteBroker {
     if (mapping.opened || record.sid !== channel.sid) return this.#dropLink(mapping.link, 'protocol-error');
     if (channel.identity && !sameTerminal(channel, record)) {
       this.#forgetLease(channel, 'released', false);
-      this.#closeParked(channel);
       this.#sendChannel(channel, { t: 'term.exit', ch: channel.ch, sid: channel.sid });
-      this.#unmap(channel, true);
-      channel.identity = undefined;
-      channel.resume = undefined;
-      channel.epochFloor = 0;
-      channel.delivered = copyCursor(null, 0);
-      this.#openMapping(channel);
+      this.#remove(channel);
       return;
     }
     channel.identity = { generation: record.generation, incarnation: record.incarnation };
