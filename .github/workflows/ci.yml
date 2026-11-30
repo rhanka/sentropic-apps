@@ -1,0 +1,103 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  changes:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    outputs:
+      scopes: ${{ steps.paths.outputs.scopes }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select suites from changed paths
+        id: paths
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(jq -r '.pull_request.base.sha' "$GITHUB_EVENT_PATH")
+            head=$(jq -r '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
+            range="$base...$head"
+          else
+            base=$(jq -r .before "$GITHUB_EVENT_PATH")
+            range="$base..$GITHUB_SHA"
+          fi
+
+          paths=$(mktemp)
+          trap 'rm -f "$paths"' EXIT
+          wave0=false remote=false pages=false
+          if git diff --no-renames --name-only -z "$range" -- > "$paths"; then
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                .github/*|tools/*|Makefile|.gitignore|.dockerignore) wave0=true ;;
+                apps/remote/*) remote=true ;;
+                apps/pages/*) pages=true ;;
+              esac
+            done < "$paths"
+          else
+            # The previous revision can be absent on new branches or force pushes.
+            wave0=true remote=true pages=true
+          fi
+          scopes=$(jq -cn --argjson wave0 "$wave0" --argjson remote "$remote" --argjson pages "$pages" \
+            '[if $wave0 then "wave0" else empty end,
+              if $remote then "remote" else empty end,
+              if $pages then "pages" else empty end]')
+          printf 'scopes=%s\n' "$scopes" >> "$GITHUB_OUTPUT"
+
+  checks:
+    name: Checks (${{ matrix.scope }})
+    needs: changes
+    if: needs.changes.outputs.scopes != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: ${{ fromJSON(needs.changes.outputs.scopes) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Wave 0 checks
+        if: matrix.scope == 'wave0'
+        run: |
+          make lint typecheck build test ENV=test-wave0
+          make test-remote-manifests ENV=test-remote
+          make test-pages-manifests ENV=test-pages
+      - name: App checks
+        if: matrix.scope != 'wave0'
+        env:
+          APP: ${{ matrix.scope }}
+        run: |
+          make lint-repo "lint-$APP" "typecheck-$APP" "build-$APP" "test-$APP" "test-$APP-manifests" ENV="test-$APP"
+      - name: Record candidate inputs
+        if: matrix.scope != 'wave0'
+        env:
+          APP: ${{ matrix.scope }}
+        run: |
+          lockfile="apps/$APP/package-lock.json"
+          lockfile_sha=
+          if [[ -f "$lockfile" ]]; then
+            lockfile_sha=$(sha256sum "$lockfile" | cut -d ' ' -f 1)
+          fi
+          # App image lots populate the candidate evidence fields after their Dockerfiles land.
+          jq -n --arg source "$GITHUB_SHA" --arg image "ghcr.io/rhanka/sentropic-apps-$APP" \
+            --arg lockfile "$lockfile" --arg lockfile_sha "$lockfile_sha" '
+              {sourceCommit: $source, imageRepository: $image, status: "inputs-only",
+               lockfile: $lockfile, lockfileSha256: ($lockfile_sha | select(length > 0) // null),
+               digest: null, wet2TextHash: null, sbom: null, provenance: null, vulnerabilityScan: null}
+            ' > candidate-inputs.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.scope != 'wave0'
+        with:
+          name: ${{ matrix.scope }}-candidate-inputs
+          path: candidate-inputs.json
+          if-no-files-found: error
