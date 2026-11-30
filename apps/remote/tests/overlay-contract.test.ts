@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { readRemoteConfig } from '../src/config/startup.ts';
+import { negativeFixtures } from './fixtures/manifests/negative.ts';
+
+const { parse, parseAllDocuments } = createRequire('/tmp/repo-lint/package.json')('yaml');
+const k8s = new URL('../deploy/k8s/', import.meta.url);
+const kustomization = { apiVersion: 'kustomize.config.k8s.io/v1beta1', kind: 'Kustomization' };
+const image = 'ghcr.io/rhanka/sentropic-apps-remote@sha256:' + '0'.repeat(64);
+const budget = {
+  requests: { cpu: '100m', memory: '128Mi' },
+  limits: { cpu: '500m', memory: '256Mi' },
+};
+const tiers = {
+  preprod: 'https://preprod.remote.sent-tech.ca',
+  prod: 'https://remote.sent-tech.ca',
+};
+const renderDirectory = process.env.REMOTE_RENDERED_MANIFESTS;
+
+function stagedResources(tier: string, namespace: string) {
+  const read = (path: string) => parse(readFileSync(new URL(path, k8s), 'utf8'));
+  const base = read('base/kustomization.yaml');
+  const overlay = read('overlays/' + tier + '/kustomization.yaml');
+  // The Node runner has no Docker access. Constrain the source check to a
+  // resource list and namespace transform; the manifest target runs Kustomize.
+  assert.deepEqual(base, { ...kustomization, resources: ['deployment.yaml', 'service.yaml'] });
+  assert.deepEqual(overlay, { ...kustomization, namespace, resources: ['../../base', 'config.yaml'] });
+
+  const resources = [
+    ...base.resources.map((path: string) => read('base/' + path)),
+    read('overlays/' + tier + '/config.yaml'),
+  ];
+  for (const resource of resources) {
+    assert.ok(!Object.hasOwn(resource.metadata, 'namespace'), 'namespace belongs on the overlay');
+    resource.metadata.namespace = namespace;
+  }
+  return resources;
+}
+
+function readRender(path: string) {
+  return parseAllDocuments(readFileSync(path, 'utf8')).map((document) => {
+    assert.deepEqual(document.errors, []);
+    return document.toJS();
+  });
+}
+
+function workload(resources) {
+  return {
+    resources,
+    deployment: resources.find(({ kind }) => kind === 'Deployment'),
+    service: resources.find(({ kind }) => kind === 'Service'),
+    config: resources.find(({ kind }) => kind === 'ConfigMap'),
+  };
+}
+
+function violations(resources, namespace: string): string[] {
+  const problems: string[] = [];
+  const { deployment, config } = workload(resources);
+  const pod = deployment?.spec.template.spec;
+  const container = pod?.containers.find(({ name }) => name === 'remote');
+  const env = Object.fromEntries((container?.env ?? []).map(({ name, value }) => [name, value]));
+  const text = JSON.stringify(resources);
+
+  if (deployment?.spec.replicas !== 1) problems.push('replicas must equal 1');
+  if (deployment?.spec.strategy?.type !== 'Recreate') problems.push('strategy must be Recreate');
+  if (env.REMOTE_MAX_ENROLMENT_AGE_DAYS !== '90') problems.push('enrolment age must be 90 days');
+  if (env.REMOTE_EDGE_CLIENT_IP_MODE !== 'unavailable') problems.push('edge client IP mode must be unavailable');
+  if (container?.image !== image) problems.push('image must use the staged digest placeholder');
+  if (/mmdb/iu.test(text)) problems.push('MMDB is forbidden');
+  if (/anomaly[_-]*(?:hash[_-]*)?salt/iu.test(text)) problems.push('anomaly salt is forbidden');
+
+  const credentials = pod?.volumes?.find(({ name }) => name === 'remote-credentials');
+  const bindings = new Map<string, string>();
+  for (const { secret } of credentials?.projected?.sources ?? []) {
+    for (const { key, path } of secret?.items ?? []) {
+      if (path === key && !secret.optional) bindings.set(key, secret.name);
+    }
+  }
+  for (const key of [
+    'REMOTE_OIDC_CLIENT_SECRET', 'REMOTE_SESSION_KEY', 'REMOTE_REFRESH_NONCE_KEY',
+    'REMOTE_DB_URL', 'REMOTE_AUDIT_APPEND_URL', 'REMOTE_AUDIT_APPEND_CREDENTIAL',
+  ]) {
+    if (!bindings.get(key) || bindings.get(key) !== env[key + '_REF']) {
+      problems.push('missing ' + key + ' binding');
+    }
+    if (Object.hasOwn(env, key) || Object.hasOwn(config?.data ?? {}, key)) {
+      problems.push('credential must be projected by reference');
+    }
+  }
+
+  if (!Number.isInteger(pod?.terminationGracePeriodSeconds) ||
+      pod.terminationGracePeriodSeconds < 1 || pod.terminationGracePeriodSeconds > 30) {
+    problems.push('termination grace must be between 1 and 30 seconds');
+  }
+  for (const [kind, limits] of Object.entries(budget)) {
+    if (Object.entries(limits).some(([unit, value]) => container?.resources?.[kind]?.[unit] !== value)) {
+      problems.push('resource budget must match the platform request');
+      break;
+    }
+  }
+
+  const privatePorts = new Set([9090, '9090', ...(container?.ports ?? [])
+    .filter(({ containerPort }) => containerPort === 9090).map(({ name }) => name)]);
+  for (const resource of resources) {
+    if (resource.metadata.namespace === 'sentropic') problems.push('forbidden namespace sentropic');
+    else if (resource.metadata.namespace !== namespace) problems.push('resource is outside the overlay namespace');
+
+    if (resource.kind === 'HorizontalPodAutoscaler') problems.push('HPA is forbidden');
+    if (resource.kind === 'PersistentVolumeClaim') problems.push('PVC is forbidden');
+    if (resource.kind === 'Secret') problems.push('Secret objects are forbidden');
+    if (resource.kind === 'Service' && resource.spec.ports.some(({ port, targetPort, nodePort }) =>
+      [port, targetPort, nodePort].some((value) => privatePorts.has(value)))) {
+      problems.push('Service cannot expose port 9090');
+    }
+  }
+
+  if (pod?.volumes?.some((volume) => volume.persistentVolumeClaim)) problems.push('PVC is forbidden');
+  return problems;
+}
+
+function checkOverlay(resources, tier: string, namespace: string, origin: string) {
+  assert.deepEqual(violations(resources, namespace), []);
+  assert.deepEqual(resources.map(({ kind }) => kind).sort(), ['ConfigMap', 'Deployment', 'Service']);
+  const { deployment, service, config } = workload(resources);
+  const { spec: pod } = deployment.spec.template;
+  assert.equal(pod.containers.length, 1);
+  assert.ok(!pod.hostNetwork);
+  const [container] = pod.containers;
+  assert.ok(container.ports.every(({ hostPort }) => hostPort === undefined));
+  assert.deepEqual(container.ports, [{ name: 'http', containerPort: 8080 }, { name: 'health', containerPort: 9090 }]);
+  assert.equal(pod.securityContext.runAsNonRoot, true);
+  assert.equal(service.spec.type, 'ClusterIP');
+  assert.equal(service.metadata.name, 'remote');
+  assert.deepEqual(service.spec.selector, deployment.spec.template.metadata.labels);
+  assert.deepEqual(service.spec.ports, [{ name: 'http', port: 8080, targetPort: 'http' }]);
+  assert.equal(config.immutable, true);
+  assert.deepEqual(container.envFrom, [{ configMapRef: { name: config.metadata.name } }]);
+  assert.deepEqual(container.volumeMounts, [
+    { name: 'remote-credentials', mountPath: '/run/remote/credentials', readOnly: true },
+  ]);
+  for (const [probe, path] of [
+    ['startupProbe', '/startupz'], ['readinessProbe', '/readyz'], ['livenessProbe', '/livez'],
+  ]) {
+    assert.deepEqual(container[probe].httpGet, { path, port: 'health' });
+    for (const key of ['periodSeconds', 'timeoutSeconds', 'failureThreshold']) {
+      assert.ok(Number.isInteger(container[probe][key]) && container[probe][key] > 0, probe + ' ' + key);
+    }
+  }
+  const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]));
+  const startup = readRemoteConfig({ ...config.data, ...env });
+  assert.equal(startup.meshId, 'remote-' + tier);
+  assert.equal(startup.publicOrigin, origin);
+  assert.equal(startup.oidcRedirectUri, origin + '/auth/callback');
+}
+
+for (const [tier, origin] of Object.entries(tiers)) {
+  const namespace = 'sentropic-apps-remote-' + tier;
+  test(tier + ' overlay satisfies the Remote deployment contract', () => {
+    checkOverlay(stagedResources(tier, namespace), tier, namespace, origin);
+  });
+
+  if (renderDirectory) {
+    test(tier + ' Kustomize render satisfies the Remote deployment contract', () => {
+      checkOverlay(readRender(join(renderDirectory, tier + '.yaml')), tier, namespace, origin);
+    });
+  }
+}
+
+for (const { change, violation } of negativeFixtures) {
+  test('rejects manifest fixture - ' + violation, () => {
+    const namespace = 'sentropic-apps-remote-preprod';
+    const resources = renderDirectory
+      ? readRender(join(renderDirectory, 'preprod.yaml'))
+      : stagedResources('preprod', namespace);
+    change(workload(resources));
+    assert.deepEqual(violations(resources, namespace), [violation]);
+  });
+}

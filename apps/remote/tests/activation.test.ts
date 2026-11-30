@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readRemoteConfig } from '../src/config/startup.ts';
+import { createRemoteHealth, RemoteMutationUnavailable } from '../src/health/probes.ts';
+import { remoteMounts } from '../src/ports/remote.ts';
+import { activationFixture, preprodConfig } from './fixtures/config/activation.ts';
+
+test('should derive the tier binding and default to 90 days with IP signals unavailable', () => {
+  const config = readRemoteConfig({ ...preprodConfig, PATH: '/usr/bin' });
+  assert.equal(config.serviceId, 'remote');
+  assert.equal(config.meshId, 'remote-preprod');
+  assert.equal(config.endpoint, 'wss://preprod.remote.sent-tech.ca/trunk/v1');
+  assert.equal(config.maxEnrolmentAgeDays, 90);
+  assert.equal(config.edgeClientIpMode, 'unavailable');
+  assert.equal(config.secretRefs.REMOTE_OIDC_CLIENT_SECRET_REF, 'preprod-oidc');
+});
+
+test('should accept the inclusive enrolment bounds and reject malformed or out-of-range ages', () => {
+  for (const age of [7, 90, 365]) {
+    assert.equal(readRemoteConfig({
+      ...preprodConfig, REMOTE_MAX_ENROLMENT_AGE_DAYS: String(age),
+    }).maxEnrolmentAgeDays, age);
+  }
+  for (const value of ['6', '366', '', '90.0', '9e1', ' 90', '90\n', '+90']) {
+    assert.throws(() => readRemoteConfig({
+      ...preprodConfig, REMOTE_MAX_ENROLMENT_AGE_DAYS: value,
+    }), /REMOTE_MAX_ENROLMENT_AGE_DAYS/);
+  }
+});
+
+test('should reject removed scoring and salt keys even when empty', () => {
+  for (const key of ['REMOTE_ANOMALY_SCORE_THRESHOLD', 'REMOTE_ANOMALY_SCORING', 'REMOTE_ANOMALY_HASH_SALT']) {
+    assert.throws(() => readRemoteConfig({ ...preprodConfig, [key]: '' }), new RegExp(key));
+  }
+});
+
+test('should require compatible tier and OIDC bindings and keep the trusted-proxy mode gated', () => {
+  for (const [key, value] of [
+    ['REMOTE_MESH_ID', 'remote-prod'],
+    ['REMOTE_PUBLIC_ORIGIN', 'https://preprod.remote.sent-tech.ca/other'],
+    ['REMOTE_OIDC_ISSUER', 'http://identity.example.org/remote'],
+    ['REMOTE_OIDC_REDIRECT_URI', 'https://remote.sent-tech.ca/auth/callback'],
+    ['REMOTE_EDGE_CLIENT_IP_MODE', 'trusted-proxy'],
+    ['TRUSTED_PROXY_CIDRS', '192.0.2.0/24'],
+  ] as const) {
+    assert.throws(() => readRemoteConfig({ ...preprodConfig, [key]: value }), new RegExp(key));
+  }
+  assert.equal(readRemoteConfig({
+    ...preprodConfig, REMOTE_EDGE_CLIENT_IP_MODE: 'unavailable',
+  }).edgeClientIpMode, 'unavailable');
+  assert.equal(readRemoteConfig({
+    ...preprodConfig,
+    REMOTE_MESH_ID: 'remote-prod',
+    REMOTE_PUBLIC_ORIGIN: 'https://remote.sent-tech.ca',
+    REMOTE_OIDC_REDIRECT_URI: 'https://remote.sent-tech.ca/auth/callback',
+  }).endpoint, 'wss://remote.sent-tech.ca/trunk/v1');
+});
+
+test('should require names for credential references and keep supplied values out of errors', () => {
+  assert.throws(() => readRemoteConfig({
+    ...preprodConfig, REMOTE_DB_URL_REF: undefined,
+  }), /REMOTE_DB_URL_REF/);
+  const value = 'postgres://example-user@example.org/database';
+  for (const key of ['REMOTE_DB_URL_REF', 'REMOTE_DB_URL']) {
+    assert.throws(() => readRemoteConfig({ ...preprodConfig, [key]: value }), (error: unknown) =>
+      error instanceof Error && error.message.includes(key) && !error.message.includes(value));
+  }
+});
+
+test('should expose the frozen root, enrolment, login and trunk mount contract', () => {
+  assert.deepEqual(remoteMounts, {
+    clusterMesh: { path: '/', mounts: { '/apps': '/' } },
+    enrolment: '/enrolment/v1',
+    siteLogin: { path: '/auth', stepUp: { method: 'POST', path: '/auth/step-up' } },
+    trunk: '/trunk/v1',
+  });
+});
+
+test('should serve probes for a compatible, ready process', async () => {
+  const { checks } = activationFixture();
+  const health = createRemoteHealth(readRemoteConfig(preprodConfig), checks);
+  for (const path of ['/livez', '/readyz', '/startupz']) {
+    assert.equal((await health.probe(new Request('http://remote.test' + path)))?.status, 200);
+  }
+  assert.equal(await health.probe(new Request('http://remote.test/other')), undefined);
+  assert.equal(await health.probe(new Request('http://remote.test/readyz', { method: 'POST' })), undefined);
+});
+
+test('should fence mutations immediately and recover when authority and audit recover', async () => {
+  const { checks, state, receipts } = activationFixture();
+  const health = createRemoteHealth(readRemoteConfig(preprodConfig), checks);
+  const append = (receipt: string) => health.runMutation(() => checks.audit.append(receipt));
+  const probe = async (path: string) => (await health.probe(new Request('http://remote.test' + path)))?.status;
+  await append('before');
+
+  const outages = [
+    ['authority', () => { state.authorityReady = false; }, () => { state.authorityReady = true; }],
+    ['unavailable-audit', () => { state.audit = 'unavailable'; }, () => { state.audit = 'ready'; }],
+    ['broken-audit', () => { state.audit = 'broken'; }, () => { state.audit = 'ready'; }],
+  ] as const;
+  for (const [name, fail, restore] of outages) {
+    fail();
+    let ran = false;
+    await assert.rejects(health.runMutation(() => { ran = true; }), RemoteMutationUnavailable);
+    assert.equal(ran, false);
+    assert.equal(await probe('/readyz'), 503);
+    assert.equal(await probe('/startupz'), 503);
+    assert.equal(await probe('/livez'), 200);
+    restore();
+    assert.equal(await probe('/readyz'), 200);
+    await append(name);
+  }
+  assert.deepEqual(receipts, ['before', 'authority', 'unavailable-audit', 'broken-audit']);
+});
+
+test('should distinguish binding and schema startup checks from database and broker readiness', async () => {
+  const { checks, state } = activationFixture();
+  const health = createRemoteHealth(readRemoteConfig(preprodConfig), checks);
+  const probe = async (path: string) => (await health.probe(new Request('http://remote.test' + path)))?.status;
+  const expectedEndpoint = state.authorityEndpoint;
+  state.authorityEndpoint = 'wss://remote.sent-tech.ca/trunk/v1';
+  assert.equal(await probe('/startupz'), 503);
+  assert.equal(await probe('/readyz'), 503);
+  await assert.rejects(health.runMutation(() => assert.fail('mutation admitted')), RemoteMutationUnavailable);
+  state.authorityEndpoint = expectedEndpoint;
+
+  for (const [key, startupStatus] of [
+    ['schemaCompatible', 503],
+    ['databaseReady', 200],
+    ['accepting', 200],
+  ] as const) {
+    state[key] = false;
+    assert.equal(await probe('/startupz'), startupStatus);
+    assert.equal(await probe('/readyz'), 503);
+    await assert.rejects(health.runMutation(() => assert.fail('mutation admitted')), RemoteMutationUnavailable);
+    state[key] = true;
+  }
+});

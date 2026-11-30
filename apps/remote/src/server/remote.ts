@@ -1,0 +1,81 @@
+import type { BrokerAudit } from '../audit/broker.ts';
+import { RemoteBroker } from '../broker/broker.ts';
+import { systemClock } from '../broker/protocol.ts';
+import type {
+  BrowserFrame, BrowserRecord, BrowserSession, BrokerClock, BrokerSocket, TrunkFrame, TrunkRecord,
+} from '../broker/protocol.ts';
+import type { CatalogueAttachment } from '../catalogue/read-model.ts';
+import { remoteMounts } from '../ports/remote.ts';
+import type { SiteLoginPort, TrunkUpgradePort } from '../ports/remote.ts';
+
+const browserPath = '/ws/v1';
+
+export interface BrowserConnection {
+  // The upgrade adapter returns this opaque reconnect ID to the browser.
+  readonly connectionId: string;
+  receive(record: BrowserRecord): void;
+  disconnect(): void;
+}
+export type BrowserUpgrade = (
+  request: Request, socket: BrokerSocket<BrowserFrame>, previousConnectionId?: string,
+) => Promise<BrowserConnection | undefined>;
+
+export interface TrunkConnection {
+  // The trunk adapter owns its link-wide envelope sequencing and supplies the
+  // measured JCS byte length for catalogue records after wire validation.
+  receive(record: TrunkRecord, encodedCatalogueBytes?: number): void;
+  disconnect(): void;
+}
+export interface TrunkServer {
+  // Called only after admission and state.active, and once per link generation.
+  // mayOperate is scoped to this link and re-evaluated on each acquire.
+  onAdmitted(
+    attachment: CatalogueAttachment, socket: BrokerSocket<TrunkFrame>, mayOperate: () => boolean,
+  ): TrunkConnection | undefined;
+}
+
+interface Options<Router> {
+  root: Router;
+  origin: string;
+  cookieName: string;
+  siteLogin: SiteLoginPort<Router, BrowserSession>;
+  browser: { install(path: typeof browserPath, upgrade: BrowserUpgrade): void };
+  trunk: TrunkUpgradePort<TrunkServer>;
+  audit: BrokerAudit;
+  clock?: BrokerClock;
+}
+
+function hasSessionCookie(request: Request, name: string): boolean {
+  const cookies = (request.headers.get('cookie') ?? '').split(';').map((part) => part.trim());
+  const matches = cookies.filter((cookie) => cookie.split('=', 1)[0] === name);
+  return matches.length === 1 && /^=[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/.test(matches[0].slice(name.length));
+}
+
+export function createRemoteServer<Router>(options: Options<Router>) {
+  const { audit, browser, cookieName, origin, root, siteLogin, trunk } = options;
+  if (!/^__Host-[A-Za-z0-9_-]+$/.test(cookieName) || new URL(origin).origin !== origin || !origin.startsWith('https://')) {
+    throw new Error('Invalid Remote browser upgrade configuration');
+  }
+  const broker = new RemoteBroker(options.clock ?? systemClock, audit);
+  siteLogin.mount(root, remoteMounts.siteLogin);
+  browser.install(browserPath, async (request, socket, previousConnectionId) => {
+    if (broker.isAccepting() && request.method === 'GET' && new URL(request.url).pathname === browserPath &&
+        request.headers.get('origin') === origin && hasSessionCookie(request, cookieName)) {
+      try {
+        const session = await siteLogin.authorizeWebSocket(request);
+        if (session) {
+          const connection = broker.connectBrowser(session, socket, previousConnectionId);
+          if (connection) return connection;
+        }
+      } catch {
+        // A port error is an upgrade refusal. It may include request data.
+      }
+    }
+    audit.record('upgrade-refused');
+    socket.close('session-ended');
+    return undefined;
+  });
+  trunk.install({ onAdmitted: (attachment, socket, mayOperate) => broker.connectTrunk(attachment, socket, mayOperate) },
+    remoteMounts.trunk);
+  return { isAccepting: () => broker.isAccepting(), logout: (id: string) => broker.logout(id), drain: () => broker.drain() };
+}
