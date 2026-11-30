@@ -4,9 +4,10 @@ import type { ReaderGrantScope, ReaderTicketIssuerPort } from './ports.ts';
 export const readerCookieAge = 55;
 export const noncePattern = /^[A-Za-z0-9_-]{43}$/;
 const releasePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const redeemedTicketLimit = 10_000;
 
 type Grant = { pageId: string; releaseId: string; exp: number };
-type Ticket = Grant & { nonce: string; grant: string };
+type Ticket = Grant & { nonce: string };
 
 export interface ReaderGrantVerifier {
   redeem(ticket: string, pageId: string, nonce: string): string | null;
@@ -16,6 +17,8 @@ export interface ReaderGrantVerifier {
 export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
   if (bytes.byteLength !== 32) throw new Error('READER_TICKET_HMAC_KEY must be 32 bytes');
   const key = createSecretKey(bytes);
+  const redeemedTickets = new Map<string, number>();
+  let nextExpiry = Infinity;
 
   function sign(kind: 'ticket' | 'grant', payload: string) {
     return createHmac('sha256', key).update(`${kind}.${payload}`).digest('base64url');
@@ -26,7 +29,7 @@ export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
     return `${payload}.${sign(kind, payload)}`;
   }
 
-  function open<T extends Grant>(kind: 'ticket' | 'grant', value: string, pageId: string): T | null {
+  function open<T extends Grant>(kind: 'ticket' | 'grant', value: string, pageId: string, at: number): T | null {
     if (value.length > 2048) return null;
     const parts = value.split('.');
     const [payload, tag] = parts;
@@ -35,7 +38,7 @@ export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
     try {
       const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as T;
       return claims?.pageId === pageId && typeof claims.releaseId === 'string' && releasePattern.test(claims.releaseId) &&
-        Number.isSafeInteger(claims.exp) && claims.exp > now() ? claims : null;
+        Number.isSafeInteger(claims.exp) && claims.exp > at ? claims : null;
     } catch {
       return null;
     }
@@ -43,22 +46,32 @@ export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
 
   const issuer: ReaderTicketIssuerPort = {
     async mint({ pageId, releaseId, nonce }: ReaderGrantScope) {
-      const issuedAt = now();
-      const grant = seal('grant', { pageId, releaseId, exp: issuedAt + readerCookieAge * 1000 });
-      return seal('ticket', { pageId, releaseId, nonce, exp: issuedAt + 30_000, grant });
+      return seal('ticket', { pageId, releaseId, nonce, exp: now() + 30_000 });
     },
   };
 
   const verifier: ReaderGrantVerifier = {
     redeem(value, pageId, nonce) {
       if (!noncePattern.test(nonce)) return null;
-      const ticket = open<Ticket>('ticket', value, pageId);
-      if (!ticket || ticket.nonce !== nonce || typeof ticket.grant !== 'string') return null;
-      const grant = open<Grant>('grant', ticket.grant, pageId);
-      return grant?.releaseId === ticket.releaseId ? ticket.grant : null;
+      const at = now();
+      const ticket = open<Ticket>('ticket', value, pageId, at);
+      if (!ticket || ticket.nonce !== nonce) return null;
+
+      if (at >= nextExpiry) {
+        nextExpiry = Infinity;
+        for (const [redeemed, expires] of redeemedTickets) {
+          if (expires <= at) redeemedTickets.delete(redeemed);
+          else nextExpiry = Math.min(nextExpiry, expires);
+        }
+      }
+      // A full set refuses new redemptions so live tickets stay single-use.
+      if (redeemedTickets.has(value) || redeemedTickets.size >= redeemedTicketLimit) return null;
+      redeemedTickets.set(value, ticket.exp);
+      nextExpiry = Math.min(nextExpiry, ticket.exp);
+      return seal('grant', { pageId, releaseId: ticket.releaseId, exp: at + readerCookieAge * 1000 });
     },
     verifyGrant(value, pageId) {
-      return open<Grant>('grant', value, pageId)?.releaseId ?? null;
+      return open<Grant>('grant', value, pageId, now())?.releaseId ?? null;
     },
   };
   return { issuer, verifier };
