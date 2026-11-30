@@ -4,11 +4,17 @@ override KUSTOMIZE_IMAGE := registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:93
 override ENV := $(value ENV)
 override SCOPE := $(value SCOPE)
 export ENV SCOPE
-override RUN_NODE = docker run --rm -i --env ENV --env SCOPE --env HOME=/tmp \
+TEST_SETUP =
+TEST_ENV =
+override RUN_NODE = $(TEST_SETUP) docker run --rm -i --env ENV --env SCOPE --env HOME=/tmp $(TEST_ENV) \
 	--user "$$(id -u):$$(id -g)" \
 	--mount "type=bind,source=$(REPO_ROOT),target=/repo$(MOUNT_MODE)" \
 	--workdir /repo "$(NODE_IMAGE)"
+override RUN_KUSTOMIZE = docker run --rm --env ENV --user "$$(id -u):$$(id -g)" \
+	--mount "type=bind,source=$(REPO_ROOT),target=/repo,readonly" \
+	--workdir /repo "$(KUSTOMIZE_IMAGE)" build
 override RUN_LINTER_DEPS := npm install --prefix /tmp/repo-lint --ignore-scripts --no-audit --no-fund --loglevel=error yaml@2.8.2 >/dev/null
+TEST_FILES = apps/$(APP)/tests/$(TEST_PATTERN).test.*
 
 .DEFAULT_GOAL := build
 
@@ -40,20 +46,18 @@ $(TEST_TARGETS): check-env
 	@$(RUN_NODE) sh -ec '\
 		if [ -f "apps/$$1/package.json" ]; then (cd "apps/$$1" && npm ci); fi; \
 		if [ -n "$$SCOPE" ]; then set -f; set -- $$SCOPE; set +f; \
-		else set -- apps/"$$1"/tests/$$2.test.*; \
+		else set -- $$2; \
 			if [ ! -f "$$1" ]; then printf "%s: scaffold has no matching tests yet\n" "$$1"; exit 0; fi; \
 		fi; \
 		$(RUN_LINTER_DEPS); \
-		node --disable-warning=ExperimentalWarning --test -- "$$@"' sh "$(APP)" "$(TEST_PATTERN)"
+		node --disable-warning=ExperimentalWarning --test -- "$$@"' sh "$(APP)" "$(TEST_FILES)"
 
 $(MANIFEST_TARGETS): check-env
 	@set -e; cd "$(REPO_ROOT)"; directory="apps/$(APP)/deploy"; \
 	if [ -d "$$directory" ]; then \
 		find "$$directory" -type f \( -name kustomization.yaml -o -name kustomization.yml -o -name Kustomization \) | \
 		while IFS= read -r manifest; do \
-			docker run --rm --env ENV --user "$$(id -u):$$(id -g)" \
-				--mount "type=bind,source=$(REPO_ROOT),target=/repo,readonly" \
-				--workdir /repo "$(KUSTOMIZE_IMAGE)" build "$$(dirname "$$manifest")"; \
+			$(RUN_KUSTOMIZE) "$$(dirname "$$manifest")"; \
 		done; \
 	fi
 

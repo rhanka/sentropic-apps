@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mountRemote } from '../src/ui/catalogue/index.ts';
-import { createXterm, installOutputPolicy } from '../src/ui/terminal/xterm.ts';
+import { createXterm, installOutputPolicy, type TerminalSurface } from '../src/ui/terminal/xterm.ts';
 import { Terminal } from '@xterm/xterm/lib/xterm.mjs';
 import {
   address, ansiOutput, browserFixture, button, hostileOutput, mobileViewport, opened, snapshotEnd, snapshotPart, work,
@@ -93,7 +93,73 @@ test('should render ANSI with xterm, discard OSC 52 and emit only explicit live 
   assert.match(terminal.buffer.active.getLine(2)?.translateToString(true) ?? '', /^visible$/);
   await write('\x1b[5n');
   assert.deepEqual(replies, ['\x1b[0n']);
-  assert.equal(typeof createXterm, 'function');
+});
+
+test('should emit each keystroke and IME commit once and intercept native paste', async (t) => {
+  const { window, root } = browserFixture();
+  const globals = { window, document: window.document, ResizeObserver: window.ResizeObserver };
+  let surface: TerminalSurface | undefined;
+  t.after(async () => {
+    surface?.dispose();
+    await window.happyDOM.close();
+  });
+  for (const [name, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => { Reflect.deleteProperty(globalThis, name); });
+  }
+
+  // xterm detects Node at import time. Exercise its Windows AltGr path in the DOM fixture.
+  const open = Terminal.prototype.open;
+  t.mock.method(Terminal.prototype, 'open', function (this: Terminal, host: HTMLElement) {
+    open.call(this, host);
+    const { _core } = this as unknown as { _core: { browser: { isWindows: boolean } } };
+    _core.browser = { ..._core.browser, isWindows: true };
+  });
+  const keys: string[] = [];
+  const pastes: string[] = [];
+  surface = createXterm(root, { key: (key) => keys.push(key), paste: (data) => pastes.push(data) });
+  surface.setInputEnabled(true);
+  const keyboard = window.document.querySelector('textarea')!;
+
+  // Happy DOM does not perform native text insertion after a keyboard event.
+  function dispatch(event: InstanceType<typeof window.Event>) {
+    Object.defineProperty(event, 'isTrusted', { value: true });
+    return keyboard.dispatchEvent(event);
+  }
+  function input(data: string, isComposing = false) {
+    keyboard.value = data;
+    dispatch(new window.InputEvent('input', { bubbles: true, data, inputType: 'insertText', isComposing }));
+  }
+  function type(key: string, modifiers: { shiftKey?: boolean; altKey?: boolean; ctrlKey?: boolean }) {
+    const code = key.charCodeAt(0);
+    const options = { bubbles: true, cancelable: true, key, keyCode: code, which: code, ...modifiers };
+    if (dispatch(new window.KeyboardEvent('keydown', options)) &&
+        dispatch(new window.KeyboardEvent('keypress', options))) input(key);
+    dispatch(new window.KeyboardEvent('keyup', options));
+  }
+
+  const capitals = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
+  for (const key of capitals) type(key, { shiftKey: true });
+  type('€', { altKey: true, ctrlKey: true });
+  assert.deepEqual(keys, [...capitals, '€']);
+
+  input('à');
+  dispatch(new window.CompositionEvent('compositionstart', { bubbles: true }));
+  input('漢', true);
+  // Happy DOM aliases CompositionEvent to Event and omits the composition data.
+  const commit = new window.CompositionEvent('compositionend', { bubbles: true });
+  Object.defineProperty(commit, 'data', { value: '漢' });
+  dispatch(commit);
+  assert.deepEqual(keys, [...capitals, '€', 'à', '漢']);
+
+  const clipboardData = new window.DataTransfer();
+  clipboardData.setData('text/plain', 'echo unsafe');
+  let reachedTextarea = false;
+  keyboard.addEventListener('paste', () => { reachedTextarea = true; });
+  assert.equal(dispatch(new window.ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData })), false);
+  assert.equal(reachedTextarea, false);
+  assert.deepEqual(pastes, ['echo unsafe']);
+  assert.deepEqual(keys, [...capitals, '€', 'à', '漢']);
 });
 
 test('should wait for input reconciliation after a remap and never send pending input again', async (t) => {

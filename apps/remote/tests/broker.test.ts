@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  address, b64, controlled, forwarded, origin, output, scenario, terminal, typed,
+  address, attachment, b64, controlled, forwarded, origin, output, scenario, terminal, typed,
 } from './fixtures/broker/scenario.ts';
 
 const timeout = 2_000;
@@ -103,6 +103,58 @@ test('should reopen mid-segment at the last delivered per-browser cursor and syn
   const next = s.node().socket.last('term.open');
   assert.equal(next.afterSeq, 3);
   assert.equal(next.receivedSegBytes, 0);
+});
+
+test('should close a channel when the terminal incarnation changes and require a fresh open', { timeout }, async (t) => {
+  const s = scenario(t);
+  const { browser, node: former } = await controlled(s);
+  former.drop();
+  const node = s.node();
+  const incarnation = 'host-2';
+  function opened(ch: number) {
+    node.receive({
+      t: 'term.opened', ch, ...terminal, incarnation, status: 'running', latestSeq: 0,
+      gap: false, modePrefix: '', controllerEpoch: 0, holderKind: 'none', size: { cols: 80, rows: 24 },
+    });
+  }
+
+  const retired = node.socket.last('term.open').ch;
+  opened(retired);
+  assert.equal(browser.socket.last('term.exit').ch, 2);
+  assert.equal(node.socket.last('term.close').ch, retired);
+  assert.equal(node.socket.all('term.open').length, 1);
+  assert.equal(node.socket.all('term.in.sync').length, 0);
+
+  browser.open();
+  const fresh = node.socket.last('term.open');
+  assert.notEqual(fresh.ch, retired);
+  assert.equal(fresh.afterSeq, null);
+  opened(fresh.ch);
+  assert.equal(browser.socket.last('term.opened').incarnation, incarnation);
+  assert.deepEqual(browser.socket.all('err'), []);
+});
+
+test('should replace the offline catalogue slice and allow opens after re-enrolment', { timeout }, async (t) => {
+  const s = scenario(t);
+  const { browser, node: former } = await controlled(s);
+  browser.credit(1);
+  former.drop();
+  assert.equal(browser.socket.last('cat.snapshot.end').totalRows, 0);
+
+  const node = s.node({ scope: { ...attachment, enrolmentRef: 're-enrolled' } });
+  node.catalogue();
+  assert.equal(browser.socket.last('cat.snapshot.end').totalRows, 1);
+  browser.credit(1);
+  assert.deepEqual(browser.socket.all('cat.snapshot.end').map(({ nodeId, totalRows }) => [nodeId, totalRows]), [
+    [attachment.nodeId, 1], [attachment.nodeId, 0], [attachment.nodeId, 1],
+  ]);
+
+  assert.equal(browser.socket.last('term.exit').ch, 2);
+  browser.open();
+  assert.equal(node.socket.last('term.open').sid, terminal.sid);
+  node.opened();
+  assert.equal(browser.socket.all('term.opened').length, 2);
+  assert.deepEqual(browser.socket.all('err'), []);
 });
 
 test('should keep control for the original browser during 30 seconds of grace and release at expiry', { timeout }, async (t) => {
