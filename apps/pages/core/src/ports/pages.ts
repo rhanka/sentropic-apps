@@ -42,6 +42,13 @@ export interface PagesApiPort {
   postComment(input: { target: CommentTarget; text: string }): Promise<Comment>;
 }
 
+export type PageSummary = { id: string; title: string; createdAt: string };
+
+export interface PagesV0ApiPort {
+  listPages(): Promise<PageSummary[]>;
+  deletePage(pageId: string): Promise<void>;
+}
+
 export function canComment(session: ArtifactSession): boolean {
   return session.canRead && ['commenter', 'editor', 'admin'].includes(session.role);
 }
