@@ -1,0 +1,15 @@
+FROM node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00 AS build
+WORKDIR /app
+COPY apps/pages/package.json apps/pages/package-lock.json ./
+RUN npm ci
+COPY apps/pages/core ./core
+COPY apps/pages/shell/svelte ./shell/svelte
+RUN npm run build
+
+FROM node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00
+WORKDIR /app
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/shell/svelte/host.ts /app/shell/svelte/serve.ts ./shell/svelte/
+USER node
+EXPOSE 8080
+CMD ["node", "shell/svelte/serve.ts"]
