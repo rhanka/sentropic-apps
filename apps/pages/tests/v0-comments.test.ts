@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { COMMENT_MAX_CHARS, createCommentsStore, isAdminEmail } from '../server/adapters/comments-s3.ts';
-import { createS3Clients } from '../server/adapters/s3.ts';
+import { createS3Clients, userKeyFor } from '../server/adapters/s3.ts';
 import type { SiteActor } from '../server/ports.ts';
 import { FakeS3Store, createFakeS3Fetch } from './fixtures/v0/s3.ts';
 
@@ -104,6 +104,22 @@ test('v0-comments enforces the per-user write budget', async () => {
   assert.equal((await comments.listComments(PAGE_ID)).length, 4);
 });
 
+test('v0-comments preserves active budgets when pruning expired users', async (t) => {
+  const { comments, advance } = setup({ writesPerMinute: 1 });
+  for (let i = 0; i < 5000; i += 1) {
+    await comments.postComment(PAGE_ID, actor({ sub: `expired-${i}` }), 'expired');
+  }
+  advance(60_000);
+  const deleted = t.mock.method(Map.prototype, 'delete');
+  await comments.postComment(PAGE_ID, actor(), 'active');
+  await comments.postComment(PAGE_ID, actor({ sub: 'new-user' }), 'new');
+  const expiredKey = userKeyFor(actor().iss, 'expired-0');
+  assert.ok(deleted.mock.calls.some(({ arguments: args, result }) => args[0] === expiredKey && result === true));
+  deleted.mock.restore();
+  await assert.rejects(comments.postComment(PAGE_ID, actor(), 'over budget'), { code: 'rate_limited' });
+  await comments.postComment(PAGE_ID, actor({ sub: 'expired-0' }), 'expired budget is available again');
+});
+
 test('v0-comments deletes by author or admin only', async () => {
   const { comments } = setup({ writesPerMinute: 10 });
   const own = await comments.postComment(PAGE_ID, actor(), 'mine');
@@ -134,4 +150,25 @@ test('v0-comments rejects bad ids', async () => {
   const { comments } = setup();
   await assert.rejects(() => comments.listComments(''), /outside/);
   await assert.rejects(() => comments.deleteComment(PAGE_ID, '../x', actor()), /not found/);
+});
+
+test('v0-comments deletes only an exact key with matching stored identity', async () => {
+  const { fake, comments } = setup();
+  const original = await comments.postComment(PAGE_ID, actor(), 'keep');
+  const dir = `${PREFIX}/pages/${PAGE_ID}/comments/`;
+  const put = async (timestamp: string, id: string, fields = {}) => {
+    await fake.put(`${dir}${timestamp}-${id}.json`, {
+      contentType: 'application/json',
+      bytes: encoder.encode(JSON.stringify({ ...original, id, ...fields })),
+    });
+  };
+  await put('2000-01-01T00:00:00.000Z', `long-${original.id}`);
+  await put(original.createdAt, 'wrong-page', { pageId: 'other-page' });
+  await put(original.createdAt, 'wrong-id', { id: 'other-id' });
+  for (const id of ['wrong-page', 'wrong-id', `000Z-long-${original.id}`]) {
+    await assert.rejects(comments.deleteComment(PAGE_ID, id, actor()), { code: 'comment_not_found' });
+  }
+  await comments.deleteComment(PAGE_ID, original.id, actor());
+  assert.ok(!fake.objects.has(`${dir}${original.createdAt}-${original.id}.json`));
+  assert.equal(fake.objects.size, 3);
 });

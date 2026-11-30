@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       scopes: ${{ steps.paths.outputs.scopes }}
+      pages-image: ${{ steps.paths.outputs.pages-image }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -34,7 +35,7 @@ jobs:
 
           paths=$(mktemp)
           trap 'rm -f "$paths"' EXIT
-          wave0=false remote=false pages=false
+          wave0=false remote=false pages=false pages_image=false
           if git diff --no-renames --name-only -z "$range" -- > "$paths"; then
             while IFS= read -r -d '' path; do
               case "$path" in
@@ -42,16 +43,19 @@ jobs:
                 apps/remote/*) remote=true ;;
                 apps/pages/*) pages=true ;;
               esac
+              case "$path" in
+                apps/pages/*|.github/workflows/ci.yml|Makefile|.dockerignore) pages_image=true ;;
+              esac
             done < "$paths"
           else
             # The previous revision can be absent on new branches or force pushes.
-            wave0=true remote=true pages=true
+            wave0=true remote=true pages=true pages_image=true
           fi
           scopes=$(jq -cn --argjson wave0 "$wave0" --argjson remote "$remote" --argjson pages "$pages" \
             '[if $wave0 then "wave0" else empty end,
               if $remote then "remote" else empty end,
               if $pages then "pages" else empty end]')
-          printf 'scopes=%s\n' "$scopes" >> "$GITHUB_OUTPUT"
+          printf 'scopes=%s\npages-image=%s\n' "$scopes" "$pages_image" >> "$GITHUB_OUTPUT"
 
   checks:
     name: Checks (${{ matrix.scope }})
@@ -100,4 +104,77 @@ jobs:
         with:
           name: ${{ matrix.scope }}-candidate-inputs
           path: candidate-inputs.json
+          if-no-files-found: error
+
+  pages-image:
+    name: Build and smoke-test Pages image
+    needs: changes
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && needs.changes.outputs.pages-image == 'true')
+    runs-on: ubuntu-24.04
+    outputs:
+      image-id: ${{ steps.image.outputs.id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build Pages and exercise the image on a read-only root
+        run: make smoke-pages-image ENV=e2e-pages
+      - name: Save the tested image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: image
+        run: |
+          image_id=$(docker image inspect --format '{{.Id}}' pages-ci)
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker save --output pages-image.tar "$image_id"
+          printf 'id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: pages-tested-image
+          path: pages-image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  pages-publish:
+    name: Publish tested Pages image
+    needs: [checks, pages-image]
+    if: >-
+      (!cancelled()) && github.repository == 'rhanka/sentropic-apps' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.pages-image.result == 'success' && (needs.checks.result == 'success' || needs.checks.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pages-tested-image
+      - name: Publish image and record registry digest
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          IMAGE_ID: ${{ needs.pages-image.outputs.image-id }}
+          IMAGE_REPOSITORY: ghcr.io/rhanka/sentropic-apps-pages
+        run: |
+          [[ "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker load --input pages-image.tar
+          [[ $(docker image inspect --format '{{.Id}}' "$IMAGE_ID") == "$IMAGE_ID" ]]
+
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          target="$IMAGE_REPOSITORY:$GITHUB_SHA"
+          docker tag "$IMAGE_ID" "$target"
+          docker push "$target" | tee "$DOCKER_CONFIG/push.log"
+          digest=$(awk -v tag="$GITHUB_SHA:" '$1 == tag && $2 == "digest:" { print $3 }' "$DOCKER_CONFIG/push.log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n --arg image "$IMAGE_REPOSITORY@$digest" --arg digest "$digest" --arg source "$GITHUB_SHA" \
+            '{app: "pages", image: $image, digest: $digest, sourceCommit: $source}' > pages-candidate.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pages-candidate
+          path: pages-candidate.json
           if-no-files-found: error

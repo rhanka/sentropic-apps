@@ -15,7 +15,7 @@ const KEY_ID = 'fixture-idp';
 type TokenOptions = { claims?: Partial<JWTPayload>; wrongSignature?: boolean };
 type Grant = { challenge: string; nonce: string; options?: TokenOptions };
 
-export async function startFakeIdp(t: TestContext, siteOrigin: string) {
+export async function startFakeIdp(t: TestContext, siteOrigin: string, port = 0) {
   const { publicKey, privateKey } = await generateKeyPair('EdDSA', { crv: 'Ed25519' });
   const jwk = { ...await exportJWK(publicKey), alg: 'EdDSA', kid: KEY_ID, use: 'sig' };
   const callbackUri = `${siteOrigin}/auth/oauth/callback`;
@@ -90,7 +90,7 @@ export async function startFakeIdp(t: TestContext, siteOrigin: string) {
   const server = createServer((req, res) => {
     void serve(req, res).catch(() => res.writeHead(500).end());
   });
-  server.listen(0, '127.0.0.1');
+  server.listen(port, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise<void>((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve());

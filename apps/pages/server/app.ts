@@ -1,0 +1,135 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createShell, pageIdPattern } from '../shell/svelte/host.ts';
+import { createCommentsStore } from './adapters/comments-s3.ts';
+import { createOidcSession } from './adapters/oidc.ts';
+import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
+import { createZipReader } from './adapters/zip.ts';
+import type { PageMetadata, SiteActor } from './ports.ts';
+import { createReaderGrant } from './reader-grant.ts';
+import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp } from './router.ts';
+
+type AppOptions = {
+  env?: Record<string, string | undefined>;
+  s3Fetch?: FetchFn;
+  log?: (message: string) => void;
+};
+
+const tiers = new Map([
+  ['https://pages.sent-tech.ca', 'pages-raw.sent-tech.ca'],
+  ['https://preprod.pages.sent-tech.ca', 'preprod.pages-raw.sent-tech.ca'],
+]);
+
+const secretNames = [
+  'SESSION_ENCRYPTION_KEY', 'READER_TICKET_HMAC_KEY', 'ADMIN_EMAILS', 'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET',
+  'S3_WRITER_ACCESS_KEY', 'S3_WRITER_SECRET_KEY', 'S3_READER_ACCESS_KEY', 'S3_READER_SECRET_KEY',
+];
+
+function secretKey(name: string, value = '') {
+  if (/^[0-9a-f]{64}$/i.test(value)) return Buffer.from(value, 'hex');
+  if (/^[A-Za-z0-9_-]{43}$/.test(value) || /^[A-Za-z0-9+/]{43}=$/.test(value)) return Buffer.from(value, 'base64');
+  throw new Error(`${name} must encode 32 bytes in hex or base64`);
+}
+
+function limit(name: string, value: string | undefined, fallback: number) {
+  if (value === undefined) return fallback;
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error(`${name} must be a positive integer`);
+  return number;
+}
+
+async function send(req: IncomingMessage, res: ServerResponse, response: Response) {
+  const bytes = response.body ? Buffer.from(await response.arrayBuffer()) : undefined;
+  for (const [name, value] of response.headers) {
+    if (name !== 'set-cookie') res.setHeader(name, value);
+  }
+  const cookies = response.headers.getSetCookie();
+  if (cookies.length) res.setHeader('Set-Cookie', cookies);
+  if (!req.complete || response.status === 413) res.setHeader('Connection', 'close');
+  res.writeHead(response.status).end(bytes);
+}
+
+export function createPagesServer({ env = process.env, s3Fetch = fetch, log = console.error }: AppOptions = {}) {
+  const site = env.PUBLIC_URL ?? '';
+  const rawBase = tiers.get(site);
+  if (!rawBase || env.PAGES_RAW_BASE !== rawBase) throw new Error('Invalid Pages tier origins');
+  if (!env.OIDC_ISSUER || (env.OIDC_CLIENT_ID ?? 'pages') !== 'pages' || (env.SESSION_TTL_HOURS ?? '168') !== '168') {
+    throw new Error('Invalid Pages OIDC configuration');
+  }
+  const siteHost = new URL(site).host;
+  const shell = createShell(site, rawBase, 'v0');
+
+  function adapters() {
+    try {
+      const auth = createOidcSession({
+        siteOrigin: site, issuer: env.OIDC_ISSUER, adminEmails: env.ADMIN_EMAILS,
+        sessionEncryptionKey: secretKey('SESSION_ENCRYPTION_KEY', env.SESSION_ENCRYPTION_KEY),
+      });
+      const { issuer: tickets, verifier } = createReaderGrant(secretKey('READER_TICKET_HMAC_KEY', env.READER_TICKET_HMAC_KEY));
+      const { writer, reader, prefix } = createS3ClientsFromEnv(env, (input, init) =>
+        s3Fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) }));
+      const pages = createPageStore(writer, {
+        prefix, maxPagesPerUser: limit('PAGES_MAX_PAGES_PER_USER', env.PAGES_MAX_PAGES_PER_USER, 50),
+      });
+      const comments = createCommentsStore(writer, {
+        prefix, writesPerMinute: limit('PAGES_COMMENT_WRITES_PER_MINUTE', env.PAGES_COMMENT_WRITES_PER_MINUTE, 10),
+      });
+      const consent = {
+        async has(page: PageMetadata, actor: SiteActor) {
+          return !!await writer.head(consentKey(prefix, page, actor));
+        },
+        grant(page: PageMetadata, actor: SiteActor) {
+          return writer.put(consentKey(prefix, page, actor), { contentType: 'application/json', bytes: Buffer.from('{}') });
+        },
+      };
+      return {
+        siteRoute: createSiteRouter({
+          shell, auth, pages, zip: createZipReader(), comments, tickets, consent,
+          ready: () => writer.list(`${prefix}/pages/.readiness/`),
+          uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
+        }),
+        rawRoute: createRawRouter(site, reader, verifier),
+      };
+    } finally {
+      for (const name of secretNames) delete env[name];
+    }
+  }
+  const { siteRoute, rawRoute } = adapters();
+
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    const host = req.headersDistinct.host?.length === 1 ? req.headers.host : undefined;
+    const rawId = host && shell.artifactId(host);
+    const isSite = host === siteHost;
+    const target = req.url ?? '';
+    const path = target.split('?', 1)[0];
+    const isPage = /^\/p\//.test(path) && pageIdPattern.test(path.slice(3));
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Permissions-Policy', permissionsPolicy);
+    if (rawId || isSite) res.setHeader('Content-Security-Policy', rawId ? rawCsp(site) : shell.csp(isPage ? path.slice(3) : undefined));
+
+    let result: Response;
+    try {
+      if ((!rawId && !isSite) || !target.startsWith('/') || target.startsWith('//') || /[\\#\u0000-\u0020\u007f]/u.test(target)) {
+        result = Response.json({ code: 'not_found' }, { status: 404 });
+      } else if (rawId) {
+        result = await rawRoute({ req, target, path, origin: shell.rawOrigin(rawId) }, rawId);
+      } else {
+        result = await siteRoute({ req, target, path, origin: site });
+      }
+    } catch (error) {
+      result = errorFor(error);
+    }
+    // Only log a fixed origin label and status. URLs, headers and upstream error strings may contain credentials.
+    if (result.status >= 500) log(`Pages ${rawId ? 'raw' : 'site'} request failed (${result.status})`);
+    await send(req, res, result);
+  }
+
+  return createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
+    void handle(req, res).catch(() => {
+      log('Pages response failed');
+      res.destroy();
+    });
+  });
+}

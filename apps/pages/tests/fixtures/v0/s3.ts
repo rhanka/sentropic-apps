@@ -158,7 +158,7 @@ export const createFakeS3Fetch = (
     if (method === 'GET') {
       const found = await fake.get(key);
       if (!found) return new Response('NoSuchKey', { status: 404 });
-      return new Response(found.bytes.slice().buffer as ArrayBuffer, {
+      return new Response(new Uint8Array(found.bytes), {
         headers: { 'content-type': found.contentType },
       });
     }

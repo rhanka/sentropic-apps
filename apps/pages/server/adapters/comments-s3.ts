@@ -32,6 +32,7 @@ export const isAdminEmail = (email: string, adminEmails: readonly string[]): boo
 
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
+const commentTimestamp = /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z-/;
 
 const isComment = (value: unknown): value is PageComment => {
   if (typeof value !== 'object' || value === null) return false;
@@ -55,6 +56,7 @@ export function createCommentsStore(
   const newId = options.newId ?? randomUUID;
   // Single-container in-memory budgets, keyed by user key.
   const writes = new Map<string, number[]>();
+  let nextPruneAt = -Infinity;
 
   const checkBudget = (userKey: string, at: number): void => {
     const windowStart = at - 60_000;
@@ -63,8 +65,13 @@ export function createCommentsStore(
       throw codedError('rate_limited', 'Too many comments, try again in a minute.');
     }
     recent.push(at);
-    if (writes.size > 5000) writes.clear();
     writes.set(userKey, recent);
+    if (writes.size > 5000 && at >= nextPruneAt) {
+      for (const [key, stamps] of writes) {
+        if (stamps.every((stamp) => stamp <= windowStart)) writes.delete(key);
+      }
+      nextPruneAt = at + 60_000;
+    }
   };
 
   const scope = (pageId: string): string => {
@@ -123,14 +130,19 @@ export function createCommentsStore(
       const dir = scope(pageId);
       if (!commentId || commentId.includes('/')) throw codedError('comment_not_found', 'Comment was not found.');
       const keys = await store.list(dir);
-      const key = keys.find((candidate) => candidate.slice(dir.length).endsWith(`-${commentId}.json`));
+      const key = keys.find((candidate) => {
+        if (!candidate.startsWith(dir)) return false;
+        const filename = candidate.slice(dir.length);
+        const timestamp = commentTimestamp.exec(filename);
+        return timestamp !== null && filename.slice(timestamp[0].length) === `${commentId}.json`;
+      });
       if (!key) throw codedError('comment_not_found', 'Comment was not found.');
       const found = await store.get(key);
       if (!found) throw codedError('comment_not_found', 'Comment was not found.');
       let comment: PageComment;
       try {
         const parsed: unknown = JSON.parse(textDecoder.decode(found.bytes));
-        if (!isComment(parsed)) throw new Error('bad shape');
+        if (!isComment(parsed) || parsed.id !== commentId || parsed.pageId !== pageId) throw new Error('bad comment');
         comment = parsed;
       } catch {
         throw codedError('comment_not_found', 'Comment was not found.');

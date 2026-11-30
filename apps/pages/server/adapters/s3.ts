@@ -429,18 +429,20 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
   if (!prefix) throw new Error('Page store needs a tier prefix.');
   const maxPages = options.maxPagesPerUser ?? 50;
   const attempts = Math.max(1, options.indexRetries ?? 3);
-  const locks = new Map<string, Promise<void>>();
+  const userLocks = new Map<string, Promise<void>>();
+  const pageLocks = new Map<string, Promise<void>>();
 
-  const withUserLock = async <T>(userKey: string, fn: () => Promise<T>): Promise<T> => {
-    const previous = locks.get(userKey) ?? Promise.resolve();
+  const withLock = async <T>(locks: Map<string, Promise<void>>, key: string, fn: () => Promise<T>): Promise<T> => {
+    const previous = locks.get(key) ?? Promise.resolve();
     let release: () => void = () => {};
     const current = new Promise<void>((resolve) => { release = resolve; });
-    locks.set(userKey, previous.then(() => current));
+    const tail = previous.then(() => current);
+    locks.set(key, tail);
     await previous;
     try {
       return await fn();
     } finally {
-      if (locks.get(userKey) === current) locks.delete(userKey);
+      if (locks.get(key) === tail) locks.delete(key);
       release();
     }
   };
@@ -467,7 +469,9 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
     const found = await store.get(pageMetaKey(prefix, pageId));
     if (!found) return null;
     try {
-      return JSON.parse(new TextDecoder().decode(found.bytes)) as PageMetadata;
+      const page = JSON.parse(new TextDecoder().decode(found.bytes)) as PageMetadata | null;
+      if (typeof page?.ownerIss !== 'string' || typeof page.ownerSub !== 'string') throw new Error('Missing page owner');
+      return page;
     } catch {
       throw codedError('page_corrupt', `Page ${pageId} metadata is corrupt.`);
     }
@@ -479,7 +483,15 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
       assertSafeId('page id', page.id);
       assertSafeId('release id', page.releaseId);
       const ownerKey = userKeyFor(page.ownerIss, page.ownerSub);
-      await withUserLock(ownerKey, async () => {
+      await withLock(pageLocks, page.id, () => withLock(userLocks, ownerKey, async () => {
+        const existing = await getPage(page.id);
+        if (existing && (existing.ownerIss !== page.ownerIss || existing.ownerSub !== page.ownerSub)) {
+          throw codedError('forbidden', 'Only the owner can publish to this page.');
+        }
+        const keys = files.map((file) => {
+          assertSafeRelPath(file.path);
+          return releaseFileKey(prefix, page.id, page.releaseId, file.path);
+        });
         const indexKey = userPageKey(prefix, ownerKey, page.id);
         if (!await store.get(indexKey)) {
           const owned = await store.list(`${userPagesPrefix(prefix, ownerKey)}/`);
@@ -487,7 +499,6 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
             throw codedError('page_limit', `This account can publish up to ${maxPages} pages.`);
           }
         }
-        const keys = files.map((file) => releaseFileKey(prefix, page.id, page.releaseId, file.path));
         const settled = await Promise.allSettled(files.map((file, i) => store.put(keys[i], {
           contentType: file.mime || 'application/octet-stream',
           bytes: file.bytes,
@@ -501,7 +512,7 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
         await jsonPut(pageMetaKey(prefix, page.id), page);
         const summary: PageSummary = { id: page.id, title: page.title, createdAt: page.createdAt };
         await jsonPut(indexKey, summary);
-      });
+      }));
     },
     async listPages(actor: SiteActor): Promise<PageSummary[]> {
       const found = await store.list(`${userPagesPrefix(prefix, userKeyFor(actor.iss, actor.sub))}/`);
@@ -523,17 +534,22 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
         .sort((a, b) => a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1);
     },
     async deletePage(pageId: string, actor: SiteActor): Promise<void> {
-      const meta = await getPage(pageId);
-      if (!meta) throw codedError('page_not_found', `Page ${pageId} was not found.`);
-      const owner = actor.iss === meta.ownerIss && actor.sub === meta.ownerSub;
-      if (!actor.admin && !owner) throw codedError('forbidden', 'Only the owner or an admin can delete this page.');
-      const ownerKey = userKeyFor(meta.ownerIss, meta.ownerSub);
-      await withUserLock(ownerKey, async () => {
-        const keys = await store.list(`${pagePrefix(prefix, pageId)}/`);
-        const settled = await Promise.allSettled(keys.map((key) => store.delete(key)));
-        await store.delete(userPageKey(prefix, ownerKey, pageId));
-        const failed = settled.find((result) => result.status === 'rejected');
-        if (failed) throw (failed as PromiseRejectedResult).reason;
+      await withLock(pageLocks, pageId, async () => {
+        const meta = await getPage(pageId);
+        if (!meta) throw codedError('page_not_found', `Page ${pageId} was not found.`);
+        const owner = actor.iss === meta.ownerIss && actor.sub === meta.ownerSub;
+        if (!actor.admin && !owner) throw codedError('forbidden', 'Only the owner or an admin can delete this page.');
+        const ownerKey = userKeyFor(meta.ownerIss, meta.ownerSub);
+        await withLock(userLocks, ownerKey, async () => {
+          const metaKey = pageMetaKey(prefix, pageId);
+          const keys = await store.list(`${pagePrefix(prefix, pageId)}/`);
+          const settled = await Promise.allSettled(keys.filter((key) => key !== metaKey).map((key) => store.delete(key)));
+          const failed = settled.find((result) => result.status === 'rejected');
+          if (failed) throw failed.reason;
+          // Keep metadata until the end so a retry can still find and authorize the page.
+          await store.delete(userPageKey(prefix, ownerKey, pageId));
+          await store.delete(metaKey);
+        });
       });
     },
   };
