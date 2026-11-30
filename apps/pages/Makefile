@@ -9,6 +9,11 @@ MANIFEST_TARGETS += render-pages-manifests
 build-pages typecheck-pages lint-pages test-pages test-pages-dossiers test-pages-manifests render-pages-manifests: APP := pages
 test-pages: TEST_PATTERN := *
 test-pages-dossiers: TEST_PATTERN := dossiers
-test-pages-manifests: TEST_PATTERN := *manifests*
-test-pages-manifests: render-pages-manifests
+test-pages-manifests: TEST_FILES := apps/pages/tests/manifests.test.ts
+test-pages-manifests: TEST_ENV = --env PAGES_RENDERED_MANIFESTS="/repo/$$render_dir"
+test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
+	render_dir=$$(mktemp -d .tmp/pages-manifests.XXXXXX); trap 'rm -rf -- "$$render_dir"' EXIT; \
+	for tier in preprod prod; do \
+		$(RUN_KUSTOMIZE) "apps/pages/deploy/k8s/overlays/$$tier" > "$$render_dir/$$tier.yaml"; \
+	done;
 endif
