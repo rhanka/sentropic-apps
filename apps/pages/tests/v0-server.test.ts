@@ -7,7 +7,7 @@ import { createPagesServer } from '../server/app.ts';
 import { createReaderGrant } from '../server/reader-grant.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
-import { client, publishReadComment, rawBase, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
+import { client, cookie, grantName, nonceName, publishReadComment, rawBase, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
 
 async function start(t: TestContext, overrides: Record<string, string> = {}) {
   const idp = await startFakeIdp(t, site);
@@ -169,6 +169,37 @@ test('checks both CSRF headers, duplicate cookies, body caps and concurrent publ
   assert.equal(over.status, 429);
 });
 
+test('requires raw activation for a grant cookie and refuses a second activation', async (t) => {
+  const { call, idp } = await start(t);
+  const owner = await signIn(call, idp.authorize);
+  const { artifactId, releaseId, host, post } = await publishReadComment(call, owner);
+  const targetOrigin = `https://${host}`;
+  const nonceResponse = await call('/_reader/nonce', { host });
+  const { nonce } = JSON.parse(nonceResponse.body);
+  const ticket = await post('/reader-activation', { artifactId, releaseId, targetOrigin, channel: 'stable', nonce });
+  assert.equal(ticket.status, 200);
+  const { flowId, ticketId } = JSON.parse(ticket.body);
+  const [payload] = ticketId.split('.');
+  const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  assert.deepEqual(Object.keys(claims).sort(), ['exp', 'nonce', 'pageId', 'releaseId']);
+  for (const value of [payload, ticketId]) {
+    assert.equal((await call('/index.html', { host, headers: { Cookie: `${grantName}=${value}` } })).status, 401);
+  }
+
+  const redeem = () => call('/_reader/activate', {
+    host, method: 'POST', headers: {
+      ...sameOrigin(targetOrigin), Cookie: cookie(nonceResponse.headers, nonceName),
+      'Content-Type': 'application/json', 'X-Artifact-Activation': '1',
+    }, body: JSON.stringify({ flowId, ticketId }),
+  });
+  const active = await redeem();
+  assert.equal(active.status, 204);
+  assert.equal((await call('/index.html', { host, headers: { Cookie: cookie(active.headers, grantName) } })).status, 200);
+  const replay = await redeem();
+  assert.equal(replay.status, 403);
+  assert.equal(replay.headers['set-cookie'], undefined);
+});
+
 test('verifies independent ticket and grant expiry and binds the host, release and nonce', async () => {
   const pageId = randomUUID();
   const releaseId = randomUUID();
@@ -176,16 +207,40 @@ test('verifies independent ticket and grant expiry and binds the host, release a
   let now = 100_000;
   const { issuer, verifier } = createReaderGrant(Buffer.alloc(32, 7), () => now);
   const ticket = await issuer.mint({ pageId, releaseId, nonce });
-  const grant = verifier.redeem(ticket, pageId, nonce);
-  assert.ok(grant);
+  const unusedTicket = await issuer.mint({ pageId, releaseId, nonce: 'b'.repeat(43) });
+  now += 10_000;
   assert.equal(verifier.redeem(ticket, randomUUID(), nonce), null);
   assert.equal(verifier.redeem(ticket, pageId, 'b'.repeat(43)), null);
+  const grant = verifier.redeem(ticket, pageId, nonce);
+  assert.ok(grant);
   assert.equal(verifier.verifyGrant(ticket, pageId), null);
   assert.equal(verifier.redeem(grant, pageId, nonce), null);
   assert.equal(verifier.verifyGrant(grant, pageId), releaseId);
-  now += 30_000;
-  assert.equal(verifier.redeem(ticket, pageId, nonce), null);
+  now += 20_000;
+  assert.equal(verifier.redeem(unusedTicket, pageId, 'b'.repeat(43)), null);
+  now += 34_999;
   assert.equal(verifier.verifyGrant(grant, pageId), releaseId);
-  now += 25_000;
+  now += 1;
   assert.equal(verifier.verifyGrant(grant, pageId), null);
+});
+
+test('refuses redemption at capacity and frees expired entries while keeping live tickets burned', async () => {
+  const pageId = randomUUID();
+  const nonce = 'a'.repeat(43);
+  let now = 100_000;
+  const { issuer, verifier } = createReaderGrant(Buffer.alloc(32, 7), () => now);
+  const mint = (releaseId: string) => issuer.mint({ pageId, releaseId, nonce });
+
+  for (let i = 0; i < 9_999; i++) {
+    assert.ok(verifier.redeem(await mint(`release-${i}`), pageId, nonce));
+  }
+  now += 1;
+  const live = await mint('live');
+  assert.ok(verifier.redeem(live, pageId, nonce));
+  const pending = await mint('pending');
+  assert.equal(verifier.redeem(pending, pageId, nonce), null);
+
+  now += 29_999;
+  assert.ok(verifier.redeem(pending, pageId, nonce));
+  assert.equal(verifier.redeem(live, pageId, nonce), null);
 });
