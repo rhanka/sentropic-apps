@@ -11,7 +11,7 @@ configMapGenerator:
   - name: pages-v0
     literals:
       - PUBLIC_URL=https://preprod.pages.sent-tech.ca
-      - PAGES_RAW_BASE=preprod.pages-raw.sent-tech.ca
+      - PAGES_RAW_BASE=preprod.pages.sent-tech.ca
       - OIDC_ISSUER=https://preprod.auth.sent-tech.ca
       - OIDC_CLIENT_ID=pages
       - S3_PREFIX=preprod

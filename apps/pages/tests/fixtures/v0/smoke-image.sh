@@ -17,7 +17,7 @@ trap cleanup EXIT
 # All values point at disposable services in an isolated loopback namespace.
 cat > "$fixture_env" <<EOF
 PUBLIC_URL=https://preprod.pages.sent-tech.ca
-PAGES_RAW_BASE=preprod.pages-raw.sent-tech.ca
+PAGES_RAW_BASE=preprod.pages.sent-tech.ca
 OIDC_ISSUER=http://127.0.0.1:18081
 OIDC_CLIENT_ID=pages
 SESSION_TTL_HOURS=168

@@ -1,28 +1,28 @@
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
-  name: pages-raw
+  name: pages-content
 spec:
   entryPoints: [websecure]
   routes:
     - kind: Rule
-      match: HostRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[.]preprod[.]pages-raw[.]sent-tech[.]ca$`)
+      match: HostRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.preprod\.pages\.sent-tech\.ca$`)
       services:
         - name: pages
           port: 8080
           passHostHeader: true
       middlewares:
-        - name: pages-raw-permissions
+        - name: pages-content-permissions
   tls:
-    secretName: pages-preprod-raw-tls
+    secretName: pages-preprod-content-tls
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: pages-preprod-raw-tls
+  name: pages-preprod-content-tls
 spec:
-  secretName: pages-preprod-raw-tls
-  dnsNames: ['*.preprod.pages-raw.sent-tech.ca']
+  secretName: pages-preprod-content-tls
+  dnsNames: ['*.preprod.pages.sent-tech.ca']
   issuerRef:
     group: cert-manager.io
     kind: ClusterIssuer
