@@ -1,0 +1,47 @@
+// Draft PS-S0 browser contract for the PG-0 slice.
+export type WorkspaceRef = string;
+export type ArtifactScope = { workspaceRef: WorkspaceRef; artifactId: string };
+export type Asset = { path: string; mime: string; size: number };
+export type Account = { displayName: string; email: string; approved: boolean };
+export type Workspace = { ref: WorkspaceRef; name: string; canPublish: boolean };
+export type Role = 'viewer' | 'commenter' | 'editor' | 'admin';
+export type ArtifactSession = {
+  account: Account;
+  workspaceId: string;
+  artifactId: string;
+  role: Role;
+  canRead: boolean;
+};
+export type ReaderGate = { consentRequired: boolean; releaseId: string; targetOrigin: string };
+export type ReaderActivation = {
+  artifactId: string;
+  releaseId: string;
+  targetOrigin: string;
+  channel: 'stable';
+  nonce: string;
+};
+export type ReaderTicket = { flowId: string; ticketId: string; targetOrigin: string };
+export type Comment = { id: string; author: string; text: string };
+export type CommentTarget = { kind: 'artifact'; id: string };
+
+export interface SiteLoginPort {
+  siteAccount(): Promise<Account | null>;
+  artifactSession(): Promise<ArtifactSession | null>;
+}
+
+export interface PagesApiPort {
+  workspaces_list(): Promise<Workspace[]>;
+  artifacts_ensure(input: { workspaceRef: WorkspaceRef; title: string }): Promise<{ artifactId: string }>;
+  artifacts_create_upload_page(input: ArtifactScope): Promise<{ url: string }>;
+  artifacts_list_assets(input: ArtifactScope): Promise<Asset[]>;
+  artifacts_publish_bundle_v2(input: ArtifactScope & { assets: Asset[] }): Promise<{ url: string }>;
+  readerGate(): Promise<ReaderGate>;
+  grantReaderConsent(): Promise<void>;
+  activateReader(input: ReaderActivation): Promise<ReaderTicket>;
+  listComments(): Promise<Comment[]>;
+  postComment(input: { target: CommentTarget; text: string }): Promise<Comment>;
+}
+
+export function canComment(session: ArtifactSession): boolean {
+  return session.canRead && ['commenter', 'editor', 'admin'].includes(session.role);
+}
