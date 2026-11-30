@@ -1,0 +1,141 @@
+import type { CatalogueRecord } from '../catalogue/read-model.ts';
+
+// The upgrade adapters authenticate and decode their own wire records before dispatch.
+// write accepts one whole frame, in order, into a bounded transport or returns false.
+export interface BrokerSocket<Frame> {
+  write(frame: Frame): boolean;
+  flush(): Promise<void>;
+  close(reason: 'disconnected' | 'protocol-error' | 'session-ended' | 'draining'): void;
+}
+
+export interface BrokerClock {
+  now(): number;
+  schedule(delayMs: number, callback: () => void): () => void;
+}
+
+export const systemClock: BrokerClock = {
+  now: Date.now,
+  schedule(delayMs, callback) {
+    const timer = setTimeout(callback, Math.min(delayMs, 2_147_483_647));
+    timer.unref();
+    return () => clearTimeout(timer);
+  },
+};
+
+export interface BrowserSession {
+  readonly siteSessionId: string;
+  readonly expiresAt: number;
+  readonly meshId: string;
+  readonly tenantId: string;
+  readonly userId: string;
+}
+
+interface ChannelAddress {
+  ch: number;
+  sid: string;
+}
+interface TerminalAddress extends ChannelAddress {
+  generation: number;
+  incarnation: string;
+}
+
+export interface Credit {
+  t: 'credit';
+  ch: number;
+  receivedThroughSeq: number;
+  receivedThroughBytes: number;
+  sendLimitSeq: number;
+  sendLimitBytes: number;
+}
+export interface Open extends ChannelAddress {
+  t: 'term.open';
+  mode: 'observe' | 'control';
+  afterSeq: number | null;
+  receivedSegBytes: number;
+  cols: number;
+  rows: number;
+}
+export interface Resume extends TerminalAddress {
+  t: 'resume';
+  nodeId: string;
+  afterSeq: number | null;
+  receivedSegBytes: number;
+  epoch: number | null;
+  lastAckedInSeq: number;
+}
+export interface Opened extends TerminalAddress {
+  t: 'term.opened';
+  status: string;
+  latestSeq: number;
+  gap: boolean;
+  modePrefix: string;
+  controllerEpoch: number;
+  holderKind: 'remote' | 'local' | 'automation' | 'none';
+  size: { cols: number; rows: number };
+}
+export interface Output extends ChannelAddress {
+  t: 'term.out';
+  incarnation: string;
+  firstSeq: number;
+  lastSeq: number;
+  seg: number;
+  segLast: boolean;
+  dataB64: string;
+}
+export interface Input extends TerminalAddress {
+  t: 'term.in';
+  epoch: number;
+  inSeq: number;
+  ackThrough: number;
+  origin: 'user' | 'terminal-reply';
+  dataB64: string;
+}
+export interface InputAck {
+  t: 'term.in.ack';
+  ch: number;
+  inSeq: number;
+  result: 'applied' | 'refused' | 'uncertain';
+  reason?: string;
+}
+export interface InputSync extends TerminalAddress {
+  t: 'term.in.sync';
+  epoch: number;
+  lastAckedInSeq: number;
+}
+interface InputSynced extends ChannelAddress {
+  t: 'term.in.synced';
+  epoch: number;
+  syncedThroughInSeq: number;
+  evicted: boolean;
+}
+export type Control = TerminalAddress & { t: 'term.ctl' } & (
+  { action: 'acquire' } | { action: 'release'; epoch: number }
+);
+export type Loss = 'taken-back' | 'lost-link' | 'idle-released' | 'released';
+export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
+  { state: 'granted'; epoch: number } |
+  { state: Loss; epoch: number } |
+  { state: 'refused-recent-human' | 'refused-held' | 'refused-step-up-required'; epoch?: never }
+);
+interface Close extends ChannelAddress {
+  t: 'term.close';
+}
+interface Exit extends ChannelAddress {
+  t: 'term.exit';
+  code?: number;
+  signal?: string;
+}
+interface Gap {
+  t: 'term.gap';
+  ch: number;
+  fromSeq: number;
+  toSeq: number;
+}
+
+export type BrowserRecord = (Open & { nodeId: string }) | Resume | Input | Control | Close | Credit;
+export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit |
+  { t: 'err'; ch: number; code: 'not-available' | 'protocol-error' | 'capacity'; retryable: boolean };
+export type BrowserFrame = BrowserMessage & { v: 1; s: number };
+export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit;
+export type TrunkFrame = Open | Input | InputSync | Control | Close | Credit |
+  { t: 'watch.start' | 'watch.stop'; ch: 1 };
