@@ -1,0 +1,68 @@
+// Each fixture changes one field or adds one object to an otherwise valid render.
+export const negativeFixtures = [
+  {
+    violation: 'replicas must equal 1',
+    change: ({ deployment }) => { deployment.spec.replicas = 2; },
+  },
+  {
+    violation: 'HPA is forbidden',
+    change: ({ resources, deployment }) => {
+      resources.push({
+        apiVersion: 'autoscaling/v2',
+        kind: 'HorizontalPodAutoscaler',
+        metadata: { name: 'remote', namespace: deployment.metadata.namespace },
+        spec: {
+          scaleTargetRef: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'remote' },
+          minReplicas: 1,
+          maxReplicas: 2,
+        },
+      });
+    },
+  },
+  {
+    violation: 'Service cannot expose port 9090',
+    change: ({ service }) => { service.spec.ports.push({ name: 'admin', port: 80, targetPort: 'health' }); },
+  },
+  {
+    violation: 'MMDB is forbidden',
+    change: ({ config }) => { config.data.REMOTE_GEOIP_FILE = '/opt/remote/asn.mmdb'; },
+  },
+  {
+    violation: 'anomaly salt is forbidden',
+    change: ({ config }) => { config.data.REMOTE_ANOMALY_HASH_SALT_REF = 'forbidden-salt'; },
+  },
+  {
+    violation: 'missing REMOTE_REFRESH_NONCE_KEY binding',
+    change: ({ deployment }) => {
+      const sources = deployment.spec.template.spec.volumes[0].projected.sources;
+      deployment.spec.template.spec.volumes[0].projected.sources =
+        sources.filter(({ secret }) => secret.name !== 'remote-refresh');
+    },
+  },
+  {
+    violation: 'forbidden namespace sentropic',
+    change: ({ service }) => { service.metadata.namespace = 'sentropic'; },
+  },
+  {
+    violation: 'image must use the staged digest placeholder',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.containers[0].image =
+        'ghcr.io/rhanka/sentropic-apps-remote@sha256:' + '1'.repeat(64);
+    },
+  },
+  {
+    violation: 'enrolment age must be 90 days',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.containers[0].env
+        .find(({ name }) => name === 'REMOTE_MAX_ENROLMENT_AGE_DAYS').value = '91';
+    },
+  },
+  {
+    violation: 'termination grace must be between 1 and 30 seconds',
+    change: ({ deployment }) => { deployment.spec.template.spec.terminationGracePeriodSeconds = 3600; },
+  },
+  {
+    violation: 'resource budget must match the platform request',
+    change: ({ deployment }) => { deployment.spec.template.spec.containers[0].resources.limits.memory = '8Gi'; },
+  },
+];

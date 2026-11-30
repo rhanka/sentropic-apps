@@ -1,0 +1,52 @@
+# DRAFT — Remote platform request (RM-K8s)
+
+Destination for conductor review `poc-k8s:requests/`. This draft is staged in
+`stp-apps`. Provisioning and live changes are deferred.
+
+| Tier | Namespace | Mesh | Exact host |
+| --- | --- | --- | --- |
+| Preprod | `sentropic-apps-remote-preprod` | `remote-preprod` | `preprod.remote.sent-tech.ca` |
+| Prod | `sentropic-apps-remote-prod` | `remote-prod` | `remote.sent-tech.ca` |
+
+- Verify the OVHcloud MKS BHS context. Prepare separate namespace quotas, CI
+  identities, application service accounts named `remote`, audit identities and
+  network policies. Keep CI tier-scoped. Allow the platform ingress to reach only
+  the `remote` ClusterIP Service on 8080. Reserve 9090 for pod health probes.
+- Allocate one private PostgreSQL database with backups per tier and separate
+  application and migration roles. Supply an append-only audit writer identity
+  and endpoint per tier. No persistent volume claim is requested.
+- Provision the named Secret bindings below. Return each reference name and
+  immutable version through the platform receipt. The staged Deployment projects
+  only the application bindings as read-only files. The migration binding is
+  reserved for the future migration Job.
+
+| Secret reference | Required keys |
+| --- | --- |
+| `remote-oidc` | `REMOTE_OIDC_CLIENT_SECRET` |
+| `remote-session` | `REMOTE_SESSION_KEY` |
+| `remote-refresh` | `REMOTE_REFRESH_NONCE_KEY` |
+| `remote-db-app` | `REMOTE_DB_URL` |
+| `remote-db-migration` | `REMOTE_DB_MIGRATION_URL` |
+| `remote-audit` | `REMOTE_AUDIT_APPEND_URL`, `REMOTE_AUDIT_APPEND_CREDENTIAL` |
+| `remote-image-pull` | Optional, if registry authentication is required |
+
+- Prepare exact-host Traefik `websecure` routing and cert-manager DNS-01 with a
+  separate solver identity. Verify `letsencrypt-staging` first and require a
+  browser-trusted `letsencrypt-prod` certificate in `remote-ingress-tls` before
+  functional acceptance. The preprod route can target the named Service ahead of
+  workload rollout. Keep the production route staged for RM-Q prod.
+- Record the verified Traefik load-balancer IPv4 and the authorized zone
+  operator in the receipt. The cutover uses DNS-only Cloudflare A records with
+  TTL 300. Record the prior target or absence, then verify authoritative and
+  recursive answers, exact SNI/SAN and HTTPS. Production promotion, DNS
+  cutover, IdP registration and live changes require direct owner confirmation.
+- Confirm quota fit for one pod with requests of 100m CPU and 128Mi memory,
+  limits of 500m CPU and 256Mi memory, and a 30-second termination grace period.
+  Preprod measurements must establish capacity, connection and channel caps,
+  and the drain deadline before qualification.
+- RM-A supplies the exact issuer and client registration for each tier. The
+  deploy workflow substitutes the approved candidate digest for the staged
+  placeholder. The workload remains staged pending the HTTP bootstrap, durable
+  adapters, migration Job and platform receipt. The k8s conductor owns applying
+  the qualified RM-Q workload after the required approvals. stp-apps produces
+  the render and review receipt.
