@@ -4,12 +4,17 @@ COPY apps/pages/package.json apps/pages/package-lock.json ./
 RUN npm ci
 COPY apps/pages/core ./core
 COPY apps/pages/shell/svelte ./shell/svelte
-RUN npm run build
+RUN npm run build && npm prune --omit=dev
 
 FROM node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00
+LABEL org.opencontainers.image.source="https://github.com/rhanka/sentropic-apps"
 WORKDIR /app
 COPY --from=build /app/dist ./dist
+COPY --from=build /app/package.json ./package.json
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/core ./core
 COPY --from=build /app/shell/svelte/host.ts /app/shell/svelte/serve.ts ./shell/svelte/
+COPY apps/pages/server ./server
 USER node
 EXPOSE 8080
 CMD ["node", "shell/svelte/serve.ts"]

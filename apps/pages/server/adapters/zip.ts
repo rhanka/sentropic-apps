@@ -128,11 +128,15 @@ const parseEntries = (bytes: Uint8Array): CentralEntry[] => {
   const totalRecords = readU16(view, eocd + 10, 'end of central directory');
   if (diskRecords !== totalRecords) fail('Multi-disk ZIP archives are not supported.');
   if (totalRecords === 0xffff) fail('ZIP64 archives are not supported.');
+  const cdSize = readU32(view, eocd + 12, 'end of central directory');
   const cdOffset = readU32(view, eocd + 16, 'end of central directory');
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > eocd) fail('ZIP central directory size exceeds its bounds.');
 
   const entries: CentralEntry[] = [];
   let cursor = cdOffset;
   for (let i = 0; i < totalRecords; i += 1) {
+    if (cursor + 46 > cdEnd) fail('ZIP central directory size disagrees with its entries.');
     checkSig(view, cursor, CENTRAL_SIG, 'central directory entry');
     const flags = readU16(view, cursor + 8, 'central directory');
     const method = readU16(view, cursor + 10, 'central directory');
@@ -151,7 +155,8 @@ const parseEntries = (bytes: Uint8Array): CentralEntry[] => {
     }
     const nameStart = cursor + 46;
     const nameEnd = nameStart + nameLen;
-    if (nameEnd > bytes.length) fail('ZIP archive is truncated in the central directory.');
+    cursor = nameEnd + extraLen + commentLen;
+    if (cursor > cdEnd) fail('ZIP central directory size disagrees with its entries.');
     const nameBytes = bytes.subarray(nameStart, nameEnd);
     const name = decodeName(nameBytes, (flags & 0x800) !== 0);
     const fileType = (extAttrs >>> 16) & 0o170000;
@@ -168,14 +173,14 @@ const parseEntries = (bytes: Uint8Array): CentralEntry[] => {
       localOffset,
       isDirectory: fileType === 0o040000 || trailingSlash,
     });
-    cursor = nameEnd + extraLen + commentLen;
   }
+  if (cursor !== cdEnd) fail('ZIP central directory size disagrees with its entries.');
 
   // Reconcile every central entry with its local file header.
   const ranges: Array<[number, number]> = [];
   for (const entry of entries) {
     const base = entry.localOffset;
-    if (base + 30 > bytes.length) fail(`ZIP local header for ${entry.name || '(empty)'} is out of range.`);
+    if (base + 30 > cdOffset) fail(`ZIP local header for ${entry.name || '(empty)'} is out of range.`);
     checkSig(view, base, LOCAL_SIG, `local header for ${entry.name || '(empty)'}`);
     const localFlags = readU16(view, base + 6, 'local header');
     const localMethod = readU16(view, base + 8, 'local header');
@@ -195,9 +200,9 @@ const parseEntries = (bytes: Uint8Array): CentralEntry[] => {
     for (let i = 0; same && i < localName.length; i += 1) same = localName[i] === entry.nameBytes[i];
     if (!same) fail(`ZIP central directory and local header disagree on the name for ${entry.name}.`);
     const dataStart = base + 30 + localNameLen + localExtraLen;
-    if (dataStart > bytes.length) fail(`ZIP local header for ${entry.name} is out of range.`);
-    if (entry.compSize > bytes.length - dataStart) {
-      fail(`ZIP entry ${entry.name} runs past the end of the archive.`);
+    if (dataStart > cdOffset) fail(`ZIP local header for ${entry.name} is out of range.`);
+    if (entry.compSize > cdOffset - dataStart) {
+      fail(`ZIP entry ${entry.name} runs into the central directory.`);
     }
     const hasDescriptor = (entry.flags & 0x08) !== 0 || (localFlags & 0x08) !== 0;
     if (entry.flags !== localFlags && ((entry.flags ^ localFlags) & ~0x08) !== 0) {
@@ -205,14 +210,14 @@ const parseEntries = (bytes: Uint8Array): CentralEntry[] => {
     }
     let dataEnd = dataStart + entry.compSize;
     if (hasDescriptor) {
-      if (dataEnd + 12 > bytes.length) fail(`ZIP entry ${entry.name} runs past the end of the archive.`);
+      if (dataEnd + 12 > cdOffset) fail(`ZIP entry ${entry.name} has a truncated data descriptor.`);
       let cursorDesc = dataEnd;
       if (view.getUint32(cursorDesc, true) === DESCRIPTOR_SIG) cursorDesc += 4;
+      dataEnd = cursorDesc + 12;
+      if (dataEnd > cdOffset) fail(`ZIP entry ${entry.name} has a truncated data descriptor.`);
       const descCrc = view.getUint32(cursorDesc, true);
       const descComp = view.getUint32(cursorDesc + 4, true);
       const descUncomp = view.getUint32(cursorDesc + 8, true);
-      dataEnd = cursorDesc + 12;
-      if (dataEnd > bytes.length) fail(`ZIP entry ${entry.name} runs past the end of the archive.`);
       if (descCrc !== entry.crc || descComp !== entry.compSize || descUncomp !== entry.uncompSize) {
         fail(`ZIP data descriptor disagrees with the central directory for ${entry.name}.`);
       }
@@ -220,7 +225,7 @@ const parseEntries = (bytes: Uint8Array): CentralEntry[] => {
     } else if (localCrc !== entry.crc || localComp !== entry.compSize || localUncomp !== entry.uncompSize) {
       fail(`ZIP central directory and local header disagree on the sizes for ${entry.name}.`);
     }
-    if (entry.compSize > 0) ranges.push([dataStart, dataEnd]);
+    if (dataStart < dataEnd) ranges.push([dataStart, dataEnd]);
     entry.localOffset = dataStart;
   }
   ranges.sort((a, b) => a[0] - b[0]);
@@ -244,7 +249,11 @@ export function createZipReader(): ZipReaderPort {
       const profileError = zipEntriesError(metadata);
       if (profileError) fail(profileError);
       for (const entry of entries) {
-        if (!entry.isDirectory && entry.method !== 0 && entry.method !== 8) {
+        if (entry.isDirectory) {
+          if (entry.compSize !== 0 || entry.uncompSize !== 0 || entry.method !== 0) {
+            fail(`ZIP directory ${entry.name} must be empty and stored.`);
+          }
+        } else if (entry.method !== 0 && entry.method !== 8) {
           fail(`Unsupported ZIP compression method ${entry.method} for ${entry.name}.`);
         }
       }

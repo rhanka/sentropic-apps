@@ -225,6 +225,32 @@ test('v0-s3 interrupted publish leaves the previous release intact', async () =>
   assert.equal(await pages.getPage('99999999-9999-4999-8999-999999999999'), null);
 });
 
+test('v0-s3 reserves a page for its first owner even across concurrent publishes', async () => {
+  const { fake, pages } = setup();
+  const files = [releaseFile('index.html', 'original')];
+  const original = pages.publishPage(pageMeta(), files);
+  const other = pages.publishPage(
+    pageMeta({ ownerSub: 'other', releaseId: 'other-release' }),
+    [releaseFile('index.html', 'other')],
+  );
+  await Promise.all([original, assert.rejects(other, { code: 'forbidden' })]);
+  await assert.rejects(
+    pages.publishPage(pageMeta({ ownerIss: 'https://other.test' }), files),
+    { code: 'forbidden' },
+  );
+  assert.equal((await pages.getPage(PAGE_ID))?.ownerSub, 'user-1');
+  assert.equal(fake.objects.size, 3);
+});
+
+test('v0-s3 validates every release path before writing any files', async () => {
+  const { fake, pages } = setup();
+  await assert.rejects(
+    pages.publishPage(pageMeta(), [releaseFile('index.html', 'ok'), releaseFile('../outside.html', 'bad')]),
+    /outside the S3 key layout/,
+  );
+  assert.equal(fake.objects.size, 0);
+});
+
 test('v0-s3 rejects the first over-limit publish and allows updates', async () => {
   const { pages } = setup({ maxPagesPerUser: 1 });
   await pages.publishPage(pageMeta(), [releaseFile('index.html', '<h1>a</h1>')]);
@@ -258,6 +284,21 @@ test('v0-s3 concurrent publishes still enforce the user cap', async () => {
   assert.equal(settled.filter((result) => result.status === 'fulfilled').length, 1);
   assert.equal(settled.filter((result) => result.status === 'rejected').length, 1);
   assert.equal((await pages.listPages(actor())).length, 2);
+});
+
+test('v0-s3 prunes the user lock only when the last queued publish finishes', async (t) => {
+  const { fake, pages } = setup({ maxPagesPerUser: 1 });
+  const ownerKey = userKeyFor('https://auth.test', 'user-1');
+  const deleted = t.mock.method(Map.prototype, 'delete');
+  await Promise.all([
+    pages.publishPage(pageMeta(), [releaseFile('index.html', 'first')]),
+    assert.rejects(pages.publishPage(pageMeta({ id: 'second-page' }), []), { code: 'page_limit' }),
+    assert.rejects(pages.publishPage(pageMeta({ id: 'third-page' }), []), { code: 'page_limit' }),
+  ]);
+  const pruned = deleted.mock.calls.filter(({ arguments: args }) => args[0] === ownerKey);
+  assert.equal(pruned.length, 1);
+  assert.equal(pruned[0].result, true);
+  assert.equal(fake.objects.size, 3);
 });
 
 test('v0-s3 retries meta and index writes idempotently', async () => {
@@ -304,6 +345,35 @@ test('v0-s3 deletes metadata, index, releases and comments with owner or admin r
   );
   await pages.deletePage('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', actor({ sub: 'admin-1', email: 'ops@example.com', admin: true }));
   assert.equal(await pages.getPage('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), null);
+});
+
+test('v0-s3 retains the page and index when object deletion fails and can retry', async (t) => {
+  const { fake, clients, pages } = setup();
+  await pages.publishPage(pageMeta(), [releaseFile('index.html', 'bye')]);
+  const releaseKey = releaseFileKey(PREFIX, PAGE_ID, RELEASE_ID, 'index.html');
+  const commentKey = `${PREFIX}/pages/${PAGE_ID}/comments/2026-11-30T10:00:00.000Z-abc.json`;
+  const indexKey = userPageKey(PREFIX, userKeyFor('https://auth.test', 'user-1'), PAGE_ID);
+  await clients.writer.put(commentKey, { contentType: 'application/json', bytes: encoder.encode('{}') });
+  const remove = fake.delete.bind(fake);
+  let failingKey = releaseKey;
+  const failure = t.mock.method(fake, 'delete', async (key: string) => {
+    if (key === failingKey) throw new Error('injected delete failure');
+    await remove(key);
+  });
+  await assert.rejects(pages.deletePage(PAGE_ID, actor()), /injected delete failure/);
+  assert.ok(await pages.getPage(PAGE_ID));
+  assert.ok(fake.objects.has(indexKey));
+  assert.ok(fake.objects.has(releaseKey));
+  assert.ok(!fake.objects.has(commentKey));
+
+  failingKey = indexKey;
+  await assert.rejects(pages.deletePage(PAGE_ID, actor()), /injected delete failure/);
+  assert.ok(await pages.getPage(PAGE_ID));
+  assert.ok(!fake.objects.has(releaseKey));
+  failure.mock.restore();
+
+  await pages.deletePage(PAGE_ID, actor());
+  assert.equal(fake.objects.size, 0);
 });
 
 test('v0-s3 getFile validates ids and paths', async () => {
@@ -507,6 +577,43 @@ test('v0-zip round-trips entries behind a data descriptor', async () => {
   ]);
   const files = await zipReader.read(archive);
   assert.equal(new TextDecoder().decode(files[1].bytes), 'h1{}');
+});
+
+test('v0-zip reports a truncated signed data descriptor as a validation error', async () => {
+  const archive = buildZip([{ ...htmlFile('index.html', 'x'), descriptor: true }]);
+  const end = archive.length - 22;
+  const central = new DataView(archive.buffer).getUint32(end + 16, true);
+  const truncated = concatBytes(archive.subarray(0, central - 4), archive.subarray(central));
+  new DataView(truncated.buffer).setUint32(end - 4 + 16, central - 4, true);
+  await assert.rejects(zipReader.read(truncated), /truncated data descriptor/);
+});
+
+test('v0-zip rejects a declared central-directory size that differs from its entries', async () => {
+  const archive = buildZip([htmlFile('index.html', 'x')]);
+  const view = new DataView(archive.buffer);
+  const sizeOffset = archive.length - 22 + 12;
+  view.setUint32(sizeOffset, view.getUint32(sizeOffset, true) - 1, true);
+  await assert.rejects(zipReader.read(archive), /central directory size/);
+});
+
+test('v0-zip detects overlapping descriptors even when both files are empty', async () => {
+  const empty = { name: 'empty.css', data: new Uint8Array(), descriptor: true };
+  const archive = buildZip([htmlFile('index.html', 'x'), empty, empty]);
+  const view = new DataView(archive.buffer);
+  const central = view.getUint32(archive.length - 22 + 16, true);
+  const firstEmpty = central + 46 + 'index.html'.length;
+  const secondEmpty = firstEmpty + 46 + empty.name.length;
+  view.setUint32(secondEmpty + 42, view.getUint32(firstEmpty + 42, true), true);
+  await assert.rejects(zipReader.read(archive), /entries overlap/);
+});
+
+test('v0-zip requires directory entries to be empty and stored', async () => {
+  for (const directory of [
+    { name: 'assets/', data: encoder.encode('unexpected'), lieSize: 0 },
+    { name: 'assets/', data: new Uint8Array(), method: 12 as const },
+  ]) {
+    await assert.rejects(zipReader.read(buildZip([htmlFile('index.html', 'x'), directory])), /directory.*empty and stored/);
+  }
 });
 
 test('v0-zip requires a root index.html', async () => {

@@ -17,4 +17,9 @@ test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 		$(RUN_KUSTOMIZE) "apps/pages/deploy/k8s/overlays/$$tier" > "$$render_dir/$$tier.yaml"; \
 		$(RUN_KUSTOMIZE) "apps/pages/deploy/v1/k8s/overlays/$$tier" > "$$render_dir/v1-$$tier.yaml"; \
 	done;
+
+.PHONY: smoke-pages-image
+smoke-pages-image: check-env
+	@cd "$(REPO_ROOT)" && docker build -f apps/pages/Dockerfile -t pages-ci .
+	@cd "$(REPO_ROOT)" && bash apps/pages/tests/fixtures/v0/smoke-image.sh pages-ci
 endif

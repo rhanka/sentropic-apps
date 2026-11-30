@@ -22,6 +22,8 @@ type OidcOptions = {
   siteOrigin: string;
   issuer?: string;
   sessionEncryptionKey: Uint8Array;
+  /** During rotation, open cookies sealed by the previous key until they expire. */
+  previousSessionEncryptionKey?: Uint8Array;
   adminEmails?: string;
   now?: () => number;
 };
@@ -116,6 +118,13 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
   if (issuerUrl.search) throw new Error('Invalid OIDC issuer');
   if (options.sessionEncryptionKey.byteLength !== 32) throw new Error('SESSION_ENCRYPTION_KEY must be 32 bytes');
   const key = createSecretKey(options.sessionEncryptionKey);
+  const decryptionKeys = [key];
+  if (options.previousSessionEncryptionKey) {
+    if (options.previousSessionEncryptionKey.byteLength !== 32) {
+      throw new Error('Previous session encryption key must be 32 bytes');
+    }
+    decryptionKeys.push(createSecretKey(options.previousSessionEncryptionKey));
+  }
   const adminEmails = new Set((options.adminEmails ?? '').split(',').map((email) => email.trim().toLowerCase()).filter(Boolean));
   const now = options.now ?? Date.now;
   const nowSeconds = () => Math.floor(now() / 1000);
@@ -138,16 +147,19 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
     if (!value) return null;
     const bytes = Buffer.from(value, 'base64url');
     if (bytes.length <= IV_LENGTH + TAG_LENGTH || bytes.toString('base64url') !== value) return null;
-    try {
-      const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, IV_LENGTH), { authTagLength: TAG_LENGTH });
-      decipher.setAAD(aad(name));
-      decipher.setAuthTag(bytes.subarray(-TAG_LENGTH));
-      const plaintext = Buffer.concat([decipher.update(bytes.subarray(IV_LENGTH, -TAG_LENGTH)), decipher.final()]);
-      const data: T = JSON.parse(plaintext.toString('utf8'));
-      return Number.isSafeInteger(data?.exp) && data.exp > nowSeconds() ? data : null;
-    } catch {
-      return null;
+    for (const decryptionKey of decryptionKeys) {
+      try {
+        const decipher = createDecipheriv('aes-256-gcm', decryptionKey, bytes.subarray(0, IV_LENGTH), { authTagLength: TAG_LENGTH });
+        decipher.setAAD(aad(name));
+        decipher.setAuthTag(bytes.subarray(-TAG_LENGTH));
+        const plaintext = Buffer.concat([decipher.update(bytes.subarray(IV_LENGTH, -TAG_LENGTH)), decipher.final()]);
+        const data: T = JSON.parse(plaintext.toString('utf8'));
+        return Number.isSafeInteger(data?.exp) && data.exp > nowSeconds() ? data : null;
+      } catch {
+        continue;
+      }
     }
+    return null;
   }
 
   function endpoint(value: unknown) {

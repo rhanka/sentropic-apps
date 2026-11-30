@@ -33,10 +33,10 @@ async function setup(t: TestContext) {
   });
   const adapter = recreate();
 
-  async function start(returnTo = '/', token?: Parameters<typeof idp.authorize>[1]) {
+  async function start(returnTo = '/', token?: Parameters<typeof idp.authorize>[1], auth = adapter) {
     const login = new URL('/auth/login', SITE);
     login.searchParams.set('return_to', returnTo);
-    const response = await adapter.login(request(login));
+    const response = await auth.login(request(login));
     assert.equal(response.status, 302);
     assert.equal(response.headers.get('cache-control'), 'no-store');
     const preauth = cookiePair(response, PREAUTH, 600);
@@ -47,7 +47,7 @@ async function setup(t: TestContext) {
     return { preauth, callback };
   }
 
-  return { idp, adapter, recreate, start, now: () => time, advance: (seconds: number) => { time += 1000 * seconds; } };
+  return { idp, adapter, recreate, start, sessionEncryptionKey, now: () => time, advance: (seconds: number) => { time += 1000 * seconds; } };
 }
 
 async function assertInvalidCallback(adapter: OidcSessionPort, callback: Request) {
@@ -78,6 +78,35 @@ test('should establish a session across adapter instances when the public PKCE f
     name: 'Pages Tester', exp: now() / 1000 + SESSION_SECONDS, admin: true,
   });
   await assertInvalidCallback(recreate(), request(callback, preauth));
+});
+
+test('should open previous-key sessions and pending logins while sealing with the current key', async (t) => {
+  const { adapter, recreate, start, sessionEncryptionKey, advance } = await setup(t);
+  const first = await start();
+  const signedIn = await adapter.callback(request(first.callback, first.preauth));
+  const previousSession = request('/auth/me', cookiePair(signedIn, SESSION, SESSION_SECONDS));
+  const pending = await start('/p/42');
+  const currentKey = randomBytes(32);
+  const currentOnly = recreate({ sessionEncryptionKey: currentKey });
+  const rotated = recreate({
+    sessionEncryptionKey: currentKey,
+    previousSessionEncryptionKey: sessionEncryptionKey,
+  });
+  assert.equal(await currentOnly.session(previousSession), null);
+  assert.equal((await rotated.session(previousSession))?.sub, 'account-42');
+  await assertInvalidCallback(currentOnly, request(pending.callback, pending.preauth));
+  const resumed = await rotated.callback(request(pending.callback, pending.preauth));
+  assert.equal(resumed.headers.get('location'), '/p/42');
+  const newSession = request('/auth/me', cookiePair(resumed, SESSION, SESSION_SECONDS));
+  assert.equal((await currentOnly.session(newSession))?.sub, 'account-42');
+  assert.equal(await adapter.session(newSession), null);
+
+  const newLogin = await start('/', undefined, rotated);
+  await assertInvalidCallback(adapter, request(newLogin.callback, newLogin.preauth));
+  assert.equal((await currentOnly.callback(request(newLogin.callback, newLogin.preauth))).status, 302);
+  advance(SESSION_SECONDS);
+  assert.equal(await rotated.session(previousSession), null);
+  assert.throws(() => recreate({ previousSessionEncryptionKey: new Uint8Array(31) }), /must be 32 bytes/);
 });
 
 test('should reject the callback before exchanging a code when state or response issuer is invalid', async (t) => {
