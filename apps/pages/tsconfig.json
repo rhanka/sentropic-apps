@@ -10,5 +10,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["core/**/*.ts", "shell/**/*.ts", "shell/**/*.svelte", "tests/**/*.ts"]
+  "include": ["core/**/*.ts", "server/**/*.ts", "shell/**/*.ts", "shell/**/*.svelte", "tests/**/*.ts"]
 }

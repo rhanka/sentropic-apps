@@ -1,9 +1,10 @@
-import type { Asset, PageSummary } from './pages.ts';
+import type { Asset, PageSummary } from '../core/src/ports/pages.ts';
 
 export const OAUTH_CALLBACK_PATH = '/auth/oauth/callback';
 export const LOGOUT_DONE_PATH = '/auth/logout/done';
 
 export type SiteSession = {
+  iss: string;
   sub: string;
   email: string;
   emailVerified: boolean;
@@ -26,7 +27,7 @@ export type StoredObject = { contentType: string; bytes: Uint8Array };
 
 /** The raw host receives only this capability, scoped to release files. */
 export interface ReleaseReaderPort {
-  getFile(pageId: string, path: string): Promise<StoredObject | null>;
+  getFile(pageId: string, releaseId: string, path: string): Promise<StoredObject | null>;
 }
 
 export interface SiteObjectStorePort {
@@ -39,6 +40,7 @@ export interface SiteObjectStorePort {
 }
 
 export type PageMetadata = PageSummary & {
+  ownerIss: string;
   ownerSub: string;
   ownerEmail: string;
   ownerName: string;
@@ -65,6 +67,7 @@ export interface PageStorePort {
 export type PageComment = {
   id: string;
   pageId: string;
+  authorIss: string;
   authorSub: string;
   authorName: string;
   text: string;
