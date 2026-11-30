@@ -5,8 +5,8 @@ The k8s conductor provisions and applies the reviewed bundle. The
 
 | Tier | Existing namespace | Deployment, Service and site Ingress | Site | Raw wildcard | Site TLS | Raw TLS |
 | --- | --- | --- | --- | --- | --- | --- |
-| Preprod | `sentropic-preprod` | New `pages` | `preprod.pages.sent-tech.ca` | `*.preprod.pages-raw.sent-tech.ca` | `pages-preprod-site-tls` | `pages-preprod-raw-tls` |
-| Prod | `sentropic` | Reuse `pages-static` | `pages.sent-tech.ca` | `*.pages-raw.sent-tech.ca` | `pages-static-tls` | `pages-raw-tls` |
+| Preprod | `sentropic-preprod` | New `pages` | `preprod.pages.sent-tech.ca` | `*.preprod.pages.sent-tech.ca` | `pages-preprod-site-tls` | `pages-preprod-content-tls` |
+| Prod | `sentropic` | Reuse `pages-static` | `pages.sent-tech.ca` | `*.pages.sent-tech.ca` | `pages-static-tls` | `pages-content-tls` |
 
 ## Workload and routing
 
@@ -19,14 +19,15 @@ The k8s conductor provisions and applies the reviewed bundle. The
   pod with no volumes, requests of 25m CPU and 64Mi memory, and limits of 200m
   and 192Mi. Check the production quota at cutover. The probes send the tier's
   site Host to `/healthz` and `/readyz`.
-- Point the two raw wildcard DNS records and the preprod site at the tier's
-  Traefik load balancer. Keep the production site record. Leave both raw
-  apexes without A, AAAA or CNAME records. Use the existing Cloudflare DNS-01
-  solver on `letsencrypt-prod` for both explicit wildcard Certificates. Verify
-  Ready status, wildcard SANs and browser-trusted TLS.
+- Point each content wildcard DNS record and the preprod site at the
+  corresponding tier's Traefik load balancer. Keep the production site
+  record. Use the existing Cloudflare DNS-01 solver on `letsencrypt-prod`
+  for both explicit wildcard Certificates. Verify Ready status, wildcard
+  SANs and browser-trusted TLS.
 - Keep `allowCrossNamespace=false`. The raw IngressRoute binds its Service and
-  `pages-raw-permissions` Middleware in its own namespace and forwards the
-  original Host. The UUID-only route uses `websecure`. Allow TCP 8080 from
+  `pages-content-permissions` Middleware in its own namespace and forwards the
+  original Host. The content route uses `websecure` and matches a single
+  UUID-shaped label directly under the site host. Allow TCP 8080 from
   the `traefik` namespace. Verify that edge and app logs redact OIDC `code`,
   `state`, `Cookie` and `Set-Cookie`.
 
@@ -48,6 +49,10 @@ namespaces.
 
 The tier ConfigMap supplies `PUBLIC_URL`, `PAGES_RAW_BASE`, `OIDC_ISSUER`,
 `S3_PREFIX`, `OIDC_CLIENT_ID=pages` and `SESSION_TTL_HOURS=168`.
+`PAGES_RAW_BASE` is the hostname in `PUBLIC_URL`. The shell's `frame-src`
+permits the page's exact UUID origin, and the content's `frame-ancestors`
+permits the tier's exact site origin. Pages session and reader cookies use
+the `__Host-` prefix and stay scoped to the host that sets them.
 
 ## Identity request
 
