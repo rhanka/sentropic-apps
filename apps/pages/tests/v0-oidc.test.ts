@@ -23,8 +23,8 @@ function cookiePair(response: Response, name: string, maxAge: number) {
   return pair;
 }
 
-async function setup(t: TestContext) {
-  const idp = await startFakeIdp(t, SITE);
+async function setup(t: TestContext, claimsSupported?: string[]) {
+  const idp = await startFakeIdp(t, SITE, 0, claimsSupported);
   const sessionEncryptionKey = randomBytes(32);
   let time = Math.floor(Date.now() / 1000) * 1000;
   const recreate = (overrides?: Partial<Parameters<typeof createOidcSession>[0]>) => createOidcSession({
@@ -137,6 +137,22 @@ test('should reject callback tokens with a bad signature or invalid claims', asy
   ]) {
     const { preauth, callback } = await start('/', token);
     await assertInvalidCallback(adapter, request(callback, preauth));
+  }
+});
+
+test('should require the approval claim when the issuer advertises it', async (t) => {
+  const { adapter, start } = await setup(t, ['account_status']);
+  for (const account_status of [undefined, 'pending_admin_approval', 'disabled', 'active']) {
+    const { preauth, callback } = await start('/', { claims: { account_status } });
+    const response = await adapter.callback(request(callback, preauth));
+    if (account_status === 'active') {
+      assert.equal(response.status, 302);
+      cookiePair(response, SESSION, SESSION_SECONDS);
+    } else {
+      assert.equal(response.status, 403);
+      assert.deepEqual(await response.json(), { code: 'account_not_approved' });
+      assert.equal(response.headers.getSetCookie().length, 1);
+    }
   }
 });
 

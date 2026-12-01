@@ -1,21 +1,28 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Alert, Button, Card, Header, Input, Link } from '@sentropic/design-system-svelte';
+  import { Alert, Button, Card, FileUploader, Input, Link } from '@sentropic/design-system-svelte';
   import type { PageSummary } from '../../../core/src/ports/pages.ts';
+  import { maxReleaseBytes } from '../../../core/src/ports/profile.ts';
   import { pageError, pages, v0Pages, type SiteAccount } from './api.ts';
   import AccountBar from './AccountBar.svelte';
+  import { locale, translate } from './locale.ts';
 
   let { account }: { account: SiteAccount } = $props();
   const workspaceRef = 'personal';
   let entries = $state<PageSummary[] | undefined>();
   let adminView = $state(false);
   let title = $state('');
-  let fileInput = $state<HTMLInputElement>();
+  let files = $state<File[]>([]);
   let publishedUrl = $state('');
   let busy = $state(false);
   let uploadError = $state('');
   let listError = $state('');
   let copyStatus = $state('');
+  const dateFormat = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium' }));
+  const file = $derived(files[0]);
+  const fileError = $derived(file && (file.size > maxReleaseBytes
+    ? $translate('Le fichier dépasse la limite de 16 Mo.', 'The file exceeds the 16 MB limit.')
+    : !/\.(html|zip)$/i.test(file.name) ? $translate('Choisissez un fichier .html ou .zip.', 'Choose a .html or .zip file.') : ''));
 
   async function loadList(all: boolean) {
     busy = true;
@@ -42,9 +49,7 @@
 
   async function publish(event: SubmitEvent) {
     event.preventDefault();
-    const input = fileInput;
-    const file = input?.files?.[0];
-    if (busy || !input || !file || !title.trim()) return;
+    if (busy || !file || fileError || !title.trim()) return;
     busy = true;
     uploadError = '';
     publishedUrl = '';
@@ -52,7 +57,7 @@
       const result = await v0Pages.publish(title.trim(), file);
       publishedUrl = result.url;
       title = '';
-      input.value = '';
+      files = [];
       await loadList(adminView);
     } catch (cause) {
       uploadError = cause instanceof Error ? cause.message : 'Impossible de publier la page.';
@@ -88,41 +93,47 @@
   }
 </script>
 
-<Header class="app-header" label="Pages" lang="fr">
-  {#snippet logo()}<h1 class="app-title">Pages</h1>{/snippet}
-  {#snippet actions()}<AccountBar {account} />{/snippet}
-</Header>
-<main class="workspace" lang="fr">
+<main class="workspace">
+  <header class="workspace-header">
+    <h1 id="pages-heading">{adminView ? $translate('Toutes les pages', 'All pages') : $translate('Mes pages', 'My pages')}</h1>
+    <AccountBar {account} />
+  </header>
   {#if account.approved}
-    <Card class="panel" aria-labelledby="publish-heading">
-      <h2 id="publish-heading">Publier une page</h2>
+    <Card class="panel" aria-label={$translate('Publication', 'Publishing')}>
       <form class="field-stack" onsubmit={publish}>
-        <Input label="Titre" bind:value={title} maxlength={200} required disabled={busy} />
-        <label>Fichier HTML ou ZIP
-          <input class="native-control" bind:this={fileInput} type="file" accept=".html,.zip" aria-describedby="upload-limits" required disabled={busy}>
-        </label>
-        <p class="field-hint" id="upload-limits">4 Mio par fichier. Un ZIP peut contenir jusqu’à 120 fichiers et doit inclure un index.html à la racine. Limite de 16 Mio avant et après extraction.</p>
-        <Button type="submit" disabled={busy}>Publier</Button>
+        <Input label={$translate('Titre', 'Title')} bind:value={title} maxlength={200} required disabled={busy} />
+        <FileUploader
+          label={$translate('Fichier HTML ou ZIP', 'HTML or ZIP file')}
+          accept=".html,.zip"
+          bind:files
+          items={file ? [{ file, status: busy ? 'uploading' : 'idle' }] : []}
+          disabled={busy}
+          triggerLabel={$translate('Choisir un fichier', 'Choose a file')}
+          dropzoneLabel={$translate('ou glissez-le ici', 'or drop it here')}
+          removeLabel={(name) => $translate(`Retirer ${name}`, `Remove ${name}`)}
+          helperText={$translate('16 Mo maximum. Le ZIP doit contenir un index.html à la racine (120 fichiers au plus, 4 Mo par fichier).', '16 MB maximum. ZIPs need an index.html at the root (up to 120 files, 4 MB per file).')}
+          errorText={fileError || undefined}
+        />
+        <Button type="submit" disabled={busy || !file || !!fileError}>{$translate('Publier une page', 'Publish a page')}</Button>
       </form>
       {#if uploadError}<Alert tone="error" title={uploadError} />{/if}
       {#if publishedUrl}
-        <Alert tone="success" title="Page publiée."><Link href={publishedUrl}>Ouvrir la page</Link></Alert>
+        <Alert tone="success" title={$translate('Page publiée.', 'Page published.')}><Link href={publishedUrl}>{$translate('Ouvrir la page', 'Open page')}</Link></Alert>
       {/if}
     </Card>
   {:else}
-    <Alert title="Vérifiez votre adresse e-mail pour publier une page." />
+    <Alert title={$translate('Vérifiez votre adresse e-mail pour publier une page.', 'Verify your email address to publish a page.')} />
   {/if}
-  <Card class="panel" aria-labelledby="pages-heading">
-    <h2 id="pages-heading">{adminView ? 'Toutes les pages' : 'Mes pages'}</h2>
+  <section class="workspace-pages" aria-labelledby="pages-heading">
     {#if account.admin}
-      <nav class="page-actions" aria-label="Liste des pages">
-        <Button size="sm" variant={!adminView ? 'primary' : 'secondary'} onclick={() => showList(false)} aria-pressed={!adminView} disabled={busy}>Mes pages</Button>
-        <Button size="sm" variant={adminView ? 'primary' : 'secondary'} onclick={() => showList(true)} aria-pressed={adminView} disabled={busy}>Toutes les pages</Button>
+      <nav class="page-actions" aria-label={$translate('Liste des pages', 'Page lists')}>
+        <Button size="sm" variant={!adminView ? 'primary' : 'secondary'} onclick={() => showList(false)} aria-pressed={!adminView} disabled={busy}>{$translate('Mes pages', 'My pages')}</Button>
+        <Button size="sm" variant={adminView ? 'primary' : 'secondary'} onclick={() => showList(true)} aria-pressed={adminView} disabled={busy}>{$translate('Toutes les pages', 'All pages')}</Button>
       </nav>
     {/if}
     {#if listError}
       <Alert tone="error" title={listError}>
-        {#snippet actions()}<Button size="sm" variant="secondary" onclick={() => showList(adminView)} disabled={busy}>Réessayer</Button>{/snippet}
+        {#snippet actions()}<Button size="sm" variant="secondary" onclick={() => showList(adminView)} disabled={busy}>{$translate('Réessayer', 'Retry')}</Button>{/snippet}
       </Alert>
     {/if}
     {#if entries}
@@ -130,18 +141,24 @@
         <ul class="page-list" role="list">
           {#each entries as entry (entry.id)}
             <li>
-              <Link href={'/p/' + entry.id}>{entry.title}</Link>
-              <div class="page-actions">
-                <Button size="sm" variant="secondary" onclick={() => copy(entry)}>Copier le lien</Button>
-                <Button size="sm" variant="danger" onclick={() => remove(entry)} disabled={busy}>Supprimer</Button>
-              </div>
+              <Card class="page-card">
+                <h2><Link href={'/p/' + entry.id}>{entry.title}</Link></h2>
+                <p class="field-hint">
+                  <time datetime={entry.createdAt}>{dateFormat.format(Date.parse(entry.createdAt))}</time>
+                  · {$translate(`${entry.commentCount ?? 0} commentaire${entry.commentCount === 1 ? '' : 's'}`, `${entry.commentCount ?? 0} comment${entry.commentCount === 1 ? '' : 's'}`)}
+                </p>
+                <div class="page-actions">
+                  <Button size="sm" variant="secondary" onclick={() => copy(entry)}>{$translate('Copier le lien', 'Copy link')}</Button>
+                  <Button size="sm" variant="danger" onclick={() => remove(entry)} disabled={busy}>{$translate('Supprimer', 'Delete')}</Button>
+                </div>
+              </Card>
             </li>
           {/each}
         </ul>
       {:else}
-        <p class="empty-state">Aucune page publiée.</p>
+        <p class="empty-state">{$translate('Aucune page publiée.', 'No published pages.')}</p>
       {/if}
     {/if}
     {#if copyStatus}<Alert title={copyStatus} />{/if}
-  </Card>
+  </section>
 </main>
