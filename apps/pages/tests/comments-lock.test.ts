@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 // Committed lock prefixes; each LLnn raises this by one.
-const EXPECTED_GROUPS = 5;
+const EXPECTED_GROUPS = 6;
 const LOCK_URL = new URL('../server/comments/package-lock.json', import.meta.url);
 const PLAN_URL = new URL('./fixtures/comments-lock-plan.json', import.meta.url);
 
