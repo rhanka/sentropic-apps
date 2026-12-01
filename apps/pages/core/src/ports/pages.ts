@@ -17,11 +17,16 @@ export type ReaderGate = {
   releaseId: string;
   targetOrigin: string;
   canShare?: boolean;
+  owner?: { emailHint: string; isYou: boolean };
   page?: { title: string; author: string; createdAt: string; canDelete: boolean };
 };
-export type SharePerson = { userRef: string; displayName: string; emailHint: string };
-export type PageAccessEntry = { grantId: string; displayName: string; emailHint: string; pending: boolean };
-export type PageAccessChange = { userRef: string } | { email: string } | { revoke: string };
+export type SharePerson = { userRef: string; displayName: string; emailHint: string; requiresEmail?: true };
+export type ShareRole = Extract<Role, 'viewer' | 'commenter'>;
+export type PageAccessEntry = { grantId: string; displayName: string; emailHint: string; pending: boolean; role: ShareRole };
+export type PageAccessChange =
+  | (({ userRef: string } | { email: string }) & { role?: ShareRole })
+  | { grantId: string; role: ShareRole }
+  | { revoke: string };
 export type ReaderActivation = {
   artifactId: string;
   releaseId: string;

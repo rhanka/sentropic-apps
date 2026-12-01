@@ -1,16 +1,99 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { Alert, Button, Card, Input } from '@sentropic/design-system-svelte';
-  import type { PageAccessChange, PageAccessEntry, SharePerson } from '../../../core/src/ports/pages.ts';
+  import { onMount, type Component, type ComponentProps, type Snippet } from 'svelte';
+  import { Alert, Avatar, Button, Combobox, Modal, Select, Tag, type ComboboxOption } from '@sentropic/design-system-svelte';
+  import { normalizeEmail } from '../../../core/src/email.ts';
+  import type { PageAccessChange, PageAccessEntry, SharePerson, ShareRole } from '../../../core/src/ports/pages.ts';
   import { pageError, sharing } from './api.ts';
   import { translate } from './locale.ts';
 
-  let query = $state('');
-  let email = $state('');
-  let matches = $state<SharePerson[]>();
+  // These props extend the pinned Combobox at build time.
+  const DirectoryCombobox = Combobox as Component<ComponentProps<typeof Combobox> & {
+    filterOptions: boolean;
+    optionContent: Snippet<[ComboboxOption]>;
+  }, {}, 'value'>;
+
+  type Recipient = { email: string } | { userRef: string };
+  type Suggestion = ComboboxOption & { detail: string; confirmation?: string; recipient: Recipient };
+  let { title, author, owner, onclose }: {
+    title: string;
+    author: string;
+    owner: { emailHint: string; isYou: boolean };
+    onclose: () => void;
+  } = $props();
+
+  let input = $state('');
+  let selected = $state<Suggestion>();
+  let addRole = $state<ShareRole>('commenter');
+  let lookup = $state<{ query: string; people: SharePerson[] }>();
   let access = $state<PageAccessEntry[]>([]);
   let busy = $state(false);
   let error = $state('');
+  let lookupError = $state('');
+  let copied = $state(false);
+
+  const query = $derived(input.trim());
+  const email = $derived(normalizeEmail(query));
+  const recipient = $derived(selected?.label === input ? selected.recipient : undefined);
+  const searching = $derived(!selected && (email || (!query.includes('@') && query.length >= 2 && query.length <= 120)));
+  const people = $derived(lookup?.query === query ? lookup.people : undefined);
+  const exactEmailRequired = $derived($translate(
+    'Saisissez l’adresse e-mail exacte pour confirmer.', 'Enter the exact email address to confirm.',
+  ));
+  const ambiguousEmail = $derived($translate(
+    'Cette adresse e-mail correspond à plusieurs comptes.', 'This email address matches multiple accounts.',
+  ));
+  const options = $derived.by((): Suggestion[] => {
+    if (!people || selected) return [];
+    if (!people.length && email) {
+      return [{
+        value: 'invite', label: $translate(`Inviter ${query}`, `Invite ${query}`), recipient: { email },
+        detail: $translate(
+          "Pas encore de compte Sentropic : il recevra l'invitation officielle, son accès s'active à sa première connexion.",
+          'They do not have a Sentropic account yet. They will receive an official invitation and get access when they first sign in.',
+        ),
+      }];
+    }
+    return people.map((person) => {
+      const confirmation = email ? (people.length > 1 ? ambiguousEmail : undefined)
+        : person.requiresEmail ? exactEmailRequired : undefined;
+      return {
+        value: person.userRef, label: person.displayName, detail: person.emailHint, confirmation,
+        disabled: !!confirmation, recipient: email ? { email } : { userRef: person.userRef },
+      };
+    });
+  });
+
+  function lookupMessage(cause: unknown, fallback: string) {
+    return pageError(cause, fallback, {
+      invalid_email: $translate('Saisissez une adresse e-mail valide.', 'Enter a valid email address.'),
+      person_not_shareable: $translate('Impossible d’identifier ce compte. Saisissez son adresse e-mail exacte.', 'Could not identify this account. Enter its exact email address.'),
+      rate_limited: $translate('Trop de recherches. Réessayez plus tard.', 'Too many searches. Try again later.'),
+    });
+  }
+
+  $effect(() => {
+    if (selected && !recipient) selected = undefined;
+  });
+
+  $effect(() => {
+    const q = query;
+    lookup = undefined;
+    lookupError = '';
+    if (!searching) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const results = await sharing.lookupPeople(q, controller.signal);
+        if (!controller.signal.aborted) lookup = { query: q, people: results };
+      } catch (cause) {
+        if (!controller.signal.aborted) lookupError = lookupMessage(cause, $translate('La recherche a échoué.', 'Search failed.'));
+      }
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  });
 
   async function run(action: () => Promise<void>, fallback: string) {
     if (busy) return;
@@ -19,63 +102,137 @@
     try {
       await action();
     } catch (cause) {
-      error = pageError(cause, fallback, {
-        invalid_email: 'Saisissez une adresse e-mail valide.',
-        person_not_shareable: 'Impossible d’identifier ce compte. Essayez la recherche par nom.',
-      });
+      error = lookupMessage(cause, fallback);
     } finally {
       busy = false;
     }
   }
 
   onMount(() => {
-    void run(async () => { access = await sharing.listAccess(); }, 'Impossible de charger les accès.');
+    void run(async () => { access = await sharing.listAccess(); }, $translate('Impossible de charger les accès.', 'Access could not be loaded.'));
   });
 
-  function lookup(event: SubmitEvent) {
-    event.preventDefault();
-    void run(async () => {
-      matches = undefined;
-      matches = await sharing.lookupPeople(query.trim());
-    }, 'La recherche a échoué.');
+  // The Combobox writes the chosen label into the input before calling onchange, which
+  // already invalidates `options` (the lookup no longer matches the query); select from
+  // the list the user actually saw.
+  let shownOptions: Suggestion[] = [];
+  $effect(() => { shownOptions = options; });
+
+  function selectRecipient(value: string) {
+    selected = shownOptions.find((option) => option.value === value && !option.disabled);
   }
 
-  function change(input: PageAccessChange) {
+  function change(change: PageAccessChange, resetRecipient = false) {
     void run(async () => {
-      await sharing.setAccess(input);
+      await sharing.setAccess(change);
+      if (resetRecipient) {
+        selected = undefined;
+        input = '';
+        addRole = 'commenter';
+      }
       access = await sharing.listAccess();
-      if ('email' in input) email = '';
-    }, 'Impossible de modifier le partage.');
+    }, $translate('Impossible de modifier le partage.', 'Sharing could not be updated.'));
+  }
+
+  function share(event: SubmitEvent) {
+    event.preventDefault();
+    if (recipient) change({ ...recipient, role: addRole }, true);
+  }
+
+  function updateRole(entry: PageAccessEntry, event: Event & { currentTarget: HTMLSelectElement }) {
+    const role = event.currentTarget.value;
+    // Keep showing the saved role until the new value is confirmed.
+    event.currentTarget.value = entry.role;
+    if (role === 'viewer' || role === 'commenter') change({ grantId: entry.grantId, role });
+  }
+
+  async function copyLink() {
+    copied = false;
+    error = '';
+    try {
+      await navigator.clipboard.writeText(new URL(location.pathname, location.origin).href);
+      copied = true;
+    } catch {
+      error = $translate('Impossible de copier le lien.', 'The link could not be copied.');
+    }
   }
 </script>
 
-<Card class="panel" aria-label={$translate('Partager la page', 'Share page')}>
-  {#if error}<Alert tone="error" title={error} />{/if}
-  <form class="field-stack" onsubmit={lookup}>
-    <Input label={$translate('Nom ou e-mail', 'Name or email')} type="search" bind:value={query} minlength={2} maxlength={120} required />
-    <Button type="submit" disabled={busy || query.trim().length < 2}>{$translate('Rechercher', 'Search')}</Button>
-  </form>
-  {#if matches?.length}
-    <ul class="access-list" aria-label={$translate('Résultats de recherche', 'Search results')}>
-      {#each matches as person (person.userRef)}
-        <li>{person.displayName} {person.emailHint}
-          <Button size="sm" variant="secondary" onclick={() => change({ userRef: person.userRef })} disabled={busy}>{$translate('Ajouter', 'Add')}</Button>
+{#snippet roles()}
+  <option value="viewer">{$translate('Lecteur', 'Viewer')}</option>
+  <option value="commenter">{$translate('Commentateur', 'Commenter')}</option>
+{/snippet}
+
+<Modal open class="share-dialog" title={$translate(`Partager « ${title} »`, `Share “${title}”`)}
+  closeLabel={$translate('Fermer', 'Close')} {onclose}>
+  <div class="share-body">
+    <form class="share-form" onsubmit={share}>
+      <DirectoryCombobox
+        class="share-search"
+        aria-label={$translate('Nom ou e-mail', 'Name or email')}
+        placeholder={$translate('Nom ou e-mail', 'Name or email')}
+        clearLabel={$translate('Effacer', 'Clear')}
+        listLabel={$translate('Résultats de recherche', 'Search results')}
+        noResultsLabel={lookupError || (searching && !people ? $translate('Recherche…', 'Searching…')
+          : selected ? selected.label : $translate('Aucun résultat.', 'No results.'))}
+        autocomplete="off"
+        maxlength={254}
+        disabled={busy}
+        bind:value={input}
+        {options}
+        filterOptions={false}
+        onchange={selectRecipient}
+      >
+        {#snippet optionContent(option)}
+          {@const suggestion = options.find(({ value }) => value === option.value)}
+          <span>{option.label}</span>
+          {#if suggestion?.detail}<span class="share-detail">{suggestion.detail}</span>{/if}
+          {#if suggestion?.confirmation}<span class="share-detail">{suggestion.confirmation}</span>{/if}
+        {/snippet}
+      </DirectoryCombobox>
+      <Select aria-label={$translate('Rôle à attribuer', 'Role to grant')} disabled={busy} bind:value={addRole}>
+        {@render roles()}
+      </Select>
+      <Button type="submit" disabled={busy || !recipient}>{$translate('Partager', 'Share')}</Button>
+    </form>
+
+    {#if error}<Alert tone="error" title={error} />{/if}
+    <section aria-labelledby="share-access-label">
+      <h3 class="share-access-label" id="share-access-label">{$translate('Accès', 'Access')}</h3>
+      <ul class="access-list" role="list" aria-labelledby="share-access-label">
+        <li>
+          <Avatar name={author} shape="circle" aria-hidden="true" />
+          <div>
+            <span>{author}{#if owner.isYou} {$translate('(toi)', '(you)')}{/if}</span>
+            {#if owner.emailHint}<span class="share-detail">{owner.emailHint}</span>{/if}
+          </div>
+          <Tag class="share-owner-role">{$translate('Propriétaire', 'Owner')}</Tag>
         </li>
-      {/each}
-    </ul>
-  {:else if matches}
-    <p>{$translate('Aucun résultat.', 'No results.')}</p>
-  {/if}
-  <form class="field-stack" onsubmit={(event) => { event.preventDefault(); change({ email: email.trim() }); }}>
-    <Input label={$translate('Adresse e-mail exacte', 'Exact email address')} type="email" bind:value={email} maxlength={254} required />
-    <Button type="submit" disabled={busy}>{$translate('Ajouter par e-mail', 'Add by email')}</Button>
-  </form>
-  <h2>{$translate('Personnes ayant accès', 'People with access')}</h2>
-  <ul class="access-list" aria-label={$translate('Accès accordés', 'Granted access')}>
-    {#each access as entry (entry.grantId)}
-      <li>{entry.displayName} {entry.emailHint}{entry.pending ? $translate(' (en attente de connexion)', ' (awaiting sign-in)') : ''}
-        <Button size="sm" variant="secondary" onclick={() => change({ revoke: entry.grantId })} disabled={busy}>{$translate('Retirer', 'Remove')}</Button>
-      </li>
-    {/each}
-  </ul>
-</Card>
+        {#each access as entry (entry.grantId)}
+          {@const name = entry.pending ? $translate('Invité', 'Guest') : entry.displayName}
+          {@const identity = entry.pending ? entry.emailHint : name}
+          <li>
+            <Avatar name={name} shape="circle" aria-hidden="true" />
+            <div>
+              <span>{name}{#if entry.pending} · {$translate('en attente de première connexion', 'awaiting first sign-in')}{/if}</span>
+              {#if entry.emailHint}<span class="share-detail">{entry.emailHint}</span>{/if}
+            </div>
+            <Select size="sm" aria-label={$translate(`Rôle de ${identity}`, `Role for ${identity}`)} value={entry.role}
+              disabled={busy} onchange={(event) => updateRole(entry, event)}>
+              {@render roles()}
+            </Select>
+            <Button size="sm" variant="ghost" disabled={busy} onclick={() => change({ revoke: entry.grantId })}
+              aria-label={$translate(`Retirer ${identity}`, `Remove ${identity}`)}><span aria-hidden="true">✕</span></Button>
+          </li>
+        {/each}
+      </ul>
+    </section>
+  </div>
+  {#snippet footer()}
+    <div class="share-footer">
+      <p class="field-hint">{$translate('Seules les personnes listées peuvent ouvrir ce lien.', 'Only the people listed can open this link.')}</p>
+      <Button variant="secondary" onclick={copyLink}>{$translate('Copier le lien', 'Copy link')}</Button>
+      {#if copied}<p class="field-hint" role="status">{$translate('Lien copié.', 'Link copied.')}</p>{/if}
+    </div>
+  {/snippet}
+</Modal>

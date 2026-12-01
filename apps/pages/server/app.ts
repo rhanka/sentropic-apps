@@ -90,8 +90,11 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           shell, auth, pages, zip: createZipReader(), reader, tickets, consent, access, pageWrites,
           ready: () => writer.list(`${prefix}/pages/.readiness/`),
           uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
+          lookupAttemptsPerHour: limit('PAGES_LOOKUP_ATTEMPTS_PER_HOUR', env.PAGES_LOOKUP_ATTEMPTS_PER_HOUR, 30),
         }),
-        rawRoute: createRawRouter(site, reader, verifier, access.hasReaderGrant),
+        // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+        rawRoute: createRawRouter(site, reader, verifier, access.hasReaderGrant,
+          async (id, releaseId) => (await pages.getPage(id))?.releaseId === releaseId),
       };
     } finally {
       for (const name of secretNames) delete env[name];
