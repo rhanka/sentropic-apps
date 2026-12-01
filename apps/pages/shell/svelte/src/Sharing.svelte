@@ -203,7 +203,7 @@
         <li>
           <Avatar name={author} shape="circle" aria-hidden="true" />
           <div>
-            <span>{author}{#if owner.isYou} {$translate('(toi)', '(you)')}{/if}</span>
+            <span>{author}{owner.isYou ? ` ${$translate('(toi)', '(you)')}` : ''}</span>
             {#if owner.emailHint}<span class="share-detail">{owner.emailHint}</span>{/if}
           </div>
           <Tag class="share-owner-role">{$translate('Propriétaire', 'Owner')}</Tag>
@@ -214,7 +214,7 @@
           <li>
             <Avatar name={name} shape="circle" aria-hidden="true" />
             <div>
-              <span>{name}{#if entry.pending} · {$translate('en attente de première connexion', 'awaiting first sign-in')}{/if}</span>
+              <span>{name}{entry.pending ? ` · ${$translate('en attente de première connexion', 'awaiting first sign-in')}` : ''}</span>
               {#if entry.emailHint}<span class="share-detail">{entry.emailHint}</span>{/if}
             </div>
             <Select size="sm" aria-label={$translate(`Rôle de ${identity}`, `Role for ${identity}`)} value={entry.role}
