@@ -66,6 +66,11 @@ down-volumes: check-env
 		docker compose -f "$(REPO_ROOT)/compose.yaml" --project-name "sentropic-apps-$$ENV" down --volumes; \
 	else printf '%s\n' "No Compose volumes for $$ENV"; fi
 
+# Pages nested comments lock (LL20). Kept here so the repo linter sees RUN_NODE.
+.PHONY: install-pages-comments
+install-pages-comments: check-env
+	@$(RUN_NODE) sh -ec 'cd "apps/pages/server/comments" && npm ci'
+
 # Pages database tests (Step-1 A01). Kept here so the repo linter sees RUN_NODE.
 PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
