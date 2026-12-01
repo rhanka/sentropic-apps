@@ -277,13 +277,16 @@ test('directory search caps results and exposes opaque references and masked ema
   const owner = await signIn(call, idp.authorize);
   const { artifactId } = await publishAndRead(call, owner);
   await Promise.all(Array.from({ length: 12 }, (_, i) => signIn(call, (url) => idp.authorize(url, {
-    claims: { sub: `private-sub-${i}`, email: `secret-${i}@example.test`, name: `Hélène ${i}`, approved: true },
+    claims: { sub: `private-sub-${i}`, email: `secret-${i}@example.test`, name: `Dr Hélène ${i}`, approved: true },
   }))));
   const search = (q: string) => call(`/api/artifacts_lookup_people?${new URLSearchParams({ pageId: artifactId, q })}`, {
     headers: { Cookie: owner },
   });
   assert.deepEqual(JSON.parse((await search(' h ')).body), []);
-  const result = await search('helene');
+  for (const partial of ['cret', 'secret-0', '@example.test', 'lène']) {
+    assert.deepEqual(JSON.parse((await search(partial)).body), [], partial);
+  }
+  const result = await search(' hÉl ');
   assert.equal(result.status, 200);
   assert.doesNotMatch(result.body, /private-sub|secret-/);
   const people = JSON.parse(result.body);
@@ -293,6 +296,10 @@ test('directory search caps results and exposes opaque references and masked ema
     assert.deepEqual(Object.keys(person).sort(), ['displayName', 'emailHint', 'userRef']);
     assert.equal(person.emailHint, 's***@example.test');
   }
+  const exact = JSON.parse((await search(' SECRET-0@EXAMPLE.TEST ')).body);
+  assert.equal(exact.length, 1);
+  assert.equal(exact[0].displayName, 'Dr Hélène 0');
+  assert.equal(exact[0].emailHint, 's***@example.test');
 
   const login = await call('/auth/login');
   const callback = await idp.authorize(new URL(login.headers.location!), {
@@ -304,6 +311,71 @@ test('directory search caps results and exposes opaque references and masked ema
   assert.equal(rejected.status, 403);
   assert.equal(rejected.headers['set-cookie']?.some((value) => value.startsWith('__Host-pages_session=')), false);
   assert.deepEqual(JSON.parse((await search('Refus IdP')).body), []);
+});
+
+test('directory lookup budget is shared across pages by the same actor and rejects before searching', async (t) => {
+  const { call, idp, s3 } = await start(t, { PAGES_LOOKUP_ATTEMPTS_PER_HOUR: '2' });
+  const owner = await signIn(call, idp.authorize);
+  const admin = await signIn(call, (url) => idp.authorize(url, { claims: { sub: 'different-admin' } }));
+  const first = await publishAndRead(call, owner);
+  const second = await publishAndRead(call, owner);
+  const lookup = (pageId: string, session: string) => call(`/api/artifacts_lookup_people?pageId=${pageId}&q=Pages`, {
+    headers: { Cookie: session },
+  });
+  assert.equal((await lookup(first.artifactId, owner)).status, 200);
+  assert.equal((await lookup(second.artifactId, owner)).status, 200);
+  const before = s3.requests.length;
+  const refused = await lookup(second.artifactId, owner);
+  assert.equal(refused.status, 429);
+  assert.deepEqual(JSON.parse(refused.body), { code: 'rate_limited' });
+  assert.ok(s3.requests.slice(before).every(({ key }) => !key.startsWith('preprod/directory/')));
+  assert.equal((await lookup(second.artifactId, admin)).status, 200);
+});
+
+test('ambiguous rows require exact email even when lookup returns only one of the matches', async (t) => {
+  const { call, idp, storage } = await start(t);
+  const owner = await signIn(call, idp.authorize);
+  const { artifactId, post } = await publishAndRead(call, owner);
+  const login = (sub: string, email: string, name = 'Camille Test') => signIn(call, (url) => idp.authorize(url, {
+    claims: { sub, email, name },
+  }));
+  const first = await login('camille-first', 'camille@example.test');
+  const second = await login('camille-second', 'camille-z@example.test');
+  await login('unique', 'unique@example.test', 'Personne Unique');
+  const search = async (q: string) => JSON.parse((await call(`/api/artifacts_lookup_people?${new URLSearchParams({ pageId: artifactId, q })}`, {
+    headers: { Cookie: owner },
+  })).body);
+  const add = (change: object) => post('/api/artifacts_set_access', { pageId: artifactId, ...change });
+  const people = await search('cam');
+  assert.deepEqual(people.map(({ emailHint }: { emailHint: string }) => emailHint).sort(), ['c…e@example.test (7)', 'c…z@example.test (9)']);
+  assert.ok(people.every(({ requiresEmail }: { requiresEmail?: boolean }) => requiresEmail));
+  const [target] = await search('camille-z@example.test');
+  assert.equal(target.requiresEmail, true);
+  const refused = await add({ userRef: target.userRef });
+  assert.equal(refused.status, 400);
+  assert.deepEqual(JSON.parse(refused.body), { code: 'person_not_shareable' });
+  assert.ok([...storage.objects.keys()].every((key) => !key.includes('/access/')));
+  assert.equal((await add({ email: 'camille-z@example.test' })).status, 204);
+  const canRead = async (session: string) => (await call(`/p/${artifactId}`, { headers: { Cookie: session } })).status;
+  assert.equal(await canRead(first), 404);
+  assert.equal(await canRead(second), 200);
+  assert.equal((await add({ userRef: (await search('unique'))[0].userRef })).status, 204);
+});
+
+test('unknown and unshared page reads take the same storage path for a non-admin', async (t) => {
+  const { call, idp, s3 } = await start(t);
+  const owner = await signIn(call, idp.authorize);
+  const other = await signIn(call, (url) => idp.authorize(url, { claims: { sub: 'other', email: 'other@example.test' } }));
+  const { artifactId } = await publishAndRead(call, owner);
+  for (const id of [artifactId, randomUUID()]) {
+    const before = s3.requests.length;
+    const response = await call(`/p/${id}`, { headers: { Cookie: other } });
+    assert.equal(response.status, 404);
+    assert.deepEqual(JSON.parse(response.body), { code: 'page_not_found' });
+    assert.deepEqual(s3.requests.slice(before).map(({ op, key }) => [op, key.replace(id, ':pageId')]), [
+      ['GET', 'preprod/pages/:pageId/meta.json'], ['LIST', 'preprod/pages/:pageId/access/'],
+    ]);
+  }
 });
 
 test('uses only its configured production hosts and readiness prefix', async (t) => {

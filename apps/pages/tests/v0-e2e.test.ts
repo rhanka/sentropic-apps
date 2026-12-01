@@ -61,6 +61,12 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and shares pages t
   assert.equal(hosts.idp.tokenRequests, 1);
 
   const publisherContext = await browser.newContext(mobile);
+  const styleCspErrors: string[] = [];
+  publisherContext.on('console', (message) => {
+    if (message.type() === 'error' && /Content Security Policy/i.test(message.text()) && /style-src/i.test(message.text())) {
+      styleCspErrors.push(message.text());
+    }
+  });
   await publisherContext.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: site });
   const session = await hosts.signInPublisher();
   await publisherContext.addCookies([{
@@ -205,6 +211,9 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and shares pages t
   const inviteeSession = await signIn(hosts.call, (url) => hosts.idp.authorize(url, {
     claims: { sub: 'share-invitee', email: 'louise@example.test', name: 'Louise Test' },
   }));
+  await signIn(hosts.call, (url) => hosts.idp.authorize(url, {
+    claims: { sub: 'share-homonym', email: 'louise-z@example.test', name: 'Louise Test' },
+  }));
   await inviteeContext.addCookies([{
     name: sessionName, value: inviteeSession.slice(sessionName.length + 1), url: site,
     secure: true, httpOnly: true, sameSite: 'Lax',
@@ -217,7 +226,13 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and shares pages t
   await ownerReader.getByText('Partager', { exact: true }).click();
   await ownerReader.getByLabel('Nom ou e-mail', { exact: true }).fill('Louise');
   await ownerReader.getByRole('button', { name: 'Rechercher' }).click();
-  await ownerReader.getByRole('button', { name: 'Ajouter', exact: true }).click();
+  const results = ownerReader.getByRole('list', { name: 'Résultats de recherche' });
+  await results.getByText(/l…e@example\.test \(6\)/).waitFor();
+  await results.getByText(/l…z@example\.test \(8\)/).waitFor();
+  assert.equal(await results.getByRole('button', { name: 'Ajouter', exact: true }).count(), 0);
+  assert.equal(await results.getByText('Saisissez l’adresse e-mail exacte pour confirmer.').count(), 2);
+  await ownerReader.getByLabel('Adresse e-mail exacte').fill('louise@example.test');
+  await ownerReader.getByRole('button', { name: 'Ajouter par e-mail', exact: true }).click();
   const granted = ownerReader.getByRole('list', { name: 'Accès accordés' });
   await granted.getByText('Louise Test l***@example.test').waitFor();
   assert.equal((await invitee.goto(focusLink))?.status(), 200);
@@ -259,4 +274,5 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and shares pages t
   assert.equal((await adminContext.cookies(site)).some(({ name }) => name === sessionName), false);
   assert.ok(lazyZip);
   await lazyZip();
+  assert.deepEqual(styleCspErrors, []);
 });

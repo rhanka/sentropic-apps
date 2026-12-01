@@ -70,7 +70,7 @@ export interface PageAccessPort {
   hasReaderGrant(pageId: string, grantId: string): Promise<boolean>;
   lookupPeople(query: string): Promise<SharePerson[]>;
   listAccess(pageId: string): Promise<PageAccessEntry[]>;
-  setAccess(pageId: string, change: PageAccessChange): Promise<void>;
+  setAccess(pageId: string, change: PageAccessChange, actor: SiteActor): Promise<void>;
 }
 
 export type ReaderGrantScope = { pageId: string; releaseId: string; nonce: string; accessGrantId: string | null };

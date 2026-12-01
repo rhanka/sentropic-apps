@@ -21,7 +21,8 @@
     } catch (cause) {
       error = pageError(cause, fallback, {
         invalid_email: 'Saisissez une adresse e-mail valide.',
-        person_not_shareable: 'Impossible d’identifier ce compte. Essayez la recherche par nom.',
+        person_not_shareable: $translate('Impossible d’identifier ce compte. Saisissez son adresse e-mail exacte.', 'Could not identify this account. Enter its exact email address.'),
+        rate_limited: $translate('Trop de recherches. Réessayez plus tard.', 'Too many searches. Try again later.'),
       });
     } finally {
       busy = false;
@@ -52,14 +53,18 @@
 <Card class="panel" aria-label={$translate('Partager la page', 'Share page')}>
   {#if error}<Alert tone="error" title={error} />{/if}
   <form class="field-stack" onsubmit={lookup}>
-    <Input label={$translate('Nom ou e-mail', 'Name or email')} type="search" bind:value={query} minlength={2} maxlength={120} required />
+    <Input label={$translate('Nom ou e-mail', 'Name or email')} type="search" bind:value={query} minlength={2} maxlength={254} required />
     <Button type="submit" disabled={busy || query.trim().length < 2}>{$translate('Rechercher', 'Search')}</Button>
   </form>
   {#if matches?.length}
     <ul class="access-list" aria-label={$translate('Résultats de recherche', 'Search results')}>
       {#each matches as person (person.userRef)}
         <li>{person.displayName} {person.emailHint}
-          <Button size="sm" variant="secondary" onclick={() => change({ userRef: person.userRef })} disabled={busy}>{$translate('Ajouter', 'Add')}</Button>
+          {#if person.requiresEmail}
+            <span>{$translate('Saisissez l’adresse e-mail exacte pour confirmer.', 'Enter the exact email address to confirm.')}</span>
+          {:else}
+            <Button size="sm" variant="secondary" onclick={() => change({ userRef: person.userRef })} disabled={busy}>{$translate('Ajouter', 'Add')}</Button>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -67,7 +72,7 @@
     <p>{$translate('Aucun résultat.', 'No results.')}</p>
   {/if}
   <form class="field-stack" onsubmit={(event) => { event.preventDefault(); change({ email: email.trim() }); }}>
-    <Input label={$translate('Adresse e-mail exacte', 'Exact email address')} type="email" bind:value={email} maxlength={254} required />
+    <Input label={$translate('Adresse e-mail exacte', 'Exact email address')} inputmode="email" bind:value={email} maxlength={254} required />
     <Button type="submit" disabled={busy}>{$translate('Ajouter par e-mail', 'Add by email')}</Button>
   </form>
   <h2>{$translate('Personnes ayant accès', 'People with access')}</h2>
