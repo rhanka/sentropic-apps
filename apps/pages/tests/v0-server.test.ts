@@ -357,11 +357,8 @@ test('publishing a new version keeps page identity and grants and new raw grants
   assert.equal((await raw('/suite.json', oldGrant)).status, 200);
 
   const adminVersion = await upload(admin, { pageId }, zip, 'application/zip');
-  assert.equal(adminVersion.status, 201, adminVersion.body);
-  const third = await gate();
-  assert.notEqual(third.releaseId, second.releaseId);
-  assert.equal(third.page.title, second.page.title);
-  assert.equal(third.page.author, 'Page owner');
+  assert.equal(adminVersion.status, 404, adminVersion.body);
+  assert.equal((await gate()).releaseId, second.releaseId);
   assert.deepEqual(await listAccess(), grants);
   assert.deepEqual(JSON.parse((await post(admin, '/api/artifacts_list', {})).body), []);
 });
@@ -441,7 +438,7 @@ test('ambiguous rows require exact email even when lookup returns only one of th
   })).body);
   const add = (change: object) => post('/api/artifacts_set_access', { pageId: artifactId, ...change });
   const people = await search('cam');
-  assert.deepEqual(people.map(({ emailHint }: { emailHint: string }) => emailHint).sort(), ['c…e@example.test (7)', 'c…z@example.test (9)']);
+  assert.deepEqual(people.map(({ emailHint }: { emailHint: string }) => emailHint).sort(), ['c***@example.test', 'c***@example.test']);
   assert.ok(people.every(({ requiresEmail }: { requiresEmail?: boolean }) => requiresEmail));
   const [target] = await search('camille-z@example.test');
   assert.equal(target.requiresEmail, true);

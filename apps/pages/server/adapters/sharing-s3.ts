@@ -41,12 +41,6 @@ function isGrant(row: unknown): row is Grant {
 const emailHint = ({ email }: DirectoryPerson) => email ? maskEmailHint(email) : '';
 const publicIdentity = (person: DirectoryPerson) => JSON.stringify([fold(person.displayName), emailHint(person)]);
 
-function strongerHint(email: string) {
-  if (!email) return '';
-  const [local, domain] = email.split('@');
-  const characters = [...local];
-  return `${characters[0]}…${characters.at(-1)}@${domain} (${characters.length})`;
-}
 
 export function createPageAccess(store: SiteObjectStorePort, prefix: string, pageWrites: KeyMutex, now = Date.now): PageAccessPort {
   const peoplePrefix = `${prefix}/directory/`;
@@ -189,7 +183,7 @@ export function createPageAccess(store: SiteObjectStorePort, prefix: string, pag
       return candidates.map((person) => {
         const { userRef, displayName, email } = person;
         return collisions.get(publicIdentity(person))
-          ? { userRef, displayName, emailHint: strongerHint(email), requiresEmail: true }
+          ? { userRef, displayName, emailHint: emailHint(person), requiresEmail: true }
           : { userRef, displayName, emailHint: emailHint(person) };
       });
     },
