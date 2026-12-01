@@ -69,7 +69,9 @@ test('email grants use a fresh verified sign-in and binding preserves the origin
   assert.equal(await access.readerGrant(stalePage, reader), undefined);
   const audit = { createdAt: now(), grantedBy: userKeyFor(owner.iss, owner.sub), grantedVia: 'email' };
   const key = grantKey(stalePage, pending.grantId);
-  assert.deepEqual(get(key), { email: reader.email, expiresAt: now() + month, ...audit });
+  assert.deepEqual(get(key), { email: reader.email, expiresAt: now() + month, role: 'commenter', ...audit });
+  await access.setAccess(stalePage, { grantId: pending.grantId, role: 'viewer' }, owner);
+  assert.equal((await access.listAccess(stalePage))[0].role, 'viewer');
   const differentPrincipal = { ...reader, sub: 'different-reader' };
   await access.recordSignIn(differentPrincipal);
   assert.equal(await access.readerGrant(stalePage, differentPrincipal), undefined);
@@ -79,7 +81,9 @@ test('email grants use a fresh verified sign-in and binding preserves the origin
   assert.equal(await access.readerGrant(stalePage, reader), undefined);
   await access.recordSignIn(reader);
   assert.equal(await access.readerGrant(stalePage, reader), pending.grantId);
-  assert.deepEqual(get(key), { principalId: principal, grant: 'read', ...audit });
+  assert.deepEqual(get(key), { principalId: principal, grant: 'read', role: 'viewer', ...audit });
+  await access.setAccess(stalePage, { grantId: pending.grantId, role: 'commenter' }, owner);
+  assert.deepEqual(get(key), { principalId: principal, grant: 'read', role: 'commenter', ...audit });
 });
 
 test('legacy pending grants expire and legacy directory rows require a new verified sign-in', async () => {
@@ -98,6 +102,7 @@ test('legacy pending grants expire and legacy directory rows require a new verif
   await access.recordSignIn(reader);
   assert.ok(await access.readerGrant(page, reader));
   assert.equal(await access.readerGrant(legacyPage, reader), legacyBound);
+  assert.equal((await access.listAccess(legacyPage))[0].role, 'commenter');
   assert.equal(store.objects.has(grantKey(legacyPage, legacyPending)), false);
   assert.equal(store.objects.has(pointerKey(legacyPage, legacyPending)), false);
 });

@@ -11,7 +11,7 @@ type Grant = { pageId: string; releaseId: string; accessGrantId: string | null; 
 type Ticket = Grant & { nonce: string };
 
 export interface ReaderGrantVerifier {
-  redeem(ticket: string, pageId: string, nonce: string): { value: string; accessGrantId: string | null } | null;
+  redeem(ticket: string, pageId: string, nonce: string): ({ value: string } & Pick<Grant, 'releaseId' | 'accessGrantId'>) | null;
   verifyGrant(grant: string, pageId: string): Pick<Grant, 'releaseId' | 'accessGrantId'> | null;
 }
 
@@ -71,7 +71,7 @@ export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
       redeemedTickets.set(value, ticket.exp);
       nextExpiry = Math.min(nextExpiry, ticket.exp);
       const { releaseId, accessGrantId } = ticket;
-      return { value: seal('grant', { pageId, releaseId, accessGrantId, exp: at + readerCookieAge * 1000 }), accessGrantId };
+      return { value: seal('grant', { pageId, releaseId, accessGrantId, exp: at + readerCookieAge * 1000 }), releaseId, accessGrantId };
     },
     verifyGrant(value, pageId) {
       const grant = open<Grant>('grant', value, pageId, now());

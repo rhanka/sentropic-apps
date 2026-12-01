@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, createSecretKey, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
-import { normalizeEmail } from '../email.ts';
+import { normalizeEmail } from '../../core/src/email.ts';
 import { LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type OidcSessionPort, type SiteSession } from '../ports.ts';
 
 const CLIENT_ID = 'pages';
