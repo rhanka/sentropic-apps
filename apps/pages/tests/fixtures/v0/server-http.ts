@@ -66,13 +66,13 @@ export async function signIn(call: Client, authorize: (url: URL) => Promise<URL>
 
 export const testHtml = '<!doctype html><title>Pages smoke</title><h1>Release served by the raw host</h1>';
 
-export async function publishReadComment(call: Client, session: string) {
+export async function publishAndRead(call: Client, session: string, html = testHtml) {
   const siteHeaders = { ...sameOrigin(site), Cookie: session };
   const post = (path: string, body: object) => call(path, {
     method: 'POST', headers: { ...siteHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   const published = await call('/upload/publish?title=Pages+smoke', {
-    method: 'POST', headers: { ...siteHeaders, 'Content-Type': 'text/html' }, body: testHtml,
+    method: 'POST', headers: { ...siteHeaders, 'Content-Type': 'text/html' }, body: html,
   });
   assert.equal(published.status, 201, published.body);
   const { artifactId, url } = JSON.parse(published.body);
@@ -117,16 +117,11 @@ export async function publishReadComment(call: Client, session: string) {
   const grant = cookie(active.headers, grantName);
   const raw = await call('/index.html', { host, headers: { Cookie: grant, 'Sec-Fetch-Dest': 'iframe' } });
   assert.equal(raw.status, 200);
-  assert.equal(raw.body, testHtml);
+  assert.equal(raw.body, html);
   const csp = String(raw.headers['content-security-policy']);
   assert.match(csp, /^sandbox allow-scripts allow-same-origin;/);
   assert.ok(csp.endsWith(`frame-ancestors ${site}`));
   assert.equal(raw.headers['permissions-policy'], 'publickey-credentials-get=(), publickey-credentials-create=()');
   assert.equal((await call('/index.html', { host, headers: { Cookie: grant, 'Sec-Fetch-Dest': 'document' } })).status, 403);
-  const comment = await post('/comments/thread', { target: { kind: 'artifact', id: artifactId }, text: '<b>xss</b>' });
-  assert.equal(comment.status, 201, comment.body);
-  const thread = await call(`/comments/thread?pageId=${artifactId}`, { headers: { Cookie: session } });
-  assert.deepEqual(JSON.parse(thread.body), [JSON.parse(comment.body)]);
-  assert.equal(JSON.parse(thread.body)[0].text, '<b>xss</b>');
-  return { artifactId, releaseId, host, grant, commentId: JSON.parse(comment.body).id, post };
+  return { artifactId, releaseId, host, grant, post };
 }

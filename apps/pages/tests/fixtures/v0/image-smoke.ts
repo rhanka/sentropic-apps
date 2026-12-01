@@ -5,9 +5,9 @@ import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { startFakeIdp } from './oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './s3.ts';
-import { client, publishReadComment, signIn, site } from './server-http.ts';
+import { client, publishAndRead, signIn, site } from './server-http.ts';
 
-test('the Pages image serves health, storage readiness, publication, raw reading and comments', async (t) => {
+test('the Pages image serves health, storage readiness, publication and raw reading', async (t) => {
   const idp = await startFakeIdp(t, site, 18081);
   const endpoint = 'http://127.0.0.1:18082';
   const s3 = createFakeS3Fetch(new FakeS3Store(), { endpoint, bucket: 'pages', writerKey: 'writer', readerKey: 'reader' });
@@ -41,9 +41,10 @@ test('the Pages image serves health, storage readiness, publication, raw reading
   }
   assert.equal(health?.status, 200, 'The application did not listen on 8080');
   assert.equal((await call('/readyz')).status, 200);
+  assert.equal((await call('/favicon.ico')).headers['content-type'], 'image/x-icon');
   assert.deepEqual(s3.requests, [{ op: 'LIST', key: 'preprod/pages/.readiness/', accessKey: 'writer' }]);
   const session = await signIn(call, idp.authorize);
-  const { artifactId, releaseId } = await publishReadComment(call, session);
+  const { artifactId, releaseId } = await publishAndRead(call, session);
   assert.deepEqual(s3.requests.filter(({ accessKey }) => accessKey === 'reader'), [
     { op: 'GET', key: `preprod/pages/${artifactId}/releases/${releaseId}/files/index.html`, accessKey: 'reader' },
   ]);

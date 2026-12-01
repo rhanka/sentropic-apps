@@ -30,10 +30,7 @@ export type ReaderActivation = {
   nonce: string;
 };
 export type ReaderTicket = { flowId: string; ticketId: string; targetOrigin: string };
-export type Comment = { id: string; author: string; text: string };
-export type CommentTarget = { kind: 'artifact'; id: string };
-export const COMMENT_MAX_CHARS = 4000;
-export type PageSummary = { id: string; title: string; createdAt: string; commentCount?: number };
+export type PageSummary = { id: string; title: string; createdAt: string };
 
 export interface SiteLoginPort {
   siteAccount(): Promise<Account | null>;
@@ -51,11 +48,4 @@ export interface PagesApiPort {
   readerGate(): Promise<ReaderGate>;
   grantReaderConsent(): Promise<void>;
   activateReader(input: ReaderActivation): Promise<ReaderTicket>;
-  listComments(): Promise<Comment[]>;
-  postComment(input: { target: CommentTarget; text: string }): Promise<Comment>;
-  deleteComment(input: { commentId: string }): Promise<void>;
-}
-
-export function canComment(session: ArtifactSession): boolean {
-  return session.canRead && ['commenter', 'editor', 'admin'].includes(session.role);
 }

@@ -109,9 +109,6 @@ export const pages: PagesApiPort = {
     if (!response.ok) throw new Error('Reader consent could not be saved.');
   },
   activateReader: (input) => json('/reader-activation', input),
-  listComments: () => json('/comments/thread' + pageQuery),
-  postComment: (input) => json('/comments/thread', input),
-  deleteComment: (input) => mutate('/comments/delete', artifactId ? { ...input, pageId: artifactId } : input),
 };
 
 export function grantPageConsent(releaseId: string) {
