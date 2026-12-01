@@ -35,18 +35,7 @@ function row(page: Page, title: string) {
   return page.getByRole('listitem').filter({ has: page.getByRole('link', { name: title, exact: true }) });
 }
 
-function commentRow(page: Page, text: string) {
-  return page.getByRole('list', { name: 'Commentaires' }).getByRole('listitem').filter({ hasText: text });
-}
-
-async function postComment(page: Page, text: string) {
-  await page.getByLabel('Commentaire', { exact: true }).fill(text);
-  await page.getByRole('button', { name: 'Publier le commentaire' }).click();
-  await commentRow(page, text).getByText(text, { exact: true }).waitFor();
-  assert.equal(await commentRow(page, text).locator('b').count(), 0);
-}
-
-test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates through OIDC sessions', { timeout: 120_000 }, async (t) => {
+test('V0 publishes HTML, ZIP and Focus, renews mobile access, and shares pages through OIDC sessions', { timeout: 120_000 }, async (t) => {
   let launching: Promise<Browser> | undefined;
   t.after(async () => {
     const browser = await launching?.catch(() => undefined);
@@ -68,7 +57,7 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
   const admin = await adminContext.newPage();
   await admin.goto(site);
   await admin.getByRole('link', { name: 'Se connecter' }).click();
-  await admin.getByText('Pages Tester · Admin@Example.test').waitFor();
+  await admin.getByRole('button', { name: 'Compte de Pages Tester' }).waitFor();
   assert.equal(hosts.idp.tokenRequests, 1);
 
   const publisherContext = await browser.newContext(mobile);
@@ -80,7 +69,7 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
   }]);
   const publisher = await publisherContext.newPage();
   await publisher.goto(site);
-  await publisher.getByText('Camille · publisher@example.test').waitFor();
+  await publisher.getByRole('button', { name: 'Compte de Camille' }).waitFor();
   assert.equal(await publisher.getByRole('button', { name: 'Toutes les pages' }).count(), 0);
 
   const links = new Map<string, string>();
@@ -111,6 +100,8 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
     await reader.goto(link);
     const consent = reader.getByRole('button', { name: 'Autoriser la lecture' });
     await consent.waitFor();
+    assert.equal(await reader.getByRole('link', { name: title, exact: true }).getAttribute('aria-current'), 'page');
+    assert.equal(await reader.getByRole('link', { name: 'Accueil' }).count(), 0);
     assert.equal(await reader.locator('iframe').count(), 0);
     assert.deepEqual(rawRequests, []);
     const [activation, index] = await Promise.all([
@@ -137,7 +128,11 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
     await releaseHeading.waitFor();
     for (const width of [390, 430]) {
       await reader.setViewportSize({ width, height: 844 });
-      const frameWidth = await iframe.evaluate((frame) => frame.clientWidth);
+      const box = await iframe.boundingBox();
+      const header = await reader.getByRole('banner').boundingBox();
+      assert.ok(box && header);
+      assert.deepEqual(box, { x: 0, y: header.y + header.height, width, height: 844 - header.height });
+      const frameWidth = box.width;
       assert.equal(await reader.locator('html').evaluate((root) => root.scrollWidth), width);
       assert.equal(await release.locator('html').evaluate((root) => root.scrollWidth), frameWidth);
     }
@@ -172,15 +167,23 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
         await release.getByText('Réponse copiée.', { exact: true }).waitFor();
       }
 
-      const text = `<b>${title}</b> sur mobile`;
-      await postComment(reader, text);
-      await reader.reload();
-      await commentRow(reader, text).waitFor();
-      assert.equal(await consent.count(), 0);
+      await reader.getByRole('button', { name: 'Actions de la page' }).click();
       if (file === html) {
-        await commentRow(reader, text).getByRole('button', { name: 'Supprimer le commentaire' }).click();
-        await commentRow(reader, text).waitFor({ state: 'detached' });
+        await reader.getByRole('menuitem', { name: 'Copier le lien' }).click();
+        assert.equal(await reader.evaluate(() => navigator.clipboard.readText()), link);
+      } else {
+        const [alone] = await Promise.all([
+          publisherContext.waitForEvent('page'),
+          reader.getByRole('menuitem', { name: 'Ouvrir seule' }).click(),
+        ]);
+        await alone.frameLocator(frameSelector).getByRole('heading', { level: 1, name: heading }).waitFor();
+        assert.equal(await alone.getByRole('banner').count(), 0);
+        assert.deepEqual(await alone.locator(frameSelector).boundingBox(), { x: 0, y: 0, width: 390, height: 844 });
+        await alone.close();
       }
+      await reader.reload();
+      await releaseHeading.waitFor();
+      assert.equal(await consent.count(), 0);
       await reader.close();
     }
   }
@@ -194,18 +197,9 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
   await admin.getByRole('button', { name: 'Toutes les pages' }).click();
   await row(admin, 'Dossier Focus').getByRole('link').click();
   await admin.getByRole('button', { name: 'Autoriser la lecture' }).waitFor();
-  assert.equal(await admin.getByText('Partager', { exact: true }).count(), 0);
-  const focusComment = commentRow(admin, '<b>Dossier Focus</b> sur mobile');
-  await focusComment.getByRole('button', { name: 'Supprimer le commentaire' }).click();
-  await focusComment.waitFor({ state: 'detached' });
-  await postComment(admin, 'Commentaire de l’administration');
-  const outsider = await publisherContext.newPage();
-  await outsider.goto(links.get('Dossier Focus')!);
-  const adminComment = commentRow(outsider, 'Commentaire de l’administration');
-  await adminComment.getByRole('button', { name: 'Supprimer le commentaire' }).click();
-  await outsider.getByRole('alert').filter({ hasText: 'Seuls l’auteur et les administrateurs' }).waitFor();
-  await adminComment.waitFor();
-  await outsider.close();
+  await admin.getByRole('button', { name: 'Partager' }).click();
+  await admin.getByRole('dialog', { name: 'Partager la page' }).waitFor();
+  await admin.getByRole('button', { name: 'Fermer' }).click();
 
   const inviteeContext = await browser.newContext(mobile);
   const inviteeSession = await signIn(hosts.call, (url) => hosts.idp.authorize(url, {
@@ -227,7 +221,8 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
   const granted = ownerReader.getByRole('list', { name: 'Accès accordés' });
   await granted.getByText('Louise Test l***@example.test').waitFor();
   assert.equal((await invitee.goto(focusLink))?.status(), 200);
-  await postComment(invitee, 'Commentaire de Louise');
+  await invitee.getByRole('button', { name: 'Actions de la page' }).click();
+  assert.equal(await invitee.getByRole('menuitem', { name: 'Supprimer' }).count(), 0);
   assert.equal(await invitee.getByText('Partager', { exact: true }).count(), 0);
   await granted.getByRole('button', { name: 'Retirer' }).click();
   await granted.getByText('Louise Test l***@example.test').waitFor({ state: 'detached' });
@@ -235,7 +230,7 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
   await inviteeContext.close();
   await ownerReader.close();
 
-  await admin.getByRole('link', { name: 'Accueil' }).click();
+  await admin.getByRole('link', { name: 'Sentropic Pages' }).click();
   await admin.getByRole('button', { name: 'Toutes les pages' }).click();
   admin.once('dialog', (dialog) => void dialog.accept());
   await row(admin, 'Dossier Focus').getByRole('button', { name: 'Supprimer' }).click();
@@ -248,11 +243,12 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
   assert.equal((await hosts.call(new URL(links.get('Notes de terrain')!).pathname, { headers: { Cookie: session } })).status, 404);
 
   await admin.goto(site);
+  await admin.getByRole('button', { name: 'Compte de Pages Tester' }).click();
   const [logout, endSession, done] = await Promise.all([
     admin.waitForResponse(`${site}/auth/logout`),
     admin.waitForResponse((response) => new URL(response.url()).pathname === END_SESSION),
     admin.waitForResponse(`${site}/auth/logout/done`),
-    admin.getByRole('button', { name: 'Se déconnecter' }).click(),
+    admin.getByRole('menuitem', { name: 'Se déconnecter' }).click(),
   ]);
   assert.equal(logout.request().method(), 'POST');
   assert.equal(logout.status(), 200);

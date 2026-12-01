@@ -340,7 +340,7 @@ export function createReleaseReader(raw: S3StoreConfig): ReleaseReaderPort {
 }
 
 export type S3Clients = {
-  /** Writer-backed store for the site (publish, index, comments). */
+  /** Writer-backed store for the site (publish, index, sharing). */
   writer: SiteObjectStorePort;
   /** Reader-backed release access for raw. */
   reader: ReleaseReaderPort;
@@ -544,7 +544,8 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
         await withLock(userLocks, ownerKey, async () => {
           const metaKey = pageMetaKey(prefix, pageId);
           const keys = await store.list(`${pagePrefix(prefix, pageId)}/`);
-          const settled = await Promise.allSettled(keys.filter((key) => key !== metaKey).map((key) => store.delete(key)));
+          const commentsDir = commentsPrefix(prefix, pageId) + '/';
+          const settled = await Promise.allSettled(keys.filter((key) => key !== metaKey && !key.startsWith(commentsDir)).map((key) => store.delete(key)));
           const failed = settled.find((result) => result.status === 'rejected');
           if (failed) throw failed.reason;
           // Keep metadata until the end so a retry can still find and authorize the page.

@@ -4,7 +4,6 @@
   import type { PageSummary } from '../../../core/src/ports/pages.ts';
   import { maxReleaseBytes } from '../../../core/src/ports/profile.ts';
   import { pageError, pages, v0Pages, type SiteAccount } from './api.ts';
-  import AccountBar from './AccountBar.svelte';
   import { locale, translate } from './locale.ts';
 
   let { account }: { account: SiteAccount } = $props();
@@ -76,7 +75,7 @@
   }
 
   async function remove(entry: PageSummary) {
-    if (busy || !window.confirm(`Supprimer « ${entry.title} » et ses commentaires ?`)) return;
+    if (busy || !window.confirm(`Supprimer « ${entry.title} » ?`)) return;
     busy = true;
     listError = '';
     copyStatus = '';
@@ -96,7 +95,6 @@
 <main class="workspace">
   <header class="workspace-header">
     <h1 id="pages-heading">{adminView ? $translate('Toutes les pages', 'All pages') : $translate('Mes pages', 'My pages')}</h1>
-    <AccountBar {account} />
   </header>
   {#if account.approved}
     <Card class="panel" aria-label={$translate('Publication', 'Publishing')}>
@@ -145,7 +143,6 @@
                 <h2><Link href={'/p/' + entry.id}>{entry.title}</Link></h2>
                 <p class="field-hint">
                   <time datetime={entry.createdAt}>{dateFormat.format(Date.parse(entry.createdAt))}</time>
-                  · {$translate(`${entry.commentCount ?? 0} commentaire${entry.commentCount === 1 ? '' : 's'}`, `${entry.commentCount ?? 0} comment${entry.commentCount === 1 ? '' : 's'}`)}
                 </p>
                 <div class="page-actions">
                   <Button size="sm" variant="secondary" onclick={() => copy(entry)}>{$translate('Copier le lien', 'Copy link')}</Button>

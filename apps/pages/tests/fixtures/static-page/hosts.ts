@@ -9,9 +9,8 @@ import { build } from 'esbuild';
 import type { Page } from 'playwright-core';
 import selfsigned from 'selfsigned';
 import type {
-  Account, ArtifactScope, ArtifactSession, Asset, Comment, CommentTarget, ReaderActivation, Role,
+  Account, ArtifactScope, ArtifactSession, Asset, ReaderActivation, Role,
 } from '../../../core/src/ports/pages.ts';
-import { canComment } from '../../../core/src/ports/pages.ts';
 import { bundleError, maxFileBytes } from '../../../core/src/ports/profile.ts';
 import { createShell } from '../../../shell/svelte/host.ts';
 import { body, cookie, cookies, jsonBody, opaque, redirect, sameOrigin, send } from './http.ts';
@@ -84,7 +83,6 @@ export async function startPagesFixture(t: TestContext) {
   const site = `https://${siteName}:${port}`;
   const pageOrigin = (id: string) => `https://${id}.${siteName}:${port}`;
   const shell = createShell(site, rawBase);
-  const threads = new Map<string, Comment[]>();
 
   function liveSession(session: BrowserSession | undefined, id: string): session is BrowserSession {
     const release = releases.get(id);
@@ -205,19 +203,17 @@ export async function startPagesFixture(t: TestContext) {
       });
       return redirect(res, '/', [cookie(prehandoff, '', 0), cookie(artifactCookie, childId)]);
     }
-    if (!['/_session/me', '/reader-gate', '/reader-consents/grant', '/reader-activation', '/comments/thread'].includes(path)) return send(res, 404);
+    if (!['/_session/me', '/reader-gate', '/reader-consents/grant', '/reader-activation'].includes(path)) return send(res, 404);
     const session = sessions.get(jar.get(artifactCookie) ?? '');
     if (!liveSession(session, id)) return send(res, 401);
     const consentKey = session.account.email + '/' + session.workspaceId + '/' + id;
     const targetOrigin = shell.rawOrigin(id);
-    const threadKey = session.workspaceId + '/' + id;
     if (req.method === 'GET') {
       if (path === '/_session/me') {
         const { parentId: _parentId, ...details } = session;
         return send(res, 200, details);
       }
       if (path === '/reader-gate') return send(res, 200, { consentRequired: !consent.has(consentKey), releaseId: release.id, targetOrigin });
-      if (path === '/comments/thread') return send(res, 200, threads.get(threadKey) ?? []);
       return send(res, 404);
     }
     if (req.method !== 'POST' || !sameOrigin(req, pageOrigin(id))) return send(res, 403);
@@ -234,13 +230,7 @@ export async function startPagesFixture(t: TestContext) {
       tickets.set(ticketId, { nonce: input.nonce, flowId, session, releaseId: release.id, expires: Date.now() + 30_000 });
       return send(res, 200, { flowId, ticketId, targetOrigin });
     }
-    if (path !== '/comments/thread') return send(res, 404);
-    const input = await jsonBody<{ target: CommentTarget; text: string }>(req);
-    if (!canComment(session) || input.target?.kind !== 'artifact' || input.target.id !== session.artifactId) return send(res, 403);
-    if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 4000) return send(res, 400);
-    const comment = { id: randomUUID(), author: session.account.displayName, text: input.text };
-    threads.set(threadKey, [...(threads.get(threadKey) ?? []), comment]);
-    return send(res, 201, comment);
+    return send(res, 404);
   }
 
   async function rawRoute(req: IncomingMessage, res: ServerResponse, url: URL, jar: Map<string, string>, id: string) {
@@ -312,12 +302,12 @@ export async function startPagesFixture(t: TestContext) {
   });
 
   return {
-    site, pageOrigin, rawOrigin: shell.rawOrigin, releases, threads,
+    site, pageOrigin, rawOrigin: shell.rawOrigin, releases,
     get stagedWrites() { return stagedWrites; },
     get publishCalls() { return publishCalls; },
     async signIn(page: Page, actor: Actor) {
       await page.goto(`${site}/auth/login?actor=${actor}`);
-      await page.getByText(users[actor].email, { exact: false }).waitFor();
+      await page.getByRole('button', { name: 'Compte de ' + users[actor].displayName }).waitFor();
     },
     status(origin: string, path: string) {
       return new Promise<number | undefined>((resolve, reject) => {

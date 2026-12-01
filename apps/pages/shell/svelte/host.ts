@@ -5,6 +5,7 @@ const build = new URL('../../dist/', import.meta.url);
 export const pageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const assets = new Map([
   ['/shell.js', 'text/javascript; charset=utf-8'],
+  ['/favicon.ico', 'image/x-icon'],
   ['/shell.css', 'text/css; charset=utf-8'],
   ['/SENT-logo-squared.svg', 'image/svg+xml'],
 ]);
@@ -34,7 +35,8 @@ export function createShell(siteOrigin: string, rawBase: string, mode: 'pg0' | '
 <html lang="${mode === 'v0' ? 'fr' : 'en'}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pages</title>
+<title>Sentropic Pages</title>
+<link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/shell.css">
 <body data-mode="${page ? 'artifact' : 'site'}"${mode === 'v0' && page ? ` data-artifact-id="${page}"` : ''}>
 <script type="module" src="/shell.js"></script>

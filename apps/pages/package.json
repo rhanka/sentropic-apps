@@ -11,10 +11,10 @@
   },
   "dependencies": {
     "@sentropic/artifacts": "0.2.25",
-    "@sentropic/comments": "0.3.3",
     "@sentropic/design-system-svelte": "0.51.0",
     "@sentropic/design-system-themes": "0.19.0",
-    "jose": "6.2.18"
+    "jose": "6.2.18",
+    "parse5": "7.3.0"
   },
   "devDependencies": {
     "@types/node": "22.19.17",
