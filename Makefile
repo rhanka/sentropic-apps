@@ -65,3 +65,24 @@ down-volumes: check-env
 	@if [ -f "$(REPO_ROOT)/compose.yaml" ]; then \
 		docker compose -f "$(REPO_ROOT)/compose.yaml" --project-name "sentropic-apps-$$ENV" down --volumes; \
 	else printf '%s\n' "No Compose volumes for $$ENV"; fi
+
+# Pages database tests (Step-1 A01). Kept here so the repo linter sees RUN_NODE.
+PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts
+# Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
+PAGES_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+
+.PHONY: test-pages-db test-pages-cutover
+test-pages-db: check-env
+	@set -e; c="sentropic-apps-$(ENV)-pages-pg-1"; \
+	grep -q '$(PAGES_PG_IMAGE)' apps/pages/deploy/k8s/db/preprod/statefulset.yaml; \
+	docker rm -f "$$c" >/dev/null 2>&1 || true; \
+	docker run -d --name "$$c" -e POSTGRES_USER=pages -e POSTGRES_PASSWORD=pages -e POSTGRES_DB=pages $(PAGES_PG_IMAGE) >/dev/null; \
+	trap 'docker rm -f "$$c" >/dev/null 2>&1' EXIT; \
+	ready=; for i in $$(seq 1 60); do docker exec "$$c" pg_isready -U pages >/dev/null 2>&1 && [ "$$(printf 'SELECT 1;' | docker exec -i "$$c" psql -U pages -d pages -v ON_ERROR_STOP=1 -tA)" = "1" ] && ready=1 && break || sleep 2; done; \
+	[ -n "$$ready" ] || { echo "pages-pg not ready" >&2; exit 1; }; \
+	present=""; for f in $(PAGES_DB_TESTS); do [ -f "$$f" ] && present="$$present $$f"; done; \
+	$(RUN_NODE) node apps/pages/tests/fixtures/db-runner.mjs --gate test-pages-db $$present; \
+	out=$$($(RUN_NODE) node --disable-warning=ExperimentalWarning --test -- $$present 2>&1); status=$$?; printf '%s\n' "$$out"; \
+	[ $$status -eq 0 ]; printf '%s\n' "$$out" | grep -q '^# pass [1-9][0-9]*$$'
+test-pages-cutover: check-env
+	@$(RUN_NODE) node apps/pages/tests/fixtures/db-runner.mjs --gate test-pages-cutover apps/pages/tests/v0-import.test.ts
