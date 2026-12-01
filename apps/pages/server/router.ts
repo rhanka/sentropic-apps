@@ -1,17 +1,17 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { KeyMutex } from '@sentropic/artifacts/server/ports';
-import { isCommentTarget } from '@sentropic/comments';
-import type { PageAccessChange, PageSummary } from '../core/src/ports/pages.ts';
+import type { PageAccessChange } from '../core/src/ports/pages.ts';
 import { assetMime, bundleError } from '../core/src/ports/profile.ts';
 import { pageIdPattern, type createShell } from '../shell/svelte/host.ts';
 import { noncePattern, readerCookieAge, type ReaderGrantVerifier } from './reader-grant.ts';
 import {
-  LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type CommentsPort, type OidcSessionPort, type PageAccessPort, type PageComment,
+  LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type OidcSessionPort, type PageAccessPort,
   type PageMetadata, type PageStorePort, type ReaderTicketIssuerPort, type ReleaseFile, type ReleaseReaderPort,
   type SiteActor, type ZipReaderPort,
 } from './ports.ts';
 import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
+import { publishedIcon } from './favicon.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 
 const rawControls = new Set(['auth', '_session', 'api', 'upload', 'comments', 'admin']);
@@ -71,8 +71,8 @@ export class RequestError extends Error {
 }
 
 const storeErrors = new Map<string, number>([
-  ['duplicate_cookie', 400], ['invalid_text', 400], ['forbidden', 403], ['unverified', 403],
-  ['page_not_found', 404], ['comment_not_found', 404], ['page_limit', 409], ['rate_limited', 429],
+  ['duplicate_cookie', 400], ['forbidden', 403],
+  ['page_not_found', 404], ['page_limit', 409], ['rate_limited', 429],
   ['person_not_shareable', 400], ['invalid_email', 400],
 ]);
 
@@ -223,7 +223,7 @@ type SiteOptions = {
   auth: OidcSessionPort;
   pages: PageStorePort;
   zip: ZipReaderPort;
-  comments: CommentsPort;
+  reader: ReleaseReaderPort;
   tickets: ReaderTicketIssuerPort;
   consent: ConsentStore;
   access: PageAccessPort;
@@ -234,8 +234,6 @@ type SiteOptions = {
 
 export const consentKey = (prefix: string, page: PageMetadata, actor: SiteActor) =>
   `${pagePrefix(prefix, page.id)}/consents/${page.releaseId}/${userKeyFor(actor.iss, actor.sub)}.json`;
-
-const browserComment = ({ id, authorName, text }: PageComment) => ({ id, author: authorName, text });
 
 const ownsPage = (page: PageMetadata, actor: SiteActor) => page.ownerIss === actor.iss && page.ownerSub === actor.sub;
 
@@ -249,7 +247,7 @@ function accessChange(input: Record<string, unknown>): PageAccessChange {
   throw new RequestError(400, 'invalid_access_change');
 }
 
-export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, consent, access, pageWrites, ready, uploadAttemptsPerHour }: SiteOptions) {
+export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, ready, uploadAttemptsPerHour }: SiteOptions) {
   const uploads = new Map<string, number[]>();
   let pruneAt = 0;
 
@@ -284,15 +282,15 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
     return { page, accessGrantId };
   }
 
-  async function requireOwnedPage(input: unknown, actor: SiteActor) {
+  async function requireSharingManager(input: unknown, actor: SiteActor) {
     const page = await requirePage(input);
-    if (!ownsPage(page, actor)) throw new RequestError(404, 'page_not_found');
+    if (!ownsPage(page, actor) && !actor.admin) throw new RequestError(404, 'page_not_found');
     return page;
   }
 
   function writePage(input: unknown, write: (id: string) => Promise<Response>) {
     const id = pageId(input);
-    // Consent, comments and grants share the page prefix that takedown removes.
+    // Consent and grants share the page prefix that takedown removes.
     return pageWrites.runSerialized(id, () => write(id));
   }
 
@@ -330,9 +328,20 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
     const owner = ownsPage(page, actor);
     return Response.json({
       consentRequired: !await consent.has(page, actor), releaseId: page.releaseId, targetOrigin: shell.rawOrigin(page.id),
-      canShare: owner,
+      canShare: owner || actor.admin,
       page: { title: page.title, author: page.ownerName, createdAt: page.createdAt, canDelete: owner || actor.admin },
     });
+  }
+
+  async function favicon(route: Route, actor: SiteActor) {
+    const { page } = await requireReadablePage(query(route).get('pageId'), actor);
+    const icon = await consent.has(page, actor) && await publishedIcon(reader, page, shell.rawOrigin(page.id));
+    if (!icon) return await shell.render('/favicon.ico') ?? notFound();
+    return new Response(icon.bytes, { headers: {
+      'Content-Type': icon.type,
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cross-Origin-Resource-Policy': 'same-origin',
+    } });
   }
 
   async function grantConsent(route: Route, actor: SiteActor) {
@@ -356,43 +365,16 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
     return Response.json({ flowId: nonce, ticketId, targetOrigin });
   }
 
-  async function listComments(route: Route, actor: SiteActor) {
-    const { page } = await requireReadablePage(query(route).get('pageId'), actor);
-    return Response.json((await comments.listComments(page.id)).map(browserComment));
-  }
-
-  async function postComment(route: Route, actor: SiteActor) {
-    const { target, text } = await json(route.req);
-    if (!isCommentTarget(target) || target.kind !== 'artifact' || typeof text !== 'string') {
-      return errorResponse(400, 'invalid_comment');
-    }
-    return writePage(target.id, async (id) => {
-      await requireReadablePage(id, actor);
-      if (!actor.emailVerified) return forbidden();
-      return Response.json(browserComment(await comments.postComment(id, actor, text)), { status: 201 });
-    });
-  }
-
-  async function deleteComment(route: Route, actor: SiteActor) {
-    const { pageId, commentId } = await json(route.req);
-    if (typeof commentId !== 'string' || !pageIdPattern.test(commentId)) return errorResponse(400, 'invalid_comment_id');
-    return writePage(pageId, async (id) => {
-      await requireReadablePage(id, actor);
-      await comments.deleteComment(id, commentId, actor);
-      return noContent();
-    });
-  }
-
   async function sharing(route: Route, actor: SiteActor, lookup = false) {
     const params = query(route);
-    const page = await requireOwnedPage(params.get('pageId'), actor);
+    const page = await requireSharingManager(params.get('pageId'), actor);
     return Response.json(lookup ? await access.lookupPeople(params.get('q') ?? '') : await access.listAccess(page.id));
   }
 
   async function setAccess(route: Route, actor: SiteActor) {
     const input = await json(route.req);
     return writePage(input.pageId, async (id) => {
-      await requireOwnedPage(id, actor);
+      await requireSharingManager(id, actor);
       await access.setAccess(id, accessChange(input));
       return noContent();
     });
@@ -401,14 +383,7 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
   async function listPages(route: Route, actor: SiteActor) {
     const { workspaceRef } = await json(route.req);
     if (workspaceRef !== undefined && workspaceRef !== personal) return forbidden();
-    return summarizePages(await pages.listPages(actor));
-  }
-
-  async function summarizePages(entries: PageSummary[]) {
-    return Response.json(await Promise.all(entries.map(async (entry) => ({
-      ...entry,
-      commentCount: await comments.countComments(entry.id),
-    }))));
+    return Response.json(await pages.listPages(actor));
   }
 
   async function deletePage(route: Route, actor: SiteActor) {
@@ -431,9 +406,12 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
   }
 
   async function pageShell(route: Route, id: string, actor: SiteActor | null) {
-    if (!actor) return new Response(null, {
-      status: 302, headers: { Location: `/auth/login?${new URLSearchParams({ return_to: route.path })}` },
-    });
+    if (!actor) {
+      const returnTo = route.path + (query(route).get('view') === 'page' ? '?view=page' : '');
+      return new Response(null, {
+        status: 302, headers: { Location: `/auth/login?${new URLSearchParams({ return_to: returnTo })}` },
+      });
+    }
     await requireReadablePage(id, actor);
     return await shell.render(route.path, id) ?? notFound();
   }
@@ -470,13 +448,11 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
       case 'GET /api/artifacts_list_access': return actor ? sharing(route, actor) : unauthorized();
       case 'POST /api/artifacts_set_access': return actor ? setAccess(route, actor) : unauthorized();
       case 'POST /upload/publish': return actor ? upload(route, actor) : unauthorized();
+      case 'GET /api/artifacts_favicon': return actor ? favicon(route, actor) : unauthorized();
       case 'GET /reader-gate': return actor ? readerGate(route, actor) : unauthorized();
       case 'POST /reader-consents/grant': return actor ? grantConsent(route, actor) : unauthorized();
       case 'POST /reader-activation': return actor ? activate(route, actor) : unauthorized();
-      case 'GET /comments/thread': return actor ? listComments(route, actor) : unauthorized();
-      case 'POST /comments/thread': return actor ? postComment(route, actor) : unauthorized();
-      case 'POST /comments/delete': return actor ? deleteComment(route, actor) : unauthorized();
-      case 'GET /admin/pages': return actor?.admin ? summarizePages(await pages.listAllPages(actor)) : forbidden();
+      case 'GET /admin/pages': return actor?.admin ? Response.json(await pages.listAllPages(actor)) : forbidden();
       case 'POST /admin/pages/delete': return actor?.admin ? deletePage(route, actor) : forbidden();
       default: return notFound();
     }

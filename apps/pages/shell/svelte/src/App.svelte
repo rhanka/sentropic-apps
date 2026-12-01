@@ -1,35 +1,138 @@
 <script lang="ts">
-  import { AppChrome, ThemeProvider } from '@sentropic/design-system-svelte';
+  import { Alert, AppChrome, IdentityMenu, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
   import { entropicTheme } from '@sentropic/design-system-themes';
-  import { artifactId } from './api.ts';
+  import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
+  import { artifactId, loginUrl, logout, pageError, pages, siteLogin } from './api.ts';
   import { locale, setLocale, translate } from './locale.ts';
   import Reader from './Reader.svelte';
+  import Sharing from './Sharing.svelte';
   import Upload from './Upload.svelte';
 
   const reader = document.body.dataset.mode === 'artifact';
   const standalone = !!artifactId && new URLSearchParams(location.search).get('view') === 'page';
-  let mobileMenuOpen = $state(false);
+  const accountReady = reader && !artifactId ? Promise.resolve(null) : siteLogin.siteAccount();
+  let account = $state<Account | null>(null);
+  let gate = $state<ReaderGate>();
+  let sharingDialog = $state<HTMLDialogElement>();
+  let sharingOpen = $state(false);
+  let pageActionBusy = $state(false);
+  let error = $state('');
+  let copyStatus = $state('');
+  const page = $derived(gate?.page);
+  const nav = $derived(page ? [{ label: page.title, href: location.pathname, active: true }] : []);
 
+  void accountReady.then((current) => { account = current; }, () => {});
   $effect(() => { document.documentElement.lang = $locale; });
+
+  async function signOut() {
+    error = '';
+    try {
+      await logout();
+    } catch (cause) {
+      error = pageError(cause, $translate('Impossible de se déconnecter.', 'Could not sign out.'));
+    }
+  }
+
+  async function copyPage() {
+    copyStatus = '';
+    error = '';
+    try {
+      await navigator.clipboard.writeText(new URL(location.pathname, location.origin).href);
+      copyStatus = $translate('Lien copié.', 'Link copied.');
+    } catch {
+      error = $translate('Impossible de copier le lien.', 'The link could not be copied.');
+    }
+  }
+
+  async function removePage() {
+    if (!artifactId || !page?.canDelete || pageActionBusy || !window.confirm($translate(
+      `Supprimer « ${page.title} » ?`, `Delete “${page.title}”?`,
+    ))) return;
+    pageActionBusy = true;
+    error = '';
+    try {
+      await pages.artifacts_delete({ artifactId, workspaceRef: 'personal' });
+      location.assign('/');
+    } catch (cause) {
+      error = pageError(cause, $translate('Impossible de supprimer la page.', 'The page could not be deleted.'));
+      pageActionBusy = false;
+    }
+  }
+
+  function openSharing() {
+    sharingOpen = true;
+    sharingDialog?.showModal();
+  }
+
+  const actions = $derived([
+    { value: 'copy', label: $translate('Copier le lien', 'Copy link'), onclick: copyPage },
+    { value: 'standalone', label: $translate('Ouvrir seule', 'Open on its own'),
+      onclick: () => window.open(location.pathname + '?view=page', '_blank', 'noopener') },
+    ...(page?.canDelete ? [{
+      value: 'delete', label: $translate('Supprimer', 'Delete'), danger: true,
+      disabled: pageActionBusy, onclick: removePage,
+    }] : []),
+  ]);
 </script>
 
 <ThemeProvider theme={entropicTheme}>
   {#snippet children()}
-    <div class="app-surface">
+    <div class="app-surface" class:reader-surface={reader}>
       {#if !standalone}
         <AppChrome
-          brandName="SENT"
+          class="pages-chrome"
+          brandName="Sentropic"
           productName="Pages"
           logoSrc="/SENT-logo-squared.svg"
+          {nav}
+          navAlign="center"
           locale={$locale}
           onLocaleChange={setLocale}
           localeLabel={$translate('Langue', 'Language')}
-          menuLabel={$translate('Menu de navigation', 'Navigation menu')}
-          {mobileMenuOpen}
-          onMobileMenuToggle={() => { mobileMenuOpen = !mobileMenuOpen; }}
-        />
+        >
+          {#snippet identity()}
+            <IdentityMenu
+              isAuthenticated={!!account}
+              user={account ?? undefined}
+              compact
+              onLogout={signOut}
+              onLogin={() => location.assign(loginUrl())}
+              loginLabel={$translate('Se connecter', 'Sign in')}
+              logoutLabel={$translate('Se déconnecter', 'Sign out')}
+            />
+          {/snippet}
+          {#snippet extraSelectors()}
+            {#if page}
+              {#if gate?.canShare}
+                <button type="button" class="st-appHeader__control" aria-haspopup="dialog" onclick={openSharing}>
+                  {$translate('Partager', 'Share')}
+                </button>
+              {/if}
+              <OverflowMenu items={actions} dense triggerLabel={$translate('Actions de la page', 'Page actions')} />
+            {/if}
+          {/snippet}
+        </AppChrome>
       {/if}
-      {#if reader}<Reader {standalone} />{:else}<Upload />{/if}
+
+      {#if error || copyStatus}
+        <div class="header-feedback">
+          {#if error}<Alert tone="error" title={error} />{:else}<Alert tone="success" title={copyStatus} />{/if}
+        </div>
+      {/if}
+
+      {#if reader}<Reader bind:gate {accountReady} onLegacyAccount={(current) => { account = current; }} />{:else}<Upload {accountReady} />{/if}
+
+      {#if !standalone && gate?.canShare}
+        <dialog class="sharing-dialog" bind:this={sharingDialog} aria-labelledby="sharing-title" onclose={() => { sharingOpen = false; }}>
+          <div class="sharing-heading">
+            <h2 id="sharing-title">{$translate('Partager la page', 'Share page')}</h2>
+            <form method="dialog">
+              <button type="submit" class="st-appHeader__control">{$translate('Fermer', 'Close')}</button>
+            </form>
+          </div>
+          {#if sharingOpen}<Sharing />{/if}
+        </dialog>
+      {/if}
     </div>
   {/snippet}
 </ThemeProvider>

@@ -18,6 +18,7 @@ export function assetMime(path: string): string {
     case 'js': case 'mjs': return 'text/javascript';
     case 'json': return 'application/json';
     case 'svg': return 'image/svg+xml';
+    case 'ico': return 'image/x-icon';
     case 'png': return 'image/png';
     case 'woff2': return 'font/woff2';
     default: return '';

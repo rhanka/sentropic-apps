@@ -323,11 +323,12 @@ test('v0-s3 lists only the caller pages, admins list everything', async () => {
   assert.deepEqual(all.map((row) => row.id).sort(), [PAGE_ID, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'].sort());
 });
 
-test('v0-s3 deletes metadata, index, releases and comments with owner or admin rights', async () => {
+test('v0-s3 deletes metadata, index and releases while preserving stored comments', async () => {
   const { fake, clients, pages } = setup();
   await pages.publishPage(pageMeta(), [releaseFile('index.html', '<h1>bye</h1>')]);
   const ownerKey = userKeyFor('https://auth.test', 'user-1');
-  await clients.writer.put(`${PREFIX}/pages/${PAGE_ID}/comments/2026-11-30T10-00-00-abc.json`, {
+  const commentKey = `${PREFIX}/pages/${PAGE_ID}/comments/2026-11-30T10-00-00-abc.json`;
+  await clients.writer.put(commentKey, {
     contentType: 'application/json',
     bytes: encoder.encode('{}'),
   });
@@ -336,7 +337,7 @@ test('v0-s3 deletes metadata, index, releases and comments with owner or admin r
   await pages.deletePage(PAGE_ID, actor());
   assert.equal(await pages.getPage(PAGE_ID), null);
   assert.equal(await fake.get(userPageKey(PREFIX, ownerKey, PAGE_ID)), null);
-  assert.deepEqual(await clients.writer.list(`${PREFIX}/pages/${PAGE_ID}/`), []);
+  assert.deepEqual(await clients.writer.list(`${PREFIX}/pages/${PAGE_ID}/`), [commentKey]);
   await assert.rejects(() => pages.deletePage(PAGE_ID, actor()), /not found/);
 
   await pages.publishPage(
@@ -364,7 +365,7 @@ test('v0-s3 retains the page and index when object deletion fails and can retry'
   assert.ok(await pages.getPage(PAGE_ID));
   assert.ok(fake.objects.has(indexKey));
   assert.ok(fake.objects.has(releaseKey));
-  assert.ok(!fake.objects.has(commentKey));
+  assert.ok(fake.objects.has(commentKey));
 
   failingKey = indexKey;
   await assert.rejects(pages.deletePage(PAGE_ID, actor()), /injected delete failure/);
@@ -373,7 +374,7 @@ test('v0-s3 retains the page and index when object deletion fails and can retry'
   failure.mock.restore();
 
   await pages.deletePage(PAGE_ID, actor());
-  assert.equal(fake.objects.size, 0);
+  assert.deepEqual([...fake.objects.keys()], [commentKey]);
 });
 
 test('v0-s3 getFile validates ids and paths', async () => {

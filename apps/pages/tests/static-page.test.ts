@@ -67,7 +67,7 @@ test('reader bridge accepts only a validated activation from its own frame', { t
   assert.equal(ready, 1);
 });
 
-test('PG-0 publishes, reads and comments on ordinary HTML and Focus at mobile widths', { timeout: 120_000 }, async (t) => {
+test('PG-0 publishes and reads ordinary HTML and Focus at mobile widths', { timeout: 120_000 }, async (t) => {
   let launching: Promise<Browser> | undefined;
   t.after(async () => {
     const browser = await launching?.catch(() => undefined);
@@ -207,34 +207,18 @@ test('PG-0 publishes, reads and comments on ordinary HTML and Focus at mobile wi
         await artifact.locator('#study-answer-hint').filter({ hasText: /Réponse copiée|ligne est sélectionnée/ }).waitFor();
       }
 
-      const text = `<b>${title}</b> works on my phone.`;
-      await page.getByLabel('Comment', { exact: true }).fill(text);
-      await page.getByRole('button', { name: 'Post comment' }).click();
-      await page.getByText(text, { exact: true }).waitFor();
-      assert.equal(await page.getByRole('list', { name: 'Comments' }).locator('b').count(), 0);
       await page.reload();
-      await page.getByText(text, { exact: true }).waitFor();
-      for (const origin of [hosts.site, raw]) {
-        assert.equal(await hosts.status(origin, '/comments/thread'), 404);
-      }
+      await artifact.getByRole('heading', { level: 1, name: heading }).waitFor();
       for (const origin of [new URL(link).origin, raw]) {
         assert.equal(await hosts.status(origin, uploadPath), 404);
       }
-      assert.equal(hosts.threads.get(`workspace-publisher/${artifactId}`)?.[0].text, text);
-
       const viewer = await browser.newContext({ ignoreHTTPSErrors: true });
       try {
         const view = await viewer.newPage();
         await hosts.signIn(view, 'viewer');
         await view.goto(link);
-        await view.getByText(text, { exact: true }).waitFor();
-        assert.equal(await view.getByRole('button', { name: 'Post comment' }).count(), 0);
-        const rejected = await view.evaluate(async ({ artifactId }) => (await fetch('/comments/thread', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ target: { kind: 'artifact', id: artifactId }, text: 'Viewer write' }),
-        })).status, { artifactId });
-        assert.equal(rejected, 403);
+        await view.getByRole('button', { name: 'Allow reader' }).click();
+        await view.frameLocator('iframe[title="Published page"]').getByRole('heading', { level: 1, name: heading }).waitFor();
       } finally {
         await viewer.close();
       }
