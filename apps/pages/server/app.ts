@@ -1,8 +1,10 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createKeyMutex } from '@sentropic/artifacts/server/ports';
 import { createShell, pageIdPattern } from '../shell/svelte/host.ts';
 import { createCommentsStore } from './adapters/comments-s3.ts';
 import { createOidcSession } from './adapters/oidc.ts';
 import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
+import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
@@ -61,15 +63,18 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
 
   function adapters() {
     try {
+      const { writer, reader, prefix } = createS3ClientsFromEnv(env, (input, init) =>
+        s3Fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) }));
+      const pageWrites = createKeyMutex();
+      const access = createPageAccess(writer, prefix, pageWrites);
       const auth = createOidcSession({
         siteOrigin: site, issuer: env.OIDC_ISSUER, adminEmails: env.ADMIN_EMAILS,
+        recordSignIn: access.recordSignIn,
         sessionEncryptionKey: secretKey('SESSION_ENCRYPTION_KEY', env.SESSION_ENCRYPTION_KEY),
         previousSessionEncryptionKey: env.PREVIOUS_SESSION_ENCRYPTION_KEY === undefined ? undefined :
           secretKey('PREVIOUS_SESSION_ENCRYPTION_KEY', env.PREVIOUS_SESSION_ENCRYPTION_KEY),
       });
       const { issuer: tickets, verifier } = createReaderGrant(secretKey('READER_TICKET_HMAC_KEY', env.READER_TICKET_HMAC_KEY));
-      const { writer, reader, prefix } = createS3ClientsFromEnv(env, (input, init) =>
-        s3Fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) }));
       const pages = createPageStore(writer, {
         prefix, maxPagesPerUser: limit('PAGES_MAX_PAGES_PER_USER', env.PAGES_MAX_PAGES_PER_USER, 50),
       });
@@ -86,11 +91,11 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       };
       return {
         siteRoute: createSiteRouter({
-          shell, auth, pages, zip: createZipReader(), comments, tickets, consent,
+          shell, auth, pages, zip: createZipReader(), comments, tickets, consent, access, pageWrites,
           ready: () => writer.list(`${prefix}/pages/.readiness/`),
           uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
         }),
-        rawRoute: createRawRouter(site, reader, verifier),
+        rawRoute: createRawRouter(site, reader, verifier, access.hasReaderGrant),
       };
     } finally {
       for (const name of secretNames) delete env[name];

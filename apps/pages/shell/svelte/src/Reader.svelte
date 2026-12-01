@@ -3,6 +3,7 @@
   import { canComment, type ArtifactSession, type Comment, type ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
   import AccountBar from './AccountBar.svelte';
+  import Sharing from './Sharing.svelte';
   import { controlReaderBridge } from './reader-bridge.ts';
 
   let session = $state<ArtifactSession>();
@@ -161,6 +162,7 @@
     {#if session}<p>{session.account.displayName} · {session.account.email}</p>{/if}
   </header>
   {#if error}<p role="alert">{error}</p>{/if}
+  {#if artifactId && gate?.canShare}<Sharing />{/if}
   {#if gate?.consentRequired}
     <section>
       <h2>{artifactId ? 'Ouvrir la page publiée' : 'Reader consent'}</h2>

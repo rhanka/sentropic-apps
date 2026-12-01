@@ -1,4 +1,4 @@
-import type { Asset, PageSummary } from '../core/src/ports/pages.ts';
+import type { Asset, PageAccessChange, PageAccessEntry, PageSummary, SharePerson } from '../core/src/ports/pages.ts';
 
 export const OAUTH_CALLBACK_PATH = '/auth/oauth/callback';
 export const LOGOUT_DONE_PATH = '/auth/logout/done';
@@ -81,7 +81,16 @@ export interface CommentsPort {
   deleteComment(pageId: string, commentId: string, actor: SiteActor): Promise<void>;
 }
 
-export type ReaderGrantScope = { pageId: string; releaseId: string; nonce: string };
+export interface PageAccessPort {
+  recordSignIn(session: SiteSession): Promise<void>;
+  readerGrant(pageId: string, actor: SiteActor): Promise<string | undefined>;
+  hasReaderGrant(pageId: string, grantId: string): Promise<boolean>;
+  lookupPeople(query: string): Promise<SharePerson[]>;
+  listAccess(pageId: string): Promise<PageAccessEntry[]>;
+  setAccess(pageId: string, change: PageAccessChange): Promise<void>;
+}
+
+export type ReaderGrantScope = { pageId: string; releaseId: string; nonce: string; accessGrantId: string | null };
 
 export interface ReaderTicketIssuerPort {
   mint(scope: ReaderGrantScope): Promise<string>;
