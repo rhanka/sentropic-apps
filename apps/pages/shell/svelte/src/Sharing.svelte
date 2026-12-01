@@ -48,8 +48,8 @@
       return [{
         value: 'invite', label: $translate(`Inviter ${query}`, `Invite ${query}`), recipient: { email },
         detail: $translate(
-          "Pas encore de compte Sentropic : il recevra l'invitation officielle, son accès s'active à sa première connexion.",
-          'They do not have a Sentropic account yet. They will receive an official invitation and get access when they first sign in.',
+          "Pas encore de compte Sentropic : son accès s'active à sa première connexion avec cette adresse.",
+          'No Sentropic account yet: access starts when they first sign in with this address.',
         ),
       }];
     }
