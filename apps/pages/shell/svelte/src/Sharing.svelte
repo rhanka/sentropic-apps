@@ -112,8 +112,14 @@
     void run(async () => { access = await sharing.listAccess(); }, $translate('Impossible de charger les accès.', 'Access could not be loaded.'));
   });
 
+  // The Combobox writes the chosen label into the input before calling onchange, which
+  // already invalidates `options` (the lookup no longer matches the query); select from
+  // the list the user actually saw.
+  let shownOptions: Suggestion[] = [];
+  $effect(() => { shownOptions = options; });
+
   function selectRecipient(value: string) {
-    selected = options.find((option) => option.value === value && !option.disabled);
+    selected = shownOptions.find((option) => option.value === value && !option.disabled);
   }
 
   function change(change: PageAccessChange, resetRecipient = false) {
