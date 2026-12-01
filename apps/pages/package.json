@@ -10,6 +10,8 @@
     "start": "node shell/svelte/serve.ts"
   },
   "dependencies": {
+    "@sentropic/design-system-svelte": "0.51.0",
+    "@sentropic/design-system-themes": "0.19.0",
     "jose": "6.2.18"
   },
   "devDependencies": {

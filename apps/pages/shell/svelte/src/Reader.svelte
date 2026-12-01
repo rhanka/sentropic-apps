@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { Alert, Button, Card, Header, Link, Textarea } from '@sentropic/design-system-svelte';
   import { canComment, type ArtifactSession, type Comment, type ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
   import AccountBar from './AccountBar.svelte';
@@ -151,22 +152,24 @@
   }
 </script>
 
-<main lang={artifactId ? 'fr' : undefined}>
-  <header>
-    <h1>Pages</h1>
+<Header class="app-header" label="Pages" lang={artifactId ? 'fr' : undefined}>
+  {#snippet logo()}<h1 class="app-title">Pages</h1>{/snippet}
+  {#snippet actions()}
     {#if account}
-      <a href="/">Accueil</a>
+      <Link href="/">Accueil</Link>
       <AccountBar {account} />
     {/if}
-    {#if session}<p>{session.account.displayName} · {session.account.email}</p>{/if}
-  </header>
-  {#if error}<p role="alert">{error}</p>{/if}
+    {#if session}<span>{session.account.displayName} · {session.account.email}</span>{/if}
+  {/snippet}
+</Header>
+<main class="reader" lang={artifactId ? 'fr' : undefined}>
+  {#if error}<Alert class="reader-error" tone="error" title={error} />{/if}
   {#if gate?.consentRequired}
-    <section>
-      <h2>{artifactId ? 'Ouvrir la page publiée' : 'Reader consent'}</h2>
+    <Card class="panel reader-content" aria-labelledby="reader-heading">
+      <h2 id="reader-heading">{artifactId ? 'Ouvrir la page publiée' : 'Reader consent'}</h2>
       <p>{artifactId ? 'Le contenu publié s’affiche dans un cadre séparé après votre accord.' : 'Allow this published page to open in the Pages reader.'}</p>
-      <button type="button" onclick={consent} disabled={saving}>{artifactId ? 'Autoriser la lecture' : 'Allow reader'}</button>
-    </section>
+      <Button onclick={consent} disabled={saving}>{artifactId ? 'Autoriser la lecture' : 'Allow reader'}</Button>
+    </Card>
   {:else if gate}
     {#key handshake}
       <iframe bind:this={bridge} title={artifactId ? 'Connexion au lecteur' : 'Reader bridge'} src={gate.targetOrigin + '/_reader/bridge'} {sandbox} hidden></iframe>
@@ -176,25 +179,25 @@
     {/if}
   {/if}
   {#if account || session}
-    <section>
-      <h2>{artifactId ? 'Commentaires' : 'Comments'}</h2>
-      {#if commentError}<p role="alert">{commentError}</p>{/if}
-      <ul class="comments" aria-label={artifactId ? 'Commentaires' : 'Comments'}>
+    <Card class="panel comments-panel" aria-labelledby="comments-heading">
+      <h2 id="comments-heading">{artifactId ? 'Commentaires' : 'Comments'}</h2>
+      {#if commentError}<Alert tone="error" title={commentError} />{/if}
+      <ul class="comments" role="list" aria-label={artifactId ? 'Commentaires' : 'Comments'}>
         {#each comments as comment (comment.id)}
           <li>
             <strong>{comment.author}</strong><p>{comment.text}</p>
             {#if account}
-              <button type="button" onclick={() => removeComment(comment.id)} disabled={saving}>Supprimer le commentaire</button>
+              <Button size="sm" variant="danger" onclick={() => removeComment(comment.id)} disabled={saving}>Supprimer le commentaire</Button>
             {/if}
           </li>
         {/each}
       </ul>
       {#if mayPost}
-        <form onsubmit={post}>
-          <label>{artifactId ? 'Commentaire' : 'Comment'} <textarea bind:value={text} maxlength="4000" required></textarea></label>
-          <button type="submit" disabled={saving || loadingComments || !text.trim()}>{artifactId ? 'Publier le commentaire' : 'Post comment'}</button>
+        <form class="field-stack" onsubmit={post}>
+          <Textarea label={artifactId ? 'Commentaire' : 'Comment'} bind:value={text} maxlength={4000} rows={3} required />
+          <Button type="submit" disabled={saving || loadingComments || !text.trim()}>{artifactId ? 'Publier le commentaire' : 'Post comment'}</Button>
         </form>
       {/if}
-    </section>
+    </Card>
   {/if}
 </main>

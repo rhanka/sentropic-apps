@@ -1,34 +1,184 @@
+@import '@sentropic/design-system-themes/css/sent-tech.css';
+
+@media (prefers-color-scheme: dark) {
+  :root[data-st-theme="sent-tech"] { color-scheme: dark; }
+}
+
 :root {
-  font: 1rem/1.5 system-ui, sans-serif;
-  color: #202629;
-  background: #f5f6f5;
+  font: 1rem/1.5 var(--st-font-sans);
+  color: var(--st-semantic-text-primary);
+  background: var(--st-semantic-surface-subtle);
 }
 
 * { box-sizing: border-box; }
 body { margin: 0; overflow-wrap: anywhere; }
-main { margin: 0 auto; padding: 1rem; max-width: 72rem; }
-h1, h2 { margin: 0 0 .55rem; }
-section, form { margin-block: 1rem; }
-section form { margin-bottom: 0; }
-label { display: block; margin-bottom: .75rem; }
-input, select, textarea, button { font: inherit; }
-input, select, textarea { display: block; width: min(100%, 27rem); padding: .55rem; }
-textarea { min-height: 5rem; }
-button { padding: .45rem .75rem; }
-a { color: #145b50; }
-section > a { display: block; margin-block: .7rem; }
-.published-page { display: block; width: 100%; height: 70vh; margin-top: .75rem; border: 1px solid #b4bcba; background: white; }
-.comments { padding-left: 1.25rem; }
-.comments li + li { margin-top: .75rem; }
-.comments p { margin: .2rem 0 .5rem; white-space: pre-wrap; }
-.account-bar, .page-actions, nav[aria-label="Liste des pages"] {
+h1, h2 { margin: 0; font-family: var(--st-font-display); line-height: 1.2; }
+h2 { font-size: 1.25rem; }
+p { margin: 0; }
+a { color: var(--st-semantic-text-link); }
+
+.app-header.st-header {
+  min-height: var(--st-component-header-height);
+  height: auto;
+  flex-wrap: wrap;
+  gap: var(--st-spacing-2) var(--st-spacing-4);
+  padding: var(--st-spacing-3) max(var(--st-spacing-4), calc((100% - 84rem) / 2 + var(--st-spacing-4)));
+}
+
+.app-header.st-header .st-header__actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  gap: var(--st-spacing-2) var(--st-spacing-4);
+}
+
+.app-header .st-header__actions:empty { display: none; }
+.app-title { font-size: 1.25rem; }
+.account-bar, .page-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: .5rem;
+  gap: var(--st-spacing-2) var(--st-spacing-3);
 }
-.account-bar { justify-content: space-between; }
-.page-list { list-style: none; padding: 0; }
-.page-list li { border-top: 1px solid #b4bcba; padding: .7rem 0; }
-.page-actions { margin-top: .4rem; }
-button[aria-pressed="true"] { background: #145b50; color: white; }
+
+.account-bar { color: var(--st-semantic-text-secondary); font-size: .875rem; }
+.st-button, .signin-link.st-link { min-height: 2.75rem; }
+
+.workspace, .reader, .legacy-upload {
+  display: grid;
+  align-items: start;
+  gap: var(--st-spacing-4);
+  margin-inline: auto;
+  padding: var(--st-spacing-4);
+}
+
+.workspace { max-width: 72rem; }
+.reader { max-width: 84rem; }
+.legacy-upload { max-width: 42rem; }
+
+.panel.st-card {
+  display: grid;
+  gap: var(--st-spacing-4);
+  justify-items: start;
+  min-width: 0;
+  line-height: 1.5;
+}
+
+.field-stack {
+  display: grid;
+  gap: var(--st-spacing-4);
+  width: 100%;
+}
+
+.field-stack > .st-field { max-width: none; }
+.field-stack > .st-button { justify-self: start; }
+.field-stack > label { font-weight: 600; }
+.field-hint { color: var(--st-semantic-text-secondary); font-size: .875rem; }
+
+.native-control {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 2.75rem;
+  margin-top: var(--st-spacing-1);
+  padding: var(--st-spacing-2);
+  color: var(--st-semantic-text-primary);
+  background: var(--st-semantic-surface-default);
+  border: 1px solid var(--st-semantic-border-strong);
+  border-radius: var(--st-radius-md);
+  font: inherit;
+  font-weight: 400;
+}
+
+.native-control::file-selector-button {
+  margin-inline-end: var(--st-spacing-2);
+  padding: var(--st-spacing-1) var(--st-spacing-2);
+  font: inherit;
+  font-weight: 600;
+  color: var(--st-semantic-text-primary);
+  background: var(--st-semantic-surface-subtle);
+  border: 1px solid var(--st-semantic-border-subtle);
+  border-radius: var(--st-radius-sm);
+}
+
+.native-control:disabled { opacity: .6; }
+.native-control:focus-visible, .signin-link.st-link:focus-visible {
+  outline: var(--st-component-button-anatomy-focus-outline);
+  outline-offset: 2px;
+}
+
+.page-list, .comments {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+}
+
+.page-list > li, .comments > li {
+  display: grid;
+  justify-items: start;
+  gap: var(--st-spacing-2);
+  padding-block: var(--st-spacing-3);
+  border-top: 1px solid var(--st-semantic-border-subtle);
+}
+
+.page-list .st-link { font-weight: 600; }
+.empty-state { color: var(--st-semantic-text-secondary); }
+.comments:empty { display: none; }
+.comments p { white-space: pre-wrap; }
+.published-page {
+  display: block;
+  width: 100%;
+  height: 70vh;
+  border: 1px solid var(--st-semantic-border-subtle);
+  border-radius: var(--st-radius-lg);
+  background: #fff;
+}
+
+.landing {
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  padding: var(--st-spacing-4);
+}
+
+.landing-card.st-card {
+  display: grid;
+  justify-items: start;
+  gap: var(--st-spacing-4);
+  width: min(100%, 36rem);
+  padding: clamp(1.5rem, 6vw, 3.5rem);
+  border-top: .25rem solid var(--st-semantic-action-primary);
+  line-height: 1.5;
+}
+
+.landing h1 { font-size: clamp(2.5rem, 7vw, 4rem); }
+.landing p { color: var(--st-semantic-text-secondary); font-size: 1.125rem; }
+
+.signin-link.st-link {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--st-spacing-2) var(--st-spacing-4);
+  border-radius: var(--st-component-button-anatomy-shape-radius);
+  color: var(--st-component-button-primaryText);
+  background: var(--st-component-button-primaryBackground);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.signin-link.st-link:hover {
+  color: var(--st-component-button-primaryText);
+  background: var(--st-semantic-action-primaryHover);
+  text-decoration: none;
+}
+
+@media (min-width: 55rem) {
+  .workspace, .reader { gap: var(--st-spacing-6); padding-block: var(--st-spacing-6); }
+  .workspace { grid-template-columns: minmax(18rem, 2fr) minmax(0, 3fr); }
+  .reader { grid-template-columns: minmax(0, 1fr) 20rem; }
+  .reader-error { grid-column: 1 / -1; }
+  .reader-content, .published-page { grid-column: 1; }
+  .comments-panel { grid-column: 2; }
+  .panel.st-card { padding: var(--st-spacing-6); }
+}

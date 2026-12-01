@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { Alert, Button, Card, Header, Input, Link } from '@sentropic/design-system-svelte';
   import type { PageSummary } from '../../../core/src/ports/pages.ts';
   import { pageError, pages, v0Pages, type SiteAccount } from './api.ts';
   import AccountBar from './AccountBar.svelte';
@@ -87,56 +88,60 @@
   }
 </script>
 
-<main lang="fr">
-  <header>
-    <h1>Pages</h1>
-    <AccountBar {account} />
-  </header>
+<Header class="app-header" label="Pages" lang="fr">
+  {#snippet logo()}<h1 class="app-title">Pages</h1>{/snippet}
+  {#snippet actions()}<AccountBar {account} />{/snippet}
+</Header>
+<main class="workspace" lang="fr">
   {#if account.approved}
-    <section aria-labelledby="publish-heading">
+    <Card class="panel" aria-labelledby="publish-heading">
       <h2 id="publish-heading">Publier une page</h2>
-      <form onsubmit={publish}>
-        <label>Titre <input bind:value={title} maxlength="200" required disabled={busy}></label>
+      <form class="field-stack" onsubmit={publish}>
+        <Input label="Titre" bind:value={title} maxlength={200} required disabled={busy} />
         <label>Fichier HTML ou ZIP
-          <input bind:this={fileInput} type="file" accept=".html,.zip" required disabled={busy}>
+          <input class="native-control" bind:this={fileInput} type="file" accept=".html,.zip" aria-describedby="upload-limits" required disabled={busy}>
         </label>
-        <button type="submit" disabled={busy}>Publier</button>
+        <p class="field-hint" id="upload-limits">4 Mio par fichier. Un ZIP peut contenir jusqu’à 120 fichiers et doit inclure un index.html à la racine. Limite de 16 Mio avant et après extraction.</p>
+        <Button type="submit" disabled={busy}>Publier</Button>
       </form>
-      {#if uploadError}<p role="alert">{uploadError}</p>{/if}
-      {#if publishedUrl}<p role="status">Page publiée. <a href={publishedUrl}>Ouvrir la page</a></p>{/if}
-    </section>
+      {#if uploadError}<Alert tone="error" title={uploadError} />{/if}
+      {#if publishedUrl}
+        <Alert tone="success" title="Page publiée."><Link href={publishedUrl}>Ouvrir la page</Link></Alert>
+      {/if}
+    </Card>
   {:else}
-    <p>Vérifiez votre adresse e-mail pour publier une page.</p>
+    <Alert title="Vérifiez votre adresse e-mail pour publier une page." />
   {/if}
-  {#if account.admin}
-    <nav aria-label="Liste des pages">
-      <button type="button" onclick={() => showList(false)} aria-pressed={!adminView} disabled={busy}>Mes pages</button>
-      <button type="button" onclick={() => showList(true)} aria-pressed={adminView} disabled={busy}>Toutes les pages</button>
-    </nav>
-  {/if}
-  <section aria-labelledby="pages-heading">
+  <Card class="panel" aria-labelledby="pages-heading">
     <h2 id="pages-heading">{adminView ? 'Toutes les pages' : 'Mes pages'}</h2>
+    {#if account.admin}
+      <nav class="page-actions" aria-label="Liste des pages">
+        <Button size="sm" variant={!adminView ? 'primary' : 'secondary'} onclick={() => showList(false)} aria-pressed={!adminView} disabled={busy}>Mes pages</Button>
+        <Button size="sm" variant={adminView ? 'primary' : 'secondary'} onclick={() => showList(true)} aria-pressed={adminView} disabled={busy}>Toutes les pages</Button>
+      </nav>
+    {/if}
     {#if listError}
-      <p role="alert">{listError}</p>
-      <button type="button" onclick={() => showList(adminView)} disabled={busy}>Réessayer</button>
+      <Alert tone="error" title={listError}>
+        {#snippet actions()}<Button size="sm" variant="secondary" onclick={() => showList(adminView)} disabled={busy}>Réessayer</Button>{/snippet}
+      </Alert>
     {/if}
     {#if entries}
       {#if entries.length}
-        <ul class="page-list">
+        <ul class="page-list" role="list">
           {#each entries as entry (entry.id)}
             <li>
-              <a href={'/p/' + entry.id}>{entry.title}</a>
+              <Link href={'/p/' + entry.id}>{entry.title}</Link>
               <div class="page-actions">
-                <button type="button" onclick={() => copy(entry)}>Copier le lien</button>
-                <button type="button" onclick={() => remove(entry)} disabled={busy}>Supprimer</button>
+                <Button size="sm" variant="secondary" onclick={() => copy(entry)}>Copier le lien</Button>
+                <Button size="sm" variant="danger" onclick={() => remove(entry)} disabled={busy}>Supprimer</Button>
               </div>
             </li>
           {/each}
         </ul>
       {:else}
-        <p>Aucune page publiée.</p>
+        <p class="empty-state">Aucune page publiée.</p>
       {/if}
     {/if}
-    {#if copyStatus}<p role="status">{copyStatus}</p>{/if}
-  </section>
+    {#if copyStatus}<Alert title={copyStatus} />{/if}
+  </Card>
 </main>
