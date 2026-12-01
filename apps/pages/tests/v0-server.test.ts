@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import type { TestContext } from 'node:test';
 import { test } from 'node:test';
 import { createPagesServer } from '../server/app.ts';
@@ -248,7 +249,7 @@ test('email sharing binds at verified login to one principal and cannot follow t
   const list = async () => JSON.parse((await call(`/api/artifacts_list_access?pageId=${artifactId}`, { headers: { Cookie: owner } })).body);
   assert.equal((await post(set, { pageId: artifactId, email: ' Future-Reader@Example.test ' })).status, 204);
   const [pending] = await list();
-  assert.deepEqual(pending, { grantId: pending.grantId, displayName: '', emailHint: 'f***@example.test', pending: true });
+  assert.deepEqual(pending, { grantId: pending.grantId, displayName: '', emailHint: 'f***@example.test', pending: true, role: 'commenter' });
   const login = (sub: string, verified: unknown, address = email) => signIn(call, (url) => idp.authorize(url, {
     claims: { sub, email: address, email_verified: verified, name: 'Future Reader' },
   }));
@@ -272,18 +273,114 @@ test('email sharing binds at verified login to one principal and cannot follow t
   assert.equal((await call(page, { headers: { Cookie: cancelledSession } })).status, 404);
 });
 
+// TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+test('publishing a new version keeps page identity and grants and new raw grants serve only that release', async (t) => {
+  const { call, idp, s3, storage } = await start(t, { PAGES_MAX_PAGES_PER_USER: '1' });
+  const owner = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'version-owner', email: 'owner@example.test', name: 'Page owner' },
+  }));
+  const reader = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'version-reader', email: 'reader@example.test', name: 'Page reader' },
+  }));
+  const admin = await signIn(call, idp.authorize);
+  const post = (session: string, path: string, input: object) => call(path, {
+    method: 'POST', headers: { ...sameOrigin(site), Cookie: session }, body: JSON.stringify(input),
+  });
+  const upload = (session: string, params: Record<string, string>, body: string | Uint8Array, format = 'text/html') =>
+    call('/upload/publish?' + new URLSearchParams(params), {
+      method: 'POST', headers: { ...sameOrigin(site), Cookie: session, 'Content-Type': format }, body,
+    });
+  const zip = await readFile(new URL('./fixtures/v0/album.zip', import.meta.url));
+  const initial = await upload(owner, { title: 'First title' }, zip, 'application/zip');
+  assert.equal(initial.status, 201, initial.body);
+  const { artifactId: pageId, url } = JSON.parse(initial.body);
+  const host = `${pageId}.${rawBase}`;
+  const targetOrigin = `https://${host}`;
+  const get = (session: string, path: string) => call(path, { headers: { Cookie: session } });
+  const gate = async () => JSON.parse((await get(reader, `/reader-gate?pageId=${pageId}`)).body);
+  const listAccess = async () => JSON.parse((await get(owner, `/api/artifacts_list_access?pageId=${pageId}`)).body);
+  assert.equal((await post(owner, '/api/artifacts_set_access', { pageId, email: 'reader@example.test', role: 'viewer' })).status, 204);
+  const grants = await listAccess();
+  assert.equal(grants[0].role, 'viewer');
+  assert.equal((await post(owner, '/api/artifacts_set_access', { pageId, grantId: grants[0].grantId, role: 'admin' })).status, 400);
+
+  function consent(releaseId: string) {
+    return post(reader, '/reader-consents/grant', { pageId, releaseId });
+  }
+  async function ticket(releaseId: string, status: number) {
+    const nonceResponse = await call('/_reader/nonce', { host });
+    const { nonce } = JSON.parse(nonceResponse.body);
+    const issued = await post(reader, '/reader-activation', { artifactId: pageId, releaseId, targetOrigin, channel: 'stable', nonce });
+    assert.equal(issued.status, status, issued.body);
+    return () => call('/_reader/activate', {
+      host, method: 'POST', headers: {
+        ...sameOrigin(targetOrigin), Cookie: cookie(nonceResponse.headers, nonceName), 'X-Artifact-Activation': '1',
+      }, body: issued.body,
+    });
+  }
+  const first = await gate();
+  assert.equal((await consent(first.releaseId)).status, 204);
+  const earlier = await (await ticket(first.releaseId, 200))();
+  const stale = await ticket(first.releaseId, 200);
+  const raw = (path: string, grant: string) => call(path, { host, headers: { Cookie: grant } });
+  const oldGrant = cookie(earlier.headers, grantName);
+  assert.equal((await raw('/suite.json', oldGrant)).status, 200);
+
+  assert.equal((await upload(reader, { pageId }, testHtml)).status, 404);
+  assert.equal((await upload(owner, { pageId, title: 'Invalid' }, 'broken zip', 'application/zip')).status, 400);
+  assert.equal((await gate()).releaseId, first.releaseId);
+  const replacement = await upload(owner, { pageId, title: 'Second title' }, testHtml);
+  assert.equal(replacement.status, 201, replacement.body);
+  assert.deepEqual(JSON.parse(replacement.body), { artifactId: pageId, url });
+  const second = await gate();
+  assert.notEqual(second.releaseId, first.releaseId);
+  assert.equal(second.page.title, 'Second title');
+  assert.equal(second.page.createdAt, first.page.createdAt);
+  assert.equal(second.consentRequired, true);
+  assert.deepEqual(await listAccess(), grants);
+  const owned = await post(owner, '/api/artifacts_list', { workspaceRef: 'personal' });
+  assert.deepEqual(JSON.parse(owned.body), [{ id: pageId, title: 'Second title', createdAt: first.page.createdAt }]);
+  assert.ok(storage.objects.has(`preprod/pages/${pageId}/releases/${first.releaseId}/files/suite.json`));
+  const writes = s3.requests.filter(({ op }) => op === 'PUT').map(({ key }) => key);
+  assert.ok(writes.indexOf(`preprod/pages/${pageId}/releases/${second.releaseId}/files/index.html`) <
+    writes.lastIndexOf(`preprod/pages/${pageId}/meta.json`));
+
+  assert.equal((await stale()).status, 404);
+  await ticket(first.releaseId, 403);
+  assert.equal((await consent(second.releaseId)).status, 204);
+  const current = await (await ticket(second.releaseId, 200))();
+  const currentGrant = cookie(current.headers, grantName);
+  const currentPage = await raw('/index.html', currentGrant);
+  assert.equal(currentPage.status, 200);
+  assert.equal(currentPage.body, testHtml);
+  assert.equal((await raw('/suite.json', currentGrant)).status, 404);
+  assert.equal((await raw('/suite.json', oldGrant)).status, 200);
+
+  const adminVersion = await upload(admin, { pageId }, zip, 'application/zip');
+  assert.equal(adminVersion.status, 201, adminVersion.body);
+  const third = await gate();
+  assert.notEqual(third.releaseId, second.releaseId);
+  assert.equal(third.page.title, second.page.title);
+  assert.equal(third.page.author, 'Page owner');
+  assert.deepEqual(await listAccess(), grants);
+  assert.deepEqual(JSON.parse((await post(admin, '/api/artifacts_list', {})).body), []);
+});
+
 test('directory search caps results and exposes opaque references and masked emails', async (t) => {
   const { call, idp } = await start(t);
   const owner = await signIn(call, idp.authorize);
   const { artifactId } = await publishAndRead(call, owner);
   await Promise.all(Array.from({ length: 12 }, (_, i) => signIn(call, (url) => idp.authorize(url, {
-    claims: { sub: `private-sub-${i}`, email: `secret-${i}@example.test`, name: `Hélène ${i}`, approved: true },
+    claims: { sub: `private-sub-${i}`, email: `secret-${i}@example.test`, name: `Dr Hélène ${i}`, approved: true },
   }))));
   const search = (q: string) => call(`/api/artifacts_lookup_people?${new URLSearchParams({ pageId: artifactId, q })}`, {
     headers: { Cookie: owner },
   });
   assert.deepEqual(JSON.parse((await search(' h ')).body), []);
-  const result = await search('helene');
+  for (const partial of ['cret', 'secret-0', '@example.test', 'lène']) {
+    assert.deepEqual(JSON.parse((await search(partial)).body), [], partial);
+  }
+  const result = await search(' hÉl ');
   assert.equal(result.status, 200);
   assert.doesNotMatch(result.body, /private-sub|secret-/);
   const people = JSON.parse(result.body);
@@ -293,6 +390,10 @@ test('directory search caps results and exposes opaque references and masked ema
     assert.deepEqual(Object.keys(person).sort(), ['displayName', 'emailHint', 'userRef']);
     assert.equal(person.emailHint, 's***@example.test');
   }
+  const exact = JSON.parse((await search(' SECRET-0@EXAMPLE.TEST ')).body);
+  assert.equal(exact.length, 1);
+  assert.equal(exact[0].displayName, 'Dr Hélène 0');
+  assert.equal(exact[0].emailHint, 's***@example.test');
 
   const login = await call('/auth/login');
   const callback = await idp.authorize(new URL(login.headers.location!), {
@@ -304,6 +405,71 @@ test('directory search caps results and exposes opaque references and masked ema
   assert.equal(rejected.status, 403);
   assert.equal(rejected.headers['set-cookie']?.some((value) => value.startsWith('__Host-pages_session=')), false);
   assert.deepEqual(JSON.parse((await search('Refus IdP')).body), []);
+});
+
+test('directory lookup budget is shared across pages by the same actor and rejects before searching', async (t) => {
+  const { call, idp, s3 } = await start(t, { PAGES_LOOKUP_ATTEMPTS_PER_HOUR: '2' });
+  const owner = await signIn(call, idp.authorize);
+  const admin = await signIn(call, (url) => idp.authorize(url, { claims: { sub: 'different-admin' } }));
+  const first = await publishAndRead(call, owner);
+  const second = await publishAndRead(call, owner);
+  const lookup = (pageId: string, session: string) => call(`/api/artifacts_lookup_people?pageId=${pageId}&q=Pages`, {
+    headers: { Cookie: session },
+  });
+  assert.equal((await lookup(first.artifactId, owner)).status, 200);
+  assert.equal((await lookup(second.artifactId, owner)).status, 200);
+  const before = s3.requests.length;
+  const refused = await lookup(second.artifactId, owner);
+  assert.equal(refused.status, 429);
+  assert.deepEqual(JSON.parse(refused.body), { code: 'rate_limited' });
+  assert.ok(s3.requests.slice(before).every(({ key }) => !key.startsWith('preprod/directory/')));
+  assert.equal((await lookup(second.artifactId, admin)).status, 200);
+});
+
+test('ambiguous rows require exact email even when lookup returns only one of the matches', async (t) => {
+  const { call, idp, storage } = await start(t);
+  const owner = await signIn(call, idp.authorize);
+  const { artifactId, post } = await publishAndRead(call, owner);
+  const login = (sub: string, email: string, name = 'Camille Test') => signIn(call, (url) => idp.authorize(url, {
+    claims: { sub, email, name },
+  }));
+  const first = await login('camille-first', 'camille@example.test');
+  const second = await login('camille-second', 'camille-z@example.test');
+  await login('unique', 'unique@example.test', 'Personne Unique');
+  const search = async (q: string) => JSON.parse((await call(`/api/artifacts_lookup_people?${new URLSearchParams({ pageId: artifactId, q })}`, {
+    headers: { Cookie: owner },
+  })).body);
+  const add = (change: object) => post('/api/artifacts_set_access', { pageId: artifactId, ...change });
+  const people = await search('cam');
+  assert.deepEqual(people.map(({ emailHint }: { emailHint: string }) => emailHint).sort(), ['c…e@example.test (7)', 'c…z@example.test (9)']);
+  assert.ok(people.every(({ requiresEmail }: { requiresEmail?: boolean }) => requiresEmail));
+  const [target] = await search('camille-z@example.test');
+  assert.equal(target.requiresEmail, true);
+  const refused = await add({ userRef: target.userRef });
+  assert.equal(refused.status, 400);
+  assert.deepEqual(JSON.parse(refused.body), { code: 'person_not_shareable' });
+  assert.ok([...storage.objects.keys()].every((key) => !key.includes('/access/')));
+  assert.equal((await add({ email: 'camille-z@example.test' })).status, 204);
+  const canRead = async (session: string) => (await call(`/p/${artifactId}`, { headers: { Cookie: session } })).status;
+  assert.equal(await canRead(first), 404);
+  assert.equal(await canRead(second), 200);
+  assert.equal((await add({ userRef: (await search('unique'))[0].userRef })).status, 204);
+});
+
+test('unknown and unshared page reads take the same storage path for a non-admin', async (t) => {
+  const { call, idp, s3 } = await start(t);
+  const owner = await signIn(call, idp.authorize);
+  const other = await signIn(call, (url) => idp.authorize(url, { claims: { sub: 'other', email: 'other@example.test' } }));
+  const { artifactId } = await publishAndRead(call, owner);
+  for (const id of [artifactId, randomUUID()]) {
+    const before = s3.requests.length;
+    const response = await call(`/p/${id}`, { headers: { Cookie: other } });
+    assert.equal(response.status, 404);
+    assert.deepEqual(JSON.parse(response.body), { code: 'page_not_found' });
+    assert.deepEqual(s3.requests.slice(before).map(({ op, key }) => [op, key.replace(id, ':pageId')]), [
+      ['GET', 'preprod/pages/:pageId/meta.json'], ['LIST', 'preprod/pages/:pageId/access/'],
+    ]);
+  }
 });
 
 test('uses only its configured production hosts and readiness prefix', async (t) => {

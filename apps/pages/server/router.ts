@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import type { KeyMutex } from '@sentropic/artifacts/server/ports';
+import { maskEmailHint, type KeyMutex } from '@sentropic/artifacts/server/ports';
 import type { PageAccessChange } from '../core/src/ports/pages.ts';
 import { assetMime, bundleError } from '../core/src/ports/profile.ts';
 import { pageIdPattern, type createShell } from '../shell/svelte/host.ts';
@@ -161,8 +161,9 @@ function releaseMime(segments: string[]) {
   return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
 }
 
+// TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
 export function createRawRouter(site: string, reader: ReleaseReaderPort, verifier: ReaderGrantVerifier,
-  hasReaderGrant: PageAccessPort['hasReaderGrant']) {
+  hasReaderGrant: PageAccessPort['hasReaderGrant'], isCurrentRelease: (id: string, releaseId: string) => Promise<boolean>) {
   const document = (route: Route) => route.req.headersDistinct['sec-fetch-dest']?.includes('document');
   const active = (id: string, grantId: string | null) => grantId === null || hasReaderGrant(id, grantId);
 
@@ -172,7 +173,8 @@ export function createRawRouter(site: string, reader: ReleaseReaderPort, verifie
     const nonce = readCookie(route.req, nonceCookie);
     if (flowId !== nonce || typeof ticketId !== 'string') return forbidden();
     const grant = verifier.redeem(ticketId, id, nonce);
-    if (!grant || !await active(id, grant.accessGrantId)) return notFound();
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+    if (!grant || !await active(id, grant.accessGrantId) || !await isCurrentRelease(id, grant.releaseId)) return notFound();
     const headers = new Headers();
     headers.append('Set-Cookie', rawCookie(nonceCookie, '', 0));
     headers.append('Set-Cookie', rawCookie(grantCookie, grant.value));
@@ -230,61 +232,72 @@ type SiteOptions = {
   pageWrites: KeyMutex;
   ready: () => Promise<unknown>;
   uploadAttemptsPerHour: number;
+  lookupAttemptsPerHour: number;
 };
 
 export const consentKey = (prefix: string, page: PageMetadata, actor: SiteActor) =>
   `${pagePrefix(prefix, page.id)}/consents/${page.releaseId}/${userKeyFor(actor.iss, actor.sub)}.json`;
 
 const ownsPage = (page: PageMetadata, actor: SiteActor) => page.ownerIss === actor.iss && page.ownerSub === actor.sub;
+const ownerPrincipal = (page: PageMetadata) => userKeyFor(page.ownerIss, page.ownerSub);
 
 function accessChange(input: Record<string, unknown>): PageAccessChange {
-  const changes = Object.keys(input).filter((key) => key !== 'pageId');
+  const { role } = input;
+  const validRole = role === 'viewer' || role === 'commenter';
+  const changes = Object.keys(input).filter((key) => key !== 'pageId' && key !== 'role');
   if (changes.length === 1) {
-    if (typeof input.userRef === 'string' && pageIdPattern.test(input.userRef)) return { userRef: input.userRef };
-    if (typeof input.email === 'string') return { email: input.email };
-    if (typeof input.revoke === 'string' && pageIdPattern.test(input.revoke)) return { revoke: input.revoke };
+    if (role === undefined || validRole) {
+      if (typeof input.userRef === 'string' && pageIdPattern.test(input.userRef)) return { userRef: input.userRef, role };
+      if (typeof input.email === 'string') return { email: input.email, role };
+    }
+    if (validRole && typeof input.grantId === 'string' && pageIdPattern.test(input.grantId)) return { grantId: input.grantId, role };
+    if (role === undefined && typeof input.revoke === 'string' && pageIdPattern.test(input.revoke)) return { revoke: input.revoke };
   }
   throw new RequestError(400, 'invalid_access_change');
 }
 
-export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, ready, uploadAttemptsPerHour }: SiteOptions) {
-  const uploads = new Map<string, number[]>();
+function hourlyBudget(attemptsPerHour: number) {
+  const attempts = new Map<string, number[]>();
   let pruneAt = 0;
-
-  function countUpload(actor: SiteActor) {
+  return (actor: SiteActor) => {
     const now = Date.now();
     const hour = 60 * 60 * 1000;
     const cutoff = now - hour;
     if (now >= pruneAt) {
-      for (const [user, stamps] of uploads) if (stamps.at(-1)! <= cutoff) uploads.delete(user);
+      for (const [user, stamps] of attempts) if (stamps.at(-1)! <= cutoff) attempts.delete(user);
       pruneAt = now + hour;
     }
     const key = userKeyFor(actor.iss, actor.sub);
-    const recent = (uploads.get(key) ?? []).filter((stamp) => stamp > cutoff);
-    if (recent.length >= uploadAttemptsPerHour) throw new RequestError(429, 'rate_limited');
-    uploads.set(key, [...recent, now]);
-  }
+    const recent = (attempts.get(key) ?? []).filter((stamp) => stamp > cutoff);
+    if (recent.length >= attemptsPerHour) throw new RequestError(429, 'rate_limited');
+    attempts.set(key, [...recent, now]);
+  };
+}
 
-  async function requirePage(input: unknown) {
-    const id = pageId(input);
+export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, ready, uploadAttemptsPerHour, lookupAttemptsPerHour }: SiteOptions) {
+  const countUpload = hourlyBudget(uploadAttemptsPerHour);
+  const countLookup = hourlyBudget(lookupAttemptsPerHour);
+
+  async function loadPage(id: string) {
     const page = await pages.getPage(id);
-    if (!page) throw new RequestError(404, 'page_not_found');
+    if (!page) return null;
     if (page.id !== id || typeof page.releaseId !== 'string') throw new RequestError(500, 'internal_error');
     assertSafeId('release id', page.releaseId);
     return page;
   }
 
   async function requireReadablePage(input: unknown, actor: SiteActor) {
-    const page = await requirePage(input);
-    if (ownsPage(page, actor) || actor.admin) return { page, accessGrantId: null };
-    const accessGrantId = await access.readerGrant(page.id, actor);
-    if (!accessGrantId) throw new RequestError(404, 'page_not_found');
+    const id = pageId(input);
+    const page = await loadPage(id);
+    if (page && (ownsPage(page, actor) || actor.admin)) return { page, accessGrantId: null };
+    const accessGrantId = actor.admin ? undefined : await access.readerGrant(id, actor);
+    if (!page || !accessGrantId) throw new RequestError(404, 'page_not_found');
     return { page, accessGrantId };
   }
 
-  async function requireSharingManager(input: unknown, actor: SiteActor) {
-    const page = await requirePage(input);
-    if (!ownsPage(page, actor) && !actor.admin) throw new RequestError(404, 'page_not_found');
+  async function requirePageManager(input: unknown, actor: SiteActor) {
+    const page = await loadPage(pageId(input));
+    if (!page || (!ownsPage(page, actor) && !actor.admin)) throw new RequestError(404, 'page_not_found');
     return page;
   }
 
@@ -296,10 +309,14 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
 
   async function upload(route: Route, actor: SiteActor) {
     if (!actor.emailVerified) return forbidden();
+    const params = query(route);
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+    const existingId = params.get('pageId');
+    if (existingId !== null) await requirePageManager(existingId, actor);
     countUpload(actor);
     checkLength(route.req, ZIP_LIMITS.maxRequestBytes);
-    const title = query(route).get('title')?.trim();
-    if (!title || title.length > 200) return errorResponse(400, 'invalid_title');
+    const title = params.get('title')?.trim() ?? '';
+    if ((!title && existingId === null) || title.length > 200) return errorResponse(400, 'invalid_title');
     const format = route.req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
     if (format !== 'text/html' && format !== 'application/zip') return errorResponse(415, 'unsupported_media_type');
     const bytes = await body(route.req, ZIP_LIMITS.maxRequestBytes);
@@ -314,22 +331,36 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     if (bundleError(files, true) || files.some(({ path }) => !releaseMime(path.split('/')))) {
       return errorResponse(400, 'invalid_bundle');
     }
+    const release = {
+      releaseId: randomUUID(),
+      files: files.map(({ path, size, mime }) => ({ path, size, mime })),
+    };
+    const published = (id: string) => Response.json({ artifactId: id, url: `${route.origin}/p/${id}` }, { status: 201 });
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+    if (existingId !== null) {
+      return writePage(existingId, async (id) => {
+        const page = await requirePageManager(id, actor);
+        await pages.publishPage({ ...page, ...release, title: title || page.title }, files);
+        return published(id);
+      });
+    }
     const id = randomUUID();
     await pages.publishPage({
-      id, title, createdAt: new Date().toISOString(), releaseId: randomUUID(),
+      ...release, id, title, createdAt: new Date().toISOString(),
       ownerIss: actor.iss, ownerSub: actor.sub, ownerEmail: actor.email, ownerName: actor.name,
-      files: files.map(({ path, size, mime }) => ({ path, size, mime })),
     }, files);
-    return Response.json({ artifactId: id, url: `${route.origin}/p/${id}` }, { status: 201 });
+    return published(id);
   }
 
   async function readerGate(route: Route, actor: SiteActor) {
     const { page } = await requireReadablePage(query(route).get('pageId'), actor);
     const owner = ownsPage(page, actor);
+    const canManage = owner || actor.admin;
     return Response.json({
       consentRequired: !await consent.has(page, actor), releaseId: page.releaseId, targetOrigin: shell.rawOrigin(page.id),
-      canShare: owner || actor.admin,
-      page: { title: page.title, author: page.ownerName, createdAt: page.createdAt, canDelete: owner || actor.admin },
+      canShare: canManage,
+      ...(canManage && { owner: { emailHint: maskEmailHint(page.ownerEmail ?? ''), isYou: owner } }),
+      page: { title: page.title, author: page.ownerName, createdAt: page.createdAt, canDelete: canManage },
     });
   }
 
@@ -367,15 +398,17 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
 
   async function sharing(route: Route, actor: SiteActor, lookup = false) {
     const params = query(route);
-    const page = await requireSharingManager(params.get('pageId'), actor);
-    return Response.json(lookup ? await access.lookupPeople(params.get('q') ?? '') : await access.listAccess(page.id));
+    const page = await requirePageManager(params.get('pageId'), actor);
+    if (!lookup) return Response.json(await access.listAccess(page.id, ownerPrincipal(page)));
+    countLookup(actor);
+    return Response.json(await access.lookupPeople(params.get('q') ?? ''));
   }
 
   async function setAccess(route: Route, actor: SiteActor) {
     const input = await json(route.req);
     return writePage(input.pageId, async (id) => {
-      await requireSharingManager(id, actor);
-      await access.setAccess(id, accessChange(input));
+      const page = await requirePageManager(id, actor);
+      await access.setAccess(id, accessChange(input), actor, ownerPrincipal(page));
       return noContent();
     });
   }

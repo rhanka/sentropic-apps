@@ -16,9 +16,10 @@ async function check(response: Response) {
   throw new RequestError(response.status, error?.code);
 }
 
-async function send(path: string, body?: object): Promise<Response> {
+async function send(path: string, body?: object, signal?: AbortSignal): Promise<Response> {
   return fetch(path, {
     credentials: 'same-origin',
+    signal,
     ...(body && {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -27,8 +28,8 @@ async function send(path: string, body?: object): Promise<Response> {
   });
 }
 
-async function json<T>(path: string, body?: object): Promise<T> {
-  const response = await send(path, body);
+async function json<T>(path: string, body?: object, signal?: AbortSignal): Promise<T> {
+  const response = await send(path, body, signal);
   await check(response);
   return response.json();
 }
@@ -66,18 +67,22 @@ export function pageError(cause: unknown, fallback: string, messages: Record<str
 }
 
 export const v0Pages = {
-  async publish(title: string, file: File) {
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+  async publish(title: string, file: File, pageId?: string) {
     const extension = /\.(html|zip)$/i.exec(file.name)?.[1].toLowerCase();
     if (!extension) throw new Error('Choisissez un fichier .html ou .zip.');
     try {
-      const response = await fetch('/upload/publish?' + new URLSearchParams({ title }), {
+      const query = new URLSearchParams();
+      if (title) query.set('title', title);
+      if (pageId) query.set('pageId', pageId);
+      const response = await fetch('/upload/publish?' + query, {
         method: 'POST', credentials: 'same-origin', body: file,
         headers: { 'Content-Type': extension === 'zip' ? 'application/zip' : 'text/html' },
       });
       await check(response);
       return await response.json() as { artifactId: string; url: string };
     } catch (cause) {
-      throw new Error(pageError(cause, 'Impossible de publier la page.', {
+      throw new Error(pageError(cause, pageId ? 'Impossible de publier la nouvelle version.' : 'Impossible de publier la page.', {
         page_limit: 'Votre compte a atteint le nombre maximal de pages. Supprimez une page pour en publier une autre.',
         rate_limited: 'Votre compte a atteint la limite d’envois par heure. Réessayez plus tard.',
         body_too_large: 'Le fichier dépasse la limite de 16 Mio.',
@@ -90,7 +95,8 @@ export const v0Pages = {
 };
 
 export const sharing = {
-  lookupPeople: (q: string) => json<SharePerson[]>('/api/artifacts_lookup_people?' + new URLSearchParams({ pageId: artifactId ?? '', q })),
+  lookupPeople: (q: string, signal: AbortSignal) =>
+    json<SharePerson[]>('/api/artifacts_lookup_people?' + new URLSearchParams({ pageId: artifactId ?? '', q }), undefined, signal),
   listAccess: () => json<PageAccessEntry[]>('/api/artifacts_list_access' + pageQuery),
   setAccess: (change: PageAccessChange) => mutate('/api/artifacts_set_access', { pageId: artifactId, ...change }),
 };

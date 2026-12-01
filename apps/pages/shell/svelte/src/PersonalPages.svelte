@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Alert, Button, Card, FileUploader, Input, Link } from '@sentropic/design-system-svelte';
+  import { Alert, Button, Card, Input, Link } from '@sentropic/design-system-svelte';
   import type { PageSummary } from '../../../core/src/ports/pages.ts';
-  import { maxReleaseBytes } from '../../../core/src/ports/profile.ts';
   import { pageError, pages, v0Pages, type SiteAccount } from './api.ts';
   import { locale, translate } from './locale.ts';
+  import PageUploadFile, { uploadFileError } from './PageUploadFile.svelte';
+  import PublishVersion from './PublishVersion.svelte';
 
   let { account }: { account: SiteAccount } = $props();
   const workspaceRef = 'personal';
@@ -17,11 +18,11 @@
   let uploadError = $state('');
   let listError = $state('');
   let copyStatus = $state('');
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+  let versionPage = $state<PageSummary>();
   const dateFormat = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium' }));
   const file = $derived(files[0]);
-  const fileError = $derived(file && (file.size > maxReleaseBytes
-    ? $translate('Le fichier dépasse la limite de 16 Mo.', 'The file exceeds the 16 MB limit.')
-    : !/\.(html|zip)$/i.test(file.name) ? $translate('Choisissez un fichier .html ou .zip.', 'Choose a .html or .zip file.') : ''));
+  const fileError = $derived(uploadFileError(file));
 
   async function loadList(all: boolean) {
     busy = true;
@@ -100,18 +101,7 @@
     <Card class="panel" aria-label={$translate('Publication', 'Publishing')}>
       <form class="field-stack" onsubmit={publish}>
         <Input label={$translate('Titre', 'Title')} bind:value={title} maxlength={200} required disabled={busy} />
-        <FileUploader
-          label={$translate('Fichier HTML ou ZIP', 'HTML or ZIP file')}
-          accept=".html,.zip"
-          bind:files
-          items={file ? [{ file, status: busy ? 'uploading' : 'idle' }] : []}
-          disabled={busy}
-          triggerLabel={$translate('Choisir un fichier', 'Choose a file')}
-          dropzoneLabel={$translate('ou glissez-le ici', 'or drop it here')}
-          removeLabel={(name) => $translate(`Retirer ${name}`, `Remove ${name}`)}
-          helperText={$translate('16 Mo maximum. Le ZIP doit contenir un index.html à la racine (120 fichiers au plus, 4 Mo par fichier).', '16 MB maximum. ZIPs need an index.html at the root (up to 120 files, 4 MB per file).')}
-          errorText={fileError || undefined}
-        />
+        <PageUploadFile bind:files {busy} />
         <Button type="submit" disabled={busy || !file || !!fileError}>{$translate('Publier une page', 'Publish a page')}</Button>
       </form>
       {#if uploadError}<Alert tone="error" title={uploadError} />{/if}
@@ -146,6 +136,9 @@
                 </p>
                 <div class="page-actions">
                   <Button size="sm" variant="secondary" onclick={() => copy(entry)}>{$translate('Copier le lien', 'Copy link')}</Button>
+                  <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
+                  <Button size="sm" variant="secondary" onclick={() => { versionPage = entry; }}
+                    aria-haspopup="dialog" disabled={busy || !account.approved}>{$translate('Publier une nouvelle version', 'Publish a new version')}</Button>
                   <Button size="sm" variant="danger" onclick={() => remove(entry)} disabled={busy}>{$translate('Supprimer', 'Delete')}</Button>
                 </div>
               </Card>
@@ -159,3 +152,14 @@
     {#if copyStatus}<Alert title={copyStatus} />{/if}
   </section>
 </main>
+
+<!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
+{#if versionPage}
+  <PublishVersion pageId={versionPage.id} pageTitle={versionPage.title}
+    onclose={() => { versionPage = undefined; }}
+    onpublished={() => {
+      versionPage = undefined;
+      copyStatus = $translate('Nouvelle version publiée.', 'New version published.');
+      void loadList(adminView);
+    }} />
+{/if}

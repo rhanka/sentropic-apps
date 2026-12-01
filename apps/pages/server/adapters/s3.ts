@@ -489,6 +489,8 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
         if (existing && (existing.ownerIss !== page.ownerIss || existing.ownerSub !== page.ownerSub)) {
           throw codedError('forbidden', 'Only the owner can publish to this page.');
         }
+        // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+        // Same-id republication under a new release id overwrites meta.json only after the new release files exist.
         const keys = files.map((file) => {
           assertSafeRelPath(file.path);
           return releaseFileKey(prefix, page.id, page.releaseId, file.path);

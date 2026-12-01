@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, createSecretKey, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { normalizeEmail } from '../../core/src/email.ts';
 import { LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type OidcSessionPort, type SiteSession } from '../ports.ts';
 
 const CLIENT_ID = 'pages';
@@ -126,7 +127,7 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
     }
     decryptionKeys.push(createSecretKey(options.previousSessionEncryptionKey));
   }
-  const adminEmails = new Set((options.adminEmails ?? '').split(',').map((email) => email.trim().toLowerCase()).filter(Boolean));
+  const adminEmails = new Set((options.adminEmails ?? '').split(',').map(normalizeEmail).filter((email) => email !== undefined));
   const now = options.now ?? Date.now;
   const nowSeconds = () => Math.floor(now() / 1000);
   const callbackUri = siteOrigin + OAUTH_CALLBACK_PATH;
@@ -305,7 +306,8 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
       if (!cookies) throw new DuplicateCookieError();
       const session = open<SiteSession>(SESSION_COOKIE, cookies.get(SESSION_COOKIE));
       if (!session || session.iss !== issuer) return null;
-      return { ...session, admin: session.emailVerified && adminEmails.has(session.email.toLowerCase()) };
+      const email = normalizeEmail(session.email);
+      return { ...session, admin: session.emailVerified && email !== undefined && adminEmails.has(email) };
     },
   };
 }

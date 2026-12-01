@@ -4,6 +4,7 @@
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, loginUrl, logout, pageError, pages, siteLogin } from './api.ts';
   import { locale, setLocale, translate } from './locale.ts';
+  import PublishVersion from './PublishVersion.svelte';
   import Reader from './Reader.svelte';
   import Sharing from './Sharing.svelte';
   import Upload from './Upload.svelte';
@@ -13,8 +14,9 @@
   const accountReady = reader && !artifactId ? Promise.resolve(null) : siteLogin.siteAccount();
   let account = $state<Account | null>(null);
   let gate = $state<ReaderGate>();
-  let sharingDialog = $state<HTMLDialogElement>();
   let sharingOpen = $state(false);
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+  let versionOpen = $state(false);
   let pageActionBusy = $state(false);
   let error = $state('');
   let copyStatus = $state('');
@@ -59,15 +61,15 @@
     }
   }
 
-  function openSharing() {
-    sharingOpen = true;
-    sharingDialog?.showModal();
-  }
-
   const actions = $derived([
     { value: 'copy', label: $translate('Copier le lien', 'Copy link'), onclick: copyPage },
     { value: 'standalone', label: $translate('Ouvrir seule', 'Open on its own'),
       onclick: () => window.open(location.pathname + '?view=page', '_blank', 'noopener') },
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+    ...(artifactId && gate?.canShare ? [{
+      value: 'version', label: $translate('Publier une nouvelle version', 'Publish a new version'),
+      onclick: () => { versionOpen = true; },
+    }] : []),
     ...(page?.canDelete ? [{
       value: 'delete', label: $translate('Supprimer', 'Delete'), danger: true,
       disabled: pageActionBusy, onclick: removePage,
@@ -104,7 +106,7 @@
           {#snippet extraSelectors()}
             {#if page}
               {#if gate?.canShare}
-                <button type="button" class="st-appHeader__control" aria-haspopup="dialog" onclick={openSharing}>
+                <button type="button" class="st-appHeader__control" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
                   {$translate('Partager', 'Share')}
                 </button>
               {/if}
@@ -122,16 +124,13 @@
 
       {#if reader}<Reader bind:gate {accountReady} onLegacyAccount={(current) => { account = current; }} />{:else}<Upload {accountReady} />{/if}
 
-      {#if !standalone && gate?.canShare}
-        <dialog class="sharing-dialog" bind:this={sharingDialog} aria-labelledby="sharing-title" onclose={() => { sharingOpen = false; }}>
-          <div class="sharing-heading">
-            <h2 id="sharing-title">{$translate('Partager la page', 'Share page')}</h2>
-            <form method="dialog">
-              <button type="submit" class="st-appHeader__control">{$translate('Fermer', 'Close')}</button>
-            </form>
-          </div>
-          {#if sharingOpen}<Sharing />{/if}
-        </dialog>
+      {#if sharingOpen && page && gate?.owner}
+        <Sharing title={page.title} author={page.author} owner={gate.owner} onclose={() => { sharingOpen = false; }} />
+      {/if}
+      {#if versionOpen && artifactId && page && gate?.canShare}
+        <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
+        <PublishVersion pageId={artifactId} pageTitle={page.title}
+          onclose={() => { versionOpen = false; }} onpublished={() => location.reload()} />
       {/if}
     </div>
   {/snippet}
