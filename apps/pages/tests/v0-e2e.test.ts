@@ -141,6 +141,11 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and shares pages t
       const frameWidth = box.width;
       assert.equal(await reader.locator('html').evaluate((root) => root.scrollWidth), width);
       assert.equal(await release.locator('html').evaluate((root) => root.scrollWidth), frameWidth);
+      // The page title stays readable in the narrow header instead of collapsing to « T… ».
+      const titleWidth = await reader.getByRole('link', { name: title, exact: true })
+        .evaluate((link) => link.getBoundingClientRect().width);
+      assert.ok(titleWidth >= 140 || await reader.getByRole('link', { name: title, exact: true })
+        .evaluate((link) => link.scrollWidth <= link.clientWidth + 1), `page title only ${titleWidth}px wide at ${width}px`);
     }
 
     if (file === zip) {
