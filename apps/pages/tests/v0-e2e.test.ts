@@ -228,8 +228,7 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and shares pages t
   const who = dialog.getByRole('combobox', { name: 'Nom ou e-mail' });
   await who.fill('Louise');
   const results = dialog.getByRole('listbox', { name: 'Résultats de recherche' });
-  await results.getByText(/l…e@example\.test \(6\)/).waitFor();
-  await results.getByText(/l…z@example\.test \(8\)/).waitFor();
+  await results.getByText('l***@example.test').nth(1).waitFor();
   assert.equal(await results.getByText('Saisissez l’adresse e-mail exacte pour confirmer.').count(), 2);
   assert.equal(await results.locator('[role=option][aria-disabled=true]').count(), 2);
   await who.fill('louise@example.test');
