@@ -295,6 +295,14 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     return { page, accessGrantId };
   }
 
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+  // Only the owner replaces content at the same link; admins can take a page down, not rewrite it.
+  async function requirePageOwner(input: unknown, actor: SiteActor) {
+    const page = await loadPage(pageId(input));
+    if (!page || !ownsPage(page, actor)) throw new RequestError(404, 'page_not_found');
+    return page;
+  }
+
   async function requirePageManager(input: unknown, actor: SiteActor) {
     const page = await loadPage(pageId(input));
     if (!page || (!ownsPage(page, actor) && !actor.admin)) throw new RequestError(404, 'page_not_found');
@@ -312,7 +320,7 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     const params = query(route);
     // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
     const existingId = params.get('pageId');
-    if (existingId !== null) await requirePageManager(existingId, actor);
+    if (existingId !== null) await requirePageOwner(existingId, actor);
     countUpload(actor);
     checkLength(route.req, ZIP_LIMITS.maxRequestBytes);
     const title = params.get('title')?.trim() ?? '';
@@ -339,7 +347,7 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
     if (existingId !== null) {
       return writePage(existingId, async (id) => {
-        const page = await requirePageManager(id, actor);
+        const page = await requirePageOwner(id, actor);
         await pages.publishPage({ ...page, ...release, title: title || page.title }, files);
         return published(id);
       });

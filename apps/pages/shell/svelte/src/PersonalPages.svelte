@@ -137,8 +137,10 @@
                 <div class="page-actions">
                   <Button size="sm" variant="secondary" onclick={() => copy(entry)}>{$translate('Copier le lien', 'Copy link')}</Button>
                   <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
-                  <Button size="sm" variant="secondary" onclick={() => { versionPage = entry; }}
-                    aria-haspopup="dialog" disabled={busy || !account.approved}>{$translate('Publier une nouvelle version', 'Publish a new version')}</Button>
+                  {#if !adminView}
+                    <Button size="sm" variant="secondary" onclick={() => { versionPage = entry; }}
+                      aria-haspopup="dialog" disabled={busy || !account.approved}>{$translate('Publier une nouvelle version', 'Publish a new version')}</Button>
+                  {/if}
                   <Button size="sm" variant="danger" onclick={() => remove(entry)} disabled={busy}>{$translate('Supprimer', 'Delete')}</Button>
                 </div>
               </Card>
