@@ -161,6 +161,7 @@ function releaseMime(segments: string[]) {
   return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
 }
 
+// TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
 export function createRawRouter(site: string, reader: ReleaseReaderPort, verifier: ReaderGrantVerifier,
   hasReaderGrant: PageAccessPort['hasReaderGrant'], isCurrentRelease: (id: string, releaseId: string) => Promise<boolean>) {
   const document = (route: Route) => route.req.headersDistinct['sec-fetch-dest']?.includes('document');
@@ -172,6 +173,7 @@ export function createRawRouter(site: string, reader: ReleaseReaderPort, verifie
     const nonce = readCookie(route.req, nonceCookie);
     if (flowId !== nonce || typeof ticketId !== 'string') return forbidden();
     const grant = verifier.redeem(ticketId, id, nonce);
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
     if (!grant || !await active(id, grant.accessGrantId) || !await isCurrentRelease(id, grant.releaseId)) return notFound();
     const headers = new Headers();
     headers.append('Set-Cookie', rawCookie(nonceCookie, '', 0));
@@ -308,6 +310,7 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
   async function upload(route: Route, actor: SiteActor) {
     if (!actor.emailVerified) return forbidden();
     const params = query(route);
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
     const existingId = params.get('pageId');
     if (existingId !== null) await requirePageManager(existingId, actor);
     countUpload(actor);
@@ -333,6 +336,7 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
       files: files.map(({ path, size, mime }) => ({ path, size, mime })),
     };
     const published = (id: string) => Response.json({ artifactId: id, url: `${route.origin}/p/${id}` }, { status: 201 });
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
     if (existingId !== null) {
       return writePage(existingId, async (id) => {
         const page = await requirePageManager(id, actor);

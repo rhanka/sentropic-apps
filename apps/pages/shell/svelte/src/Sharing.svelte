@@ -175,7 +175,7 @@
         bind:value={input}
         {options}
         filterOptions={false}
-        onselect={selectRecipient}
+        onchange={selectRecipient}
       >
         {#snippet optionContent(option)}
           {@const suggestion = options.find(({ value }) => value === option.value)}

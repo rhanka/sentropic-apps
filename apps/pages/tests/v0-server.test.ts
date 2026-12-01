@@ -273,6 +273,7 @@ test('email sharing binds at verified login to one principal and cannot follow t
   assert.equal((await call(page, { headers: { Cookie: cancelledSession } })).status, 404);
 });
 
+// TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
 test('publishing a new version keeps page identity and grants and new raw grants serve only that release', async (t) => {
   const { call, idp, s3, storage } = await start(t, { PAGES_MAX_PAGES_PER_USER: '1' });
   const owner = await signIn(call, (url) => idp.authorize(url, {

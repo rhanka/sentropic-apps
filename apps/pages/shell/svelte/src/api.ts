@@ -67,6 +67,7 @@ export function pageError(cause: unknown, fallback: string, messages: Record<str
 }
 
 export const v0Pages = {
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   async publish(title: string, file: File, pageId?: string) {
     const extension = /\.(html|zip)$/i.exec(file.name)?.[1].toLowerCase();
     if (!extension) throw new Error('Choisissez un fichier .html ou .zip.');
