@@ -37,10 +37,45 @@
     if (!artifactId || disposed) return;
     clearTimeout(renewal);
     // A fresh bridge asks for a new nonce after the 30 s cooldown and before the 55 s grant expires.
-    renewal = setTimeout(() => {
+    renewal = setTimeout(refresh, 40_000);
+  }
+
+  async function refresh() {
+    if (!artifactId || disposed) return;
+    try {
+      const access = await pages.readerGate();
+      if (disposed) return;
+      if (access.releaseId !== gate?.releaseId) {
+        reading = false;
+        error = '';
+        openRelease(artifactId, access);
+      }
+    } catch (cause) {
+      error = pageError(cause, 'Impossible de renouveler l’accès à la page.');
+    }
+    if (!disposed && !gate?.consentRequired) {
       handshake += 1;
       renew();
-    }, 40_000);
+    }
+  }
+
+  function openRelease(id: string, access: ReaderGate) {
+    handleMessage = controlReaderBridge(
+      () => bridge,
+      { artifactId: id, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: 'stable' },
+      pages,
+      () => {
+        reading = true;
+        error = '';
+        renew();
+      },
+      () => {
+        if (!artifactId) reading = false;
+        error = reading ? 'Impossible de renouveler l’accès à la page.' : readerError;
+        renew();
+      },
+    );
+    gate = access;
   }
 
   async function load() {
@@ -66,22 +101,7 @@
         id = current.artifactId;
       }
       const access = await pages.readerGate();
-      handleMessage = controlReaderBridge(
-        () => bridge,
-        { artifactId: id, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: 'stable' },
-        pages,
-        () => {
-          reading = true;
-          error = '';
-          renew();
-        },
-        () => {
-          if (!artifactId) reading = false;
-          error = reading ? 'Impossible de renouveler l’accès à la page.' : readerError;
-          renew();
-        },
-      );
-      gate = access;
+      openRelease(id, access);
       if (!access.consentRequired) renew();
     } catch (cause) {
       error = artifactId ? pageError(cause, readerError) : readerError;

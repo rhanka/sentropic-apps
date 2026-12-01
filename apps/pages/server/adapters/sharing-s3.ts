@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { GrantRecord } from '@sentropic/artifacts/server/access';
 import { createKeyMutex, maskEmailHint, type DirectoryPerson, type KeyMutex } from '@sentropic/artifacts/server/ports';
+import { normalizeEmail } from '../../core/src/email.ts';
+import type { ShareRole } from '../../core/src/ports/pages.ts';
 import { pageIdPattern } from '../../shell/svelte/host.ts';
-import { normalizeEmail } from '../email.ts';
 import type { PageAccessPort, SiteActor, SiteObjectStorePort } from '../ports.ts';
 import { pagePrefix, userKeyFor } from './s3.ts';
 
@@ -10,7 +11,7 @@ type DirectoryRow = DirectoryPerson & { iss: string; sub: string; verifiedEmailA
 type GrantAudit = { createdAt: number; grantedBy: string; grantedVia: 'directory' | 'email' };
 type BoundGrant = GrantRecord & { grant: 'read' };
 type PendingGrant = { email: string; expiresAt?: number };
-type Grant = (BoundGrant | PendingGrant) & Partial<GrantAudit>;
+type Grant = (BoundGrant | PendingGrant) & Partial<GrantAudit> & { role?: ShareRole };
 
 const PENDING_GRANT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const resultLimit = 10;
@@ -18,6 +19,7 @@ const batchSize = 20;
 const fold = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 const principalId = ({ iss, sub }: Pick<DirectoryRow, 'iss' | 'sub'>) => userKeyFor(iss, sub);
 const personError = (code = 'person_not_shareable') => Object.assign(new Error(code), { code });
+const roleOf = (grant: Grant): ShareRole => grant.role === 'viewer' ? 'viewer' : 'commenter';
 
 function isRow(row: unknown): row is Record<string, unknown> {
   return typeof row === 'object' && row !== null;
@@ -132,16 +134,16 @@ export function createPageAccess(store: SiteObjectStorePort, prefix: string, pag
           if (!hasFreshVerification(person, now())) return;
           const { createdAt, grantedBy, grantedVia } = grant;
           if (alreadyShared) await store.delete(key);
-          else await put(key, { principalId: principalId(person), grant: 'read', createdAt, grantedBy, grantedVia });
+          else await put(key, { principalId: principalId(person), grant: 'read', role: roleOf(grant), createdAt, grantedBy, grantedVia });
         }
         await store.delete(pointer);
       });
     }
   }
 
-  async function share(principal: string, grants: Grant[], key: string, audit: GrantAudit) {
+  async function share(principal: string, grants: Grant[], key: string, audit: GrantAudit, role: ShareRole) {
     if (grants.some((row) => 'principalId' in row && row.principalId === principal)) return;
-    await put(key, { principalId: principal, grant: 'read', ...audit });
+    await put(key, { principalId: principal, grant: 'read', role, ...audit });
   }
 
   return {
@@ -191,31 +193,34 @@ export function createPageAccess(store: SiteObjectStorePort, prefix: string, pag
           : { userRef, displayName, emailHint: emailHint(person) };
       });
     },
-    async listAccess(id) {
+    async listAccess(id, ownerPrincipal) {
       return pageWrites.runSerialized(id, async () => {
         const access = [];
         for await (const { id: grantId, row } of entries(grantsPrefix(id), isGrant)) {
           if ('email' in row) {
             if (isExpired(row)) await removePending(id, grantId, row.email);
-            else access.push({ grantId, displayName: '', emailHint: maskEmailHint(row.email), pending: true });
-          } else {
+            else access.push({ grantId, displayName: '', emailHint: maskEmailHint(row.email), pending: true, role: roleOf(row) });
+          } else if (row.principalId !== ownerPrincipal) {
             const person = await read(personKey(row.principalId), isPerson);
-            access.push({ grantId, displayName: person?.displayName ?? 'Membre', emailHint: person ? emailHint(person) : '', pending: false });
+            access.push({ grantId, displayName: person?.displayName ?? 'Membre', emailHint: person ? emailHint(person) : '', pending: false, role: roleOf(row) });
           }
         }
         return access;
       });
     },
-    async setAccess(id, change, actor) {
-      if ('revoke' in change) {
-        const key = grantKey(id, change.revoke);
+    async setAccess(id, change, actor, ownerPrincipal) {
+      if ('revoke' in change || 'grantId' in change) {
+        const grantId = 'revoke' in change ? change.revoke : change.grantId;
+        const key = grantKey(id, grantId);
         const row = await read(key, isGrant);
         if (!row) return;
-        if ('email' in row) await removePending(id, change.revoke, row.email);
-        else await store.delete(key);
+        if ('email' in row && ('revoke' in change || isExpired(row))) await removePending(id, grantId, row.email);
+        else if ('revoke' in change) await store.delete(key);
+        else if (!('principalId' in row) || row.principalId !== ownerPrincipal) await put(key, { ...row, role: change.role });
         return;
       }
 
+      const role = change.role ?? 'commenter';
       const grants: Grant[] = [];
       for await (const { id: grantId, row } of entries(grantsPrefix(id), isGrant)) {
         if ('email' in row && isExpired(row)) await removePending(id, grantId, row.email);
@@ -230,7 +235,8 @@ export function createPageAccess(store: SiteObjectStorePort, prefix: string, pag
         const identity = publicIdentity(person);
         const [collision] = await findPeople((row) => row.userRef !== person.userRef && publicIdentity(row) === identity, 1);
         if (collision) throw personError();
-        await share(principalId(person), grants, key, { grantedBy, createdAt: now(), grantedVia: 'directory' });
+        const principal = principalId(person);
+        if (principal !== ownerPrincipal) await share(principal, grants, key, { grantedBy, createdAt: now(), grantedVia: 'directory' }, role);
         return;
       }
 
@@ -248,11 +254,13 @@ export function createPageAccess(store: SiteObjectStorePort, prefix: string, pag
       }
       const createdAt = now();
       const audit = { createdAt, grantedBy, grantedVia: 'email' } as const;
-      if (matches.length === 1 && hasFreshVerification(matches[0], createdAt)) {
-        await share(principalId(matches[0]), grants, key, audit);
+      const [person] = matches;
+      if (person && (principalId(person) === ownerPrincipal || hasFreshVerification(person, createdAt))) {
+        const principal = principalId(person);
+        if (principal !== ownerPrincipal) await share(principal, grants, key, audit, role);
         await store.delete(pointer);
       } else {
-        await put(key, { email, expiresAt: createdAt + PENDING_GRANT_TTL_MS, ...audit });
+        await put(key, { email, expiresAt: createdAt + PENDING_GRANT_TTL_MS, role, ...audit });
       }
     },
   };

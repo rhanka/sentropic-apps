@@ -92,7 +92,8 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
           lookupAttemptsPerHour: limit('PAGES_LOOKUP_ATTEMPTS_PER_HOUR', env.PAGES_LOOKUP_ATTEMPTS_PER_HOUR, 30),
         }),
-        rawRoute: createRawRouter(site, reader, verifier, access.hasReaderGrant),
+        rawRoute: createRawRouter(site, reader, verifier, access.hasReaderGrant,
+          async (id, releaseId) => (await pages.getPage(id))?.releaseId === releaseId),
       };
     } finally {
       for (const name of secretNames) delete env[name];

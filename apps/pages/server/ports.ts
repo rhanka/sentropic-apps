@@ -69,8 +69,8 @@ export interface PageAccessPort {
   readerGrant(pageId: string, actor: SiteActor): Promise<string | undefined>;
   hasReaderGrant(pageId: string, grantId: string): Promise<boolean>;
   lookupPeople(query: string): Promise<SharePerson[]>;
-  listAccess(pageId: string): Promise<PageAccessEntry[]>;
-  setAccess(pageId: string, change: PageAccessChange, actor: SiteActor): Promise<void>;
+  listAccess(pageId: string, ownerPrincipal?: string): Promise<PageAccessEntry[]>;
+  setAccess(pageId: string, change: PageAccessChange, actor: SiteActor, ownerPrincipal?: string): Promise<void>;
 }
 
 export type ReaderGrantScope = { pageId: string; releaseId: string; nonce: string; accessGrantId: string | null };

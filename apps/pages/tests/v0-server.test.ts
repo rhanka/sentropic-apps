@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import type { TestContext } from 'node:test';
 import { test } from 'node:test';
 import { createPagesServer } from '../server/app.ts';
@@ -248,7 +249,7 @@ test('email sharing binds at verified login to one principal and cannot follow t
   const list = async () => JSON.parse((await call(`/api/artifacts_list_access?pageId=${artifactId}`, { headers: { Cookie: owner } })).body);
   assert.equal((await post(set, { pageId: artifactId, email: ' Future-Reader@Example.test ' })).status, 204);
   const [pending] = await list();
-  assert.deepEqual(pending, { grantId: pending.grantId, displayName: '', emailHint: 'f***@example.test', pending: true });
+  assert.deepEqual(pending, { grantId: pending.grantId, displayName: '', emailHint: 'f***@example.test', pending: true, role: 'commenter' });
   const login = (sub: string, verified: unknown, address = email) => signIn(call, (url) => idp.authorize(url, {
     claims: { sub, email: address, email_verified: verified, name: 'Future Reader' },
   }));
@@ -270,6 +271,98 @@ test('email sharing binds at verified login to one principal and cannot follow t
   assert.equal((await post(set, { pageId: artifactId, revoke: cancelled.grantId })).status, 204);
   const cancelledSession = await login('cancelled-sub', true, 'cancelled@example.test');
   assert.equal((await call(page, { headers: { Cookie: cancelledSession } })).status, 404);
+});
+
+test('publishing a new version keeps page identity and grants and new raw grants serve only that release', async (t) => {
+  const { call, idp, s3, storage } = await start(t, { PAGES_MAX_PAGES_PER_USER: '1' });
+  const owner = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'version-owner', email: 'owner@example.test', name: 'Page owner' },
+  }));
+  const reader = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'version-reader', email: 'reader@example.test', name: 'Page reader' },
+  }));
+  const admin = await signIn(call, idp.authorize);
+  const post = (session: string, path: string, input: object) => call(path, {
+    method: 'POST', headers: { ...sameOrigin(site), Cookie: session }, body: JSON.stringify(input),
+  });
+  const upload = (session: string, params: Record<string, string>, body: string | Uint8Array, format = 'text/html') =>
+    call('/upload/publish?' + new URLSearchParams(params), {
+      method: 'POST', headers: { ...sameOrigin(site), Cookie: session, 'Content-Type': format }, body,
+    });
+  const zip = await readFile(new URL('./fixtures/v0/album.zip', import.meta.url));
+  const initial = await upload(owner, { title: 'First title' }, zip, 'application/zip');
+  assert.equal(initial.status, 201, initial.body);
+  const { artifactId: pageId, url } = JSON.parse(initial.body);
+  const host = `${pageId}.${rawBase}`;
+  const targetOrigin = `https://${host}`;
+  const get = (session: string, path: string) => call(path, { headers: { Cookie: session } });
+  const gate = async () => JSON.parse((await get(reader, `/reader-gate?pageId=${pageId}`)).body);
+  const listAccess = async () => JSON.parse((await get(owner, `/api/artifacts_list_access?pageId=${pageId}`)).body);
+  assert.equal((await post(owner, '/api/artifacts_set_access', { pageId, email: 'reader@example.test', role: 'viewer' })).status, 204);
+  const grants = await listAccess();
+  assert.equal(grants[0].role, 'viewer');
+  assert.equal((await post(owner, '/api/artifacts_set_access', { pageId, grantId: grants[0].grantId, role: 'admin' })).status, 400);
+
+  function consent(releaseId: string) {
+    return post(reader, '/reader-consents/grant', { pageId, releaseId });
+  }
+  async function ticket(releaseId: string, status: number) {
+    const nonceResponse = await call('/_reader/nonce', { host });
+    const { nonce } = JSON.parse(nonceResponse.body);
+    const issued = await post(reader, '/reader-activation', { artifactId: pageId, releaseId, targetOrigin, channel: 'stable', nonce });
+    assert.equal(issued.status, status, issued.body);
+    return () => call('/_reader/activate', {
+      host, method: 'POST', headers: {
+        ...sameOrigin(targetOrigin), Cookie: cookie(nonceResponse.headers, nonceName), 'X-Artifact-Activation': '1',
+      }, body: issued.body,
+    });
+  }
+  const first = await gate();
+  assert.equal((await consent(first.releaseId)).status, 204);
+  const earlier = await (await ticket(first.releaseId, 200))();
+  const stale = await ticket(first.releaseId, 200);
+  const raw = (path: string, grant: string) => call(path, { host, headers: { Cookie: grant } });
+  const oldGrant = cookie(earlier.headers, grantName);
+  assert.equal((await raw('/suite.json', oldGrant)).status, 200);
+
+  assert.equal((await upload(reader, { pageId }, testHtml)).status, 404);
+  assert.equal((await upload(owner, { pageId, title: 'Invalid' }, 'broken zip', 'application/zip')).status, 400);
+  assert.equal((await gate()).releaseId, first.releaseId);
+  const replacement = await upload(owner, { pageId, title: 'Second title' }, testHtml);
+  assert.equal(replacement.status, 201, replacement.body);
+  assert.deepEqual(JSON.parse(replacement.body), { artifactId: pageId, url });
+  const second = await gate();
+  assert.notEqual(second.releaseId, first.releaseId);
+  assert.equal(second.page.title, 'Second title');
+  assert.equal(second.page.createdAt, first.page.createdAt);
+  assert.equal(second.consentRequired, true);
+  assert.deepEqual(await listAccess(), grants);
+  const owned = await post(owner, '/api/artifacts_list', { workspaceRef: 'personal' });
+  assert.deepEqual(JSON.parse(owned.body), [{ id: pageId, title: 'Second title', createdAt: first.page.createdAt }]);
+  assert.ok(storage.objects.has(`preprod/pages/${pageId}/releases/${first.releaseId}/files/suite.json`));
+  const writes = s3.requests.filter(({ op }) => op === 'PUT').map(({ key }) => key);
+  assert.ok(writes.indexOf(`preprod/pages/${pageId}/releases/${second.releaseId}/files/index.html`) <
+    writes.lastIndexOf(`preprod/pages/${pageId}/meta.json`));
+
+  assert.equal((await stale()).status, 404);
+  await ticket(first.releaseId, 403);
+  assert.equal((await consent(second.releaseId)).status, 204);
+  const current = await (await ticket(second.releaseId, 200))();
+  const currentGrant = cookie(current.headers, grantName);
+  const currentPage = await raw('/index.html', currentGrant);
+  assert.equal(currentPage.status, 200);
+  assert.equal(currentPage.body, testHtml);
+  assert.equal((await raw('/suite.json', currentGrant)).status, 404);
+  assert.equal((await raw('/suite.json', oldGrant)).status, 200);
+
+  const adminVersion = await upload(admin, { pageId }, zip, 'application/zip');
+  assert.equal(adminVersion.status, 201, adminVersion.body);
+  const third = await gate();
+  assert.notEqual(third.releaseId, second.releaseId);
+  assert.equal(third.page.title, second.page.title);
+  assert.equal(third.page.author, 'Page owner');
+  assert.deepEqual(await listAccess(), grants);
+  assert.deepEqual(JSON.parse((await post(admin, '/api/artifacts_list', {})).body), []);
 });
 
 test('directory search caps results and exposes opaque references and masked emails', async (t) => {
