@@ -28,7 +28,7 @@ test('comments lock header pins the exact runtime set', () => {
     pg: plan.pins.pg,
   });
   assert.deepEqual(lock.packages[''].devDependencies, { '@types/pg': plan.pins['@types/pg'] });
-  assert.equal(plan.recordCount, 122);
+  assert.equal(plan.recordCount, 123);
   assert.equal(plan.groupCount, plan.groups.length);
 });
 
