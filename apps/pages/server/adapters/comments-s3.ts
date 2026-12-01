@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { isComment, type Comment } from '@sentropic/comments';
+import { COMMENT_MAX_CHARS } from '../../core/src/ports/pages.ts';
 import type { CommentsPort, PageComment, SiteActor, SiteObjectStorePort } from '../ports.ts';
 import { assertSafeId, codedError, commentsPrefix, normalizeTierPrefix, userKeyFor } from './s3.ts';
 
@@ -11,7 +13,7 @@ import { assertSafeId, codedError, commentsPrefix, normalizeTierPrefix, userKeyF
 // stored literally (callers escape on render); it is capped at 4,000
 // characters and each user gets a per-minute write budget.
 
-export const COMMENT_MAX_CHARS = 4000;
+export { COMMENT_MAX_CHARS };
 
 export type CommentsStoreOptions = {
   prefix: string;
@@ -34,13 +36,31 @@ const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 const commentTimestamp = /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z-/;
 
-const isComment = (value: unknown): value is PageComment => {
-  if (typeof value !== 'object' || value === null) return false;
-  const row = value as Record<string, unknown>;
-  return typeof row.id === 'string' && typeof row.pageId === 'string' &&
-    typeof row.authorIss === 'string' && typeof row.authorSub === 'string' &&
-    typeof row.authorName === 'string' && typeof row.text === 'string' &&
-    typeof row.createdAt === 'string';
+const commentIdFromKey = (key: string, dir: string): string | undefined => {
+  if (!key.startsWith(dir)) return;
+  const filename = key.slice(dir.length);
+  const timestamp = commentTimestamp.exec(filename);
+  if (!timestamp || filename.includes('/') || !filename.endsWith('.json')) return;
+  return filename.slice(timestamp[0].length, -'.json'.length) || undefined;
+};
+
+// Adapt the S3 row to the shared model while keeping existing rows and the port compatible.
+const toComment = (value: unknown, tier: string): Comment | undefined => {
+  if (typeof value !== 'object' || value === null) return;
+  const row = value as Partial<PageComment>;
+  if (typeof row.authorIss !== 'string' || typeof row.authorSub !== 'string' || typeof row.authorName !== 'string') return;
+  const userId = userKeyFor(row.authorIss, row.authorSub);
+  const comment = {
+    id: row.id,
+    tenant: { tenantId: tier, workspaceId: row.pageId, userId },
+    target: { kind: 'artifact', id: row.pageId },
+    threadId: row.id,
+    author: { kind: 'human', id: userId, displayLabel: row.authorName },
+    state: 'open',
+    body: row.text,
+    createdAt: row.createdAt,
+  };
+  if (isComment(comment)) return comment;
 };
 
 export function createCommentsStore(
@@ -79,13 +99,17 @@ export function createCommentsStore(
     return `${commentsPrefix(prefix, pageId)}/`;
   };
 
-  const canDelete = (comment: PageComment, actor: SiteActor): boolean => {
-    if (actor.iss === comment.authorIss && actor.sub === comment.authorSub) return true;
+  const canDelete = (comment: Comment, actor: SiteActor): boolean => {
+    if (comment.author.id === userKeyFor(actor.iss, actor.sub)) return true;
     if (!actor.emailVerified) return false;
     return actor.admin || isAdminEmail(actor.email, adminEmails);
   };
 
   return {
+    async countComments(pageId: string): Promise<number> {
+      const dir = scope(pageId);
+      return (await store.list(dir)).filter((key) => commentIdFromKey(key, dir)).length;
+    },
     async listComments(pageId: string): Promise<PageComment[]> {
       const keys = await store.list(scope(pageId));
       const settled = await Promise.allSettled(keys.map((key) => store.get(key)));
@@ -94,7 +118,7 @@ export function createCommentsStore(
         if (result.status !== 'fulfilled' || !result.value) continue;
         try {
           const parsed: unknown = JSON.parse(textDecoder.decode(result.value.bytes));
-          if (isComment(parsed) && parsed.pageId === pageId) comments.push(parsed);
+          if (toComment(parsed, prefix)?.target.id === pageId) comments.push(parsed as PageComment);
         } catch {
           continue;
         }
@@ -109,7 +133,7 @@ export function createCommentsStore(
         throw codedError('invalid_text', `Comment text must be 1 to ${maxChars} characters.`);
       }
       const at = now();
-      const comment: PageComment = {
+      const row: PageComment = {
         id: newId(),
         pageId,
         authorIss: actor.iss,
@@ -118,33 +142,30 @@ export function createCommentsStore(
         text,
         createdAt: new Date(at).toISOString(),
       };
-      if (!comment.id || comment.id.includes('/')) throw codedError('invalid_text', 'Comment id is invalid.');
-      checkBudget(userKeyFor(actor.iss, actor.sub), at);
+      const comment = toComment(row, prefix);
+      if (!comment?.id || comment.id.includes('/')) throw codedError('invalid_text', 'Comment is invalid.');
+      checkBudget(comment.author.id, at);
       await store.put(`${dir}${comment.createdAt}-${comment.id}.json`, {
         contentType: 'application/json',
-        bytes: textEncoder.encode(JSON.stringify(comment)),
+        bytes: textEncoder.encode(JSON.stringify(row)),
       });
-      return comment;
+      return row;
     },
     async deleteComment(pageId: string, commentId: string, actor: SiteActor): Promise<void> {
       const dir = scope(pageId);
       if (!commentId || commentId.includes('/')) throw codedError('comment_not_found', 'Comment was not found.');
       const keys = await store.list(dir);
-      const key = keys.find((candidate) => {
-        if (!candidate.startsWith(dir)) return false;
-        const filename = candidate.slice(dir.length);
-        const timestamp = commentTimestamp.exec(filename);
-        return timestamp !== null && filename.slice(timestamp[0].length) === `${commentId}.json`;
-      });
+      const key = keys.find((candidate) => commentIdFromKey(candidate, dir) === commentId);
       if (!key) throw codedError('comment_not_found', 'Comment was not found.');
       const found = await store.get(key);
       if (!found) throw codedError('comment_not_found', 'Comment was not found.');
-      let comment: PageComment;
+      let comment: Comment | undefined;
       try {
-        const parsed: unknown = JSON.parse(textDecoder.decode(found.bytes));
-        if (!isComment(parsed) || parsed.id !== commentId || parsed.pageId !== pageId) throw new Error('bad comment');
-        comment = parsed;
+        comment = toComment(JSON.parse(textDecoder.decode(found.bytes)), prefix);
       } catch {
+        throw codedError('comment_not_found', 'Comment was not found.');
+      }
+      if (comment?.id !== commentId || comment.target.id !== pageId) {
         throw codedError('comment_not_found', 'Comment was not found.');
       }
       if (!canDelete(comment, actor)) throw codedError('forbidden', 'Only the author or an admin can delete this comment.');

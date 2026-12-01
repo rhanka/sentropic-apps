@@ -12,14 +12,15 @@ import type {
 //
 // Two identities share one bucket layout under a tier prefix (`preprod`
 // or `prod`): a WRITER used by the site for publishing, and a READER used
-// by raw to serve release files. Raw reads must always go through the
-// reader key; only `getFile` uses reader credentials.
+// by raw to serve release files. Raw release bytes always go through the
+// reader key. The site checks nominations with the writer-backed store.
 //
 // Key layout (all keys are relative to the bucket):
 // - `<prefix>/pages/<page-id>/releases/<release-id>/files/<path>` release bytes
 // - `<prefix>/pages/<page-id>/meta.json` page metadata (written after files)
 // - `<prefix>/users/<user-key>/pages/<page-id>.json` owner index (written last)
 // - `<prefix>/pages/<page-id>/comments/<iso-ts>-<comment-id>.json` comments
+// - `<prefix>/pages/<page-id>/access/<grant-id>.json` nominative grants
 //
 // `user-key` is lowercase hex `sha256(iss + "\0" + sub)`.
 

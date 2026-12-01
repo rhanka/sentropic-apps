@@ -1,4 +1,5 @@
 import { createHmac, createSecretKey, timingSafeEqual } from 'node:crypto';
+import { pageIdPattern } from '../shell/svelte/host.ts';
 import type { ReaderGrantScope, ReaderTicketIssuerPort } from './ports.ts';
 
 export const readerCookieAge = 55;
@@ -6,12 +7,12 @@ export const noncePattern = /^[A-Za-z0-9_-]{43}$/;
 const releasePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const redeemedTicketLimit = 10_000;
 
-type Grant = { pageId: string; releaseId: string; exp: number };
+type Grant = { pageId: string; releaseId: string; accessGrantId: string | null; exp: number };
 type Ticket = Grant & { nonce: string };
 
 export interface ReaderGrantVerifier {
-  redeem(ticket: string, pageId: string, nonce: string): string | null;
-  verifyGrant(grant: string, pageId: string): string | null;
+  redeem(ticket: string, pageId: string, nonce: string): { value: string; accessGrantId: string | null } | null;
+  verifyGrant(grant: string, pageId: string): Pick<Grant, 'releaseId' | 'accessGrantId'> | null;
 }
 
 export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
@@ -38,6 +39,7 @@ export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
     try {
       const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as T;
       return claims?.pageId === pageId && typeof claims.releaseId === 'string' && releasePattern.test(claims.releaseId) &&
+        (claims.accessGrantId === null || (typeof claims.accessGrantId === 'string' && pageIdPattern.test(claims.accessGrantId))) &&
         Number.isSafeInteger(claims.exp) && claims.exp > at ? claims : null;
     } catch {
       return null;
@@ -45,8 +47,8 @@ export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
   }
 
   const issuer: ReaderTicketIssuerPort = {
-    async mint({ pageId, releaseId, nonce }: ReaderGrantScope) {
-      return seal('ticket', { pageId, releaseId, nonce, exp: now() + 30_000 });
+    async mint({ pageId, releaseId, nonce, accessGrantId }: ReaderGrantScope) {
+      return seal('ticket', { pageId, releaseId, nonce, accessGrantId, exp: now() + 30_000 });
     },
   };
 
@@ -68,10 +70,12 @@ export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
       if (redeemedTickets.has(value) || redeemedTickets.size >= redeemedTicketLimit) return null;
       redeemedTickets.set(value, ticket.exp);
       nextExpiry = Math.min(nextExpiry, ticket.exp);
-      return seal('grant', { pageId, releaseId: ticket.releaseId, exp: at + readerCookieAge * 1000 });
+      const { releaseId, accessGrantId } = ticket;
+      return { value: seal('grant', { pageId, releaseId, accessGrantId, exp: at + readerCookieAge * 1000 }), accessGrantId };
     },
     verifyGrant(value, pageId) {
-      return open<Grant>('grant', value, pageId, now())?.releaseId ?? null;
+      const grant = open<Grant>('grant', value, pageId, now());
+      return grant && { releaseId: grant.releaseId, accessGrantId: grant.accessGrantId };
     },
   };
   return { issuer, verifier };

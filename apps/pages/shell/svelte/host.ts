@@ -6,13 +6,14 @@ export const pageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 const assets = new Map([
   ['/shell.js', 'text/javascript; charset=utf-8'],
   ['/shell.css', 'text/css; charset=utf-8'],
+  ['/SENT-logo-squared.svg', 'image/svg+xml'],
 ]);
 
 export function createShell(siteOrigin: string, rawBase: string, mode: 'pg0' | 'v0' = 'pg0') {
   const site = new URL(siteOrigin);
   const rawHost = mode === 'v0' ? site.host : `${rawBase}${site.port ? ':' + site.port : ''}`;
   const rawOrigin = (id: string) => `https://${id}.${rawHost}`;
-  const csp = (id?: string) => `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src ${id ? rawOrigin(id) : "'none'"}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
+  const csp = (id?: string) => `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-src ${id ? rawOrigin(id) : "'none'"}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
 
   function artifactId(host = ''): string | undefined {
     const suffix = '.' + site.host;
@@ -30,7 +31,7 @@ export function createShell(siteOrigin: string, rawBase: string, mode: 'pg0' | '
         'X-Content-Type-Options': 'nosniff',
       };
       return new Response(`<!doctype html>
-<html lang="en">
+<html lang="${mode === 'v0' ? 'fr' : 'en'}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pages</title>
