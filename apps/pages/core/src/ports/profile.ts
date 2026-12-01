@@ -2,7 +2,7 @@ import type { Asset } from './pages.ts';
 
 export const maxFileBytes = 4 * 1024 * 1024;
 const maxFiles = 120;
-const maxReleaseBytes = 16 * 1024 * 1024;
+export const maxReleaseBytes = 16 * 1024 * 1024;
 const reserved = new Set(['api', '__artifacts', '__reader', 'livez', 'health', '_reader']);
 
 function isAssetPath(path: string): boolean {

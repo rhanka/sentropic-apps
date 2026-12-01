@@ -1,7 +1,4 @@
 import { mount } from 'svelte';
-import Reader from './Reader.svelte';
-import Upload from './Upload.svelte';
-import './style.css';
+import App from './App.svelte';
 
-const target = document.querySelector('body');
-if (target) mount(target.dataset.mode === 'artifact' ? Reader : Upload, { target });
+mount(App, { target: document.body });

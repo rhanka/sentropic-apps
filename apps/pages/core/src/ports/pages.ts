@@ -12,7 +12,16 @@ export type ArtifactSession = {
   role: Role;
   canRead: boolean;
 };
-export type ReaderGate = { consentRequired: boolean; releaseId: string; targetOrigin: string };
+export type ReaderGate = {
+  consentRequired: boolean;
+  releaseId: string;
+  targetOrigin: string;
+  canShare?: boolean;
+  page?: { title: string; author: string; createdAt: string; canDelete: boolean };
+};
+export type SharePerson = { userRef: string; displayName: string; emailHint: string };
+export type PageAccessEntry = { grantId: string; displayName: string; emailHint: string; pending: boolean };
+export type PageAccessChange = { userRef: string } | { email: string } | { revoke: string };
 export type ReaderActivation = {
   artifactId: string;
   releaseId: string;
@@ -23,7 +32,8 @@ export type ReaderActivation = {
 export type ReaderTicket = { flowId: string; ticketId: string; targetOrigin: string };
 export type Comment = { id: string; author: string; text: string };
 export type CommentTarget = { kind: 'artifact'; id: string };
-export type PageSummary = { id: string; title: string; createdAt: string };
+export const COMMENT_MAX_CHARS = 4000;
+export type PageSummary = { id: string; title: string; createdAt: string; commentCount?: number };
 
 export interface SiteLoginPort {
   siteAccount(): Promise<Account | null>;

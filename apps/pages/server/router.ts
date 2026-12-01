@@ -1,10 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
+import type { KeyMutex } from '@sentropic/artifacts/server/ports';
+import { isCommentTarget } from '@sentropic/comments';
+import type { PageAccessChange, PageSummary } from '../core/src/ports/pages.ts';
 import { assetMime, bundleError } from '../core/src/ports/profile.ts';
 import { pageIdPattern, type createShell } from '../shell/svelte/host.ts';
 import { noncePattern, readerCookieAge, type ReaderGrantVerifier } from './reader-grant.ts';
 import {
-  LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type CommentsPort, type OidcSessionPort, type PageComment,
+  LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type CommentsPort, type OidcSessionPort, type PageAccessPort, type PageComment,
   type PageMetadata, type PageStorePort, type ReaderTicketIssuerPort, type ReleaseFile, type ReleaseReaderPort,
   type SiteActor, type ZipReaderPort,
 } from './ports.ts';
@@ -70,6 +73,7 @@ export class RequestError extends Error {
 const storeErrors = new Map<string, number>([
   ['duplicate_cookie', 400], ['invalid_text', 400], ['forbidden', 403], ['unverified', 403],
   ['page_not_found', 404], ['comment_not_found', 404], ['page_limit', 409], ['rate_limited', 429],
+  ['person_not_shareable', 400], ['invalid_email', 400],
 ]);
 
 export function errorFor(cause: unknown): Response {
@@ -157,17 +161,21 @@ function releaseMime(segments: string[]) {
   return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
 }
 
-export function createRawRouter(site: string, reader: ReleaseReaderPort, verifier: ReaderGrantVerifier) {
+export function createRawRouter(site: string, reader: ReleaseReaderPort, verifier: ReaderGrantVerifier,
+  hasReaderGrant: PageAccessPort['hasReaderGrant']) {
+  const document = (route: Route) => route.req.headersDistinct['sec-fetch-dest']?.includes('document');
+  const active = (id: string, grantId: string | null) => grantId === null || hasReaderGrant(id, grantId);
+
   async function activate(route: Route, id: string) {
     if (!sameOrigin(route) || route.req.headers['x-artifact-activation'] !== '1') return forbidden();
     const { flowId, ticketId } = await json(route.req);
     const nonce = readCookie(route.req, nonceCookie);
     if (flowId !== nonce || typeof ticketId !== 'string') return forbidden();
     const grant = verifier.redeem(ticketId, id, nonce);
-    if (!grant) return forbidden();
+    if (!grant || !await active(id, grant.accessGrantId)) return notFound();
     const headers = new Headers();
     headers.append('Set-Cookie', rawCookie(nonceCookie, '', 0));
-    headers.append('Set-Cookie', rawCookie(grantCookie, grant));
+    headers.append('Set-Cookie', rawCookie(grantCookie, grant.value));
     return new Response(null, { status: 204, headers });
   }
 
@@ -180,9 +188,10 @@ export function createRawRouter(site: string, reader: ReleaseReaderPort, verifie
     if (route.req.method !== 'GET') return notFound();
     const mime = releaseMime(segments);
     if (!mime) return notFound();
-    const releaseId = verifier.verifyGrant(readCookie(route.req, grantCookie), id);
-    if (!releaseId) return unauthorized();
-    const file = await reader.getFile(id, releaseId, segments.join('/'));
+    const grant = verifier.verifyGrant(readCookie(route.req, grantCookie), id);
+    if (!grant || !await active(id, grant.accessGrantId)) return notFound();
+    if (document(route)) return forbidden();
+    const file = await reader.getFile(id, grant.releaseId, segments.join('/'));
     if (!file) return notFound();
     return new Response(Buffer.from(file.bytes), { headers: { 'Content-Type': mime } });
   }
@@ -190,7 +199,7 @@ export function createRawRouter(site: string, reader: ReleaseReaderPort, verifie
   return async (route: Route, id: string) => {
     const segments = rawSegments(route.path);
     if (rawControls.has(segments[0])) return notFound();
-    if (route.req.headersDistinct['sec-fetch-dest']?.includes('document')) return forbidden();
+    if (segments[0] === '_reader' && document(route)) return forbidden();
     switch (`${route.req.method} ${route.path}`) {
       case 'GET /_reader/bridge': return new Response(
         `<!doctype html><meta charset="utf-8"><meta name="pages-parent-origin" content="${site}"><script type="module" src="/_reader/bridge.js"></script>`,
@@ -217,6 +226,8 @@ type SiteOptions = {
   comments: CommentsPort;
   tickets: ReaderTicketIssuerPort;
   consent: ConsentStore;
+  access: PageAccessPort;
+  pageWrites: KeyMutex;
   ready: () => Promise<unknown>;
   uploadAttemptsPerHour: number;
 };
@@ -226,9 +237,20 @@ export const consentKey = (prefix: string, page: PageMetadata, actor: SiteActor)
 
 const browserComment = ({ id, authorName, text }: PageComment) => ({ id, author: authorName, text });
 
-export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, consent, ready, uploadAttemptsPerHour }: SiteOptions) {
+const ownsPage = (page: PageMetadata, actor: SiteActor) => page.ownerIss === actor.iss && page.ownerSub === actor.sub;
+
+function accessChange(input: Record<string, unknown>): PageAccessChange {
+  const changes = Object.keys(input).filter((key) => key !== 'pageId');
+  if (changes.length === 1) {
+    if (typeof input.userRef === 'string' && pageIdPattern.test(input.userRef)) return { userRef: input.userRef };
+    if (typeof input.email === 'string') return { email: input.email };
+    if (typeof input.revoke === 'string' && pageIdPattern.test(input.revoke)) return { revoke: input.revoke };
+  }
+  throw new RequestError(400, 'invalid_access_change');
+}
+
+export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, consent, access, pageWrites, ready, uploadAttemptsPerHour }: SiteOptions) {
   const uploads = new Map<string, number[]>();
-  const pageWrites = new Map<string, Promise<void>>();
   let pruneAt = 0;
 
   function countUpload(actor: SiteActor) {
@@ -254,15 +276,24 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
     return page;
   }
 
+  async function requireReadablePage(input: unknown, actor: SiteActor) {
+    const page = await requirePage(input);
+    if (ownsPage(page, actor) || actor.admin) return { page, accessGrantId: null };
+    const accessGrantId = await access.readerGrant(page.id, actor);
+    if (!accessGrantId) throw new RequestError(404, 'page_not_found');
+    return { page, accessGrantId };
+  }
+
+  async function requireOwnedPage(input: unknown, actor: SiteActor) {
+    const page = await requirePage(input);
+    if (!ownsPage(page, actor)) throw new RequestError(404, 'page_not_found');
+    return page;
+  }
+
   function writePage(input: unknown, write: (id: string) => Promise<Response>) {
     const id = pageId(input);
-    // Consent and comments share the page prefix that takedown removes.
-    const result = (pageWrites.get(id) ?? Promise.resolve()).then(() => write(id));
-    const settled = result.then(() => {}, () => {});
-    pageWrites.set(id, settled);
-    return result.finally(() => {
-      if (pageWrites.get(id) === settled) pageWrites.delete(id);
-    });
+    // Consent, comments and grants share the page prefix that takedown removes.
+    return pageWrites.runSerialized(id, () => write(id));
   }
 
   async function upload(route: Route, actor: SiteActor) {
@@ -295,16 +326,19 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
   }
 
   async function readerGate(route: Route, actor: SiteActor) {
-    const page = await requirePage(query(route).get('pageId'));
+    const { page } = await requireReadablePage(query(route).get('pageId'), actor);
+    const owner = ownsPage(page, actor);
     return Response.json({
       consentRequired: !await consent.has(page, actor), releaseId: page.releaseId, targetOrigin: shell.rawOrigin(page.id),
+      canShare: owner,
+      page: { title: page.title, author: page.ownerName, createdAt: page.createdAt, canDelete: owner || actor.admin },
     });
   }
 
   async function grantConsent(route: Route, actor: SiteActor) {
     const { pageId, releaseId } = await json(route.req);
     return writePage(pageId, async (id) => {
-      const page = await requirePage(id);
+      const { page } = await requireReadablePage(id, actor);
       if (releaseId !== page.releaseId) return forbidden();
       await consent.grant(page, actor);
       return noContent();
@@ -313,27 +347,28 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
 
   async function activate(route: Route, actor: SiteActor) {
     const input = await json(route.req);
-    const page = await requirePage(input.artifactId);
+    const { page, accessGrantId } = await requireReadablePage(input.artifactId, actor);
     const targetOrigin = shell.rawOrigin(page.id);
     const { nonce } = input;
     if (input.releaseId !== page.releaseId || input.targetOrigin !== targetOrigin || input.channel !== 'stable' ||
         typeof nonce !== 'string' || !noncePattern.test(nonce) || !await consent.has(page, actor)) return forbidden();
-    const ticketId = await tickets.mint({ pageId: page.id, releaseId: page.releaseId, nonce });
+    const ticketId = await tickets.mint({ pageId: page.id, releaseId: page.releaseId, nonce, accessGrantId });
     return Response.json({ flowId: nonce, ticketId, targetOrigin });
   }
 
-  async function listComments(route: Route) {
-    const page = await requirePage(query(route).get('pageId'));
+  async function listComments(route: Route, actor: SiteActor) {
+    const { page } = await requireReadablePage(query(route).get('pageId'), actor);
     return Response.json((await comments.listComments(page.id)).map(browserComment));
   }
 
   async function postComment(route: Route, actor: SiteActor) {
-    if (!actor.emailVerified) return forbidden();
     const { target, text } = await json(route.req);
-    if (!target || typeof target !== 'object' || !('kind' in target) || target.kind !== 'artifact' ||
-        !('id' in target) || typeof text !== 'string') return errorResponse(400, 'invalid_comment');
+    if (!isCommentTarget(target) || target.kind !== 'artifact' || typeof text !== 'string') {
+      return errorResponse(400, 'invalid_comment');
+    }
     return writePage(target.id, async (id) => {
-      await requirePage(id);
+      await requireReadablePage(id, actor);
+      if (!actor.emailVerified) return forbidden();
       return Response.json(browserComment(await comments.postComment(id, actor, text)), { status: 201 });
     });
   }
@@ -342,8 +377,23 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
     const { pageId, commentId } = await json(route.req);
     if (typeof commentId !== 'string' || !pageIdPattern.test(commentId)) return errorResponse(400, 'invalid_comment_id');
     return writePage(pageId, async (id) => {
-      await requirePage(id);
+      await requireReadablePage(id, actor);
       await comments.deleteComment(id, commentId, actor);
+      return noContent();
+    });
+  }
+
+  async function sharing(route: Route, actor: SiteActor, lookup = false) {
+    const params = query(route);
+    const page = await requireOwnedPage(params.get('pageId'), actor);
+    return Response.json(lookup ? await access.lookupPeople(params.get('q') ?? '') : await access.listAccess(page.id));
+  }
+
+  async function setAccess(route: Route, actor: SiteActor) {
+    const input = await json(route.req);
+    return writePage(input.pageId, async (id) => {
+      await requireOwnedPage(id, actor);
+      await access.setAccess(id, accessChange(input));
       return noContent();
     });
   }
@@ -351,13 +401,21 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
   async function listPages(route: Route, actor: SiteActor) {
     const { workspaceRef } = await json(route.req);
     if (workspaceRef !== undefined && workspaceRef !== personal) return forbidden();
-    return Response.json(await pages.listPages(actor));
+    return summarizePages(await pages.listPages(actor));
+  }
+
+  async function summarizePages(entries: PageSummary[]) {
+    return Response.json(await Promise.all(entries.map(async (entry) => ({
+      ...entry,
+      commentCount: await comments.countComments(entry.id),
+    }))));
   }
 
   async function deletePage(route: Route, actor: SiteActor) {
     const { artifactId, workspaceRef } = await json(route.req);
     if (workspaceRef !== undefined && workspaceRef !== personal) return forbidden();
     return writePage(artifactId, async (id) => {
+      await requireReadablePage(id, actor);
       await pages.deletePage(id, actor);
       return noContent();
     });
@@ -376,7 +434,7 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
     if (!actor) return new Response(null, {
       status: 302, headers: { Location: `/auth/login?${new URLSearchParams({ return_to: route.path })}` },
     });
-    await requirePage(id);
+    await requireReadablePage(id, actor);
     return await shell.render(route.path, id) ?? notFound();
   }
 
@@ -408,14 +466,17 @@ export function createSiteRouter({ shell, auth, pages, zip, comments, tickets, c
       case 'GET /api/workspaces_list': return actor ? Response.json([{ ref: personal, name: 'Personal workspace', canPublish: actor.emailVerified }]) : unauthorized();
       case 'POST /api/artifacts_list': return actor ? listPages(route, actor) : unauthorized();
       case 'POST /api/artifacts_delete': return actor ? deletePage(route, actor) : unauthorized();
+      case 'GET /api/artifacts_lookup_people': return actor ? sharing(route, actor, true) : unauthorized();
+      case 'GET /api/artifacts_list_access': return actor ? sharing(route, actor) : unauthorized();
+      case 'POST /api/artifacts_set_access': return actor ? setAccess(route, actor) : unauthorized();
       case 'POST /upload/publish': return actor ? upload(route, actor) : unauthorized();
       case 'GET /reader-gate': return actor ? readerGate(route, actor) : unauthorized();
       case 'POST /reader-consents/grant': return actor ? grantConsent(route, actor) : unauthorized();
       case 'POST /reader-activation': return actor ? activate(route, actor) : unauthorized();
-      case 'GET /comments/thread': return actor ? listComments(route) : unauthorized();
+      case 'GET /comments/thread': return actor ? listComments(route, actor) : unauthorized();
       case 'POST /comments/thread': return actor ? postComment(route, actor) : unauthorized();
       case 'POST /comments/delete': return actor ? deleteComment(route, actor) : unauthorized();
-      case 'GET /admin/pages': return actor?.admin ? Response.json(await pages.listAllPages(actor)) : forbidden();
+      case 'GET /admin/pages': return actor?.admin ? summarizePages(await pages.listAllPages(actor)) : forbidden();
       case 'POST /admin/pages/delete': return actor?.admin ? deletePage(route, actor) : forbidden();
       default: return notFound();
     }
