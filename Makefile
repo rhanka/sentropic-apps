@@ -67,7 +67,7 @@ down-volumes: check-env
 	else printf '%s\n' "No Compose volumes for $$ENV"; fi
 
 # Pages database tests (Step-1 A01). Kept here so the repo linter sees RUN_NODE.
-PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts
+PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 PAGES_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
 
