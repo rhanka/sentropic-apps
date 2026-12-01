@@ -15,6 +15,7 @@
   let account = $state<Account | null>(null);
   let gate = $state<ReaderGate>();
   let sharingOpen = $state(false);
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   let versionOpen = $state(false);
   let pageActionBusy = $state(false);
   let error = $state('');
@@ -64,6 +65,7 @@
     { value: 'copy', label: $translate('Copier le lien', 'Copy link'), onclick: copyPage },
     { value: 'standalone', label: $translate('Ouvrir seule', 'Open on its own'),
       onclick: () => window.open(location.pathname + '?view=page', '_blank', 'noopener') },
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
     ...(artifactId && gate?.canShare ? [{
       value: 'version', label: $translate('Publier une nouvelle version', 'Publish a new version'),
       onclick: () => { versionOpen = true; },
@@ -126,6 +128,7 @@
         <Sharing title={page.title} author={page.author} owner={gate.owner} onclose={() => { sharingOpen = false; }} />
       {/if}
       {#if versionOpen && artifactId && page && gate?.canShare}
+        <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
         <PublishVersion pageId={artifactId} pageTitle={page.title}
           onclose={() => { versionOpen = false; }} onpublished={() => location.reload()} />
       {/if}

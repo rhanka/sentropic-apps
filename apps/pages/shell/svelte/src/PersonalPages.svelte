@@ -18,6 +18,7 @@
   let uploadError = $state('');
   let listError = $state('');
   let copyStatus = $state('');
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   let versionPage = $state<PageSummary>();
   const dateFormat = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium' }));
   const file = $derived(files[0]);
@@ -135,6 +136,7 @@
                 </p>
                 <div class="page-actions">
                   <Button size="sm" variant="secondary" onclick={() => copy(entry)}>{$translate('Copier le lien', 'Copy link')}</Button>
+                  <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
                   <Button size="sm" variant="secondary" onclick={() => { versionPage = entry; }}
                     aria-haspopup="dialog" disabled={busy || !account.approved}>{$translate('Publier une nouvelle version', 'Publish a new version')}</Button>
                   <Button size="sm" variant="danger" onclick={() => remove(entry)} disabled={busy}>{$translate('Supprimer', 'Delete')}</Button>
@@ -151,6 +153,7 @@
   </section>
 </main>
 
+<!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
 {#if versionPage}
   <PublishVersion pageId={versionPage.id} pageTitle={versionPage.title}
     onclose={() => { versionPage = undefined; }}

@@ -11,6 +11,7 @@ type Grant = { pageId: string; releaseId: string; accessGrantId: string | null; 
 type Ticket = Grant & { nonce: string };
 
 export interface ReaderGrantVerifier {
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   redeem(ticket: string, pageId: string, nonce: string): ({ value: string } & Pick<Grant, 'releaseId' | 'accessGrantId'>) | null;
   verifyGrant(grant: string, pageId: string): Pick<Grant, 'releaseId' | 'accessGrantId'> | null;
 }
@@ -71,6 +72,7 @@ export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
       redeemedTickets.set(value, ticket.exp);
       nextExpiry = Math.min(nextExpiry, ticket.exp);
       const { releaseId, accessGrantId } = ticket;
+      // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
       return { value: seal('grant', { pageId, releaseId, accessGrantId, exp: at + readerCookieAge * 1000 }), releaseId, accessGrantId };
     },
     verifyGrant(value, pageId) {

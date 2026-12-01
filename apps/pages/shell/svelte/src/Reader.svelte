@@ -40,6 +40,7 @@
     renewal = setTimeout(refresh, 40_000);
   }
 
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   async function refresh() {
     if (!artifactId || disposed) return;
     try {

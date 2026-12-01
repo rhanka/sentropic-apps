@@ -1,4 +1,5 @@
 <script lang="ts">
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   import { Alert, Button, Input, Modal } from '@sentropic/design-system-svelte';
   import { v0Pages } from './api.ts';
   import { translate } from './locale.ts';
