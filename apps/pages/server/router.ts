@@ -230,6 +230,7 @@ type SiteOptions = {
   pageWrites: KeyMutex;
   ready: () => Promise<unknown>;
   uploadAttemptsPerHour: number;
+  lookupAttemptsPerHour: number;
 };
 
 export const consentKey = (prefix: string, page: PageMetadata, actor: SiteActor) =>
@@ -247,44 +248,48 @@ function accessChange(input: Record<string, unknown>): PageAccessChange {
   throw new RequestError(400, 'invalid_access_change');
 }
 
-export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, ready, uploadAttemptsPerHour }: SiteOptions) {
-  const uploads = new Map<string, number[]>();
+function hourlyBudget(attemptsPerHour: number) {
+  const attempts = new Map<string, number[]>();
   let pruneAt = 0;
-
-  function countUpload(actor: SiteActor) {
+  return (actor: SiteActor) => {
     const now = Date.now();
     const hour = 60 * 60 * 1000;
     const cutoff = now - hour;
     if (now >= pruneAt) {
-      for (const [user, stamps] of uploads) if (stamps.at(-1)! <= cutoff) uploads.delete(user);
+      for (const [user, stamps] of attempts) if (stamps.at(-1)! <= cutoff) attempts.delete(user);
       pruneAt = now + hour;
     }
     const key = userKeyFor(actor.iss, actor.sub);
-    const recent = (uploads.get(key) ?? []).filter((stamp) => stamp > cutoff);
-    if (recent.length >= uploadAttemptsPerHour) throw new RequestError(429, 'rate_limited');
-    uploads.set(key, [...recent, now]);
-  }
+    const recent = (attempts.get(key) ?? []).filter((stamp) => stamp > cutoff);
+    if (recent.length >= attemptsPerHour) throw new RequestError(429, 'rate_limited');
+    attempts.set(key, [...recent, now]);
+  };
+}
 
-  async function requirePage(input: unknown) {
-    const id = pageId(input);
+export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, ready, uploadAttemptsPerHour, lookupAttemptsPerHour }: SiteOptions) {
+  const countUpload = hourlyBudget(uploadAttemptsPerHour);
+  const countLookup = hourlyBudget(lookupAttemptsPerHour);
+
+  async function loadPage(id: string) {
     const page = await pages.getPage(id);
-    if (!page) throw new RequestError(404, 'page_not_found');
+    if (!page) return null;
     if (page.id !== id || typeof page.releaseId !== 'string') throw new RequestError(500, 'internal_error');
     assertSafeId('release id', page.releaseId);
     return page;
   }
 
   async function requireReadablePage(input: unknown, actor: SiteActor) {
-    const page = await requirePage(input);
-    if (ownsPage(page, actor) || actor.admin) return { page, accessGrantId: null };
-    const accessGrantId = await access.readerGrant(page.id, actor);
-    if (!accessGrantId) throw new RequestError(404, 'page_not_found');
+    const id = pageId(input);
+    const page = await loadPage(id);
+    if (page && (ownsPage(page, actor) || actor.admin)) return { page, accessGrantId: null };
+    const accessGrantId = actor.admin ? undefined : await access.readerGrant(id, actor);
+    if (!page || !accessGrantId) throw new RequestError(404, 'page_not_found');
     return { page, accessGrantId };
   }
 
   async function requireSharingManager(input: unknown, actor: SiteActor) {
-    const page = await requirePage(input);
-    if (!ownsPage(page, actor) && !actor.admin) throw new RequestError(404, 'page_not_found');
+    const page = await loadPage(pageId(input));
+    if (!page || (!ownsPage(page, actor) && !actor.admin)) throw new RequestError(404, 'page_not_found');
     return page;
   }
 
@@ -368,14 +373,16 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
   async function sharing(route: Route, actor: SiteActor, lookup = false) {
     const params = query(route);
     const page = await requireSharingManager(params.get('pageId'), actor);
-    return Response.json(lookup ? await access.lookupPeople(params.get('q') ?? '') : await access.listAccess(page.id));
+    if (!lookup) return Response.json(await access.listAccess(page.id));
+    countLookup(actor);
+    return Response.json(await access.lookupPeople(params.get('q') ?? ''));
   }
 
   async function setAccess(route: Route, actor: SiteActor) {
     const input = await json(route.req);
     return writePage(input.pageId, async (id) => {
       await requireSharingManager(id, actor);
-      await access.setAccess(id, accessChange(input));
+      await access.setAccess(id, accessChange(input), actor);
       return noContent();
     });
   }

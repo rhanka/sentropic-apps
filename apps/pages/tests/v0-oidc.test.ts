@@ -212,6 +212,18 @@ test('should compute admin from the current allowlist and a verified email', asy
   }
 });
 
+test('should recognize canonically equivalent verified admin emails', async (t) => {
+  const { start, recreate } = await setup(t);
+  const adapter = recreate({ adminEmails: ' ÉLISE@BÜCHER.example ' });
+  const { preauth, callback } = await start('/', {
+    claims: { email: 'E\u0301lise@xn--bcher-kva.example', email_verified: true },
+  }, adapter);
+  const response = await adapter.callback(request(callback, preauth));
+  const me = request('/auth/me', cookiePair(response, SESSION, SESSION_SECONDS));
+  assert.equal((await adapter.session(me))?.admin, true);
+  assert.equal((await recreate({ adminEmails: 'élise@bücher.example/path' }).session(me))?.admin, false);
+});
+
 test('should reject duplicate cookie names on auth routes and session lookup', async (t) => {
   const { adapter, idp, start } = await setup(t);
   const { preauth, callback } = await start();

@@ -19,7 +19,7 @@ export type ReaderGate = {
   canShare?: boolean;
   page?: { title: string; author: string; createdAt: string; canDelete: boolean };
 };
-export type SharePerson = { userRef: string; displayName: string; emailHint: string };
+export type SharePerson = { userRef: string; displayName: string; emailHint: string; requiresEmail?: true };
 export type PageAccessEntry = { grantId: string; displayName: string; emailHint: string; pending: boolean };
 export type PageAccessChange = { userRef: string } | { email: string } | { revoke: string };
 export type ReaderActivation = {
