@@ -64,24 +64,6 @@ export interface PageStorePort {
   deletePage(pageId: string, actor: SiteActor): Promise<void>;
 }
 
-export type PageComment = {
-  id: string;
-  pageId: string;
-  authorIss: string;
-  authorSub: string;
-  authorName: string;
-  text: string;
-  createdAt: string;
-};
-
-export interface CommentsPort {
-  countComments(pageId: string): Promise<number>;
-  listComments(pageId: string): Promise<PageComment[]>;
-  postComment(pageId: string, actor: SiteActor, text: string): Promise<PageComment>;
-  /** Allows deletion by the comment author or a verified admin. */
-  deleteComment(pageId: string, commentId: string, actor: SiteActor): Promise<void>;
-}
-
 export interface PageAccessPort {
   recordSignIn(session: SiteSession): Promise<void>;
   readerGrant(pageId: string, actor: SiteActor): Promise<string | undefined>;

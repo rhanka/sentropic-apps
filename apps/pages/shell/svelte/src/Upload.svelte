@@ -3,10 +3,11 @@
   import { Alert, Button, Card, Input, Link, UnorderedList } from '@sentropic/design-system-svelte';
   import type { ArtifactScope, Asset, Workspace } from '../../../core/src/ports/pages.ts';
   import { bundleError } from '../../../core/src/ports/profile.ts';
-  import { loginUrl, pages, siteLogin, type SiteAccount } from './api.ts';
+  import { loginUrl, pages, type SiteAccount } from './api.ts';
   import { translate } from './locale.ts';
   import PersonalPages from './PersonalPages.svelte';
 
+  let { accountReady }: { accountReady: Promise<SiteAccount | null> } = $props();
   let loaded = $state(false);
   let account = $state<SiteAccount | null>(null);
   let workspaces = $state<Workspace[]>([]);
@@ -36,7 +37,7 @@
   onMount(() => {
     void run(async () => {
       try {
-        account = await siteLogin.siteAccount();
+        account = await accountReady;
       } catch {
         error = 'Impossible de vérifier votre connexion.';
       } finally {
@@ -102,20 +103,17 @@
   <main class="landing">
     <Card class="landing-card" aria-labelledby="landing-title">
       <h1 id="landing-title">Pages</h1>
-      <p>{$translate('Publiez des pages et des dossiers de décision, partagez-les nommément, lisez et commentez sur mobile.', 'Publish pages and decision dossiers, share them with specific people, and read and comment on mobile.')}</p>
+      <p>{$translate('Publiez des pages et des dossiers de décision, partagez-les nommément, et lisez-les sur mobile.', 'Publish pages and decision dossiers, share them with specific people, and read them on mobile.')}</p>
       {#if error}<Alert tone="error" title={error} />{/if}
       {#if loaded}
         <Link class="signin-link" href={loginUrl()}>{$translate('Se connecter', 'Sign in')}</Link>
-        <p class="field-hint">{$translate("Avec ton compte sentropic : la même connexion qu'the existing product.", 'Use your Sentropic account, just as you do for the existing product.')}</p>
+        <p class="field-hint">{$translate("Avec ton compte Sentropic : la même connexion qu'the existing product.", 'Use your Sentropic account, just as you do for the existing product.')}</p>
       {/if}
     </Card>
   </main>
 {:else}
 <main class="legacy-upload" lang="en">
   <h1>Pages</h1>
-  {#if account}
-    <p>{account.displayName} · {account.email}</p>
-  {/if}
   {#if error}<Alert tone="error" title={error} />{/if}
   {#if publishedUrl}
     <Card class="panel">

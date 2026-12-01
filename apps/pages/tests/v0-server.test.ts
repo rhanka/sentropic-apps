@@ -7,7 +7,7 @@ import { createPagesServer } from '../server/app.ts';
 import { createReaderGrant } from '../server/reader-grant.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
-import { client, cookie, grantName, nonceName, publishReadComment, rawBase, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
+import { client, cookie, grantName, nonceName, publishAndRead, rawBase, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
 
 async function start(t: TestContext, overrides: Record<string, string> = {}) {
   const idp = await startFakeIdp(t, site);
@@ -69,10 +69,10 @@ test('routes probes and shell by exact Host and redacts request data on storage 
   assert.doesNotMatch(logs.join('\n'), /code-value|state-value|cookie-value|secret-|[Cc]ookie/);
 });
 
-test('publishes, reads and moderates via the adapters and never reads S3 for invalid raw requests', async (t) => {
-  const { call, idp, s3, storage } = await start(t, { PAGES_COMMENT_WRITES_PER_MINUTE: '1' });
+test('publishes and reads via the adapters and never reads S3 for invalid raw requests', async (t) => {
+  const { call, idp, s3, storage } = await start(t);
   const owner = await signIn(call, idp.authorize, '/?signed=in');
-  const { artifactId, host, grant, commentId, post } = await publishReadComment(call, owner);
+  const { artifactId, host, grant, post } = await publishAndRead(call, owner);
   assert.deepEqual(s3.requests.filter(({ accessKey }) => accessKey === 'reader').map(({ key }) => key), [
     s3.requests.find(({ op, key }) => op === 'PUT' && key.endsWith('/files/index.html'))!.key,
   ]);
@@ -91,14 +91,15 @@ test('publishes, reads and moderates via the adapters and never reads S3 for inv
   }
   assert.equal(s3.requests.length, count);
   assert.equal((await call('/index.html', { headers: { Cookie: owner } })).status, 404);
-  assert.equal((await post('/comments/thread', { target: { kind: 'artifact', id: artifactId }, text: 'Over limit' })).status, 429);
+  assert.equal((await call('/comments/thread', { headers: { Cookie: owner } })).status, 404);
+  assert.equal((await post('/comments/thread', {})).status, 404);
+  assert.equal((await post('/comments/delete', {})).status, 404);
   assert.deepEqual(JSON.parse((await post('/api/artifacts_list', {})).body).map(({ id }: { id: string }) => id), [artifactId]);
   const other = await signIn(call, (url) => idp.authorize(url, { claims: { sub: 'other', email: 'other@example.test' } }));
   const deleteRequest = { artifactId };
   assert.equal((await call('/api/artifacts_delete', {
     method: 'POST', headers: { ...sameOrigin(site), Cookie: other }, body: JSON.stringify(deleteRequest),
   })).status, 404);
-  assert.equal((await post('/comments/delete', { pageId: artifactId, commentId })).status, 204);
   assert.equal((await call('/admin/pages', { headers: { Cookie: owner } })).status, 200);
   assert.equal((await post('/admin/pages/delete', deleteRequest)).status, 204);
   assert.equal((await call(`/p/${artifactId}`, { headers: { Cookie: owner } })).status, 404);
@@ -109,14 +110,39 @@ test('publishes, reads and moderates via the adapters and never reads S3 for inv
   assert.equal(new URL(JSON.parse(logout.body).url).searchParams.get('post_logout_redirect_uri'), `${site}/auth/logout/done`);
 });
 
-test('only the owner manages sharing and removal blocks site requests, raw grants and unused tickets', async (t) => {
+test('reader icons use the declared release image after consent and default to Sentropic', async (t) => {
+  const { call, idp } = await start(t);
+  const owner = await signIn(call, idp.authorize);
+  const headers = { Cookie: owner };
+  const defaultIcon = await call('/favicon.ico');
+  assert.equal(defaultIcon.status, 200);
+  assert.equal(defaultIcon.headers['content-type'], 'image/x-icon');
+  assert.match((await call('/')).body, /<link rel="icon" href="\/favicon.ico">/);
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>';
+  const html = `<!doctype html><title>With icon</title>
+    <link REL='shortcut ICON' href='data:image/svg+xml,${encodeURIComponent(svg)}'>
+    <link rel="icon" href="https://other.example/icon.png">
+    <!-- <link rel="icon" href="ignored.png"> -->`;
+  for (const content of [html, testHtml]) {
+    const { artifactId } = await publishAndRead(call, owner, content);
+    const path = `/api/artifacts_favicon?pageId=${artifactId}`;
+    assert.equal((await call(path)).status, 401);
+    const icon = await call(path, { headers });
+    assert.equal(icon.status, 200);
+    assert.equal(icon.headers['content-type'], content === html ? 'image/svg+xml' : 'image/x-icon');
+    assert.equal(icon.body, content === html ? svg : defaultIcon.body);
+    if (content === html) assert.match(String(icon.headers['content-security-policy']), /default-src 'none'; sandbox/);
+  }
+});
+
+test('owners and admins manage sharing and removal blocks site requests, raw grants and unused tickets', async (t) => {
   const { call, idp, s3 } = await start(t);
   const owner = await signIn(call, (url) => idp.authorize(url, { claims: { email: 'owner@example.test' } }));
   const admin = await signIn(call, (url) => idp.authorize(url, { claims: { sub: 'admin' } }));
   const reader = await signIn(call, (url) => idp.authorize(url, {
     claims: { sub: 'reader-principal', email: 'reader@example.test', name: 'Lectrice' },
   }));
-  const { artifactId, releaseId, host, post } = await publishReadComment(call, owner);
+  const { artifactId, releaseId, host, post } = await publishAndRead(call, owner);
   const unknown = randomUUID();
   const list = '/api/artifacts_list_access';
   const lookup = '/api/artifacts_lookup_people';
@@ -127,7 +153,6 @@ test('only the owner manages sharing and removal blocks site requests, raw grant
   });
   const targetOrigin = `https://${host}`;
   const activation = { releaseId, targetOrigin, channel: 'stable', nonce: 'a'.repeat(43) };
-  const comment = (id: string) => ({ target: { kind: 'artifact', id }, text: 'Un commentaire' });
   const hidden = { code: 'page_not_found' };
   const assertHidden = async (requests: Promise<{ status: number; body: string }>[], body = hidden) => {
     for (const result of await Promise.all(requests)) {
@@ -138,7 +163,7 @@ test('only the owner manages sharing and removal blocks site requests, raw grant
   for (const id of [unknown, artifactId]) {
     await assertHidden([
       get(`/p/${id}`, reader), get(`/reader-gate?pageId=${id}`, reader),
-      get(`/comments/thread?pageId=${id}`, reader), readerPost('/comments/thread', comment(id)),
+      get(`/api/artifacts_favicon?pageId=${id}`, reader),
       readerPost('/reader-consents/grant', { pageId: id, releaseId }),
       readerPost('/reader-activation', { ...activation, artifactId: id }),
       readerPost('/api/artifacts_delete', { artifactId: id }),
@@ -168,15 +193,13 @@ test('only the owner manages sharing and removal blocks site requests, raw grant
     }
   }
   await assertHidden([
-    get(`${list}?pageId=${artifactId}`, reader), get(`${list}?pageId=${artifactId}`, admin),
+    get(`${list}?pageId=${artifactId}`, reader),
     get(`${lookup}?pageId=${artifactId}&q=Lectrice`, reader), readerPost(set, share), readerPost(set, revoke),
-    call(set, { method: 'POST', headers: { ...sameOrigin(site), Cookie: admin }, body: JSON.stringify(revoke) }),
   ]);
+  assert.deepEqual(JSON.parse((await get(`${list}?pageId=${artifactId}`, admin)).body), shares);
   assert.equal((await get(`/p/${artifactId}`, admin)).status, 200);
   assert.equal((await get(`/p/${artifactId}`, reader)).status, 200);
   assert.equal((await readerPost('/api/artifacts_delete', { artifactId })).status, 403);
-  assert.equal((await get(`/comments/thread?pageId=${artifactId}`, reader)).status, 200);
-  assert.equal((await readerPost('/comments/thread', comment(artifactId))).status, 201);
   assert.equal((await readerPost('/reader-consents/grant', { pageId: artifactId, releaseId })).status, 204);
 
   async function issue() {
@@ -199,9 +222,11 @@ test('only the owner manages sharing and removal blocks site requests, raw grant
   const raw = () => call('/index.html', { host, headers: { Cookie: cookie(active.headers, grantName) } });
   assert.equal((await raw()).status, 200);
   const unused = await issue();
-  assert.equal((await post(set, revoke)).status, 204);
+  assert.equal((await call(set, {
+    method: 'POST', headers: { ...sameOrigin(site), Cookie: admin }, body: JSON.stringify(revoke),
+  })).status, 204);
   await assertHidden([
-    get(`/p/${artifactId}`, reader), readerPost('/comments/thread', comment(artifactId)),
+    get(`/p/${artifactId}`, reader), get(`/api/artifacts_favicon?pageId=${artifactId}`, reader),
     readerPost('/reader-activation', { ...activation, artifactId }),
   ]);
   const blocked = await unused();
@@ -216,7 +241,7 @@ test('only the owner manages sharing and removal blocks site requests, raw grant
 test('email sharing binds at verified login to one principal and cannot follow the address to another account', async (t) => {
   const { call, idp } = await start(t);
   const owner = await signIn(call, idp.authorize);
-  const { artifactId, post } = await publishReadComment(call, owner);
+  const { artifactId, post } = await publishAndRead(call, owner);
   const page = `/p/${artifactId}`;
   const set = '/api/artifacts_set_access';
   const email = 'future-reader@example.test';
@@ -250,7 +275,7 @@ test('email sharing binds at verified login to one principal and cannot follow t
 test('directory search caps results and exposes opaque references and masked emails', async (t) => {
   const { call, idp } = await start(t);
   const owner = await signIn(call, idp.authorize);
-  const { artifactId } = await publishReadComment(call, owner);
+  const { artifactId } = await publishAndRead(call, owner);
   await Promise.all(Array.from({ length: 12 }, (_, i) => signIn(call, (url) => idp.authorize(url, {
     claims: { sub: `private-sub-${i}`, email: `secret-${i}@example.test`, name: `Hélène ${i}`, approved: true },
   }))));
@@ -350,7 +375,7 @@ test('checks both CSRF headers, duplicate cookies, body caps and concurrent publ
 test('requires raw activation for a grant cookie and refuses a second activation', async (t) => {
   const { call, idp } = await start(t);
   const owner = await signIn(call, idp.authorize);
-  const { artifactId, releaseId, host, post } = await publishReadComment(call, owner);
+  const { artifactId, releaseId, host, post } = await publishAndRead(call, owner);
   const targetOrigin = `https://${host}`;
   const nonceResponse = await call('/_reader/nonce', { host });
   const { nonce } = JSON.parse(nonceResponse.body);

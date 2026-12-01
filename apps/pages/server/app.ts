@@ -1,7 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createKeyMutex } from '@sentropic/artifacts/server/ports';
 import { createShell, pageIdPattern } from '../shell/svelte/host.ts';
-import { createCommentsStore } from './adapters/comments-s3.ts';
 import { createOidcSession } from './adapters/oidc.ts';
 import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
 import { createPageAccess } from './adapters/sharing-s3.ts';
@@ -78,9 +77,6 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       const pages = createPageStore(writer, {
         prefix, maxPagesPerUser: limit('PAGES_MAX_PAGES_PER_USER', env.PAGES_MAX_PAGES_PER_USER, 50),
       });
-      const comments = createCommentsStore(writer, {
-        prefix, writesPerMinute: limit('PAGES_COMMENT_WRITES_PER_MINUTE', env.PAGES_COMMENT_WRITES_PER_MINUTE, 10),
-      });
       const consent = {
         async has(page: PageMetadata, actor: SiteActor) {
           return !!await writer.head(consentKey(prefix, page, actor));
@@ -91,7 +87,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       };
       return {
         siteRoute: createSiteRouter({
-          shell, auth, pages, zip: createZipReader(), comments, tickets, consent, access, pageWrites,
+          shell, auth, pages, zip: createZipReader(), reader, tickets, consent, access, pageWrites,
           ready: () => writer.list(`${prefix}/pages/.readiness/`),
           uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
         }),

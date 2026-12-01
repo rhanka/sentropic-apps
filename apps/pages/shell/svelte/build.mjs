@@ -33,7 +33,9 @@ const { metafile } = await build({
     },
   }],
 });
-await copyFile(new URL('./assets/SENT-logo-squared.svg', import.meta.url), new URL('../../dist/SENT-logo-squared.svg', import.meta.url));
+for (const asset of ['SENT-logo-squared.svg', 'favicon.ico']) {
+  await copyFile(new URL('./assets/' + asset, import.meta.url), new URL('../../dist/' + asset, import.meta.url));
+}
 
 // Emit scoped CSS only for components retained in the JS bundle.
 const componentImports = Object.keys(metafile.outputs['dist/shell.js'].inputs)
