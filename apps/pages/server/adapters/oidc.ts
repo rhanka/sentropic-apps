@@ -25,6 +25,7 @@ type OidcOptions = {
   /** During rotation, open cookies sealed by the previous key until they expire. */
   previousSessionEncryptionKey?: Uint8Array;
   adminEmails?: string;
+  recordSignIn?: (session: SiteSession) => Promise<void>;
   now?: () => number;
 };
 
@@ -180,6 +181,7 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
       token: endpoint(metadata.token_endpoint),
       jwks: createRemoteJWKSet(endpoint(metadata.jwks_uri)),
       endSession: endpoint(metadata.end_session_endpoint),
+      claims: new Set<unknown>(Array.isArray(metadata.claims_supported) ? metadata.claims_supported : []),
     };
   }
 
@@ -191,8 +193,8 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
     });
   }
 
-  async function exchange(code: string, pending: Preauth): Promise<SiteSession> {
-    const { token, jwks } = await provider();
+  async function exchange(code: string, pending: Preauth): Promise<SiteSession | null> {
+    const { token, jwks, claims } = await provider();
     const response = await fetch(token, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
@@ -212,6 +214,9 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
     if (payload.nonce !== pending.nonce || typeof payload.sub !== 'string' || !payload.sub) {
       throw new Error('Invalid ID token identity');
     }
+    if ((claims.has('approved') || 'approved' in payload) && payload.approved !== true) return null;
+    if ((claims.has('account_status') || 'account_status' in payload) &&
+        payload.account_status !== 'approved' && payload.account_status !== 'active') return null;
     return {
       iss: issuer,
       sub: payload.sub,
@@ -262,13 +267,20 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
       if (query.has('error')) return redirect(headers, pending.return_to);
       const code = query.get('code');
       if (!code || query.getAll('code').length !== 1) return reject(headers, 400, 'invalid_callback');
+      let session: SiteSession | null;
       try {
-        const session = await exchange(code, pending);
-        headers.append('Set-Cookie', cookie(SESSION_COOKIE, seal(SESSION_COOKIE, session), SESSION_SECONDS));
-        return redirect(headers, pending.return_to);
+        session = await exchange(code, pending);
       } catch {
         return reject(headers, 400, 'invalid_callback');
       }
+      if (!session) return reject(headers, 403, 'account_not_approved');
+      try {
+        await options.recordSignIn?.(session);
+      } catch {
+        return reject(headers, 503, 'storage_unavailable');
+      }
+      headers.append('Set-Cookie', cookie(SESSION_COOKIE, seal(SESSION_COOKIE, session), SESSION_SECONDS));
+      return redirect(headers, pending.return_to);
     }, PREAUTH_COOKIE),
 
     logout: authRoute('POST', async (request, _cookies, headers) => {

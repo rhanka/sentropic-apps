@@ -4,6 +4,7 @@
   import type { ArtifactScope, Asset, Workspace } from '../../../core/src/ports/pages.ts';
   import { bundleError } from '../../../core/src/ports/profile.ts';
   import { loginUrl, pages, siteLogin, type SiteAccount } from './api.ts';
+  import { translate } from './locale.ts';
   import PersonalPages from './PersonalPages.svelte';
 
   let loaded = $state(false);
@@ -98,16 +99,19 @@
 {#if account && account.admin !== undefined}
   <PersonalPages {account} />
 {:else if !account}
-  <main class="landing" lang="fr">
+  <main class="landing">
     <Card class="landing-card" aria-labelledby="landing-title">
       <h1 id="landing-title">Pages</h1>
-      <p>Publiez et partagez vos pages web.</p>
+      <p>{$translate('Publiez des pages et des dossiers de décision, partagez-les nommément, lisez et commentez sur mobile.', 'Publish pages and decision dossiers, share them with specific people, and read and comment on mobile.')}</p>
       {#if error}<Alert tone="error" title={error} />{/if}
-      {#if loaded}<Link class="signin-link" href={loginUrl()}>Se connecter</Link>{/if}
+      {#if loaded}
+        <Link class="signin-link" href={loginUrl()}>{$translate('Se connecter', 'Sign in')}</Link>
+        <p class="field-hint">{$translate("Avec ton compte sentropic : la même connexion qu'immo.", 'Use your Sentropic account, just as you do for immo.')}</p>
+      {/if}
     </Card>
   </main>
 {:else}
-<main class="legacy-upload">
+<main class="legacy-upload" lang="en">
   <h1>Pages</h1>
   {#if account}
     <p>{account.displayName} · {account.email}</p>

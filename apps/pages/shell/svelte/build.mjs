@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { copyFile, readFile } from 'node:fs/promises';
 import { relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -19,7 +19,13 @@ const { metafile } = await build({
     name: 'svelte',
     setup(builder) {
       builder.onLoad({ filter: /\.svelte$/ }, async ({ path }) => {
-        const source = await readFile(path, 'utf8');
+        let source = await readFile(path, 'utf8');
+        if (path.endsWith('/@sentropic/design-system-svelte/dist/ThemeProvider.svelte')) {
+          // Keep the provider's theme scope. The pinned theme's published CSS is in shell.css.
+          const runtimeStyles = /  let css = \$derived\([^\n]+\);\r?\n<\/script>\s*<svelte:head>[\s\S]*?<\/svelte:head>/;
+          if (!runtimeStyles.test(source)) throw new Error('Recheck ThemeProvider stylesheet handling after updating the design system.');
+          source = source.replace(runtimeStyles, '</script>').replace('compileTheme, ', '');
+        }
         const { js, css, warnings } = compile(source, { filename: path, generate: 'client', css: 'external' });
         if (css) styles.set(relative(app, path), css.code);
         return { contents: js.code, warnings: warnings.map((warning) => ({ text: warning.message })) };
@@ -27,6 +33,7 @@ const { metafile } = await build({
     },
   }],
 });
+await copyFile(new URL('./assets/SENT-logo-squared.svg', import.meta.url), new URL('../../dist/SENT-logo-squared.svg', import.meta.url));
 
 // Emit scoped CSS only for components retained in the JS bundle.
 const componentImports = Object.keys(metafile.outputs['dist/shell.js'].inputs)

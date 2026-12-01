@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { TestContext } from 'node:test';
 import { test } from 'node:test';
@@ -77,12 +77,12 @@ test('publishes, reads and moderates via the adapters and never reads S3 for inv
     s3.requests.find(({ op, key }) => op === 'PUT' && key.endsWith('/files/index.html'))!.key,
   ]);
   const count = s3.requests.length;
-  assert.equal((await call('/index.html', { host: `${randomUUID()}.${rawBase}`, headers: { Cookie: grant } })).status, 401);
-  assert.equal((await call('/index.html', { host, headers: { Cookie: owner } })).status, 401);
-  assert.equal((await call('/index.html', { host, headers: { Cookie: `${grant}; ${grant}` } })).status, 401);
+  assert.equal((await call('/index.html', { host: `${randomUUID()}.${rawBase}`, headers: { Cookie: grant } })).status, 404);
+  assert.equal((await call('/index.html', { host, headers: { Cookie: owner } })).status, 404);
+  assert.equal((await call('/index.html', { host, headers: { Cookie: `${grant}; ${grant}` } })).status, 404);
   const [token, signature] = grant.split('.');
   const modified = token + '.' + (signature.startsWith('A') ? 'B' : 'A') + signature.slice(1);
-  assert.equal((await call('/index.html', { host, headers: { Cookie: modified } })).status, 401);
+  assert.equal((await call('/index.html', { host, headers: { Cookie: modified } })).status, 404);
   for (const path of ['/auth', '/_session/me', '/api/x', '/upload', '/comments/thread', '/admin', '/%61uth/me', '/_reader/nope']) {
     assert.equal((await call(path, { host, headers: { Cookie: grant } })).status, 404, path);
   }
@@ -94,21 +94,191 @@ test('publishes, reads and moderates via the adapters and never reads S3 for inv
   assert.equal((await post('/comments/thread', { target: { kind: 'artifact', id: artifactId }, text: 'Over limit' })).status, 429);
   assert.deepEqual(JSON.parse((await post('/api/artifacts_list', {})).body).map(({ id }: { id: string }) => id), [artifactId]);
   const other = await signIn(call, (url) => idp.authorize(url, { claims: { sub: 'other', email: 'other@example.test' } }));
-  assert.equal(JSON.parse((await call(`/reader-gate?pageId=${artifactId}`, { headers: { Cookie: other } })).body).consentRequired, true);
-  assert.equal(JSON.parse((await call(`/comments/thread?pageId=${artifactId}`, { headers: { Cookie: other } })).body)[0].text, '<b>xss</b>');
   const deleteRequest = { artifactId };
   assert.equal((await call('/api/artifacts_delete', {
     method: 'POST', headers: { ...sameOrigin(site), Cookie: other }, body: JSON.stringify(deleteRequest),
-  })).status, 403);
+  })).status, 404);
   assert.equal((await post('/comments/delete', { pageId: artifactId, commentId })).status, 204);
   assert.equal((await call('/admin/pages', { headers: { Cookie: owner } })).status, 200);
   assert.equal((await post('/admin/pages/delete', deleteRequest)).status, 204);
   assert.equal((await call(`/p/${artifactId}`, { headers: { Cookie: owner } })).status, 404);
-  assert.equal(storage.objects.size, 0);
+  assert.deepEqual([...storage.objects.keys()].map((key) => key.split('/')[1]), ['directory', 'directory']);
   const logout = await post('/auth/logout', {});
   assert.equal(logout.status, 200);
   assert.match(logout.headers['set-cookie']![0], /__Host-pages_session=;.*Max-Age=0/);
   assert.equal(new URL(JSON.parse(logout.body).url).searchParams.get('post_logout_redirect_uri'), `${site}/auth/logout/done`);
+});
+
+test('only the owner manages sharing and removal blocks site requests, raw grants and unused tickets', async (t) => {
+  const { call, idp, s3 } = await start(t);
+  const owner = await signIn(call, (url) => idp.authorize(url, { claims: { email: 'owner@example.test' } }));
+  const admin = await signIn(call, (url) => idp.authorize(url, { claims: { sub: 'admin' } }));
+  const reader = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'reader-principal', email: 'reader@example.test', name: 'Lectrice' },
+  }));
+  const { artifactId, releaseId, host, post } = await publishReadComment(call, owner);
+  const unknown = randomUUID();
+  const list = '/api/artifacts_list_access';
+  const lookup = '/api/artifacts_lookup_people';
+  const set = '/api/artifacts_set_access';
+  const get = (path: string, session: string) => call(path, { headers: { Cookie: session } });
+  const readerPost = (path: string, input: object) => call(path, {
+    method: 'POST', headers: { ...sameOrigin(site), Cookie: reader }, body: JSON.stringify(input),
+  });
+  const targetOrigin = `https://${host}`;
+  const activation = { releaseId, targetOrigin, channel: 'stable', nonce: 'a'.repeat(43) };
+  const comment = (id: string) => ({ target: { kind: 'artifact', id }, text: 'Un commentaire' });
+  const hidden = { code: 'page_not_found' };
+  const assertHidden = async (requests: Promise<{ status: number; body: string }>[], body = hidden) => {
+    for (const result of await Promise.all(requests)) {
+      assert.equal(result.status, 404);
+      assert.deepEqual(JSON.parse(result.body), body);
+    }
+  };
+  for (const id of [unknown, artifactId]) {
+    await assertHidden([
+      get(`/p/${id}`, reader), get(`/reader-gate?pageId=${id}`, reader),
+      get(`/comments/thread?pageId=${id}`, reader), readerPost('/comments/thread', comment(id)),
+      readerPost('/reader-consents/grant', { pageId: id, releaseId }),
+      readerPost('/reader-activation', { ...activation, artifactId: id }),
+      readerPost('/api/artifacts_delete', { artifactId: id }),
+    ]);
+    await assertHidden([
+      call('/index.html', { host: `${id}.${rawBase}`, headers: { 'Sec-Fetch-Dest': 'document' } }),
+    ], { code: 'not_found' });
+  }
+
+  const { userRef } = JSON.parse((await get(`${lookup}?pageId=${artifactId}&q=Lectrice`, owner)).body)[0];
+  const share = { pageId: artifactId, userRef };
+  assert.equal((await post(set, share)).status, 204);
+  assert.equal((await post(set, share)).status, 204); // Retrying an add creates one grant.
+  const shares = JSON.parse((await get(`${list}?pageId=${artifactId}`, owner)).body);
+  assert.equal(shares.length, 1);
+  const [{ grantId }] = shares;
+  const revoke = { pageId: artifactId, revoke: grantId };
+  for (const change of [share, revoke]) {
+    for (const headers of [
+      { Origin: targetOrigin, 'Sec-Fetch-Site': 'same-origin' },
+      { Origin: site, 'Sec-Fetch-Site': 'same-site' },
+      { Origin: site },
+    ]) {
+      const result = await call(set, { method: 'POST', headers: { ...headers, Cookie: owner }, body: JSON.stringify(change) });
+      assert.equal(result.status, 403);
+      assert.deepEqual(JSON.parse(result.body), { code: 'origin_forbidden' });
+    }
+  }
+  await assertHidden([
+    get(`${list}?pageId=${artifactId}`, reader), get(`${list}?pageId=${artifactId}`, admin),
+    get(`${lookup}?pageId=${artifactId}&q=Lectrice`, reader), readerPost(set, share), readerPost(set, revoke),
+    call(set, { method: 'POST', headers: { ...sameOrigin(site), Cookie: admin }, body: JSON.stringify(revoke) }),
+  ]);
+  assert.equal((await get(`/p/${artifactId}`, admin)).status, 200);
+  assert.equal((await get(`/p/${artifactId}`, reader)).status, 200);
+  assert.equal((await readerPost('/api/artifacts_delete', { artifactId })).status, 403);
+  assert.equal((await get(`/comments/thread?pageId=${artifactId}`, reader)).status, 200);
+  assert.equal((await readerPost('/comments/thread', comment(artifactId))).status, 201);
+  assert.equal((await readerPost('/reader-consents/grant', { pageId: artifactId, releaseId })).status, 204);
+
+  async function issue() {
+    const nonceResponse = await call('/_reader/nonce', { host });
+    const { nonce } = JSON.parse(nonceResponse.body);
+    const ticket = await readerPost('/reader-activation', { ...activation, artifactId, nonce });
+    assert.equal(ticket.status, 200);
+    const { flowId, ticketId } = JSON.parse(ticket.body);
+    const { accessGrantId } = JSON.parse(Buffer.from(ticketId.split('.')[0], 'base64url').toString());
+    assert.equal(accessGrantId, grantId);
+    return () => call('/_reader/activate', {
+      host, method: 'POST', headers: {
+        ...sameOrigin(targetOrigin), Cookie: cookie(nonceResponse.headers, nonceName), 'X-Artifact-Activation': '1',
+      }, body: JSON.stringify({ flowId, ticketId }),
+    });
+  }
+  const redeem = await issue();
+  const active = await redeem();
+  assert.equal(active.status, 204);
+  const raw = () => call('/index.html', { host, headers: { Cookie: cookie(active.headers, grantName) } });
+  assert.equal((await raw()).status, 200);
+  const unused = await issue();
+  assert.equal((await post(set, revoke)).status, 204);
+  await assertHidden([
+    get(`/p/${artifactId}`, reader), readerPost('/comments/thread', comment(artifactId)),
+    readerPost('/reader-activation', { ...activation, artifactId }),
+  ]);
+  const blocked = await unused();
+  assert.equal(blocked.headers['set-cookie'], undefined);
+  await assertHidden([Promise.resolve(blocked), raw()], { code: 'not_found' });
+  assert.equal((await post(set, share)).status, 204);
+  assert.equal((await raw()).status, 404);
+  const grantWrites = s3.requests.filter(({ key, op }) => key.includes('/access/') && ['PUT', 'DELETE'].includes(op));
+  assert.deepEqual(grantWrites.map(({ accessKey }) => accessKey), ['writer', 'writer', 'writer']);
+});
+
+test('email sharing binds at verified login to one principal and cannot follow the address to another account', async (t) => {
+  const { call, idp } = await start(t);
+  const owner = await signIn(call, idp.authorize);
+  const { artifactId, post } = await publishReadComment(call, owner);
+  const page = `/p/${artifactId}`;
+  const set = '/api/artifacts_set_access';
+  const email = 'future-reader@example.test';
+  const list = async () => JSON.parse((await call(`/api/artifacts_list_access?pageId=${artifactId}`, { headers: { Cookie: owner } })).body);
+  assert.equal((await post(set, { pageId: artifactId, email: ' Future-Reader@Example.test ' })).status, 204);
+  const [pending] = await list();
+  assert.deepEqual(pending, { grantId: pending.grantId, displayName: '', emailHint: 'f***@example.test', pending: true });
+  const login = (sub: string, verified: unknown, address = email) => signIn(call, (url) => idp.authorize(url, {
+    claims: { sub, email: address, email_verified: verified, name: 'Future Reader' },
+  }));
+  const unverified = await login('future-reader-sub', 'true');
+  const similar = await login('other-address', true, 'future-reader+tag@example.test');
+  for (const session of [unverified, similar]) {
+    assert.equal((await call(page, { headers: { Cookie: session } })).status, 404);
+  }
+  assert.equal((await list())[0].pending, true);
+  const verified = await login('future-reader-sub', true);
+  assert.deepEqual(await list(), [{ ...pending, pending: false, displayName: 'Future Reader' }]);
+  assert.equal((await call(page, { headers: { Cookie: verified } })).status, 200);
+  const differentAccount = await login('different-sub', true);
+  assert.equal((await call(page, { headers: { Cookie: differentAccount } })).status, 404);
+  const changedAddress = await login('future-reader-sub', true, 'changed@example.test');
+  assert.equal((await call(page, { headers: { Cookie: changedAddress } })).status, 200);
+  assert.equal((await post(set, { pageId: artifactId, email: 'cancelled@example.test' })).status, 204);
+  const cancelled = (await list()).find(({ pending }: { pending: boolean }) => pending);
+  assert.equal((await post(set, { pageId: artifactId, revoke: cancelled.grantId })).status, 204);
+  const cancelledSession = await login('cancelled-sub', true, 'cancelled@example.test');
+  assert.equal((await call(page, { headers: { Cookie: cancelledSession } })).status, 404);
+});
+
+test('directory search caps results and exposes opaque references and masked emails', async (t) => {
+  const { call, idp } = await start(t);
+  const owner = await signIn(call, idp.authorize);
+  const { artifactId } = await publishReadComment(call, owner);
+  await Promise.all(Array.from({ length: 12 }, (_, i) => signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: `private-sub-${i}`, email: `secret-${i}@example.test`, name: `Hélène ${i}`, approved: true },
+  }))));
+  const search = (q: string) => call(`/api/artifacts_lookup_people?${new URLSearchParams({ pageId: artifactId, q })}`, {
+    headers: { Cookie: owner },
+  });
+  assert.deepEqual(JSON.parse((await search(' h ')).body), []);
+  const result = await search('helene');
+  assert.equal(result.status, 200);
+  assert.doesNotMatch(result.body, /private-sub|secret-/);
+  const people = JSON.parse(result.body);
+  assert.equal(people.length, 10);
+  assert.equal(new Set(people.map(({ userRef }: { userRef: string }) => userRef)).size, 10);
+  for (const person of people) {
+    assert.deepEqual(Object.keys(person).sort(), ['displayName', 'emailHint', 'userRef']);
+    assert.equal(person.emailHint, 's***@example.test');
+  }
+
+  const login = await call('/auth/login');
+  const callback = await idp.authorize(new URL(login.headers.location!), {
+    claims: { sub: 'pending-account', name: 'Refus IdP', approved: false },
+  });
+  const rejected = await call(callback.pathname + callback.search, {
+    headers: { Cookie: cookie(login.headers, '__Host-pages_preauth') },
+  });
+  assert.equal(rejected.status, 403);
+  assert.equal(rejected.headers['set-cookie']?.some((value) => value.startsWith('__Host-pages_session=')), false);
+  assert.deepEqual(JSON.parse((await search('Refus IdP')).body), []);
 });
 
 test('uses only its configured production hosts and readiness prefix', async (t) => {
@@ -155,6 +325,7 @@ test('publishes a ZIP with root HTML and CSS as one release', async (t) => {
 test('checks both CSRF headers, duplicate cookies, body caps and concurrent publication limits', async (t) => {
   const { call, idp, s3 } = await start(t, { PAGES_MAX_PAGES_PER_USER: '1', PAGES_UPLOAD_ATTEMPTS_PER_HOUR: '5' });
   const session = await signIn(call, idp.authorize);
+  const afterSignIn = s3.requests.length;
   assert.equal((await call('/auth/me', { headers: { Cookie: `${session}; ${session}` } })).status, 400);
   const headers = { ...sameOrigin(site), Cookie: session, 'Content-Type': 'text/html' };
   const upload = '/upload/publish?title=Test';
@@ -168,7 +339,7 @@ test('checks both CSRF headers, duplicate cookies, body caps and concurrent publ
   }
   assert.equal((await call(upload, { method: 'POST', headers: { ...headers, 'Content-Length': cap + 1 } })).status, 413);
   assert.equal((await call(upload, { method: 'POST', headers, body: oversized() })).status, 413);
-  assert.equal(s3.requests.length, 0);
+  assert.equal(s3.requests.length, afterSignIn);
   assert.equal((await call(upload, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/zip' }, body: 'bad zip' })).status, 400);
   const competing = await Promise.all([1, 2].map(() => call(upload, { method: 'POST', headers, body: testHtml })));
   assert.deepEqual(competing.map(({ status }) => status).sort(), [201, 409]);
@@ -188,9 +359,9 @@ test('requires raw activation for a grant cookie and refuses a second activation
   const { flowId, ticketId } = JSON.parse(ticket.body);
   const [payload] = ticketId.split('.');
   const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-  assert.deepEqual(Object.keys(claims).sort(), ['exp', 'nonce', 'pageId', 'releaseId']);
+  assert.deepEqual(Object.keys(claims).sort(), ['accessGrantId', 'exp', 'nonce', 'pageId', 'releaseId']);
   for (const value of [payload, ticketId]) {
-    assert.equal((await call('/index.html', { host, headers: { Cookie: `${grantName}=${value}` } })).status, 401);
+    assert.equal((await call('/index.html', { host, headers: { Cookie: `${grantName}=${value}` } })).status, 404);
   }
 
   const redeem = () => call('/_reader/activate', {
@@ -203,7 +374,7 @@ test('requires raw activation for a grant cookie and refuses a second activation
   assert.equal(active.status, 204);
   assert.equal((await call('/index.html', { host, headers: { Cookie: cookie(active.headers, grantName) } })).status, 200);
   const replay = await redeem();
-  assert.equal(replay.status, 403);
+  assert.equal(replay.status, 404);
   assert.equal(replay.headers['set-cookie'], undefined);
 });
 
@@ -213,22 +384,40 @@ test('verifies independent ticket and grant expiry and binds the host, release a
   const nonce = 'a'.repeat(43);
   let now = 100_000;
   const { issuer, verifier } = createReaderGrant(Buffer.alloc(32, 7), () => now);
-  const ticket = await issuer.mint({ pageId, releaseId, nonce });
-  const unusedTicket = await issuer.mint({ pageId, releaseId, nonce: 'b'.repeat(43) });
+  const accessGrantId = randomUUID();
+  const ticket = await issuer.mint({ pageId, releaseId, nonce, accessGrantId });
+  const unusedTicket = await issuer.mint({ pageId, releaseId, nonce: 'b'.repeat(43), accessGrantId });
   now += 10_000;
   assert.equal(verifier.redeem(ticket, randomUUID(), nonce), null);
   assert.equal(verifier.redeem(ticket, pageId, 'b'.repeat(43)), null);
-  const grant = verifier.redeem(ticket, pageId, nonce);
-  assert.ok(grant);
+  const redeemed = verifier.redeem(ticket, pageId, nonce);
+  assert.ok(redeemed);
+  const grant = redeemed.value;
   assert.equal(verifier.verifyGrant(ticket, pageId), null);
   assert.equal(verifier.redeem(grant, pageId, nonce), null);
-  assert.equal(verifier.verifyGrant(grant, pageId), releaseId);
+  assert.deepEqual(verifier.verifyGrant(grant, pageId), { releaseId, accessGrantId });
   now += 20_000;
   assert.equal(verifier.redeem(unusedTicket, pageId, 'b'.repeat(43)), null);
   now += 34_999;
-  assert.equal(verifier.verifyGrant(grant, pageId), releaseId);
+  assert.deepEqual(verifier.verifyGrant(grant, pageId), { releaseId, accessGrantId });
   now += 1;
   assert.equal(verifier.verifyGrant(grant, pageId), null);
+});
+
+test('refuses signed reader credentials from before nominative sharing', () => {
+  const key = Buffer.alloc(32, 7);
+  const { verifier } = createReaderGrant(key, () => 100_000);
+  const pageId = randomUUID();
+  const releaseId = randomUUID();
+  const nonce = 'a'.repeat(43);
+  const exp = 110_000;
+  const legacy = (kind: string, claims: object) => {
+    const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const tag = createHmac('sha256', key).update(`${kind}.${payload}`).digest('base64url');
+    return `${payload}.${tag}`;
+  };
+  assert.equal(verifier.redeem(legacy('ticket', { pageId, releaseId, nonce, exp }), pageId, nonce), null);
+  assert.equal(verifier.verifyGrant(legacy('grant', { pageId, releaseId, exp }), pageId), null);
 });
 
 test('refuses redemption at capacity and frees expired entries while keeping live tickets burned', async () => {
@@ -236,7 +425,7 @@ test('refuses redemption at capacity and frees expired entries while keeping liv
   const nonce = 'a'.repeat(43);
   let now = 100_000;
   const { issuer, verifier } = createReaderGrant(Buffer.alloc(32, 7), () => now);
-  const mint = (releaseId: string) => issuer.mint({ pageId, releaseId, nonce });
+  const mint = (releaseId: string) => issuer.mint({ pageId, releaseId, nonce, accessGrantId: null });
 
   for (let i = 0; i < 9_999; i++) {
     assert.ok(verifier.redeem(await mint(`release-${i}`), pageId, nonce));

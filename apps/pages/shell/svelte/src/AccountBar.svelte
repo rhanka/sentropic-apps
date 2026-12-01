@@ -2,6 +2,7 @@
   import { Alert, Button } from '@sentropic/design-system-svelte';
   import type { Account } from '../../../core/src/ports/pages.ts';
   import { logout, pageError } from './api.ts';
+  import { translate } from './locale.ts';
 
   let { account }: { account: Account } = $props();
   let signingOut = $state(false);
@@ -21,6 +22,6 @@
 
 <div class="account-bar">
   <span>{account.displayName} · {account.email}</span>
-  <Button variant="ghost" size="sm" onclick={signOut} disabled={signingOut}>Se déconnecter</Button>
+  <Button variant="ghost" size="sm" onclick={signOut} disabled={signingOut}>{$translate('Se déconnecter', 'Sign out')}</Button>
 </div>
 {#if error}<Alert tone="error" title={error} />{/if}
