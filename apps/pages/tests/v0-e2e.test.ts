@@ -6,7 +6,7 @@ import { chromium, type Browser, type Page } from 'playwright-core';
 import { browserOptions } from './fixtures/static-page/browser.ts';
 import { startBrowserServer } from './fixtures/v0/browser-server.ts';
 import { END_SESSION } from './fixtures/v0/oidc.ts';
-import { rawBase, site } from './fixtures/v0/server-http.ts';
+import { rawBase, signIn, site } from './fixtures/v0/server-http.ts';
 
 const fixture = (path: string) => fileURLToPath(new URL(`./fixtures/${path}`, import.meta.url));
 const html = fixture('static-page/index.html');
@@ -100,7 +100,7 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
     const host = `${id}.${rawBase}`;
     const raw = `https://${host}`;
     const reads = hosts.s3Fetch.requests.filter(({ accessKey }) => accessKey === 'reader').length;
-    assert.equal((await hosts.call('/index.html', { host })).status, 401);
+    assert.equal((await hosts.call('/index.html', { host })).status, 404);
     assert.equal(hosts.s3Fetch.requests.filter(({ accessKey }) => accessKey === 'reader').length, reads);
 
     const reader = await publisherContext.newPage();
@@ -143,6 +143,7 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
     }
 
     if (file === zip) {
+      await index.frame().waitForLoadState('load');
       assert.equal(await releaseHeading.evaluate((element) => getComputedStyle(element).color), 'rgb(20, 91, 80)');
       // The test's fixture server signs milliseconds in the grant payload.
       const token = rawCookies.split('; ').find((cookie) => cookie.startsWith('__Host-artifacts_grant='))!;
@@ -193,6 +194,7 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
   await admin.getByRole('button', { name: 'Toutes les pages' }).click();
   await row(admin, 'Dossier Focus').getByRole('link').click();
   await admin.getByRole('button', { name: 'Autoriser la lecture' }).waitFor();
+  assert.equal(await admin.getByText('Partager', { exact: true }).count(), 0);
   const focusComment = commentRow(admin, '<b>Dossier Focus</b> sur mobile');
   await focusComment.getByRole('button', { name: 'Supprimer le commentaire' }).click();
   await focusComment.waitFor({ state: 'detached' });
@@ -204,6 +206,35 @@ test('V0 publishes HTML, ZIP and Focus, renews mobile access, and moderates thro
   await outsider.getByRole('alert').filter({ hasText: 'Seuls l’auteur et les administrateurs' }).waitFor();
   await adminComment.waitFor();
   await outsider.close();
+
+  const inviteeContext = await browser.newContext(mobile);
+  const inviteeSession = await signIn(hosts.call, (url) => hosts.idp.authorize(url, {
+    claims: { sub: 'share-invitee', email: 'louise@example.test', name: 'Louise Test' },
+  }));
+  await inviteeContext.addCookies([{
+    name: sessionName, value: inviteeSession.slice(sessionName.length + 1), url: site,
+    secure: true, httpOnly: true, sameSite: 'Lax',
+  }]);
+  const invitee = await inviteeContext.newPage();
+  const focusLink = links.get('Dossier Focus')!;
+  assert.equal((await invitee.goto(focusLink))?.status(), 404);
+  const ownerReader = await publisherContext.newPage();
+  await ownerReader.goto(focusLink);
+  await ownerReader.getByText('Partager', { exact: true }).click();
+  await ownerReader.getByLabel('Nom ou e-mail', { exact: true }).fill('Louise');
+  await ownerReader.getByRole('button', { name: 'Rechercher' }).click();
+  await ownerReader.getByRole('button', { name: 'Ajouter', exact: true }).click();
+  const granted = ownerReader.getByRole('list', { name: 'Accès accordés' });
+  await granted.getByText('Louise Test l***@example.test').waitFor();
+  assert.equal((await invitee.goto(focusLink))?.status(), 200);
+  await postComment(invitee, 'Commentaire de Louise');
+  assert.equal(await invitee.getByText('Partager', { exact: true }).count(), 0);
+  await granted.getByRole('button', { name: 'Retirer' }).click();
+  await granted.getByText('Louise Test l***@example.test').waitFor({ state: 'detached' });
+  assert.equal((await invitee.reload())?.status(), 404);
+  await inviteeContext.close();
+  await ownerReader.close();
+
   await admin.getByRole('link', { name: 'Accueil' }).click();
   await admin.getByRole('button', { name: 'Toutes les pages' }).click();
   admin.once('dialog', (dialog) => void dialog.accept());

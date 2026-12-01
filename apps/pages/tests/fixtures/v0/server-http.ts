@@ -94,7 +94,7 @@ export async function publishReadComment(call: Client, session: string) {
   assert.equal((await activate('a'.repeat(43))).status, 403);
   assert.equal((await post('/reader-consents/grant', { pageId: artifactId, releaseId })).status, 204);
   assert.equal(JSON.parse((await call(gatePath, { headers: { Cookie: session } })).body).consentRequired, false);
-  assert.equal((await call('/index.html', { host })).status, 401);
+  assert.equal((await call('/index.html', { host })).status, 404);
   const bridge = await call('/_reader/bridge', { host, headers: { 'Sec-Fetch-Dest': 'iframe' } });
   assert.equal(bridge.status, 200);
   assert.match(bridge.body, /\/_reader\/bridge\.js/);

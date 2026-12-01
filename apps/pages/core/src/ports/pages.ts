@@ -12,7 +12,10 @@ export type ArtifactSession = {
   role: Role;
   canRead: boolean;
 };
-export type ReaderGate = { consentRequired: boolean; releaseId: string; targetOrigin: string };
+export type ReaderGate = { consentRequired: boolean; releaseId: string; targetOrigin: string; canShare?: boolean };
+export type SharePerson = { userRef: string; displayName: string; emailHint: string };
+export type PageAccessEntry = { grantId: string; displayName: string; emailHint: string; pending: boolean };
+export type PageAccessChange = { userRef: string } | { email: string } | { revoke: string };
 export type ReaderActivation = {
   artifactId: string;
   releaseId: string;

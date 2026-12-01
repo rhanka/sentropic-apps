@@ -10,6 +10,7 @@
     "start": "node shell/svelte/serve.ts"
   },
   "dependencies": {
+    "@sentropic/artifacts": "0.2.25",
     "jose": "6.2.18"
   },
   "devDependencies": {

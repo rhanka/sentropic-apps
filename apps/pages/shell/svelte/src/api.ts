@@ -1,4 +1,4 @@
-import type { Account, ArtifactSession, PageSummary, PagesApiPort, SiteLoginPort } from '../../../core/src/ports/pages.ts';
+import type { Account, ArtifactSession, PageAccessChange, PageAccessEntry, PageSummary, PagesApiPort, SharePerson, SiteLoginPort } from '../../../core/src/ports/pages.ts';
 
 export type SiteAccount = Account & { admin?: boolean };
 export const artifactId = typeof document === 'undefined' ? undefined : document.body.dataset.artifactId;
@@ -87,6 +87,12 @@ export const v0Pages = {
   },
   all: () => json<PageSummary[]>('/admin/pages'),
   delete: (artifactId: string) => mutate('/admin/pages/delete', { artifactId }),
+};
+
+export const sharing = {
+  lookupPeople: (q: string) => json<SharePerson[]>('/api/artifacts_lookup_people?' + new URLSearchParams({ pageId: artifactId ?? '', q })),
+  listAccess: () => json<PageAccessEntry[]>('/api/artifacts_list_access' + pageQuery),
+  setAccess: (change: PageAccessChange) => mutate('/api/artifacts_set_access', { pageId: artifactId, ...change }),
 };
 
 export const pages: PagesApiPort = {
