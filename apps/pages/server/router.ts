@@ -230,6 +230,7 @@ type SiteOptions = {
   consent: ConsentStore;
   access: PageAccessPort;
   pageWrites: KeyMutex;
+  comments: () => Promise<Response>;
   ready: () => Promise<unknown>;
   uploadAttemptsPerHour: number;
   lookupAttemptsPerHour: number;
@@ -274,7 +275,7 @@ function hourlyBudget(attemptsPerHour: number) {
   };
 }
 
-export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, ready, uploadAttemptsPerHour, lookupAttemptsPerHour }: SiteOptions) {
+export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, comments, ready, uploadAttemptsPerHour, lookupAttemptsPerHour }: SiteOptions) {
   const countUpload = hourlyBudget(uploadAttemptsPerHour);
   const countLookup = hourlyBudget(lookupAttemptsPerHour);
 
@@ -477,6 +478,8 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     const id = path.startsWith('/p/') ? path.slice(3) : '';
     const actor = await auth.session(webRequest(route));
     if (method === 'GET' && pageIdPattern.test(id)) return pageShell(route, id, actor);
+    // CP1c placeholder until CP2 mounts the canonical comments router.
+    if (path === '/api/comments' || path.startsWith('/api/comments/')) return comments();
     const endpoint = `${method} ${path}`;
     switch (endpoint) {
       case 'GET /auth/me': return actor ? Response.json({
