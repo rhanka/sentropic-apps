@@ -1,13 +1,13 @@
 {
   "lockfile": "apps/pages/server/comments/package-lock.json",
-  "pins": {"@sentropic/cluster-mesh": "0.27.2", "@sentropic/comments": "0.3.3", "pg": "8.23.1", "@types/pg": "8.23.1"},
+  "pins": {"@sentropic/cluster-mesh": "0.28.0", "@sentropic/comments": "0.3.3", "pg": "8.23.1", "@types/pg": "8.23.1"},
   "recordCount": 123,
   "recordLines": 1544,
   "largestRecord": 65,
   "groupCount": 13,
-  "lockSha256": "ccd746f3fce558e7119a475dd86ff04c31c24c339d1677b5302cb556df18f0d2",
+  "lockSha256": "ddd6a32e1495a99150513eadfbc754f8fba73f3748429236c08743859715c312",
   "groups": [
-    {"prefix": "LL01", "start": "node_modules/@hono/node-server", "end": "node_modules/@sentropic/cluster-mesh", "records": 4, "lines": 126, "sha256": "3e922e9be7ad5c22eb0a85800de1edad4d4cd047c56fb95ba4c15c4422bb2c8a"},
+    {"prefix": "LL01", "start": "node_modules/@hono/node-server", "end": "node_modules/@sentropic/cluster-mesh", "records": 4, "lines": 126, "sha256": "52340e24003fd0ee0a19070d43422685121ebd89b4f07ad7543703623a27879d"},
     {"prefix": "LL02", "start": "node_modules/@sentropic/comments", "end": "node_modules/accepts", "records": 12, "lines": 116, "sha256": "f49bb74044b86be146debb62e8b20e90cf906e85f1ce16874b31e0cd0e0e8681"},
     {"prefix": "LL03", "start": "node_modules/ajv", "end": "node_modules/content-disposition", "records": 8, "lines": 121, "sha256": "9e16e1f15d40b08b9f00862312d2ca460e01596150453936d66db7433345b005"},
     {"prefix": "LL04", "start": "node_modules/content-type", "end": "node_modules/es-define-property", "records": 11, "lines": 126, "sha256": "8766f4864f2a14e676da2910f982fc86d25a80e155bb7a6c9fbb824ef6bc35cf"},

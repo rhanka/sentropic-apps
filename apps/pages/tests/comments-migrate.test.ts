@@ -37,9 +37,9 @@ test('live PostgreSQL 17 writes one receipt per asset, a second run writes none'
         (s) => readReceipts(s as unknown as HostSession).then((r) => r.length),
       );
       await applyCommentsMigrations(driver);
-      assert.equal(await count(), 14);
+      assert.equal(await count(), 15);
       await applyCommentsMigrations(driver);
-      assert.equal(await count(), 14);
+      assert.equal(await count(), 15);
     } finally { await close(); }
   } finally { await pool.end(); }
 });
