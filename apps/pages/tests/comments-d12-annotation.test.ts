@@ -13,7 +13,7 @@ const SRC = { variant: 'observed', sourceVersion: releaseId, evidence: 'reader-c
 const base = (): Record<string, unknown> => ({ annotationId: '33333333-3333-4333-8333-333333333333', primary: { resource: PAGE, source: SRC }, secondary: [], visualAnchors: [{ anchor: { kind: 'ui', resource: PAGE, source: SRC, surfaceKey: 's1', renderVersion: releaseId }, frame: { width: 800, height: 600, digest: 'd' }, shape: { kind: 'box', x: 0, y: 0, width: 100000, height: 100000 }, shapeId: 'pick' }], body: { text: 'pin', codec: { format: 'plain', codecId: 'plain-v1', specDigest: 'plain-spec-digest-v1', extensions: [] } }, provenance: { attribution: { variant: 'human', assertionClass: 'self-declared', evidence: 'user-account' } } });
 const canon = (c: Record<string, unknown>): string => createAnnotationRevision(null, { scope, ...c, provenance: { ...(c.provenance as object), registration: { principal: 'b'.repeat(64), registeredAt: 1717000000123 } } } as never, COMMENTS_CAPACITY).hash;
 test('valid annotation passes D12', () => { validateD1Creation('annotation', base(), ctx); });
-test('W-M2-1/W-M2-2/W-M2-5 deviants refused, canonical RED holds', () => {
+test('W-M2-1 through W-M2-5 annotation deviants are refused', () => {
   const sibRes = { scope, namespace: 'artifacts', kind: 'artifact', id: sib };
   const cases: Array<[string, (c: any) => void, boolean]> = [
     ['M2-1 sibling secondary', (c) => { c.secondary = [{ resource: sibRes, source: SRC }]; }, true],
@@ -24,6 +24,9 @@ test('W-M2-1/W-M2-2/W-M2-5 deviants refused, canonical RED holds', () => {
     ['M2-2d frame width 0', (c) => { c.visualAnchors[0].frame.width = 0; }, true],
     ['M2-2e shape overflow', (c) => { c.visualAnchors[0].shape.x = 900000; c.visualAnchors[0].shape.width = 100001; }, true],
     ['M2-2f style present', (c) => { c.visualAnchors[0].style = 'x'; }, true],
+    ['M2-3 body marker', (c) => { c.body.text = 'hello'; }, true],
+    ['M2-4 anchor source', (c) => { c.visualAnchors[0].anchor.source = { ...SRC, sourceVersion: sib }; }, true],
+    ['M2-4 anchor renderVersion', (c) => { c.visualAnchors[0].anchor.renderVersion = sib; }, true],
     ['M2-5 sibling binding', (c) => { c.visualAnchors[0].anchor.resource = sibRes; }, true],
   ];
   for (const [label, mut, canonOk] of cases) {
