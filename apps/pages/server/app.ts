@@ -5,6 +5,7 @@ import { createOidcSession } from './adapters/oidc.ts';
 import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
 import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
+import { openPagesComments } from './comments/comments.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
 import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp } from './router.ts';
@@ -24,6 +25,7 @@ const secretNames = [
   'SESSION_ENCRYPTION_KEY', 'PREVIOUS_SESSION_ENCRYPTION_KEY', 'READER_TICKET_HMAC_KEY', 'ADMIN_EMAILS',
   'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET',
   'S3_WRITER_ACCESS_KEY', 'S3_WRITER_SECRET_KEY', 'S3_READER_ACCESS_KEY', 'S3_READER_SECRET_KEY',
+  'DATABASE_URL', 'COMMENTS_CURSOR_KEY',
 ];
 
 function secretKey(name: string, value = '') {
@@ -62,6 +64,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
 
   function adapters() {
     try {
+      const comments = openPagesComments(env);
       const { writer, reader, prefix } = createS3ClientsFromEnv(env, (input, init) =>
         s3Fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) }));
       const pageWrites = createKeyMutex();
@@ -86,8 +89,10 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         },
       };
       return {
+        comments,
         siteRoute: createSiteRouter({
           shell, auth, pages, zip: createZipReader(), reader, tickets, consent, access, pageWrites,
+          comments: comments.route,
           ready: () => writer.list(`${prefix}/pages/.readiness/`),
           uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
           lookupAttemptsPerHour: limit('PAGES_LOOKUP_ATTEMPTS_PER_HOUR', env.PAGES_LOOKUP_ATTEMPTS_PER_HOUR, 30),
@@ -100,7 +105,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       for (const name of secretNames) delete env[name];
     }
   }
-  const { siteRoute, rawRoute } = adapters();
+  const { siteRoute, rawRoute, comments } = adapters();
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const host = req.headersDistinct.host?.length === 1 ? req.headers.host : undefined;
@@ -133,10 +138,12 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
     await send(req, res, result);
   }
 
-  return createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
+  const server = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
     void handle(req, res).catch(() => {
       log('Pages response failed');
       res.destroy();
     });
   });
+  server.on('close', () => void comments.close());
+  return server;
 }
