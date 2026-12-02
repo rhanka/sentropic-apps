@@ -38,6 +38,12 @@ const inApplicationOrder = <T extends { id: string; requires: readonly string[] 
   return ordered;
 };
 
+// CP1c: the same receipts history the open verifies the installation against.
+export const commentsHostHistory = (): PgHostHistory => ({
+  read: async (session) => inApplicationOrder((await readReceipts(asHost(session))).map((row) => ({ ...row, schemaRole: row.schemaRole ?? undefined }))) as unknown as readonly PgMigrationReceipt[],
+  complete: (session, receipt) => appendReceipt(asHost(session), receipt),
+});
+
 export async function applyCommentsMigrations(driver: InjectedPgDriver, deadlineMs = 30000): Promise<void> {
   const assets = await loadPgAssets({ comments: true });
   const history: PgHostHistory = {
