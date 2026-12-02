@@ -40,11 +40,13 @@ $(PACKAGE_TARGETS): check-env
 	@$(RUN_NODE) sh -ec '\
 		cd "apps/$$1"; \
 		if [ ! -f package.json ]; then printf "%s: scaffold has no package yet\n" "$$1"; exit 0; fi; \
-		npm ci; npm run "$$2"' sh "$(APP)" "$(firstword $(subst -, ,$@))"
+		npm ci; if [ -f server/comments/package.json ]; then (cd server/comments && npm ci); fi; \
+		npm run "$$2"' sh "$(APP)" "$(firstword $(subst -, ,$@))"
 
 $(TEST_TARGETS): check-env
 	@$(RUN_NODE) sh -ec '\
 		if [ -f "apps/$$1/package.json" ]; then (cd "apps/$$1" && npm ci); fi; \
+		if [ -f "apps/$$1/server/comments/package.json" ]; then (cd "apps/$$1/server/comments" && npm ci); fi; \
 		if [ -n "$$SCOPE" ]; then set -f; set -- $$SCOPE; set +f; \
 		else set -- $$2; \
 			if [ ! -f "$$1" ]; then printf "%s: scaffold has no matching tests yet\n" "$$1"; exit 0; fi; \
@@ -72,17 +74,18 @@ install-pages-comments: check-env
 	@$(RUN_NODE) sh -ec 'cd "apps/pages/server/comments" && npm ci'
 
 # Pages database tests (Step-1 A01). Kept here so the repo linter sees RUN_NODE.
-PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts
+PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts apps/pages/tests/comments-driver.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 PAGES_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
 
 .PHONY: test-pages-db test-pages-cutover
+test-pages-db: TEST_ENV = --network sentropic-apps-$(ENV)-pages-pg-net --env DATABASE_URL=postgres://pages:pages@pages-pg:5432/pages
 test-pages-db: check-env
-	@set -e; c="sentropic-apps-$(ENV)-pages-pg-1"; \
+	@set -e; c="sentropic-apps-$(ENV)-pages-pg-1"; n="sentropic-apps-$(ENV)-pages-pg-net"; \
 	grep -q '$(PAGES_PG_IMAGE)' apps/pages/deploy/k8s/db/preprod/statefulset.yaml; \
-	docker rm -f "$$c" >/dev/null 2>&1 || true; \
-	docker run -d --name "$$c" -e POSTGRES_USER=pages -e POSTGRES_PASSWORD=pages -e POSTGRES_DB=pages $(PAGES_PG_IMAGE) >/dev/null; \
-	trap 'docker rm -f "$$c" >/dev/null 2>&1' EXIT; \
+	docker rm -f "$$c" >/dev/null 2>&1 || true; docker network rm -f "$$n" >/dev/null 2>&1 || true; docker network create "$$n" >/dev/null; \
+	docker run -d --name "$$c" --network "$$n" --hostname pages-pg -e POSTGRES_USER=pages -e POSTGRES_PASSWORD=pages -e POSTGRES_DB=pages $(PAGES_PG_IMAGE) >/dev/null; \
+	trap 'docker rm -f "$$c" >/dev/null 2>&1; docker network rm -f "$$n" >/dev/null 2>&1' EXIT; \
 	ready=; for i in $$(seq 1 60); do docker exec "$$c" pg_isready -U pages >/dev/null 2>&1 && [ "$$(printf 'SELECT 1;' | docker exec -i "$$c" psql -U pages -d pages -v ON_ERROR_STOP=1 -tA)" = "1" ] && ready=1 && break || sleep 2; done; \
 	[ -n "$$ready" ] || { echo "pages-pg not ready" >&2; exit 1; }; \
 	present=""; for f in $(PAGES_DB_TESTS); do [ -f "$$f" ] && present="$$present $$f"; done; \
