@@ -40,11 +40,13 @@ $(PACKAGE_TARGETS): check-env
 	@$(RUN_NODE) sh -ec '\
 		cd "apps/$$1"; \
 		if [ ! -f package.json ]; then printf "%s: scaffold has no package yet\n" "$$1"; exit 0; fi; \
-		npm ci; npm run "$$2"' sh "$(APP)" "$(firstword $(subst -, ,$@))"
+		npm ci; if [ -f server/comments/package.json ]; then (cd server/comments && npm ci); fi; \
+		npm run "$$2"' sh "$(APP)" "$(firstword $(subst -, ,$@))"
 
 $(TEST_TARGETS): check-env
 	@$(RUN_NODE) sh -ec '\
 		if [ -f "apps/$$1/package.json" ]; then (cd "apps/$$1" && npm ci); fi; \
+		if [ -f "apps/$$1/server/comments/package.json" ]; then (cd "apps/$$1/server/comments" && npm ci); fi; \
 		if [ -n "$$SCOPE" ]; then set -f; set -- $$SCOPE; set +f; \
 		else set -- $$2; \
 			if [ ! -f "$$1" ]; then printf "%s: scaffold has no matching tests yet\n" "$$1"; exit 0; fi; \
