@@ -82,6 +82,9 @@ jobs:
           APP: ${{ matrix.scope }}
         run: |
           make lint-repo "lint-$APP" "typecheck-$APP" "build-$APP" "test-$APP" "test-$APP-manifests" ENV="test-$APP"
+      - name: Pages database tests (pinned PostgreSQL 17)
+        if: matrix.scope == 'pages'
+        run: make test-pages-db ENV=test-pages-db
       - name: Record candidate inputs
         if: matrix.scope != 'wave0'
         env:
