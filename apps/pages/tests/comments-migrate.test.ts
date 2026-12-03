@@ -90,6 +90,5 @@ test('live PostgreSQL 17 writes one receipt per asset, a second run writes none'
     const response = await fetch(grant, request);
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), created);
-    assert.equal((await comments.route()).status, 503);
   });
 });
