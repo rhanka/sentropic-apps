@@ -7,7 +7,7 @@ import { COMMENTS_CAPACITY } from '../server/comments/comments.ts';
 import { createPagesServer } from '../server/app.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
-import { client, publishAndRead, signIn, site, rawBase } from './fixtures/v0/server-http.ts';
+import { client, publishAndRead, signIn, site, rawBase, sameOrigin } from './fixtures/v0/server-http.ts';
 
 test('comments capacity matches CP0 D5 and is frozen', () => {
   assert.deepEqual(COMMENTS_CAPACITY, {
@@ -51,7 +51,7 @@ test('without comments configuration the comments routes answer 404 and nothing 
   assert.equal((await call('/api/comments/00000000-0000-4000-8000-000000000000/')).status, 404);
 });
 
-test('on a database without the assets the comments routes answer 503 and /p/<id> answers 200', { skip: process.env.DATABASE_URL ? false : 'needs DATABASE_URL' }, async (t) => {
+test('comments admission runs before canonical storage and the page still renders', { skip: process.env.DATABASE_URL ? false : 'needs DATABASE_URL' }, async (t) => {
   const databaseUrl = process.env.DATABASE_URL as string;
   const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as { Pool: new (options: unknown) => { query(text: string): Promise<unknown>; end(): Promise<void> } };
   const admin = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 2000 });
@@ -63,7 +63,22 @@ test('on a database without the assets the comments routes answer 503 and /p/<id
     PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl.replace(/\/pages$/, '/pages_cp1c_empty'), COMMENTS_CURSOR_KEY: '03'.repeat(32),
   });
   const owner = await signIn(call, idp.authorize);
-  const { artifactId } = await publishAndRead(call, owner);
-  assert.equal((await call(`/api/comments/${artifactId}/`)).status, 503);
+  const { artifactId, post } = await publishAndRead(call, owner);
+  const mount = `/api/comments/${artifactId}`;
+  const head = `${mount}/annotations/${artifactId}`;
+  const headers = { ...sameOrigin(site), Cookie: owner, 'Content-Type': 'application/json' };
+  assert.equal((await call(head)).status, 401);
+  assert.equal((await post(mount, {})).status, 400);
+  assert.equal((await post(`${mount}/${artifactId}/revisions`, {})).status, 404);
+  assert.equal((await post(`${mount}/${artifactId}/lifecycle`, {})).status, 404);
+  for (const tail of ['/context', '/labels', '/threads/by-resource', `/threads/${artifactId}/comments`]) {
+    const unavailable = await call(mount + tail, { headers });
+    assert.deepEqual([unavailable.status, unavailable.body], [404, '{"code":"not_found"}']);
+  }
+  assert.equal((await call(`${head}?limit=1`, { headers })).status, 400);
+  assert.equal((await call(head, { method: 'TRACE', headers })).status, 404);
+  const large = await call(`${mount}/`, { method: 'POST', headers, body: [Buffer.alloc(65537)] });
+  assert.equal(large.status, 413);
+  assert.equal((await call(head, { headers })).status, 503);
   assert.equal((await call(`/p/${artifactId}`, { headers: { Cookie: owner } })).status, 200);
 });
