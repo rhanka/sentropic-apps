@@ -92,6 +92,22 @@ function checkDns(records: DnsRecord[]) {
   }
 }
 
+test('v1 ingress sends sharing, consent, comments and every reader bridge asset to the host', () => {
+  const ingresses = readYaml(readFileSync(new URL('../deploy/v1/k8s/base/ingress.yaml', import.meta.url), 'utf8')) as Ingress[];
+  for (const [method, path] of [
+    ['GET', '/api/artifacts_lookup_people'], ['GET', '/api/artifacts_list_access'],
+    ['GET', '/api/artifacts_favicon'], ['GET', '/api/comments/123/annotations/456'], ['GET', '/reader-gate'],
+    ['GET', '/p/' + artifactId], ['GET', '/auth/logout/done'],
+    ['POST', '/reader-consents/grant'], ['POST', '/reader-consents/revoke'], ['POST', '/reader-activation'],
+  ]) assert.equal(route(ingresses, 'site.invalid', path, method)?.services[0].name, 'pages-api', path);
+  for (const path of ['/_reader/bridge', '/_reader/bridge.js', '/_reader/nonce', '/_reader/agent.js']) {
+    assert.equal(route(ingresses, 'artifact.invalid', path, 'GET')?.services[0].name, 'pages-api', path);
+  }
+  for (const method of ['GET', 'HEAD']) {
+    assert.equal(route(ingresses, 'artifact.invalid', '/index.html', method)?.services[0].name, 'pages-api');
+  }
+});
+
 test('staged DNS intent reserves both raw apexes', () => {
   const plan = /^\x60\x60\x60yaml\n([\s\S]+?)^\x60\x60\x60$/m.exec(readFileSync(stagedRequest, 'utf8'));
   assert.ok(plan, 'Missing DNS record plan');

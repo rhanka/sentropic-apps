@@ -17,6 +17,9 @@ import { publishedIcon } from './favicon.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 import { createPagesArtifactRoutes, type PagesArtifactHost } from './v1/artifact-routes.ts';
+import type { createPagesReader } from './v1/reader.ts';
+import type { createPagesSharing } from './v1/sharing.ts';
+import type { createPagesModeration } from './v1/moderation.ts';
 
 const rawControls = new Set(['auth', '_session', 'api', 'upload', 'comments', 'admin']);
 const readerAgentPath = '/_reader/agent.js';
@@ -191,7 +194,7 @@ function injectReaderAgent(bytes: Buffer) {
 // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
 export function createRawRouter(site: string, reader: ReleaseReaderPort, verifier: ReaderGrantVerifier,
   hasReaderGrant: PageAccessPort['hasReaderGrant'], isCurrentRelease: (id: string, releaseId: string) => Promise<boolean>,
-  commentsEnabled: boolean) {
+  commentsEnabled: boolean, artifactReader?: ReturnType<typeof createPagesReader>) {
   const agent = commentsEnabled
     ? Buffer.from(readFileSync(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent'))))
     : undefined;
@@ -206,6 +209,14 @@ export function createRawRouter(site: string, reader: ReleaseReaderPort, verifie
     const { flowId, ticketId } = await json(route.req);
     const nonce = readCookie(route.req, nonceCookie);
     if (flowId !== nonce || typeof ticketId !== 'string') return forbidden();
+    if (artifactReader) {
+      const token = await artifactReader.redeem(id, nonce, ticketId);
+      if (!token) return notFound();
+      const headers = new Headers();
+      headers.append('Set-Cookie', rawCookie(nonceCookie, '', 0));
+      headers.append('Set-Cookie', rawCookie(grantCookie, token, artifactReader.grantAge));
+      return new Response(null, { status: 204, headers });
+    }
     const grant = verifier.redeem(ticketId, id, nonce);
     // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
     if (!grant || !await active(id, grant.accessGrantId) || !await isCurrentRelease(id, grant.releaseId)) return notFound();
@@ -221,6 +232,28 @@ export function createRawRouter(site: string, reader: ReleaseReaderPort, verifie
   }
 
   async function releaseFile(route: Route, id: string, segments: string[]) {
+    if (artifactReader) {
+      const method = route.req.method;
+      if (method !== 'GET' && method !== 'HEAD') return notFound();
+      if (document(route)) return new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } });
+      const token = readCookie(route.req, grantCookie);
+      const result = await artifactReader.raw(id, { method, host: new URL(route.origin).host, path: route.path,
+        cookie: `${grantCookie}=${token}`, range: route.req.headers.range, accept: route.req.headers.accept }, token);
+      if (!result) return notFound();
+      const headers = new Headers(result.headers);
+      let bytes = result.bytes && Buffer.from(result.bytes);
+      if (headers.get('Content-Type')?.split(';', 1)[0] === 'text/html') {
+        headers.delete('X-Frame-Options');
+        headers.set('Content-Security-Policy', rawCsp(site));
+        if (agent && result.status === 200) {
+          headers.delete('Content-Length');
+          if (bytes) bytes = injectReaderAgent(bytes);
+        }
+      }
+      if (method === 'HEAD') return new Response(null, { status: result.status, headers });
+      if (result.body !== undefined) return Response.json(result.body, { status: result.status, headers });
+      return new Response(bytes, { status: result.status, headers });
+    }
     if (route.req.method !== 'GET') return notFound();
     const mime = releaseMime(segments);
     if (!mime) return notFound();
@@ -247,7 +280,7 @@ export function createRawRouter(site: string, reader: ReleaseReaderPort, verifie
         ? new Response(agent, { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }) : notFound();
       case 'GET /_reader/nonce': return newNonce();
       case 'POST /_reader/activate': return activate(route, id);
-      default: return releaseFile(route, id, segments);
+      default: return artifactReader && segments[0] === '_reader' ? notFound() : releaseFile(route, id, segments);
     }
   };
 }
@@ -269,6 +302,11 @@ type SiteOptions = {
   pageWrites: KeyMutex;
   comments: PagesComments<SiteActor>;
   artifacts?: PagesArtifactHost;
+  readerFeatures?: {
+    reader: ReturnType<typeof createPagesReader>;
+    sharing: ReturnType<typeof createPagesSharing>;
+    moderation: ReturnType<typeof createPagesModeration>;
+  };
   ready: () => Promise<unknown>;
   uploadAttemptsPerHour: number;
   lookupAttemptsPerHour: number;
@@ -313,7 +351,8 @@ function hourlyBudget(attemptsPerHour: number) {
   };
 }
 
-export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, comments, artifacts, ready, uploadAttemptsPerHour, lookupAttemptsPerHour }: SiteOptions) {
+export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, comments,
+  artifacts, readerFeatures, ready, uploadAttemptsPerHour, lookupAttemptsPerHour }: SiteOptions) {
   const countUpload = hourlyBudget(uploadAttemptsPerHour);
   const countLookup = hourlyBudget(lookupAttemptsPerHour);
   const artifactsRoute = artifacts && createPagesArtifactRoutes(artifacts);
@@ -498,6 +537,18 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
         status: 302, headers: { Location: `/auth/login?${new URLSearchParams({ return_to: returnTo })}` },
       });
     }
+    if (readerFeatures) {
+      const requested = query(route);
+      const release = requested.get('releaseId');
+      const selector = release === null ? id : pageId(release);
+      const gate = await readerFeatures.reader.gate(selector, actor);
+      if (!gate || (release !== null && (gate.channel !== 'pinned' || gate.artifactId !== id))) return notFound();
+      if (release !== null) {
+        const suffix = requested.get('view') === 'page' ? '?view=page' : '';
+        return new Response(null, { status: 302, headers: { Location: `/p/${selector}${suffix}` } });
+      }
+      return await shell.render(route.path, id) ?? notFound();
+    }
     if (artifacts) {
       const requested = query(route);
       const releaseId = requested.get('releaseId');
@@ -520,6 +571,64 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     }
     await requireReadablePage(id, actor);
     return await shell.render(route.path, id) ?? notFound();
+  }
+
+  async function artifactReaderRoute(endpoint: string, route: Route, actor: SiteActor | null) {
+    if (!readerFeatures) return;
+    const { reader, sharing, moderation } = readerFeatures;
+    const selector = () => pageId(query(route).get('pageId'));
+    const currentArtifactId = async (id: string) => (await reader.resolve(id))?.artifactId ?? id;
+    switch (endpoint) {
+      case 'GET /reader-gate': {
+        if (!actor) return unauthorized();
+        const gate = await reader.gate(selector(), actor);
+        return gate ? Response.json(gate) : notFound();
+      }
+      case 'POST /reader-consents/grant': {
+        if (!actor) return unauthorized();
+        const input = await json(route.req);
+        return await reader.grant(pageId(input.pageId), pageId(input.releaseId), actor) ? noContent() : forbidden();
+      }
+      case 'POST /reader-consents/revoke': {
+        if (!actor) return unauthorized();
+        const input = await json(route.req);
+        return await reader.revoke(pageId(input.pageId), actor) ? noContent() : notFound();
+      }
+      case 'POST /reader-activation': {
+        if (!actor) return unauthorized();
+        const input = await json(route.req);
+        if (typeof input.targetOrigin !== 'string' || typeof input.nonce !== 'string' ||
+          (input.channel !== 'stable' && input.channel !== 'pinned')) return forbidden();
+        const ticket = await reader.issue({ artifactId: pageId(input.artifactId), releaseId: pageId(input.releaseId),
+          nonce: input.nonce, channel: input.channel, targetOrigin: input.targetOrigin }, actor);
+        return ticket ? Response.json(ticket) : forbidden();
+      }
+      case 'GET /api/artifacts_favicon': {
+        if (!actor) return unauthorized();
+        const icon = await reader.favicon(selector(), actor);
+        if (!icon) return await shell.render('/favicon.ico') ?? notFound();
+        return new Response(icon.bytes, { headers: { 'Content-Type': icon.type,
+          'Content-Security-Policy': "default-src 'none'; sandbox", 'Cross-Origin-Resource-Policy': 'same-origin' } });
+      }
+      case 'GET /api/artifacts_lookup_people':
+        return actor ? Response.json(await sharing.lookup(await currentArtifactId(selector()), actor, query(route).get('q') ?? '')) : unauthorized();
+      case 'GET /api/artifacts_list_access':
+        return actor ? Response.json(await sharing.list(await currentArtifactId(selector()), actor)) : unauthorized();
+      case 'POST /api/artifacts_set_access': {
+        if (!actor) return unauthorized();
+        const input = await json(route.req);
+        await sharing.change(await currentArtifactId(pageId(input.pageId)), actor, accessChange(input));
+        return noContent();
+      }
+      case 'GET /admin/pages':
+        return actor?.admin ? Response.json(await moderation.list(actor)) : forbidden();
+      case 'POST /admin/pages/delete': {
+        if (!actor?.admin) return forbidden();
+        const input = await json(route.req);
+        await moderation.withdraw(pageId(input.artifactId), actor);
+        return noContent();
+      }
+    }
   }
 
   return async (route: Route) => {
@@ -551,6 +660,8 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     const actor = await auth.session(webRequest(route));
     if (method === 'GET' && pageIdPattern.test(id)) return pageShell(route, id, actor);
     const endpoint = `${method} ${path}`;
+    const artifactResponse = await artifactReaderRoute(endpoint, route, actor);
+    if (artifactResponse) return artifactResponse;
     switch (endpoint) {
       case 'GET /auth/me': return actor ? Response.json({
         displayName: actor.name, email: actor.email, approved: actor.emailVerified, admin: actor.admin,

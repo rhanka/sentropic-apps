@@ -30,8 +30,15 @@ type OidcOptions = {
   previousSessionEncryptionKey?: Uint8Array;
   adminEmails?: string;
   recordSignIn?: (session: SiteSession) => Promise<void>;
+  sessions?: {
+    issue(id: string, session: SiteSession): Promise<void>;
+    revoke(id: string): Promise<void>;
+    active(id: string, session: SiteSession): Promise<boolean>;
+  };
   now?: () => number;
 };
+
+const sessionId = (sealed: string) => createHash('sha256').update(sealed).digest('hex');
 
 /** The site router can translate this error from session() into a 400 response. */
 export class DuplicateCookieError extends Error {
@@ -219,11 +226,16 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort & {
     return { ...session, admin: session.emailVerified && email !== undefined && adminEmails.has(email) };
   }
 
-  function session(request: Request) {
+  async function session(request: Request) {
     const cookies = readCookies(request);
     if (!cookies) throw new DuplicateCookieError();
-    const current = open<SiteSession>(SESSION_COOKIE, cookies.get(SESSION_COOKIE));
-    return current?.iss === issuer ? actor(current) : null;
+    const sealed = cookies.get(SESSION_COOKIE);
+    const current = open<SiteSession>(SESSION_COOKIE, sealed);
+    if (!sealed || current?.iss !== issuer) return null;
+    const principal = actor(current);
+    if (!options.sessions) return principal;
+    const id = sessionId(sealed);
+    return await options.sessions.active(id, current) ? { ...principal, sessionId: id } : null;
   }
 
   async function exchange(code: string, pending: Preauth): Promise<SiteSession | null> {
@@ -297,18 +309,24 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort & {
         return reject(headers, 400, 'invalid_callback');
       }
       if (!session) return reject(headers, 403, 'account_not_approved');
+      const sealed = seal(SESSION_COOKIE, session);
       try {
         await options.recordSignIn?.(session);
+        await options.sessions?.issue(sessionId(sealed), session);
       } catch {
         return reject(headers, 503, 'storage_unavailable');
       }
-      headers.append('Set-Cookie', cookie(SESSION_COOKIE, seal(SESSION_COOKIE, session), SESSION_SECONDS));
+      headers.append('Set-Cookie', cookie(SESSION_COOKIE, sealed, SESSION_SECONDS));
       return redirect(headers, pending.return_to);
     }, PREAUTH_COOKIE),
 
-    logout: authRoute('POST', async (request, _cookies, headers) => {
+    logout: authRoute('POST', async (request, cookies, headers) => {
       if (request.headers.get('origin') !== siteOrigin || request.headers.get('sec-fetch-site') !== 'same-origin') {
         return reject(headers, 403, 'origin_forbidden');
+      }
+      const sealed = cookies.get(SESSION_COOKIE);
+      if (sealed && options.sessions && open<SiteSession>(SESSION_COOKIE, sealed)?.iss === issuer) {
+        await options.sessions.revoke(sessionId(sealed));
       }
       headers.append('Set-Cookie', cookie(SESSION_COOKIE));
       try {
@@ -323,14 +341,12 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort & {
 
     logoutDone: authRoute('GET', (_request, _cookies, headers) => redirect(headers, '/')),
 
-    async session(request) {
-      return session(request);
-    },
+    session,
 
     async artifactsActor(request) {
       const authorization = request.headers.get('authorization');
       if (authorization === null) {
-        const current = session(request);
+        const current = await session(request);
         return current?.emailVerified ? { ...current, scopes: [ARTIFACT_READ_SCOPE, ARTIFACT_WRITE_SCOPE] } : null;
       }
       const token = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(authorization)?.[1];

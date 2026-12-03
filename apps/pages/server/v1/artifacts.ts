@@ -5,7 +5,6 @@ import {
   createPostgresArtifactStore, createPostgresLegacyArtifactRecords,
 } from '@sentropic/artifacts/adapters/postgres';
 import { createPostgresCommitExecutor } from '@sentropic/artifacts/adapters/postgres-commit';
-import { createPostgresManagementUnit } from '@sentropic/artifacts/adapters/postgres-management';
 import { createPostgresReaderConsentStore } from '@sentropic/artifacts/adapters/postgres-reader-consent';
 import { createPostgresUploadPageStore, createPostgresUploadSessionStore } from '@sentropic/artifacts/adapters/postgres-uploads';
 import { createS3BlobStore } from '@sentropic/artifacts/adapters/s3';
@@ -27,8 +26,18 @@ import { normalizeEmail } from '../../core/src/email.ts';
 import { assetMime, maxFileBytes, maxFiles, maxReleaseBytes, reservedFirstSegments } from '../../core/src/ports/profile.ts';
 import { userKeyFor } from '../adapters/s3.ts';
 import { ARTIFACT_READ_SCOPE, ARTIFACT_WRITE_SCOPE, type ArtifactActor, type SiteSession } from '../ports.ts';
+import { RequestError } from '../router.ts';
 import { applyPagesArtifactsMigrations } from './migrations/artifacts.ts';
+import { sharingReaderInstallScripts } from './migrations/sharing-reader.ts';
 import { createPagesArtifactApplication } from './artifact-application.ts';
+import type { PagesModerationOptions } from './moderation.ts';
+import type { PagesReaderOptions } from './reader.ts';
+import { createPagesManagementUnit, finalizeClient, principalOf, transaction } from './sharing.ts';
+
+export type PagesArtifactsReaderHost = PagesReaderOptions & PagesModerationOptions & {
+  ready: Promise<unknown>;
+  recordSignIn(session: SiteSession): Promise<void>;
+};
 
 const baseProfile = compileArtifactsProfile({
   ...RADAR_ARTIFACTS_PROFILE,
@@ -106,6 +115,7 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   const signer = createS3UploadSigner({ client: writer, bucket });
   const pool = new pg.Pool({ connectionString, max: 8, connectionTimeoutMillis: 2000 });
   pool.on('error', () => log('Pages Artifacts database connection failed'));
+  const db = finalizeClient(pool);
   const store = createPostgresArtifactStore(pool);
   const executor = createPostgresCommitExecutor(pool);
   const refs = createPostgresClaimGuardedRefs(store, executor);
@@ -194,6 +204,7 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
     },
   });
   const publication = createPublicationService({ state: store, intents: store, blobs });
+  const lifecycle = createLifecycleService(store, undefined, store);
   const lock = (table: string, column: string) => async (client: FinalizeTxClient) => {
     await client.query(`SELECT ${column} FROM artifacts.${table} WHERE ${column} = $1 FOR UPDATE`, [invocation.getStore()?.artifactId]);
   };
@@ -216,8 +227,8 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
       },
       async abandonAttempt() { /* Ensure stages no external objects. */ },
     },
-    acls: store, lifecycle: createLifecycleService(store, undefined, store), sources: store,
-    management: { createUnit: createPostgresManagementUnit },
+    acls: store, lifecycle, sources: store,
+    management: { createUnit: createPagesManagementUnit },
     directory, readerConsent,
     sharingPolicy: { async getSharingPolicy() { return { allowPublicSharing: false, policyRevision }; } },
     isApprovedAccount: (actorId) => invocation.getStore()?.approved.has(actorId) === true,
@@ -237,25 +248,85 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
     }),
   }, {
     scope: storageScopeId, site, uploadPages, cookieSecret, s3Origin: new URL(endpoint).origin,
-    db: {
-      async query<T>(text: string, params: readonly unknown[]) {
-        const { rows, rowCount } = await pool.query(text, [...params]);
-        return { rows: rows as T[], rowCount: rowCount ?? 0 };
-      },
-    },
+    db,
   });
-  const ready = initialize.then(confirmation.install);
+  const ready = initialize.then(async () => {
+    await confirmation.install();
+    for (const script of sharingReaderInstallScripts()) await pool.query(script);
+  });
   void ready.catch(() => log('Pages Artifacts initialization failed'));
+
+  // An exact match can find no row to lock. Serialize it with inserts and email
+  // changes, including moves between addresses, within the tier's directory.
+  const lockDirectory = (tx: FinalizeTxClient) =>
+    tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`pages-principal-directory/${storageScopeId}`]);
 
   async function recordSignIn(session: SiteSession) {
     const email = session.emailVerified && normalizeEmail(session.email);
     if (session.iss !== issuer || !email) return;
     await ready;
-    await pool.query(`INSERT INTO pages_app.artifact_principals (storage_scope_id, actor_id, display_name, email)
-      VALUES ($1, $2, $3, $4) ON CONFLICT (storage_scope_id, actor_id) DO UPDATE
-      SET display_name = excluded.display_name, email = excluded.email`,
-    [storageScopeId, userKeyFor(session.iss, session.sub), session.name.trim() || 'Pages user', email]);
+    await transaction(pool, async (client) => {
+      await lockDirectory(finalizeClient(client));
+      await client.query(`INSERT INTO pages_app.artifact_principals (storage_scope_id, actor_id, display_name, email)
+        VALUES ($1, $2, $3, $4) ON CONFLICT (storage_scope_id, actor_id) DO UPDATE
+        SET display_name = excluded.display_name, email = excluded.email`,
+      [storageScopeId, principalOf(session), session.name.trim() || 'Pages user', email]);
+    });
   }
+
+  async function countAttempt(actorId: string, key: 'lookup' | 'upload', limit: number) {
+    const { rowCount } = await pool.query(`INSERT INTO pages_app.artifact_attempts AS attempts
+      (storage_scope_id, actor_id, operation) VALUES ($1, $2, $3) ON CONFLICT (storage_scope_id, actor_id, operation)
+      DO UPDATE SET attempts = CASE WHEN attempts.window_start <= statement_timestamp() - interval '1 hour'
+          THEN 1 ELSE attempts.attempts + 1 END,
+        window_start = CASE WHEN attempts.window_start <= statement_timestamp() - interval '1 hour'
+          THEN statement_timestamp() ELSE attempts.window_start END
+      WHERE attempts.window_start <= statement_timestamp() - interval '1 hour' OR attempts.attempts < $4`,
+    [storageScopeId, actorId, key, limit]);
+    return rowCount === 1;
+  }
+
+  function commitAuthorizer(actor: ArtifactActor): AuthorizeCommit {
+    return async (context, { participant }) => {
+      if (actor.iss !== issuer || context.actorId !== principalOf(actor) || context.storageScopeId !== storageScopeId ||
+          !commitOperations.has(context.operation) || !actor.scopes.includes(ARTIFACT_WRITE_SCOPE) ||
+          actor.exp <= Date.now() / 1000) return refusal;
+      const revision = await participant.readRevision();
+      if (revision !== context.policyRevision) return refusal;
+      const admission = await participant.readAdmission({ ...context, policyRevision: revision });
+      return admission.allowed ? { allowed: true, fence: participant.mintFence(revision, context.invocationId) } : refusal;
+    };
+  }
+
+  const rawReader = {
+    getBlob: async (key: string) => key.startsWith(`artifacts/${storageScopeId}/blobs/sha256/`) ? rawBlobs.getBlob(key) : undefined,
+    getBlobRange: async (key: string, start: number, end: number) => key.startsWith(`artifacts/${storageScopeId}/blobs/sha256/`)
+      ? rawBlobs.getBlobRange?.(key, start, end) : undefined,
+  };
+  const readerHost: PagesArtifactsReaderHost = {
+    pool, storageScopeId, directory, coordinator, profileDigest: profile.profileDigest,
+    content: { acls: store, lifecycle, publication, blobs: rawReader }, ready, recordSignIn,
+    async approved(principalId, tx) {
+      const { rows } = await (tx ?? db).query<{ approved: boolean }>(`SELECT approved FROM pages_app.artifact_principals
+        WHERE storage_scope_id = $1 AND actor_id = $2 ${tx ? 'FOR SHARE' : ''}`, [storageScopeId, principalId]);
+      return rows[0]?.approved === true;
+    },
+    async verifiedEmailMatches(email, tx) {
+      await lockDirectory(tx);
+      const { rows } = await tx.query<{ actor_id: string }>(`SELECT actor_id FROM pages_app.artifact_principals
+        WHERE storage_scope_id = $1 AND email = $2 AND approved ORDER BY actor_id LIMIT 2 FOR SHARE`, [storageScopeId, email]);
+      return rows.map(({ actor_id }) => actor_id);
+    },
+    async countLookup(actorId) {
+      if (!await countAttempt(actorId, 'lookup', lookups)) throw new RequestError(429, 'rate_limited');
+    },
+    async policyRevision(tx) {
+      const { rows } = await (tx ?? db).query<{ revision: string }>(`SELECT revision FROM pages_app.artifact_policy
+        WHERE storage_scope_id = $1 ${tx ? 'FOR SHARE' : ''}`, [storageScopeId]);
+      return rows[0]?.revision ?? '';
+    },
+    authorizeCommit: (actor) => commitAuthorizer({ ...actor, scopes: [ARTIFACT_WRITE_SCOPE] }),
+  };
 
   async function dispatch(capability: ArtifactsToolName | undefined, args: unknown, actor: ArtifactActor | null,
     execute: (ctx: Parameters<ArtifactApp['execute']>[1]) => ReturnType<ArtifactApp['execute']>) {
@@ -278,27 +349,11 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
       const approved = new Set(rows.map((row) => row.actor_id));
       if (!approved.has(actorId)) return failure('access_denied');
       if (operation === 'lookup_people' || operation === 'create_upload' || operation === 'create_upload_page') {
-        const quota = operation === 'lookup_people' ? { key: 'lookup', limit: lookups } : { key: 'upload', limit: uploadAttempts };
-        const { rowCount } = await pool.query(`INSERT INTO pages_app.artifact_attempts AS attempts
-          (storage_scope_id, actor_id, operation) VALUES ($1, $2, $3) ON CONFLICT (storage_scope_id, actor_id, operation)
-          DO UPDATE SET attempts = CASE WHEN attempts.window_start <= statement_timestamp() - interval '1 hour'
-              THEN 1 ELSE attempts.attempts + 1 END,
-            window_start = CASE WHEN attempts.window_start <= statement_timestamp() - interval '1 hour'
-              THEN statement_timestamp() ELSE attempts.window_start END
-          WHERE attempts.window_start <= statement_timestamp() - interval '1 hour' OR attempts.attempts < $4`,
-        [storageScopeId, actorId, quota.key, quota.limit]);
-        if (rowCount !== 1) return failure('limit_exceeded');
+        const lookup = operation === 'lookup_people';
+        if (!await countAttempt(actorId, lookup ? 'lookup' : 'upload', lookup ? lookups : uploadAttempts)) return failure('limit_exceeded');
       }
-      const authorizeCommit: AuthorizeCommit = async (context, { participant }) => {
-        if (context.actorId !== actorId || context.storageScopeId !== storageScopeId || !commitOperations.has(context.operation) ||
-            !actor.scopes.includes(ARTIFACT_WRITE_SCOPE) || actor.exp <= Date.now() / 1000) return refusal;
-        const revision = await participant.readRevision();
-        if (revision !== context.policyRevision) return refusal;
-        const admission = await participant.readAdmission({ ...context, policyRevision: revision });
-        return admission.allowed ? { allowed: true, fence: participant.mintFence(revision, invocationId) } : refusal;
-      };
       return await invocation.run({ approved, actorId, admin: actor.admin, artifactId: body.artifactId, createdBinding: false }, () =>
-        execute({ invocationId, actorId, storageScopeId, authorizeCommit }));
+        execute({ invocationId, actorId, storageScopeId, authorizeCommit: commitAuthorizer(actor) }));
     } catch {
       return failure('provider_unavailable');
     }
@@ -316,13 +371,8 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
 
   return {
     ready, storageScopeId, profile, recordSignIn, execute, invoke, directory, readerConsent, uploadPages,
-    confirmation, upload, release,
+    confirmation, upload, release, readerHost, rawBlobs: rawReader,
     handle: async (...args: Parameters<typeof execute>) => projectArtifactHttpOutcome(await execute(...args), true),
-    rawBlobs: {
-      getBlob: async (key: string) => key.startsWith(`artifacts/${storageScopeId}/blobs/sha256/`) ? rawBlobs.getBlob(key) : undefined,
-      getBlobRange: async (key: string, start: number, end: number) => key.startsWith(`artifacts/${storageScopeId}/blobs/sha256/`)
-        ? rawBlobs.getBlobRange?.(key, start, end) : undefined,
-    },
     async close() {
       closing = true;
       clearInterval(timer);

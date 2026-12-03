@@ -13,7 +13,7 @@ export type SiteSession = {
 };
 
 /** The admin flag is computed for each request from the verified email. */
-export type SiteActor = SiteSession & { admin: boolean };
+export type SiteActor = SiteSession & { admin: boolean; sessionId?: string };
 
 export const ARTIFACT_READ_SCOPE = 'pages:artifacts:read';
 export const ARTIFACT_WRITE_SCOPE = 'pages:artifacts:write';

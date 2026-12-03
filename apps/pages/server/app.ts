@@ -12,6 +12,10 @@ import { createReaderGrant } from './reader-grant.ts';
 import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp } from './router.ts';
 import type { PagesArtifactHost } from './v1/artifact-routes.ts';
 import { openPagesArtifacts } from './v1/artifacts.ts';
+import { createArtifactCommentsAuthority } from './v1/comments-authority.ts';
+import { createPagesModeration } from './v1/moderation.ts';
+import { createPagesReader } from './v1/reader.ts';
+import { createPagesSharing } from './v1/sharing.ts';
 
 type AppOptions = {
   env?: Record<string, string | undefined>;
@@ -67,23 +71,34 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
   const shell = createShell(site, siteHost, 'v0');
 
   function adapters() {
-    let artifacts: ReturnType<typeof openPagesArtifacts>;
     try {
       const { writer, reader, prefix } = createS3ClientsFromEnv({ ...env }, (input, init) =>
         s3Fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) }));
       const pageWrites = createKeyMutex();
       const access = createPageAccess(writer, prefix, pageWrites);
+      const readerKey = secretKey('READER_TICKET_HMAC_KEY', env.READER_TICKET_HMAC_KEY);
+      const storageScopeId = site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod';
+      const artifacts = openPagesArtifacts(env, log);
+      const readerHost = artifacts?.readerHost;
+      const readerFeatures = readerHost && {
+        reader: createPagesReader(readerHost, site, readerKey),
+        sharing: createPagesSharing(readerHost),
+        moderation: createPagesModeration(readerHost),
+      };
       const auth = createOidcSession({
         siteOrigin: site, issuer: env.OIDC_ISSUER, adminEmails: env.ADMIN_EMAILS,
-        async recordSignIn(session) {
+        recordSignIn: readerHost && readerFeatures ? async (session) => {
+          await readerHost.ready;
           await access.recordSignIn(session);
-          await artifacts?.recordSignIn(session).catch(() => log('Pages Artifacts sign-in recording failed'));
-        },
+          await readerHost.recordSignIn(session);
+          await readerFeatures.sharing.redeem(session);
+        } : access.recordSignIn,
+        sessions: readerFeatures?.reader.sessions,
         sessionEncryptionKey: secretKey('SESSION_ENCRYPTION_KEY', env.SESSION_ENCRYPTION_KEY),
         previousSessionEncryptionKey: env.PREVIOUS_SESSION_ENCRYPTION_KEY === undefined ? undefined :
           secretKey('PREVIOUS_SESSION_ENCRYPTION_KEY', env.PREVIOUS_SESSION_ENCRYPTION_KEY),
       });
-      const { issuer: tickets, verifier } = createReaderGrant(secretKey('READER_TICKET_HMAC_KEY', env.READER_TICKET_HMAC_KEY));
+      const { issuer: tickets, verifier } = createReaderGrant(readerKey);
       const pages = createPageStore(writer, {
         prefix, maxPagesPerUser: limit('PAGES_MAX_PAGES_PER_USER', env.PAGES_MAX_PAGES_PER_USER, 50),
       });
@@ -97,17 +112,17 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       };
       // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
       const rawRoute = createRawRouter(site, reader, verifier, access.hasReaderGrant,
-        async (id, releaseId) => (await pages.getPage(id))?.releaseId === releaseId, pagesCommentsConfigured(env));
-      // TEMPORARY (M2a): bind comments authority to v0 site sharing.
-      const authority = createV0CommentsAuthority(site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod', pages, access, consent.has);
-      const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver, decisions: { resolve: async () => null } }, { authority });
-      artifacts = openPagesArtifacts(env, log);
+        async (id, releaseId) => (await pages.getPage(id))?.releaseId === releaseId, pagesCommentsConfigured(env), readerFeatures?.reader);
+      const authority = readerHost && readerFeatures ? createArtifactCommentsAuthority(readerHost, readerFeatures.reader) :
+        createV0CommentsAuthority(storageScopeId, pages, access, consent.has);
+      const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver,
+        decisions: { resolve: async () => null } }, { authority, artifactAuthority: !!readerFeatures });
       const browserArtifacts = artifactsHost ?? (artifacts && { ...artifacts, actor: auth.artifactsActor });
       return {
         comments, artifacts, browserArtifacts,
         siteRoute: createSiteRouter({
           shell, auth, pages, zip: createZipReader(), reader, tickets, consent, access, pageWrites,
-          comments, artifacts: browserArtifacts,
+          comments, artifacts: browserArtifacts, readerFeatures,
           ready: async () => {
             await artifacts?.ready;
             return writer.list(`${prefix}/pages/.readiness/`);
@@ -142,10 +157,12 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       if ((!rawId && !isSite) || !target.startsWith('/') || target.startsWith('//') || /[\\#\u0000-\u0020\u007f]/u.test(target)) {
         result = Response.json({ code: 'not_found' }, { status: 404 });
       } else if (rawId) {
-        result = browserArtifacts && path === '/' && req.method === 'GET' && req.headers['sec-fetch-dest'] === 'document'
+        await artifacts?.ready;
+        result = !artifacts && browserArtifacts && path === '/' && req.method === 'GET' && req.headers['sec-fetch-dest'] === 'document'
           ? new Response(null, { status: 302, headers: { Location: `${site}/p/${rawId}` } })
           : await rawRoute({ req, target, path, origin: shell.rawOrigin(rawId) }, rawId);
       } else {
+        if (path !== '/healthz' && path !== '/readyz') await artifacts?.ready;
         result = await siteRoute({ req, target, path, origin: site });
       }
     } catch (error) {
