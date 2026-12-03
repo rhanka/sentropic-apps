@@ -45,7 +45,8 @@ test('CP2b issues scoped daily grants after admission and serves page context an
   const sign = (sub: string, name: string) => signIn(call, (url) => idp.authorize(url, { claims: { sub, name, email: `${sub}@example.test` } }));
   const owner = await sign('owner', 'Page Owner');
   const viewerCookie = await sign('viewer', 'Page Viewer');
-  await sign('other', 'Unrelated Person');
+  // TEMPORARY (M2a): a signed-in principal without access gets the missing-page response.
+  const otherCookie = await sign('other', 'Unrelated Person');
   const { artifactId, releaseId, post } = await publishAndRead(call, owner);
   const sibling = await publishAndRead(call, owner);
   const principal = userKeyFor(idp.issuer, 'owner'), viewer = userKeyFor(idp.issuer, 'viewer'), other = userKeyFor(idp.issuer, 'other');
@@ -66,6 +67,7 @@ test('CP2b issues scoped daily grants after admission and serves page context an
   }
   const labels = `${mount}/labels?principal=${principal}&principal=${viewer}&principal=${other}`;
   assert.equal((await call(labels)).status, 401);
+  assert.equal((await call(`${mount}/context`, { headers: { Cookie: otherCookie } })).status, 404);
   assert.equal((await call(labels, { headers: { Cookie: viewerCookie } })).status, 403);
   assert.deepEqual(JSON.parse((await read(`${mount}/context`)).body), { scope, resource, principal, canComment: true, releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
   assert.deepEqual(JSON.parse((await read(labels)).body), { [principal]: 'Page Owner', [viewer]: 'Page Viewer' });
