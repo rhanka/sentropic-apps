@@ -2,6 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import type { PageSummary } from '../../core/src/ports/pages.ts';
 import type {
   PageMetadata,
+  PageStorePort,
   ReleaseReaderPort,
   SiteActor,
   SiteObjectStorePort,
@@ -10,10 +11,8 @@ import type {
 
 // Pure-Node SigV4 S3 clients for an OVH S3-compatible bucket.
 //
-// Two identities share one bucket layout under a tier prefix (`preprod`
-// or `prod`): a WRITER used by the site for publishing, and a READER used
-// by raw to serve release files. Raw release bytes always go through the
-// reader key. The site checks nominations with the writer-backed store.
+// The rollback site uses its existing metadata credentials for reads.
+// Raw release bytes always use the release-only reader credentials.
 //
 // Key layout (all keys are relative to the bucket):
 // - `<prefix>/pages/<page-id>/releases/<release-id>/files/<path>` release bytes
@@ -183,9 +182,6 @@ export const userPagesPrefix = (prefix: string, userKey: string): string => `${p
 export const userPageKey = (prefix: string, userKey: string, pageId: string): string =>
   `${userPagesPrefix(prefix, userKey)}/${pageId}.json`;
 
-export const commentsPrefix = (prefix: string, pageId: string): string =>
-  `${pagePrefix(prefix, pageId)}/comments`;
-
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 /** Page, release and comment ids travel inside key segments, so they stay slash-free. */
@@ -285,15 +281,6 @@ export function createSiteStore(raw: S3StoreConfig): SiteObjectStorePort {
       if (!Number.isSafeInteger(size) || size < 0) throw new Error(`S3 HEAD ${key}: bad content-length.`);
       return { contentType: res.headers.get('content-type') ?? 'application/octet-stream', size };
     },
-    async put(key: string, object: StoredObject): Promise<void> {
-      const res = await signedFetch(config, 'PUT', key, undefined, object.bytes, object.contentType);
-      if (!res.ok) await s3Error('PUT', key, res);
-    },
-    async delete(key: string): Promise<void> {
-      const res = await signedFetch(config, 'DELETE', key, undefined, null, null);
-      if (res.status === 404) return;
-      if (!res.ok) await s3Error('DELETE', key, res);
-    },
     async list(prefix: string): Promise<string[]> {
       const full = scoped(prefix);
       const keys: string[] = [];
@@ -327,7 +314,7 @@ export function createSiteStore(raw: S3StoreConfig): SiteObjectStorePort {
  * reader key.
  */
 export function createReleaseReader(raw: S3StoreConfig): ReleaseReaderPort {
-  const writer = createSiteStore(raw);
+  const store = createSiteStore(raw);
   const prefix = normalizePrefix(raw.prefix);
   if (!prefix) throw new Error('S3 tier prefix is required.');
   return {
@@ -335,13 +322,13 @@ export function createReleaseReader(raw: S3StoreConfig): ReleaseReaderPort {
       assertSafeId('page id', pageId);
       assertSafeId('release id', releaseId);
       assertSafeRelPath(path);
-      return writer.get(releaseFileKey(prefix, pageId, releaseId, path));
+      return store.get(releaseFileKey(prefix, pageId, releaseId, path));
     },
   };
 }
 
 export type S3Clients = {
-  /** Writer-backed store for the site (publish, index, sharing). */
+  /** Site-side read access for metadata, index, grants and consent. */
   writer: SiteObjectStorePort;
   /** Reader-backed release access for raw. */
   reader: ReleaseReaderPort;
@@ -393,67 +380,15 @@ export function createS3ClientsFromEnv(
   return clients;
 }
 
-export type PageStoreOptions = {
-  prefix: string;
-  /** Maximum published pages per user; the first over-limit publish throws. */
-  maxPagesPerUser?: number;
-  /** Total PUT attempts for meta.json and the user index (idempotent retry). */
-  indexRetries?: number;
-};
-
-const retryPut = async (attempts: number, fn: () => Promise<void>): Promise<void> => {
-  let last: unknown = null;
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    try {
-      await fn();
-      return;
-    } catch (error) {
-      last = error;
-    }
-  }
-  throw last;
-};
-
 const isSummary = (value: unknown): value is PageSummary => {
   if (typeof value !== 'object' || value === null) return false;
   const row = value as Record<string, unknown>;
   return typeof row.id === 'string' && typeof row.title === 'string' && typeof row.createdAt === 'string';
 };
 
-/**
- * Page publication over a writer store. Release objects go up first, then
- * `meta.json`, then the owner index — a failed file upload leaves the
- * published release intact. Per-user locks serialize concurrent publishes
- * from this single container so user caps hold under concurrency.
- */
-export function createPageStore(store: SiteObjectStorePort, options: PageStoreOptions): import('../ports.ts').PageStorePort {
-  const prefix = normalizePrefix(options.prefix);
+export function createPageStore(store: SiteObjectStorePort, prefix: string): PageStorePort {
+  prefix = normalizePrefix(prefix);
   if (!prefix) throw new Error('Page store needs a tier prefix.');
-  const maxPages = options.maxPagesPerUser ?? 50;
-  const attempts = Math.max(1, options.indexRetries ?? 3);
-  const userLocks = new Map<string, Promise<void>>();
-  const pageLocks = new Map<string, Promise<void>>();
-
-  const withLock = async <T>(locks: Map<string, Promise<void>>, key: string, fn: () => Promise<T>): Promise<T> => {
-    const previous = locks.get(key) ?? Promise.resolve();
-    let release: () => void = () => {};
-    const current = new Promise<void>((resolve) => { release = resolve; });
-    const tail = previous.then(() => current);
-    locks.set(key, tail);
-    await previous;
-    try {
-      return await fn();
-    } finally {
-      if (locks.get(key) === tail) locks.delete(key);
-      release();
-    }
-  };
-
-  const jsonPut = (key: string, value: unknown): Promise<void> =>
-    retryPut(attempts, () => store.put(key, {
-      contentType: 'application/json',
-      bytes: textEncoder.encode(JSON.stringify(value)),
-    }));
 
   const readSummary = async (key: string): Promise<PageSummary | null> => {
     const found = await store.get(key);
@@ -481,43 +416,6 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
 
   return {
     getPage,
-    async publishPage(page: PageMetadata, files: readonly import('../ports.ts').ReleaseFile[]): Promise<void> {
-      assertSafeId('page id', page.id);
-      assertSafeId('release id', page.releaseId);
-      const ownerKey = userKeyFor(page.ownerIss, page.ownerSub);
-      await withLock(pageLocks, page.id, () => withLock(userLocks, ownerKey, async () => {
-        const existing = await getPage(page.id);
-        if (existing && (existing.ownerIss !== page.ownerIss || existing.ownerSub !== page.ownerSub)) {
-          throw codedError('forbidden', 'Only the owner can publish to this page.');
-        }
-        // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
-        // Same-id republication under a new release id overwrites meta.json only after the new release files exist.
-        const keys = files.map((file) => {
-          assertSafeRelPath(file.path);
-          return releaseFileKey(prefix, page.id, page.releaseId, file.path);
-        });
-        const indexKey = userPageKey(prefix, ownerKey, page.id);
-        if (!await store.get(indexKey)) {
-          const owned = await store.list(`${userPagesPrefix(prefix, ownerKey)}/`);
-          if (owned.length >= maxPages) {
-            throw codedError('page_limit', `This account can publish up to ${maxPages} pages.`);
-          }
-        }
-        const settled = await Promise.allSettled(files.map((file, i) => store.put(keys[i], {
-          contentType: file.mime || 'application/octet-stream',
-          bytes: file.bytes,
-        })));
-        const failed = settled.find((result) => result.status === 'rejected');
-        if (failed) {
-          const uploaded = keys.filter((_, i) => settled[i].status === 'fulfilled');
-          await Promise.allSettled(uploaded.map((key) => store.delete(key)));
-          throw (failed as PromiseRejectedResult).reason;
-        }
-        await jsonPut(pageMetaKey(prefix, page.id), page);
-        const summary: PageSummary = { id: page.id, title: page.title, createdAt: page.createdAt };
-        await jsonPut(indexKey, summary);
-      }));
-    },
     async listPages(actor: SiteActor): Promise<PageSummary[]> {
       const found = await store.list(`${userPagesPrefix(prefix, userKeyFor(actor.iss, actor.sub))}/`);
       const settled = await Promise.allSettled(
@@ -536,26 +434,6 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
       return settled
         .flatMap((result) => result.status === 'fulfilled' && result.value ? [result.value] : [])
         .sort((a, b) => a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : 1);
-    },
-    async deletePage(pageId: string, actor: SiteActor): Promise<void> {
-      await withLock(pageLocks, pageId, async () => {
-        const meta = await getPage(pageId);
-        if (!meta) throw codedError('page_not_found', `Page ${pageId} was not found.`);
-        const owner = actor.iss === meta.ownerIss && actor.sub === meta.ownerSub;
-        if (!actor.admin && !owner) throw codedError('forbidden', 'Only the owner or an admin can delete this page.');
-        const ownerKey = userKeyFor(meta.ownerIss, meta.ownerSub);
-        await withLock(userLocks, ownerKey, async () => {
-          const metaKey = pageMetaKey(prefix, pageId);
-          const keys = await store.list(`${pagePrefix(prefix, pageId)}/`);
-          const commentsDir = commentsPrefix(prefix, pageId) + '/';
-          const settled = await Promise.allSettled(keys.filter((key) => key !== metaKey && !key.startsWith(commentsDir)).map((key) => store.delete(key)));
-          const failed = settled.find((result) => result.status === 'rejected');
-          if (failed) throw failed.reason;
-          // Keep metadata until the end so a retry can still find and authorize the page.
-          await store.delete(userPageKey(prefix, ownerKey, pageId));
-          await store.delete(metaKey);
-        });
-      });
     },
   };
 }

@@ -168,14 +168,22 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       if (!page) return;
       const { acl, artifactId, releaseId, channel, targetOrigin } = page;
       const isYou = acl.ownerId === principal;
-      const owner = await directory.describePrincipal(storageScopeId, acl.ownerId);
+      const [owner, imported] = await Promise.all([
+        directory.describePrincipal(storageScopeId, acl.ownerId),
+        acl.bindingName === 'v0/' + artifactId ? pool.query<{ display_title: string }>(
+          'SELECT display_title FROM pages_app.v0_imports WHERE artifact_id=$1 AND storage_scope_id=$2',
+          [artifactId, storageScopeId]) : undefined,
+      ]);
+      const title = acl.metadata?.title ?? acl.title ?? '';
+      const importedTitle = imported?.rows[0]?.display_title;
+      const displayTitle = importedTitle?.slice(0, 160).replace(/[\uD800-\uDBFF]$/u, '') === title ? importedTitle : title;
       const canManage = isYou || actor.admin;
       return {
         artifactId, releaseId, channel, targetOrigin,
         consentRequired: !(await evaluateGate(artifactId, releaseId, principal)).allowed,
         canShare: canManage,
         ...(canManage && { owner: { isYou, emailHint: owner?.email ? maskEmailHint(owner.email) : '' } }),
-        page: { title: acl.metadata?.title ?? acl.title ?? '', author: owner?.displayName ?? '',
+        page: { title: displayTitle, author: owner?.displayName ?? '',
           createdAt: acl.createdAt ?? '', canDelete: isYou },
       };
     },

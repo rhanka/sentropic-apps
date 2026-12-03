@@ -21,10 +21,19 @@ function raw(commentsEnabled: boolean) {
     ['nested/notes.HTML', { contentType: 'text/html', bytes: Buffer.from('<!doctype html><p>Café</p>') }],
     ['image.png', { contentType: 'image/png', bytes: image }],
   ]);
-  const route = createRawRouter(site, { getFile: async (_page, _release, name) => files.get(name) ?? null }, {
-    redeem: () => null,
-    verifyGrant: (grant) => grant === 'test-grant' ? { releaseId: 'release', accessGrantId: null } : null,
-  }, async () => true, async () => true, commentsEnabled);
+  const route = createRawRouter(site, {
+    commentsEnabled,
+    artifactReader: {
+      grantAge: 55,
+      redeem: async () => undefined,
+      async raw(_id, input, grant) {
+        const file = files.get(input.path.slice(1));
+        return grant === 'test-grant' && file ? {
+          status: 200, bytes: file.bytes, headers: { 'Content-Type': file.contentType },
+        } : undefined;
+      },
+    },
+  });
   return (target: string, destination = 'iframe', granted = true) => {
     const req = new IncomingMessage(new Socket());
     req.method = 'GET';

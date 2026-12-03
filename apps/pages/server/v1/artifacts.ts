@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { S3Client } from '@aws-sdk/client-s3';
 import {
   createPostgresArtifactStore, createPostgresLegacyArtifactRecords,
@@ -15,20 +15,21 @@ import {
   ARTIFACTS_TOOL_DEFINITIONS, compileArtifactsProfile, createRadarKeyDerivation, RADAR_ARTIFACTS_PROFILE,
   type ArtifactsToolName,
 } from '@sentropic/artifacts/mcp-core';
-import { createArtifactCommitCoordinator, type AuthorizeCommit, type FinalizeTxClient } from '@sentropic/artifacts/server/commit-contract';
+import { createArtifactCommitCoordinator, type AuthorizeCommit, type FinalizeRequest, type FinalizeTxClient } from '@sentropic/artifacts/server/commit-contract';
 import { createPostgresClaimGuardedRefs, createUploadSweeper } from '@sentropic/artifacts/server/gc';
 import { createLifecycleService } from '@sentropic/artifacts/server/lifecycle';
 import { ArtifactOperationError, classifyArtifactFailure } from '@sentropic/artifacts/server/outcome-contract';
 import type { PrincipalDirectoryPort } from '@sentropic/artifacts/server/ports';
-import { createPostgresPublicationUnitWriter, createPublicationService } from '@sentropic/artifacts/server/publication';
+import { createGuardedPublicationService, createPostgresPublicationUnitWriter, createPublicationService } from '@sentropic/artifacts/server/publication';
 import pg from 'pg';
 import { normalizeEmail } from '../../core/src/email.ts';
 import { assetMime, maxFileBytes, maxFiles, maxReleaseBytes, reservedFirstSegments } from '../../core/src/ports/profile.ts';
 import { userKeyFor } from '../adapters/s3.ts';
-import { ARTIFACT_READ_SCOPE, ARTIFACT_WRITE_SCOPE, type ArtifactActor, type SiteSession } from '../ports.ts';
+import { ARTIFACT_READ_SCOPE, ARTIFACT_WRITE_SCOPE, type ArtifactActor, type ReleaseFile, type SiteSession } from '../ports.ts';
 import { RequestError } from '../router.ts';
 import { applyPagesArtifactsMigrations } from './migrations/artifacts.ts';
 import { sharingReaderInstallScripts } from './migrations/sharing-reader.ts';
+import { v0ImportInstallScript } from './migrations/v0-import.ts';
 import { createPagesArtifactApplication } from './artifact-application.ts';
 import type { PagesModerationOptions } from './moderation.ts';
 import type { PagesReaderOptions } from './reader.ts';
@@ -75,8 +76,14 @@ const commitOperations = new Set(['ensure', 'publish', 'revert', 'set_access', '
 const refusal = { allowed: false, reason: 'denied',
   publicCode: 'access_denied', status: 403, retriable: false } as const;
 
+export function pagesArtifactsMode(value = 'off') {
+  if (value === 'off' || value === 'readonly' || value === 'on') return value;
+  throw new Error('PAGES_ARTIFACTS must be off, readonly or on');
+}
+
 export function openPagesArtifacts(env: Record<string, string | undefined>, log: (message: string) => void = console.error) {
-  if (env.PAGES_ARTIFACTS !== 'on') return;
+  const mode = pagesArtifactsMode(env.PAGES_ARTIFACTS);
+  if (mode === 'off') return;
   const required = (name: string) => {
     const value = env[name];
     if (!value) throw new Error(`${name} is required for Pages Artifacts`);
@@ -128,6 +135,14 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   let timer: ReturnType<typeof setInterval> | undefined;
   let closing = false;
   const initialize = (async () => {
+    if (mode === 'readonly') {
+      const { rowCount } = await pool.query(`SELECT 1 FROM pages_app.artifact_policy
+        WHERE storage_scope_id=$1 AND revision=$2`, [storageScopeId, policyRevision]);
+      if (!rowCount) throw new Error('Pages Artifacts import is not ready');
+      // The prepared destination already has the reader and import schemas.
+      await pool.query('SELECT 1 FROM pages_app.v0_imports LIMIT 0');
+      return;
+    }
     await applyPagesArtifactsMigrations(pool);
     await pool.query(`WITH scope AS (
       INSERT INTO artifacts.storage_scopes (id, org_id) VALUES ($1, $1) ON CONFLICT (id) DO NOTHING
@@ -208,7 +223,15 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   const lock = (table: string, column: string) => async (client: FinalizeTxClient) => {
     await client.query(`SELECT ${column} FROM artifacts.${table} WHERE ${column} = $1 FOR UPDATE`, [invocation.getStore()?.artifactId]);
   };
-  const { app, executor: tools, profile, confirmation, upload, release } = createPagesArtifactApplication({
+  const publicationPorts = {
+    blobs, intents: store, refs, createUnitWriter: createPostgresPublicationUnitWriter,
+    getCurrent: publication.getCurrent, getRelease: publication.getRelease, listReleases: publication.listReleases,
+    locks: { 'artifact-lifecycle': [lock('artifacts', 'id')], acl: [lock('artifact_access', 'artifact_id')],
+      'current-pointer': [lock('artifact_current', 'artifact_id')] },
+  };
+  const filePublication = createGuardedPublicationService({ ...publicationPorts, coordinator,
+    limits: { maxFiles, maxFileBytes, maxTotalBytes: maxReleaseBytes } });
+  const { app, executor: tools, profile, confirmation, upload } = createPagesArtifactApplication({
     profile: baseProfile, coordinator,
     derivation: { algorithm: 'radar-derive-idempotency-v1', derive(input) {
       return createRadarKeyDerivation({ storageScopeId, actorIds: [input.actorId] }).derive(input);
@@ -237,12 +260,7 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
       return scope === storageScopeId && principal?.actorId === actorId && principal.admin;
     },
     uploads: { sessions, staging, signer, idempotency: store },
-    publication: {
-      blobs, intents: store, refs, createUnitWriter: createPostgresPublicationUnitWriter,
-      getCurrent: publication.getCurrent, getRelease: publication.getRelease, listReleases: publication.listReleases,
-      locks: { 'artifact-lifecycle': [lock('artifacts', 'id')], acl: [lock('artifact_access', 'artifact_id')],
-        'current-pointer': [lock('artifact_current', 'artifact_id')] },
-    },
+    publication: publicationPorts,
     publicationUrls: (artifactId, releaseId) => ({
       stableUrl: `https://${artifactId}.${rawBase}/`, versionUrl: `https://${releaseId}.${rawBase}/`,
     }),
@@ -251,8 +269,9 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
     db,
   });
   const ready = initialize.then(async () => {
+    if (mode === 'readonly') return;
     await confirmation.install();
-    for (const script of sharingReaderInstallScripts()) await pool.query(script);
+    for (const script of [...sharingReaderInstallScripts(), v0ImportInstallScript()]) await pool.query(script);
   });
   void ready.catch(() => log('Pages Artifacts initialization failed'));
 
@@ -264,13 +283,15 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   async function recordSignIn(session: SiteSession) {
     const email = session.emailVerified && normalizeEmail(session.email);
     if (session.iss !== issuer || !email) return;
+    const name = session.name.trim();
+    const displayName = name && !name.includes('@') && name !== session.sub ? name : 'Membre';
     await ready;
     await transaction(pool, async (client) => {
       await lockDirectory(finalizeClient(client));
       await client.query(`INSERT INTO pages_app.artifact_principals (storage_scope_id, actor_id, display_name, email)
         VALUES ($1, $2, $3, $4) ON CONFLICT (storage_scope_id, actor_id) DO UPDATE
         SET display_name = excluded.display_name, email = excluded.email`,
-      [storageScopeId, principalOf(session), session.name.trim() || 'Pages user', email]);
+      [storageScopeId, principalOf(session), displayName, email]);
     });
   }
 
@@ -369,9 +390,37 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
       (ctx) => tools.execute({ tool, args, invocation: ctx }));
   }
 
+  function publishUploadedFiles(artifactId: string, key: string, files: ReleaseFile[], actor: ArtifactActor) {
+    // The first-party form already has the bytes. Use the same package commit
+    // service without expanding a 16 MiB archive into JSON number arrays.
+    return dispatch('artifacts_publish_bundle_v2', { artifactId }, actor, async (ctx) => {
+      const acl = await store.getArtifactAcl(artifactId);
+      if (acl?.ownerId !== ctx.actorId || acl.storageScopeId !== storageScopeId) {
+        throw new RequestError(403, 'forbidden');
+      }
+      const hash = (parts: unknown) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+      const entries = files.map(({ path, mime, bytes }) =>
+        [path, mime, createHash('sha256').update(bytes).digest('hex')]).sort(([a], [b]) => a.localeCompare(b));
+      const internalKey = hash(['pages-file-upload/v1', storageScopeId, ctx.actorId, artifactId, key]) as FinalizeRequest['internalKey'];
+      const result = await filePublication.publishFinalized({
+        ...ctx, ownerId: ctx.actorId, artifactId, expectedCurrentReleaseId: null, policyRevision,
+        identity: { internalKey, commandHash: hash(entries), codecVersion: 'artifacts-command/v1' },
+        profile: {}, source: { kind: 'inline-original' },
+        files: files.map(({ path, mime, bytes }) => ({ path, mimeType: mime, bytes })),
+      });
+      if (!result.ok) return { ok: false, failure: { ...result.failure, kind: 'operational' } };
+      return { ...result, result: { status: 201, body: { artifactId } } };
+    });
+  }
+
   return {
-    ready, storageScopeId, profile, recordSignIn, execute, invoke, directory, readerConsent, uploadPages,
-    confirmation, upload, release, readerHost, rawBlobs: rawReader,
+    ready, storageScopeId, profile, recordSignIn, execute, invoke, directory, readerConsent, uploadPages, publishUploadedFiles,
+    async countUpload(actor: SiteSession) {
+      const principal = principalOf(actor);
+      if (!await readerHost.approved(principal)) throw new RequestError(403, 'forbidden');
+      if (!await countAttempt(principal, 'upload', uploadAttempts)) throw new RequestError(429, 'rate_limited');
+    },
+    confirmation, upload, readerHost, rawBlobs: rawReader,
     handle: async (...args: Parameters<typeof execute>) => projectArtifactHttpOutcome(await execute(...args), true),
     async close() {
       closing = true;

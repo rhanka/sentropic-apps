@@ -2,9 +2,8 @@
   import { Alert, AppChrome, IdentityMenu, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
   import { entropicTheme } from '@sentropic/design-system-themes';
   import type { ReaderGate } from '../../../core/src/ports/pages.ts';
-  import { artifactId, artifactPublication, loginUrl, logout, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
+  import { artifactId, artifactPublication, loginUrl, logout, pageError, siteLogin, type SiteAccount } from './api.ts';
   import { locale, setLocale, translate } from './locale.ts';
-  import PublishVersion from './PublishVersion.svelte';
   import Reader from './Reader.svelte';
   import Sharing from './Sharing.svelte';
   import Upload from './Upload.svelte';
@@ -16,7 +15,6 @@
   let account = $state<SiteAccount | null>(null);
   let gate = $state<ReaderGate>();
   let sharingOpen = $state(false);
-  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   let versionOpen = $state(false);
   let pageActionBusy = $state(false);
   let error = $state('');
@@ -57,8 +55,7 @@
     pageActionBusy = true;
     error = '';
     try {
-      if (account?.artifacts) await artifactPublication.remove(managedArtifactId);
-      else await pages.artifacts_delete({ artifactId: managedArtifactId, workspaceRef: 'personal' });
+      await artifactPublication.remove(managedArtifactId);
       location.assign('/');
     } catch (cause) {
       error = pageError(cause, $translate('Impossible de supprimer la page.', 'The page could not be deleted.'));
@@ -74,13 +71,11 @@
         page.searchParams.set('view', 'page');
         window.open(page.href, '_blank', 'noopener');
       } },
-    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
-    ...(artifactId && gate?.owner?.isYou ? [{
-      value: 'version', label: account?.artifacts ? $translate('Versions', 'Versions') :
-        $translate('Publier une nouvelle version', 'Publish a new version'),
+    ...(artifactId && account?.artifacts && gate?.owner?.isYou ? [{
+      value: 'version', label: $translate('Versions', 'Versions'),
       onclick: () => { versionOpen = true; },
     }] : []),
-    ...(page?.canDelete ? [{
+    ...(page?.canDelete && !account?.readOnly ? [{
       value: 'delete', label: $translate('Supprimer', 'Delete'), danger: true,
       disabled: pageActionBusy, onclick: removePage,
     }] : []),
@@ -115,7 +110,7 @@
           {/snippet}
           {#snippet extraSelectors()}
             {#if page}
-              {#if gate?.canShare}
+              {#if gate?.canShare && !account?.readOnly}
                 <button type="button" class="st-appHeader__control" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
                   {$translate('Partager', 'Share')}
                 </button>
@@ -138,12 +133,8 @@
         <Sharing title={page.title} author={page.author} owner={gate.owner} onclose={() => { sharingOpen = false; }} />
       {/if}
       {#if versionOpen && managedArtifactId && page && gate?.owner?.isYou && account?.artifacts}
-        <ArtifactPublication pageId={managedArtifactId} onclose={() => { versionOpen = false; }}
-          onpublished={() => location.assign(location.pathname)} />
-      {:else if versionOpen && artifactId && page && gate?.owner?.isYou}
-        <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
-        <PublishVersion pageId={artifactId} pageTitle={page.title}
-          onclose={() => { versionOpen = false; }} onpublished={() => location.reload()} />
+        <ArtifactPublication pageId={managedArtifactId} readOnly={account.readOnly} onclose={() => { versionOpen = false; }}
+          onpublished={() => location.assign('/p/' + managedArtifactId)} />
       {/if}
     </div>
   {/snippet}

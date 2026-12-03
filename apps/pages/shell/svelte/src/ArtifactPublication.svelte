@@ -5,18 +5,19 @@
   import { artifactPublication, pageError } from './api.ts';
   import { translate } from './locale.ts';
 
-  let { pageId, onclose, onpublished }: {
+  let { pageId, readOnly = false, onclose, onpublished }: {
     pageId?: string;
+    readOnly?: boolean;
     onclose: () => void;
     onpublished: (url?: string) => void;
   } = $props();
   let title = $state('');
+  let binding = '';
   let upload = $state<{ artifactId: string; pageSessionId: string; url: string; head: string | null; key: string }>();
   let assets = $state<Awaited<ReturnType<typeof artifactPublication.staged>>>();
   let history = $state<Awaited<ReturnType<typeof artifactPublication.versions>>>();
   let busy = $state(false);
   let error = $state('');
-  let binding = '';
   const validation = $derived(assets ? bundleError(assets.map(({ mimeType, ...asset }) => ({ ...asset, mime: mimeType })), true) : '');
 
   async function run(action: () => Promise<void>) {
@@ -36,14 +37,14 @@
   }
 
   onMount(() => {
-    if (pageId) void run(async () => { history = await artifactPublication.versions(pageId!); });
+    const id = pageId;
+    if (id) void run(async () => { history = await artifactPublication.versions(id); });
   });
 
   function prepare(event: SubmitEvent) {
     event.preventDefault();
     void run(async () => {
-      if (!pageId && !title.trim()) return;
-      if (pageId && !history) return;
+      if (pageId ? !history : !title.trim()) return;
       binding ||= crypto.randomUUID();
       const artifactId = pageId ?? (await artifactPublication.ensure(title.trim(), binding)).artifactId;
       const { uploadPageUrl, pageSessionId } = await artifactPublication.uploadPage(artifactId);
@@ -116,7 +117,7 @@
               <Link href={version.versionUrl}>{new Date(version.createdAt).toLocaleString()}</Link>
               {#if version.isCurrent}
                 <span>{$translate('Version courante', 'Current version')}</span>
-              {:else}
+              {:else if !readOnly}
                 <Button variant="secondary" onclick={() => revert(version.releaseId)} disabled={busy}>{$translate('Rétablir', 'Revert')}</Button>
               {/if}
             {:else}
@@ -129,13 +130,15 @@
         <Button variant="secondary" onclick={more} disabled={busy}>{$translate('Plus de versions', 'More versions')}</Button>
       {/if}
     {/if}
-    <form class="field-stack" onsubmit={prepare}>
-      {#if !pageId}
-        <Input label={$translate('Titre', 'Title')} bind:value={title} required maxlength={160} disabled={busy} />
-      {/if}
-      <Button type="submit" disabled={busy || (pageId ? !history : !title.trim())}>
-        {pageId ? $translate('Préparer une nouvelle version', 'Prepare a new version') : $translate('Préparer l’envoi', 'Prepare upload')}
-      </Button>
-    </form>
+    {#if !readOnly}
+      <form class="field-stack" onsubmit={prepare}>
+        {#if !pageId}
+          <Input label={$translate('Titre', 'Title')} bind:value={title} required maxlength={160} disabled={busy} />
+        {/if}
+        <Button type="submit" disabled={busy || (pageId ? !history : !title.trim())}>
+          {pageId ? $translate('Préparer une nouvelle version', 'Prepare a new version') : $translate('Préparer l’envoi', 'Prepare upload')}
+        </Button>
+      </form>
+    {/if}
   {/if}
 </Modal>

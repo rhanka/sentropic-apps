@@ -1,10 +1,8 @@
 import type { Account, ArtifactSession, PageAccessChange, PageAccessEntry, PageSummary, PagesApiPort, SharePerson, SiteLoginPort } from '../../../core/src/ports/pages.ts';
 
-export type SiteAccount = Account & { admin?: boolean; artifacts?: true };
+export type SiteAccount = Account & { admin?: boolean; artifacts?: true; readOnly?: boolean };
 export const artifactId = typeof document === 'undefined' ? undefined : document.body.dataset.artifactId;
 const pageQuery = artifactId ? '?' + new URLSearchParams({ pageId: artifactId }) : '';
-const pinnedRelease = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('releaseId');
-const readerQuery = pinnedRelease && pageQuery ? pageQuery + '&' + new URLSearchParams({ releaseId: pinnedRelease }) : pageQuery;
 
 class RequestError extends Error {
   constructor(readonly status: number, readonly code?: string) {
@@ -68,23 +66,22 @@ export function pageError(cause: unknown, fallback: string, messages: Record<str
   return (cause.code && messages[cause.code]) || fallback;
 }
 
-export const v0Pages = {
-  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
-  async publish(title: string, file: File, pageId?: string) {
+export const sitePages = {
+  async publish(title: string, file: File, idempotencyKey: string) {
     const extension = /\.(html|zip)$/i.exec(file.name)?.[1].toLowerCase();
     if (!extension) throw new Error('Choisissez un fichier .html ou .zip.');
     try {
       const query = new URLSearchParams();
-      if (title) query.set('title', title);
-      if (pageId) query.set('pageId', pageId);
+      query.set('title', title);
       const response = await fetch('/upload/publish?' + query, {
         method: 'POST', credentials: 'same-origin', body: file,
-        headers: { 'Content-Type': extension === 'zip' ? 'application/zip' : 'text/html' },
+        headers: { 'Content-Type': extension === 'zip' ? 'application/zip' : 'text/html', 'Idempotency-Key': idempotencyKey },
       });
       await check(response);
       return await response.json() as { artifactId: string; url: string };
     } catch (cause) {
-      throw new Error(pageError(cause, pageId ? 'Impossible de publier la nouvelle version.' : 'Impossible de publier la page.', {
+      throw new Error(pageError(cause, 'Impossible de publier la page.', {
+        limit_exceeded: 'Votre compte a atteint une limite de publication.',
         page_limit: 'Votre compte a atteint le nombre maximal de pages. Supprimez une page pour en publier une autre.',
         rate_limited: 'Votre compte a atteint la limite d’envois par heure. Réessayez plus tard.',
         body_too_large: 'Le fichier dépasse la limite de 16 Mio.',
@@ -111,7 +108,7 @@ export const pages: PagesApiPort = {
   artifacts_create_upload_page: (input) => json('/api/artifacts_create_upload_page', input),
   artifacts_list_assets: (input) => json('/api/artifacts_list_assets', input),
   artifacts_publish_bundle_v2: (input) => json('/api/artifacts_publish_bundle_v2', input),
-  readerGate: () => json('/reader-gate' + readerQuery),
+  readerGate: () => json('/reader-gate' + pageQuery),
   grantReaderConsent: async () => {
     const response = await send('/reader-consents/grant', {});
     if (!response.ok) throw new Error('Reader consent could not be saved.');
