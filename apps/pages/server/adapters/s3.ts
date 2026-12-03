@@ -312,7 +312,8 @@ export function createSiteStore(raw: S3StoreConfig): SiteObjectStorePort {
           // Belt and braces: never leak keys outside the requested scope.
           if (key.startsWith(full)) keys.push(key);
         }
-        if (!parsed.truncated || !parsed.nextToken) return keys;
+        if (!parsed.truncated) return keys;
+        if (!parsed.nextToken || parsed.nextToken === token) throw new Error(`S3 LIST ${full}: invalid pagination token.`);
         token = parsed.nextToken;
       }
       throw new Error(`S3 LIST ${full}: too many pages.`);

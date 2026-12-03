@@ -70,7 +70,7 @@ const baseProfile = compileArtifactsProfile({
   ],
 });
 
-const policyRevision = baseProfile.profile.profileRevisionId!;
+export const policyRevision = baseProfile.profile.profileRevisionId!;
 const commitOperations = new Set(['ensure', 'publish', 'revert', 'set_access', 'delete', 'commit_upload', 'publish_bundle', 'publish_bundle_v2']);
 const refusal = { allowed: false, reason: 'denied',
   publicCode: 'access_denied', status: 403, retriable: false } as const;
