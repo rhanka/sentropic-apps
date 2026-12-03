@@ -10,12 +10,14 @@ import { createV0CommentsAuthority } from './comments-authority-v0.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
 import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp } from './router.ts';
+import type { PagesArtifactHost } from './v1/artifact-routes.ts';
 import { openPagesArtifacts } from './v1/artifacts.ts';
 
 type AppOptions = {
   env?: Record<string, string | undefined>;
   s3Fetch?: FetchFn;
   log?: (message: string) => void;
+  artifactsHost?: PagesArtifactHost;
 };
 
 const siteOrigins = new Set([
@@ -54,7 +56,7 @@ async function send(req: IncomingMessage, res: ServerResponse, response: Respons
   res.writeHead(response.status).end(bytes);
 }
 
-export function createPagesServer({ env = process.env, s3Fetch = fetch, log = console.error }: AppOptions = {}) {
+export function createPagesServer({ env = process.env, s3Fetch = fetch, log = console.error, artifactsHost }: AppOptions = {}) {
   const site = env.PUBLIC_URL ?? '';
   if (!siteOrigins.has(site)) throw new Error('Invalid Pages tier origins');
   const siteHost = new URL(site).host;
@@ -100,11 +102,12 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       const authority = createV0CommentsAuthority(site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod', pages, access, consent.has);
       const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver, decisions: { resolve: async () => null } }, { authority });
       artifacts = openPagesArtifacts(env, log);
+      const browserArtifacts = artifactsHost ?? (artifacts && { ...artifacts, actor: auth.artifactsActor });
       return {
-        comments, artifacts,
+        comments, artifacts, browserArtifacts,
         siteRoute: createSiteRouter({
           shell, auth, pages, zip: createZipReader(), reader, tickets, consent, access, pageWrites,
-          comments,
+          comments, artifacts: browserArtifacts,
           ready: async () => {
             await artifacts?.ready;
             return writer.list(`${prefix}/pages/.readiness/`);
@@ -118,7 +121,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       for (const name of secretNames) delete env[name];
     }
   }
-  const { siteRoute, rawRoute, comments, artifacts } = adapters();
+  const { siteRoute, rawRoute, comments, artifacts, browserArtifacts } = adapters();
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const host = req.headersDistinct.host?.length === 1 ? req.headers.host : undefined;
@@ -139,7 +142,9 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       if ((!rawId && !isSite) || !target.startsWith('/') || target.startsWith('//') || /[\\#\u0000-\u0020\u007f]/u.test(target)) {
         result = Response.json({ code: 'not_found' }, { status: 404 });
       } else if (rawId) {
-        result = await rawRoute({ req, target, path, origin: shell.rawOrigin(rawId) }, rawId);
+        result = browserArtifacts && path === '/' && req.method === 'GET' && req.headers['sec-fetch-dest'] === 'document'
+          ? new Response(null, { status: 302, headers: { Location: `${site}/p/${rawId}` } })
+          : await rawRoute({ req, target, path, origin: shell.rawOrigin(rawId) }, rawId);
       } else {
         result = await siteRoute({ req, target, path, origin: site });
       }

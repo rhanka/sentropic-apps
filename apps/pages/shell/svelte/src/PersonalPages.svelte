@@ -2,10 +2,11 @@
   import { onMount } from 'svelte';
   import { Alert, Button, Card, Input, Link } from '@sentropic/design-system-svelte';
   import type { PageSummary } from '../../../core/src/ports/pages.ts';
-  import { pageError, pages, v0Pages, type SiteAccount } from './api.ts';
+  import { artifactPublication, pageError, pages, v0Pages, type SiteAccount } from './api.ts';
   import { locale, translate } from './locale.ts';
   import PageUploadFile, { uploadFileError } from './PageUploadFile.svelte';
   import PublishVersion from './PublishVersion.svelte';
+  import ArtifactPublication from './ArtifactPublication.svelte';
 
   let { account }: { account: SiteAccount } = $props();
   const workspaceRef = 'personal';
@@ -20,6 +21,7 @@
   let copyStatus = $state('');
   // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   let versionPage = $state<PageSummary>();
+  let creatingArtifact = $state(false);
   const dateFormat = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium' }));
   const file = $derived(files[0]);
   const fileError = $derived(uploadFileError(file));
@@ -28,7 +30,8 @@
     busy = true;
     listError = '';
     try {
-      entries = all ? await v0Pages.all() : await pages.artifacts_list({ workspaceRef });
+      entries = all ? await v0Pages.all() :
+        account.artifacts ? await artifactPublication.list() : await pages.artifacts_list({ workspaceRef });
     } catch (cause) {
       listError = pageError(cause, 'Impossible de charger les pages.');
     } finally {
@@ -82,6 +85,7 @@
     copyStatus = '';
     try {
       if (adminView) await v0Pages.delete(entry.id);
+      else if (account.artifacts) await artifactPublication.remove(entry.id);
       else await pages.artifacts_delete({ artifactId: entry.id, workspaceRef });
       entries = entries?.filter(({ id }) => id !== entry.id);
       if (publishedUrl && new URL(publishedUrl).pathname === `/p/${entry.id}`) publishedUrl = '';
@@ -99,11 +103,15 @@
   </header>
   {#if account.approved}
     <Card class="panel" aria-label={$translate('Publication', 'Publishing')}>
-      <form class="field-stack" onsubmit={publish}>
-        <Input label={$translate('Titre', 'Title')} bind:value={title} maxlength={200} required disabled={busy} />
-        <PageUploadFile bind:files {busy} />
-        <Button type="submit" disabled={busy || !file || !!fileError}>{$translate('Publier une page', 'Publish a page')}</Button>
-      </form>
+      {#if account.artifacts}
+        <Button onclick={() => { creatingArtifact = true; }} disabled={busy}>{$translate('Publier une page', 'Publish a page')}</Button>
+      {:else}
+        <form class="field-stack" onsubmit={publish}>
+          <Input label={$translate('Titre', 'Title')} bind:value={title} maxlength={200} required disabled={busy} />
+          <PageUploadFile bind:files {busy} />
+          <Button type="submit" disabled={busy || !file || !!fileError}>{$translate('Publier une page', 'Publish a page')}</Button>
+        </form>
+      {/if}
       {#if uploadError}<Alert tone="error" title={uploadError} />{/if}
       {#if publishedUrl}
         <Alert tone="success" title={$translate('Page publiée.', 'Page published.')}><Link href={publishedUrl}>{$translate('Ouvrir la page', 'Open page')}</Link></Alert>
@@ -139,7 +147,9 @@
                   <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
                   {#if !adminView}
                     <Button size="sm" variant="secondary" onclick={() => { versionPage = entry; }}
-                      aria-haspopup="dialog" disabled={busy || !account.approved}>{$translate('Publier une nouvelle version', 'Publish a new version')}</Button>
+                      aria-haspopup="dialog" disabled={busy || !account.approved}>
+                      {account.artifacts ? $translate('Versions', 'Versions') : $translate('Publier une nouvelle version', 'Publish a new version')}
+                    </Button>
                   {/if}
                   <Button size="sm" variant="danger" onclick={() => remove(entry)} disabled={busy}>{$translate('Supprimer', 'Delete')}</Button>
                 </div>
@@ -156,7 +166,16 @@
 </main>
 
 <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
-{#if versionPage}
+{#if account.artifacts && (creatingArtifact || versionPage)}
+  <ArtifactPublication pageId={versionPage?.id}
+    onclose={() => { creatingArtifact = false; versionPage = undefined; }}
+    onpublished={(url) => {
+      if (url) publishedUrl = url;
+      creatingArtifact = false;
+      versionPage = undefined;
+      void loadList(adminView);
+    }} />
+{:else if versionPage}
   <PublishVersion pageId={versionPage.id} pageTitle={versionPage.title}
     onclose={() => { versionPage = undefined; }}
     onpublished={() => {
