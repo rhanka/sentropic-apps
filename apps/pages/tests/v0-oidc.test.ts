@@ -80,6 +80,25 @@ test('should establish a session across adapter instances when the public PKCE f
   await assertInvalidCallback(recreate(), request(callback, preauth));
 });
 
+test('should derive artifact scopes from a verified session or a Pages-audience bearer', async (t) => {
+  const { adapter, idp, start } = await setup(t);
+  const { preauth, callback } = await start();
+  const cookie = cookiePair(await adapter.callback(request(callback, preauth)), SESSION, SESSION_SECONDS);
+  assert.deepEqual((await adapter.artifactsActor(request('/api', cookie)))?.scopes,
+    ['pages:artifacts:read', 'pages:artifacts:write']);
+  const bearer = (token: string) => new Request(new URL('/api', SITE), { headers: {
+    Cookie: cookie, Authorization: `Bearer ${token}`,
+  } });
+  const actor = await adapter.artifactsActor(bearer(await idp.accessToken({ admin: true })));
+  assert.equal(actor?.iss, idp.issuer);
+  assert.equal(actor?.sub, 'account-42');
+  assert.equal(actor?.admin, false);
+  assert.deepEqual(actor?.scopes, ['pages:artifacts:read']);
+  for (const claims of [{ aud: 'other-app' }, { exp: 1 }, { nonce: 'id-token' }, { account_status: 'disabled' }]) {
+    assert.equal(await adapter.artifactsActor(bearer(await idp.accessToken(claims))), null);
+  }
+});
+
 test('should open previous-key sessions and pending logins while sealing with the current key', async (t) => {
   const { adapter, recreate, start, sessionEncryptionKey, advance } = await setup(t);
   const first = await start();

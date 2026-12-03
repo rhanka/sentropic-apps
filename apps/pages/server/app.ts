@@ -10,6 +10,7 @@ import { createV0CommentsAuthority } from './comments-authority-v0.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
 import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp } from './router.ts';
+import { openPagesArtifacts } from './v1/artifacts.ts';
 
 type AppOptions = {
   env?: Record<string, string | undefined>;
@@ -64,14 +65,18 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
   const shell = createShell(site, siteHost, 'v0');
 
   function adapters() {
+    let artifacts: ReturnType<typeof openPagesArtifacts>;
     try {
-      const { writer, reader, prefix } = createS3ClientsFromEnv(env, (input, init) =>
+      const { writer, reader, prefix } = createS3ClientsFromEnv({ ...env }, (input, init) =>
         s3Fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) }));
       const pageWrites = createKeyMutex();
       const access = createPageAccess(writer, prefix, pageWrites);
       const auth = createOidcSession({
         siteOrigin: site, issuer: env.OIDC_ISSUER, adminEmails: env.ADMIN_EMAILS,
-        recordSignIn: access.recordSignIn,
+        async recordSignIn(session) {
+          await access.recordSignIn(session);
+          await artifacts?.recordSignIn(session).catch(() => log('Pages Artifacts sign-in recording failed'));
+        },
         sessionEncryptionKey: secretKey('SESSION_ENCRYPTION_KEY', env.SESSION_ENCRYPTION_KEY),
         previousSessionEncryptionKey: env.PREVIOUS_SESSION_ENCRYPTION_KEY === undefined ? undefined :
           secretKey('PREVIOUS_SESSION_ENCRYPTION_KEY', env.PREVIOUS_SESSION_ENCRYPTION_KEY),
@@ -94,12 +99,16 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       // TEMPORARY (M2a): bind comments authority to v0 site sharing.
       const authority = createV0CommentsAuthority(site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod', pages, access, consent.has);
       const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver, decisions: { resolve: async () => null } }, { authority });
+      artifacts = openPagesArtifacts(env, log);
       return {
-        comments,
+        comments, artifacts,
         siteRoute: createSiteRouter({
           shell, auth, pages, zip: createZipReader(), reader, tickets, consent, access, pageWrites,
           comments,
-          ready: () => writer.list(`${prefix}/pages/.readiness/`),
+          ready: async () => {
+            await artifacts?.ready;
+            return writer.list(`${prefix}/pages/.readiness/`);
+          },
           uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
           lookupAttemptsPerHour: limit('PAGES_LOOKUP_ATTEMPTS_PER_HOUR', env.PAGES_LOOKUP_ATTEMPTS_PER_HOUR, 30),
         }),
@@ -109,7 +118,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       for (const name of secretNames) delete env[name];
     }
   }
-  const { siteRoute, rawRoute, comments } = adapters();
+  const { siteRoute, rawRoute, comments, artifacts } = adapters();
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const host = req.headersDistinct.host?.length === 1 ? req.headers.host : undefined;
@@ -149,5 +158,6 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
     });
   });
   server.on('close', () => void comments.close());
+  server.on('close', () => void artifacts?.close().catch(() => log('Pages Artifacts shutdown failed')));
   return server;
 }

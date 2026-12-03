@@ -1,7 +1,10 @@
 import { createCipheriv, createDecipheriv, createHash, createSecretKey, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { createRemoteJWKSet, jwtVerify, type JWTPayload } from 'jose';
 import { normalizeEmail } from '../../core/src/email.ts';
-import { LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type OidcSessionPort, type SiteSession } from '../ports.ts';
+import {
+  ARTIFACT_READ_SCOPE, ARTIFACT_WRITE_SCOPE, LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH,
+  type ArtifactActor, type OidcSessionPort, type SiteSession,
+} from '../ports.ts';
 
 const CLIENT_ID = 'pages';
 const PREAUTH_COOKIE = '__Host-pages_preauth';
@@ -111,7 +114,9 @@ function oidcUrl(value: unknown) {
   return url;
 }
 
-export function createOidcSession(options: OidcOptions): OidcSessionPort {
+export function createOidcSession(options: OidcOptions): OidcSessionPort & {
+  artifactsActor(request: Request): Promise<ArtifactActor | null>;
+} {
   const site = new URL(options.siteOrigin);
   if (site.protocol !== 'https:' || site.href !== `${site.origin}/`) throw new Error('Expected an HTTPS site origin');
   const siteOrigin = site.origin;
@@ -194,6 +199,33 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
     });
   }
 
+  function approved(payload: JWTPayload, claims?: Set<unknown>) {
+    return (!(claims?.has('approved') || 'approved' in payload) || payload.approved === true) &&
+      (!(claims?.has('account_status') || 'account_status' in payload) ||
+        payload.account_status === 'approved' || payload.account_status === 'active');
+  }
+
+  function identity(payload: JWTPayload & { sub: string }, exp: number): SiteSession {
+    return {
+      iss: issuer, sub: payload.sub, exp,
+      email: typeof payload.email === 'string' ? payload.email : '',
+      emailVerified: payload.email_verified === true,
+      name: typeof payload.name === 'string' ? payload.name : '',
+    };
+  }
+
+  function actor(session: SiteSession) {
+    const email = normalizeEmail(session.email);
+    return { ...session, admin: session.emailVerified && email !== undefined && adminEmails.has(email) };
+  }
+
+  function session(request: Request) {
+    const cookies = readCookies(request);
+    if (!cookies) throw new DuplicateCookieError();
+    const current = open<SiteSession>(SESSION_COOKIE, cookies.get(SESSION_COOKIE));
+    return current?.iss === issuer ? actor(current) : null;
+  }
+
   async function exchange(code: string, pending: Preauth): Promise<SiteSession | null> {
     const { token, jwks, claims } = await provider();
     const response = await fetch(token, {
@@ -215,17 +247,7 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
     if (payload.nonce !== pending.nonce || typeof payload.sub !== 'string' || !payload.sub) {
       throw new Error('Invalid ID token identity');
     }
-    if ((claims.has('approved') || 'approved' in payload) && payload.approved !== true) return null;
-    if ((claims.has('account_status') || 'account_status' in payload) &&
-        payload.account_status !== 'approved' && payload.account_status !== 'active') return null;
-    return {
-      iss: issuer,
-      sub: payload.sub,
-      email: typeof payload.email === 'string' ? payload.email : '',
-      emailVerified: payload.email_verified === true,
-      name: typeof payload.name === 'string' ? payload.name : '',
-      exp: nowSeconds() + SESSION_SECONDS,
-    };
+    return approved(payload, claims) ? identity({ ...payload, sub: payload.sub }, nowSeconds() + SESSION_SECONDS) : null;
   }
 
   return {
@@ -302,12 +324,29 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort {
     logoutDone: authRoute('GET', (_request, _cookies, headers) => redirect(headers, '/')),
 
     async session(request) {
-      const cookies = readCookies(request);
-      if (!cookies) throw new DuplicateCookieError();
-      const session = open<SiteSession>(SESSION_COOKIE, cookies.get(SESSION_COOKIE));
-      if (!session || session.iss !== issuer) return null;
-      const email = normalizeEmail(session.email);
-      return { ...session, admin: session.emailVerified && email !== undefined && adminEmails.has(email) };
+      return session(request);
+    },
+
+    async artifactsActor(request) {
+      const authorization = request.headers.get('authorization');
+      if (authorization === null) {
+        const current = session(request);
+        return current?.emailVerified ? { ...current, scopes: [ARTIFACT_READ_SCOPE, ARTIFACT_WRITE_SCOPE] } : null;
+      }
+      const token = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(authorization)?.[1];
+      if (!token) return null;
+      try {
+        const { jwks } = await provider();
+        const { payload } = await jwtVerify(token, jwks, {
+          algorithms: ['EdDSA'], issuer, audience: CLIENT_ID, requiredClaims: ['exp', 'sub', 'scope'],
+          currentDate: new Date(now()),
+        });
+        if (!payload.sub || payload.exp === undefined || typeof payload.scope !== 'string' ||
+            'nonce' in payload || !approved(payload)) return null;
+        return { ...actor(identity({ ...payload, sub: payload.sub }, payload.exp)), scopes: payload.scope.split(/\s+/) };
+      } catch {
+        return null;
+      }
     },
   };
 }

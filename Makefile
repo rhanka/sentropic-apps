@@ -74,7 +74,7 @@ install-pages-comments: check-env
 	@$(RUN_NODE) sh -ec 'cd "apps/pages/server/comments" && npm ci'
 
 # Pages database tests (Step-1 A01). Kept here so the repo linter sees RUN_NODE.
-PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts apps/pages/tests/comments-driver.test.ts apps/pages/tests/comments-migrate.test.ts apps/pages/tests/comments-config.test.ts
+PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts apps/pages/tests/comments-driver.test.ts apps/pages/tests/comments-migrate.test.ts apps/pages/tests/comments-config.test.ts apps/pages/tests/artifacts-host.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 PAGES_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
 
@@ -86,11 +86,14 @@ test-pages-db: check-env
 	docker rm -f "$$c" >/dev/null 2>&1 || true; docker network rm -f "$$n" >/dev/null 2>&1 || true; docker network create "$$n" >/dev/null; \
 	docker run -d --name "$$c" --network "$$n" --hostname pages-pg -e POSTGRES_USER=pages -e POSTGRES_PASSWORD=pages -e POSTGRES_DB=pages $(PAGES_PG_IMAGE) >/dev/null; \
 	trap 'docker rm -f "$$c" >/dev/null 2>&1; docker network rm -f "$$n" >/dev/null 2>&1' EXIT; \
-	ready=; for i in $$(seq 1 60); do docker exec "$$c" pg_isready -U pages >/dev/null 2>&1 && [ "$$(printf 'SELECT 1;' | docker exec -i "$$c" psql -U pages -d pages -v ON_ERROR_STOP=1 -tA)" = "1" ] && ready=1 && break || sleep 2; done; \
+	ready=; for i in $$(seq 1 60); do \
+		[ "$$(docker exec -e PGPASSWORD=pages "$$c" psql -h 127.0.0.1 -U pages -d pages -v ON_ERROR_STOP=1 -tA -c 'SELECT 1;' 2>/dev/null)" = "1" ] && ready=1 && break; \
+		sleep 2; \
+	done; \
 	[ -n "$$ready" ] || { echo "pages-pg not ready" >&2; exit 1; }; \
 	present=""; for f in $(PAGES_DB_TESTS); do [ -f "$$f" ] && present="$$present $$f"; done; \
 	$(RUN_NODE) node apps/pages/tests/fixtures/db-runner.mjs --gate test-pages-db $$present; \
-	out=$$($(RUN_NODE) node --disable-warning=ExperimentalWarning --test -- $$present 2>&1); status=$$?; printf '%s\n' "$$out"; \
+	status=0; out=$$($(RUN_NODE) node --disable-warning=ExperimentalWarning --test -- $$present 2>&1) || status=$$?; printf '%s\n' "$$out"; \
 	[ $$status -eq 0 ]; printf '%s\n' "$$out" | grep -q '^# pass [1-9][0-9]*$$'
 test-pages-cutover: check-env
 	@$(RUN_NODE) node apps/pages/tests/fixtures/db-runner.mjs --gate test-pages-cutover apps/pages/tests/v0-import.test.ts
