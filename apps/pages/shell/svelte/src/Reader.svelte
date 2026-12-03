@@ -46,15 +46,20 @@
     try {
       const access = await pages.readerGate();
       if (disposed) return;
-      if (access.releaseId !== gate?.releaseId) {
+      if (access.releaseId !== gate?.releaseId || access.consentRequired !== gate?.consentRequired) {
         reading = false;
         error = '';
         openRelease(artifactId, access);
       }
     } catch (cause) {
+      if (gate?.channel) {
+        reading = false;
+        gate = undefined;
+        handleMessage = undefined;
+      }
       error = pageError(cause, 'Impossible de renouveler l’accès à la page.');
     }
-    if (!disposed && !gate?.consentRequired) {
+    if (!disposed && gate && !gate.consentRequired) {
       handshake += 1;
       renew();
     }
@@ -63,7 +68,7 @@
   function openRelease(id: string, access: ReaderGate) {
     handleMessage = controlReaderBridge(
       () => bridge,
-      { artifactId: id, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: 'stable' },
+      { artifactId: access.artifactId ?? id, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: access.channel ?? 'stable' },
       pages,
       () => {
         reading = true;

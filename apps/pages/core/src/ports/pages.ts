@@ -13,6 +13,8 @@ export type ArtifactSession = {
   canRead: boolean;
 };
 export type ReaderGate = {
+  artifactId?: string;
+  channel?: 'stable' | 'pinned';
   consentRequired: boolean;
   releaseId: string;
   targetOrigin: string;
@@ -31,7 +33,7 @@ export type ReaderActivation = {
   artifactId: string;
   releaseId: string;
   targetOrigin: string;
-  channel: 'stable';
+  channel: 'stable' | 'pinned';
   nonce: string;
 };
 export type ReaderTicket = { flowId: string; ticketId: string; targetOrigin: string };
