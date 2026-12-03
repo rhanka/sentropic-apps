@@ -77,6 +77,7 @@ function runtimeConfig(tier: string, { site, raw, issuer }: typeof tiers.prod) {
   return {
     PUBLIC_URL: 'https://' + site,
     PAGES_RAW_BASE: raw,
+    PAGES_ARTIFACTS: 'off',
     OIDC_ISSUER: issuer,
     OIDC_CLIENT_ID: 'pages',
     S3_PREFIX: tier,
@@ -87,7 +88,8 @@ function runtimeConfig(tier: string, { site, raw, issuer }: typeof tiers.prod) {
 test('v0 environment example lists runtime variables with empty values', () => {
   const env = parseEnv(readFileSync(new URL('../deploy/v0.env.example', import.meta.url), 'utf8'));
   // PREVIOUS_SESSION_ENCRYPTION_KEY is optional: set only during a session key rotation.
-  const keys = [...Object.keys(runtimeConfig('prod', tiers.prod)), ...Object.values(secretKeys).flat(), 'PREVIOUS_SESSION_ENCRYPTION_KEY'];
+  const keys = [...Object.keys(runtimeConfig('prod', tiers.prod)), ...Object.values(secretKeys).flat(),
+    'PREVIOUS_SESSION_ENCRYPTION_KEY', 'DATABASE_URL'];
   assert.deepEqual(env, Object.fromEntries(keys.map((key) => [key, ''])));
 });
 
@@ -153,6 +155,7 @@ for (const [tier, expected] of Object.entries(tiers)) {
     assert.deepEqual(container.envFrom, [
       { configMapRef: { name: config.metadata.name } },
       ...Object.keys(secretKeys).map((name) => ({ secretRef: { name } })),
+      { secretRef: { name: 'pages-db', optional: true } },
     ]);
   });
 

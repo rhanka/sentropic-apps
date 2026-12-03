@@ -42,6 +42,7 @@ spec:
             - secretRef: { name: pages-s3-writer }
             - secretRef: { name: pages-s3-reader }
             - secretRef: { name: pages-admin }
+            - secretRef: { name: pages-db, optional: true }
           livenessProbe:
             httpGet:
               path: /healthz

@@ -67,32 +67,40 @@ export async function signIn(call: Client, authorize: (url: URL) => Promise<URL>
 export const testHtml = '<!doctype html><title>Pages smoke</title><h1>Release served by the raw host</h1>';
 
 export async function publishAndRead(call: Client, session: string, html = testHtml, expectedHtml = html) {
+  const published = await call('/upload/publish?title=Pages+smoke', {
+    method: 'POST', headers: { ...sameOrigin(site), Cookie: session, 'Content-Type': 'text/html' }, body: html,
+  });
+  assert.equal(published.status, 201, published.body);
+  const { artifactId, url } = JSON.parse(published.body);
+  assert.equal(url, site + '/p/' + artifactId);
+  return readPublishedPage(call, session, artifactId, { expectedHtml, grantConsent: true });
+}
+
+export async function readPublishedPage(call: Client, session: string, artifactId: string, {
+  selector = artifactId, channel = 'stable', expectedHtml = testHtml, grantConsent = false,
+} = {}) {
   const siteHeaders = { ...sameOrigin(site), Cookie: session };
   const post = (path: string, body: object) => call(path, {
     method: 'POST', headers: { ...siteHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
-  const published = await call('/upload/publish?title=Pages+smoke', {
-    method: 'POST', headers: { ...siteHeaders, 'Content-Type': 'text/html' }, body: html,
-  });
-  assert.equal(published.status, 201, published.body);
-  const { artifactId, url } = JSON.parse(published.body);
-  assert.equal(url, `${site}/p/${artifactId}`);
-  const host = `${artifactId}.${rawBase}`;
+  const host = `${selector}.${rawBase}`;
   const targetOrigin = `https://${host}`;
-  const page = await call(`/p/${artifactId}`, { headers: { Cookie: session } });
+  const page = await call(`/p/${selector}`, { headers: { Cookie: session } });
   assert.equal(page.status, 200);
-  assert.ok(page.body.includes(`data-artifact-id="${artifactId}"`));
+  assert.ok(page.body.includes(`data-artifact-id="${selector}"`));
   assert.ok(String(page.headers['content-security-policy']).includes(`frame-src ${targetOrigin};`));
   assert.match(String(page.headers['content-security-policy']), /frame-ancestors 'none';/);
-  const gatePath = `/reader-gate?pageId=${artifactId}`;
+  const gatePath = `/reader-gate?pageId=${selector}`;
   const gate = await call(gatePath, { headers: { Cookie: session } });
   const { consentRequired, releaseId } = JSON.parse(gate.body);
-  assert.equal(consentRequired, true);
+  assert.equal(consentRequired, grantConsent);
   const activate = (nonce: string) => post('/reader-activation', {
-    artifactId, releaseId, targetOrigin, channel: 'stable', nonce,
+    artifactId, releaseId, targetOrigin, channel, nonce,
   });
-  assert.equal((await activate('a'.repeat(43))).status, 403);
-  assert.equal((await post('/reader-consents/grant', { pageId: artifactId, releaseId })).status, 204);
+  if (grantConsent) {
+    assert.equal((await activate('a'.repeat(43))).status, 403);
+    assert.equal((await post('/reader-consents/grant', { pageId: selector, releaseId })).status, 204);
+  }
   assert.equal(JSON.parse((await call(gatePath, { headers: { Cookie: session } })).body).consentRequired, false);
   assert.equal((await call('/index.html', { host })).status, 404);
   const bridge = await call('/_reader/bridge', { host, headers: { 'Sec-Fetch-Dest': 'iframe' } });
@@ -122,6 +130,6 @@ export async function publishAndRead(call: Client, session: string, html = testH
   assert.match(csp, /^sandbox allow-scripts allow-same-origin;/);
   assert.ok(csp.endsWith(`frame-ancestors ${site}`));
   assert.equal(raw.headers['permissions-policy'], 'publickey-credentials-get=(), publickey-credentials-create=()');
-  assert.equal((await call('/index.html', { host, headers: { Cookie: grant, 'Sec-Fetch-Dest': 'document' } })).status, 403);
+  assert.equal((await call('/index.html', { host, headers: { Cookie: grant, 'Sec-Fetch-Dest': 'document' } })).status, 302);
   return { artifactId, releaseId, host, grant, post };
 }

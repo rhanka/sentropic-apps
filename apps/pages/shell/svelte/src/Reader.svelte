@@ -13,6 +13,7 @@
   } = $props();
   let bridge = $state<HTMLIFrameElement>();
   let reading = $state(false);
+  let account = $state<Awaited<typeof accountReady>>(null);
   let handshake = $state(0);
   let saving = $state(false);
   let error = $state('');
@@ -40,9 +41,13 @@
     renewal = setTimeout(refresh, 40_000);
   }
 
-  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   async function refresh() {
     if (!artifactId || disposed) return;
+    if (!account?.artifacts) {
+      handshake += 1;
+      renew();
+      return;
+    }
     try {
       const access = await pages.readerGate();
       if (disposed) return;
@@ -52,11 +57,9 @@
         openRelease(artifactId, access);
       }
     } catch (cause) {
-      if (gate?.channel) {
-        reading = false;
-        gate = undefined;
-        handleMessage = undefined;
-      }
+      reading = false;
+      gate = undefined;
+      handleMessage = undefined;
       error = pageError(cause, 'Impossible de renouveler l’accès à la page.');
     }
     if (!disposed && gate && !gate.consentRequired) {
@@ -88,8 +91,8 @@
     try {
       let id = artifactId;
       if (id) {
-        const current = await accountReady;
-        if (!current) {
+        account = await accountReady;
+        if (!account) {
           location.replace(loginUrl());
           return;
         }
@@ -142,7 +145,11 @@
     <section class="reader-consent" aria-labelledby="reader-heading">
       <h2 id="reader-heading">{artifactId ? $translate('Ouvrir la page publiée', 'Open the published page') : 'Reader consent'}</h2>
       <p>{artifactId ? $translate('Le contenu publié s’affiche dans un cadre séparé après votre accord.', 'Published content loads in a separate frame after you give consent.') : 'Allow this published page to open in the Pages reader.'}</p>
-      <Button onclick={consent} disabled={saving}>{artifactId ? $translate('Autoriser la lecture', 'Allow reader') : 'Allow reader'}</Button>
+      {#if account?.readOnly}
+        <p>{$translate('La lecture de cette version nécessite un accord déjà enregistré.', 'An existing consent is required to read this version.')}</p>
+      {:else}
+        <Button onclick={consent} disabled={saving}>{artifactId ? $translate('Autoriser la lecture', 'Allow reader') : 'Allow reader'}</Button>
+      {/if}
     </section>
   {:else if gate}
     {#key handshake}

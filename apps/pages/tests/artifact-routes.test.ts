@@ -26,7 +26,7 @@ function fixture(overrides: Partial<PagesArtifactHost> = {}) {
   const sessionId = randomUUID();
   const signer = createHmacUploadPageCookieSigner({ secret: 'ab'.repeat(32) });
   const host: PagesArtifactHost = {
-    profile, storageScopeId, actor: async () => actor, release: async () => undefined,
+    profile, storageScopeId, actor: async () => actor,
     async invoke(tool, args, principal) {
       calls.push({ tool, args, principal: principal.sub });
       return { ok: true, replayed: false, invocationId: randomUUID(), commitState: 'not_committed',

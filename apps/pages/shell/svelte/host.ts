@@ -22,12 +22,12 @@ export function createShell(siteOrigin: string, rawBase: string, mode: 'pg0' | '
     return pageIdPattern.test(label) ? label : undefined;
   }
 
-  async function render(path: string, id?: string, releaseId?: string): Promise<Response | undefined> {
+  async function render(path: string, id?: string): Promise<Response | undefined> {
     const page = id && pageIdPattern.test(id) ? id : undefined;
     if (path === '/' || (mode === 'v0' && page && path === `/p/${page}`)) {
       const headers = {
         'Content-Type': 'text/html; charset=utf-8',
-        'Content-Security-Policy': csp(releaseId && pageIdPattern.test(releaseId) ? releaseId : page),
+        'Content-Security-Policy': csp(page),
         'Referrer-Policy': 'no-referrer',
         'X-Content-Type-Options': 'nosniff',
       };

@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalManifest, manifestDigest } from '@sentropic/artifacts/codecs';
 import { createPostgresPublicationUnitWriter, type PublicationBlobStore } from '@sentropic/artifacts/server/publication';
@@ -6,8 +5,8 @@ import type { Pool, PoolClient } from 'pg';
 import { pageIdPattern } from '../../../shell/svelte/host.ts';
 import { policyRevision } from '../artifacts.ts';
 import { applyPagesArtifactsMigrations } from '../migrations/artifacts.ts';
-import { buildInstallScript } from '../migrations/runner.ts';
 import { sharingReaderInstallScripts } from '../migrations/sharing-reader.ts';
+import { v0ImportInstallScript } from '../migrations/v0-import.ts';
 import { finalizeClient, transaction } from '../sharing.ts';
 import { inventoryV0Pages, isoDate, readReleaseFile, record, sha256, type V0Inventory, type V0Page, type V0Source } from './inventory.ts';
 
@@ -19,12 +18,9 @@ const dateOrder = (a: { createdAt: string }, b: { createdAt: string }) => a.crea
 
 export async function prepareV0Import(pool: Pool) {
   await applyPagesArtifactsMigrations(pool);
-  const filename = '0007_v0_import.sql';
-  const journal = buildInstallScript('pages_app', [{ filename,
-    sql: readFileSync(new URL(`../migrations/${filename}`, import.meta.url), 'utf8') }]);
   const client = await pool.connect();
   try {
-    for (const script of [...sharingReaderInstallScripts(), journal]) await client.query(script);
+    for (const script of [...sharingReaderInstallScripts(), v0ImportInstallScript()]) await client.query(script);
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw error;

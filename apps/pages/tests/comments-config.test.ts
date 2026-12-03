@@ -12,7 +12,7 @@ import { userKeyFor } from '../server/adapters/s3.ts';
 import { createPagesServer } from '../server/app.ts';
 import { buildInstallScript } from '../server/v1/migrations/runner.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
-import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
+import { startStorage } from './fixtures/v0/storage-http.ts';
 import { client, publishAndRead, signIn, site, rawBase, sameOrigin, testHtml } from './fixtures/v0/server-http.ts';
 
 const commentedHtml = testHtml.replace('<!doctype html>', '<!doctype html><script defer src="/_reader/agent.js"></script>');
@@ -43,11 +43,10 @@ test('CP2b issues scoped daily grants after admission and serves page context an
   await db.query(buildInstallScript('pages_app', entries));
   const { driver, close } = createCommentsPgDriver(databaseUrl);
   try { await applyCommentsMigrations(driver); } finally { await close(); }
-  const { call, idp } = await start(t, { PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl, COMMENTS_CURSOR_KEY: '03'.repeat(32) });
+  const { call, idp } = await start(t, { PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl, COMMENTS_CURSOR_KEY: '03'.repeat(32) });
   const sign = (sub: string, name: string) => signIn(call, (url) => idp.authorize(url, { claims: { sub, name, email: `${sub}@example.test` } }));
   const owner = await sign('owner', 'Page Owner');
   const viewerCookie = await sign('viewer', 'Page Viewer');
-  // TEMPORARY (M2a): a signed-in principal without access gets the missing-page response.
   const otherCookie = await sign('other', 'Unrelated Person');
   const { artifactId, releaseId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);
   const sibling = await publishAndRead(call, owner, testHtml, commentedHtml);
@@ -84,15 +83,13 @@ test('CP2b issues scoped daily grants after admission and serves page context an
 
 async function start(t: TestContext, overrides: Record<string, string> = {}) {
   const idp = await startFakeIdp(t, site);
-  const s3 = createFakeS3Fetch(new FakeS3Store(), {
-    endpoint: 'https://s3.example.test', bucket: 'pages', writerKey: 'writer', readerKey: 'reader',
-  });
+  const storage = await startStorage(t);
   const env: Record<string, string | undefined> = { PUBLIC_URL: site, PAGES_RAW_BASE: rawBase, OIDC_ISSUER: idp.issuer,
-    S3_ENDPOINT: 'https://s3.example.test', S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
+    S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
     S3_WRITER_ACCESS_KEY: 'writer', S3_READER_ACCESS_KEY: 'reader', S3_WRITER_SECRET_KEY: 'writer-signing-test-value',
     S3_READER_SECRET_KEY: 'reader-signing-test-value', SESSION_ENCRYPTION_KEY: '01'.repeat(32),
     READER_TICKET_HMAC_KEY: '02'.repeat(32), ADMIN_EMAILS: 'admin@example.test', ...overrides };
-  const server = createPagesServer({ env, s3Fetch: s3 });
+  const server = createPagesServer({ env });
   for (const name of ['SESSION_ENCRYPTION_KEY', 'READER_TICKET_HMAC_KEY', 'ADMIN_EMAILS', 'S3_ENDPOINT', 'S3_REGION',
     'S3_BUCKET', 'S3_WRITER_ACCESS_KEY', 'S3_WRITER_SECRET_KEY', 'S3_READER_ACCESS_KEY', 'S3_READER_SECRET_KEY',
     'DATABASE_URL', 'COMMENTS_CURSOR_KEY']) assert.equal(env[name], undefined, name);
@@ -122,7 +119,7 @@ test('comments admission runs before canonical storage and the page still render
     await admin.query('CREATE DATABASE pages_cp1c_empty');
   } finally { await admin.end(); }
   const { call, idp } = await start(t, {
-    PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl.replace(/\/pages$/, '/pages_cp1c_empty'), COMMENTS_CURSOR_KEY: '03'.repeat(32),
+    PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl.replace(/\/pages$/, '/pages_cp1c_empty'), COMMENTS_CURSOR_KEY: '03'.repeat(32),
   });
   const owner = await signIn(call, idp.authorize);
   const { artifactId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);
@@ -135,7 +132,7 @@ test('comments admission runs before canonical storage and the page still render
   assert.equal((await post(`${mount}/${artifactId}/lifecycle`, {})).status, 404);
   for (const tail of ['/threads/by-resource', `/threads/${artifactId}/comments`]) {
     const unavailable = await call(mount + tail, { headers });
-    assert.deepEqual([unavailable.status, unavailable.body], [404, '{"code":"not_found"}']);
+    assert.deepEqual([unavailable.status, unavailable.body], [501, '{"code":"thread_read_unavailable"}']);
   }
   assert.equal((await call(`${head}?limit=1`, { headers })).status, 400);
   assert.equal((await call(head, { method: 'TRACE', headers })).status, 404);

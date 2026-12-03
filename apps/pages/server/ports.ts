@@ -1,4 +1,4 @@
-import type { Asset, PageAccessChange, PageAccessEntry, PageSummary, SharePerson } from '../core/src/ports/pages.ts';
+import type { Asset, PageAccessEntry, PageSummary } from '../core/src/ports/pages.ts';
 
 export const OAUTH_CALLBACK_PATH = '/auth/oauth/callback';
 export const LOGOUT_DONE_PATH = '/auth/logout/done';
@@ -37,8 +37,6 @@ export interface ReleaseReaderPort {
 export interface SiteObjectStorePort {
   get(key: string): Promise<StoredObject | null>;
   head(key: string): Promise<{ contentType: string; size: number } | null>;
-  put(key: string, object: StoredObject): Promise<void>;
-  delete(key: string): Promise<void>;
   /** Lists all matching keys under the configured tier and the supplied nonempty prefix. */
   list(prefix: string): Promise<string[]>;
 }
@@ -61,20 +59,14 @@ export interface ZipReaderPort {
 
 export interface PageStorePort {
   getPage(pageId: string): Promise<PageMetadata | null>;
-  publishPage(page: PageMetadata, files: readonly ReleaseFile[]): Promise<void>;
   listPages(actor: SiteActor): Promise<PageSummary[]>;
   listAllPages(admin: SiteActor): Promise<PageSummary[]>;
-  /** Allows deletion by the owner or a verified admin. */
-  deletePage(pageId: string, actor: SiteActor): Promise<void>;
 }
 
 export interface PageAccessPort {
-  recordSignIn(session: SiteSession): Promise<void>;
   readerGrant(pageId: string, actor: SiteActor): Promise<string | undefined>;
   hasReaderGrant(pageId: string, grantId: string): Promise<boolean>;
-  lookupPeople(query: string): Promise<SharePerson[]>;
   listAccess(pageId: string, ownerPrincipal?: string): Promise<PageAccessEntry[]>;
-  setAccess(pageId: string, change: PageAccessChange, actor: SiteActor, ownerPrincipal?: string): Promise<void>;
 }
 
 export type ReaderGrantScope = { pageId: string; releaseId: string; nonce: string; accessGrantId: string | null };

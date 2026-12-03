@@ -79,8 +79,8 @@ export function pagesCommentsConfigured(env: Record<string, string | undefined>)
 export function openPagesComments<Actor>(
   env: Record<string, string | undefined>,
   ports: CommentsPorts,
-  { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() }, authority, artifactAuthority = false }: {
-    clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>; artifactAuthority?: boolean;
+  { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() }, authority, readOnly = false }: {
+    clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>; readOnly?: boolean;
   } = {},
 ): PagesComments<Actor> {
   if (!pagesCommentsConfigured(env)) {
@@ -103,7 +103,7 @@ export function openPagesComments<Actor>(
     if (actor === null) return Response.json({ code: 'unauthorized' }, { status: 401 });
     const [, pageId, tail = '/'] = mountPath.exec(request.path) ?? [];
     if (!pageId) return commentsMissing();
-    const release = artifactAuthority ? request.req.headers['x-pages-release'] : undefined;
+    const release = request.req.headers['x-pages-release'];
     if (release !== undefined && (typeof release !== 'string' || !new RegExp(`^${uuid}$`).test(release))) return invalid();
     const page = await authority?.open(actor, pageId, release);
     if (!page || !authority) return commentsMissing();
@@ -115,7 +115,8 @@ export function openPagesComments<Actor>(
     const query = target.slice(path.length);
     const { scope, resource, principal, canComment, releaseId } = page;
     if (req.method === 'GET' && tail === '/context') return query ? invalid() :
-      Response.json({ scope, resource, principal, canComment, releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
+      Response.json({ scope, resource, principal, canComment: canComment && !readOnly,
+        releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
     if (req.method === 'GET' && tail === '/labels') {
       const params = new URLSearchParams(query);
       if ([...params.keys()].some((key) => key !== 'principal')) return invalid();
@@ -123,7 +124,7 @@ export function openPagesComments<Actor>(
     }
     // CP3a: thread reads use the 0.4.0 runtime. CP2 internal head reads for
     // validating writes continue to use the current runtime.
-    if (artifactAuthority && req.method === 'GET' && (tail === '/threads' || tail.startsWith('/threads/'))) {
+    if (req.method === 'GET' && (tail === '/threads' || tail.startsWith('/threads/'))) {
       return Response.json({ code: 'thread_read_unavailable' }, { status: 501 });
     }
     const read = req.method === 'GET' ? readPath.exec(tail) : null;
