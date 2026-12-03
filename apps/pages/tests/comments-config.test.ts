@@ -3,8 +3,14 @@ import { once } from 'node:events';
 import type { TestContext } from 'node:test';
 import { test } from 'node:test';
 import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
 import { COMMENTS_CAPACITY } from '../server/comments/comments.ts';
+import { ATTRIBUTION, BODY_CODEC } from '../server/comments/validate-d12.ts';
+import { createCommentsPgDriver } from '../server/comments/driver.ts';
+import { applyCommentsMigrations } from '../server/comments/migrate.ts';
+import { userKeyFor } from '../server/adapters/s3.ts';
 import { createPagesServer } from '../server/app.ts';
+import { buildInstallScript } from '../server/v1/migrations/runner.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
 import { client, publishAndRead, signIn, site, rawBase, sameOrigin } from './fixtures/v0/server-http.ts';
@@ -18,6 +24,58 @@ test('comments capacity matches CP0 D5 and is frozen', () => {
     pageRecords: { limit: 1024, unit: 'records' }, pageEncodedBytes: { limit: 4194304, unit: 'utf8-bytes' },
   });
   assert.ok(Object.isFrozen(COMMENTS_CAPACITY));
+});
+
+test('CP2b issues scoped daily grants after admission and serves page context and labels', { skip: !process.env.DATABASE_URL }, async (t) => {
+  const url = process.env.DATABASE_URL!;
+  const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('../server/comments/node_modules/@types/pg/index.d.ts');
+  const admin = new Pool({ connectionString: url });
+  try { await admin.query('DROP DATABASE IF EXISTS pages_cp2b'); await admin.query('CREATE DATABASE pages_cp2b'); }
+  finally { await admin.end(); }
+  const databaseUrl = new URL('/pages_cp2b', url).href;
+  const db = new Pool({ connectionString: databaseUrl });
+  t.after(() => db.end());
+  const entries = ['0001_ledger.sql', '0002_receipts.sql', '0003_comments_layout.sql'].map((filename) =>
+    ({ filename, sql: readFileSync(new URL(`../server/v1/migrations/${filename}`, import.meta.url), 'utf8') }));
+  await db.query(entries[0].sql);
+  await db.query(buildInstallScript('pages_app', entries));
+  const { driver, close } = createCommentsPgDriver(databaseUrl);
+  try { await applyCommentsMigrations(driver); } finally { await close(); }
+  const { call, idp } = await start(t, { PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl, COMMENTS_CURSOR_KEY: '03'.repeat(32) });
+  const sign = (sub: string, name: string) => signIn(call, (url) => idp.authorize(url, { claims: { sub, name, email: `${sub}@example.test` } }));
+  const owner = await sign('owner', 'Page Owner');
+  const viewerCookie = await sign('viewer', 'Page Viewer');
+  await sign('other', 'Unrelated Person');
+  const { artifactId, releaseId, post } = await publishAndRead(call, owner);
+  const sibling = await publishAndRead(call, owner);
+  const principal = userKeyFor(idp.issuer, 'owner'), viewer = userKeyFor(idp.issuer, 'viewer'), other = userKeyFor(idp.issuer, 'other');
+  assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'viewer@example.test', role: 'viewer' })).status, 204);
+  const scope = { tenantId: 'pages-preprod', workspaceId: `personal:${principal}` };
+  const resource = { scope, namespace: 'artifacts', kind: 'artifact', id: artifactId };
+  const mount = `/api/comments/${artifactId}`, annotationId = artifactId;
+  const read = (path: string) => call(path, { headers: { Cookie: owner } });
+  const source = { variant: 'observed', sourceVersion: releaseId, evidence: 'reader-consent' };
+  const content = { annotationId, primary: { resource, source }, secondary: [], visualAnchors: [{
+    anchor: { kind: 'ui', resource, source, surfaceKey: 's1', renderVersion: releaseId }, frame: { width: 800, height: 600, digest: 'd' },
+    shape: { kind: 'box', x: 0, y: 0, width: 100000, height: 100000 }, shapeId: 'pick',
+  }], body: { text: 'pin', codec: BODY_CODEC }, provenance: { attribution: ATTRIBUTION } };
+  const envelope = { scope, content, expected: { kind: 'creation', aggregateVersion: 0 }, idempotencyKey: annotationId };
+  const grants = async () => (await db.query("SELECT convert_from(bytes, 'UTF8') AS bytes FROM cluster_mesh.grants")).rows.map(({ bytes }) => JSON.parse(bytes));
+  for (const data of [envelope, { ...envelope, decisionRef: 'forged' }, { ...envelope, decisionRef: '', content: { ...content, visualAnchors: [] } }]) {
+    assert.equal((await post(`${mount}/annotations`, data)).status, 400);
+  }
+  const labels = `${mount}/labels?principal=${principal}&principal=${viewer}&principal=${other}`;
+  assert.equal((await call(labels)).status, 401);
+  assert.equal((await call(labels, { headers: { Cookie: viewerCookie } })).status, 403);
+  assert.deepEqual(JSON.parse((await read(`${mount}/context`)).body), { scope, resource, principal, canComment: true, releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
+  assert.deepEqual(JSON.parse((await read(labels)).body), { [principal]: 'Page Owner', [viewer]: 'Page Viewer' });
+  assert.deepEqual(await grants(), []);
+  assert.equal((await post(`${mount}/annotations`, { ...envelope, decisionRef: '' })).status, 200);
+  const head = `/annotations/${annotationId}`;
+  assert.equal((await read(mount + head)).status, 200);
+  assert.equal((await read(`/api/comments/${sibling.artifactId}` + head)).status, 403);
+  assert.equal((await read(mount + head)).status, 200);
+  assert.deepEqual((await grants()).map(({ operations }) => operations).sort(), [['read'], ['read', 'write']]);
 });
 
 async function start(t: TestContext, overrides: Record<string, string> = {}) {
@@ -71,7 +129,7 @@ test('comments admission runs before canonical storage and the page still render
   assert.equal((await post(mount, {})).status, 400);
   assert.equal((await post(`${mount}/${artifactId}/revisions`, {})).status, 404);
   assert.equal((await post(`${mount}/${artifactId}/lifecycle`, {})).status, 404);
-  for (const tail of ['/context', '/labels', '/threads/by-resource', `/threads/${artifactId}/comments`]) {
+  for (const tail of ['/threads/by-resource', `/threads/${artifactId}/comments`]) {
     const unavailable = await call(mount + tail, { headers });
     assert.deepEqual([unavailable.status, unavailable.body], [404, '{"code":"not_found"}']);
   }

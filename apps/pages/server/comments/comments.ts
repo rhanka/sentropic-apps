@@ -1,4 +1,6 @@
 // Open the comments runtime once at server start.
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
 import { createCanonicalCommentsRouter, createCommentsModule, createCommentsPostgresStorage } from '@sentropic/cluster-mesh/comments';
@@ -6,7 +8,7 @@ import type { CommentsReadRequest, CommentsServiceOptions } from '@sentropic/clu
 import type { CapacityDescriptor } from '@sentropic/comments';
 import { COMMENTS_LAYOUT, commentsHostHistory } from './migrate.ts';
 import { createCommentsPgDriver } from './driver.ts';
-import { validateD1Creation, type D12Ctx } from './validate-d12.ts';
+import { ATTRIBUTION, BODY_CODEC, pageResource, validateD1Creation, type D12Ctx } from './validate-d12.ts';
 
 // CP0 D5: ten frozen bounds, at or above the internal work profile.
 export const COMMENTS_CAPACITY: CapacityDescriptor = Object.freeze({
@@ -53,10 +55,12 @@ async function readBytes(req: IncomingMessage) {
   return Buffer.concat(chunks, size);
 }
 
-export interface CommentsAuthority<Actor> {
-  open(actor: Actor, pageId: string): Promise<(D12Ctx & { consented: boolean }) | null>;
-  withGrant?<T>(runtime: OpenedComments, actor: Actor, page: D12Ctx, operation: Creation | 'read', run: (grant: CommentsGrant) => Promise<T>): Promise<T | null>;
-}
+type CommentsPage = D12Ctx & {
+  principal: string; consented: boolean; canComment: boolean;
+  labels(principals: ReadonlySet<string>): Promise<Record<string, string>>;
+};
+
+type CommentsAuthority<Actor> = { open(actor: Actor, pageId: string): Promise<CommentsPage | null> };
 
 export interface PagesComments<Actor> {
   readonly enabled: boolean;
@@ -67,7 +71,7 @@ export interface PagesComments<Actor> {
 
 export function openPagesComments<Actor>(
   env: Record<string, string | undefined>,
-  { capabilities, resolver, decisions }: CommentsPorts,
+  ports: CommentsPorts | undefined,
   { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() }, authority }: {
     clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>;
   } = {},
@@ -75,6 +79,17 @@ export function openPagesComments<Actor>(
   if (env.PAGES_COMMENTS !== 'on' || !env.DATABASE_URL || !env.COMMENTS_CURSOR_KEY) {
     return { enabled: false, opened: null, route: async () => commentsMissing(), close: async () => {} };
   }
+  const current = new AsyncLocalStorage<CommentsPage>();
+  const matches = (principal: string, target: unknown) => {
+    const page = current.getStore();
+    return page?.principal === principal && isDeepStrictEqual(target, pageResource(page));
+  };
+  const { capabilities, resolver, decisions } = ports ?? {
+    capabilities: { check: async (principal, capability, targets) => targets.length > 0 && targets.every((target) => matches(principal, target)) &&
+      (capability === 'read' || !!current.getStore()?.canComment && (capability === 'comment' || capability === 'revise')) },
+    resolver: { resolve: async (principal, target) => matches(principal, target) ? 'exact' : 'unavailable' },
+    decisions: { resolve: async () => null },
+  } satisfies CommentsPorts;
   const secret = cursorSecret(env.COMMENTS_CURSOR_KEY);
   const { driver, close } = createCommentsPgDriver(env.DATABASE_URL);
   const opened = (async (): Promise<OpenedComments> => {
@@ -92,18 +107,35 @@ export function openPagesComments<Actor>(
     const [, pageId, tail = '/'] = mountPath.exec(path) ?? [];
     if (!pageId) return commentsMissing();
     const page = await authority?.open(actor, pageId);
-    if (!page || !authority) return commentsMissing();
+    if (!page) return commentsMissing();
     if (!page.consented) return Response.json({ code: 'forbidden' }, { status: 403 });
+    const query = target.slice(path.length);
+    const { scope, principal, canComment, releaseId } = page;
+    const resource = pageResource(page);
+    if (req.method === 'GET' && tail === '/context') return query ? invalid() :
+      Response.json({ scope, resource, principal, canComment, releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
+    if (req.method === 'GET' && tail === '/labels') {
+      const params = new URLSearchParams(query);
+      if ([...params.keys()].some((key) => key !== 'principal')) return invalid();
+      return Response.json(await page.labels(new Set(params.getAll('principal'))));
+    }
     const read = req.method === 'GET' ? readPath.exec(tail) : null;
     const creation = req.method === 'POST' ? creations.get(tail) : undefined;
     if (!read && !creation) return commentsMissing();
-    const query = target.slice(path.length);
     if (query && (!read?.[1] || [...new URLSearchParams(query)].some(([key, value]) => key !== 'cursor' && (key !== 'limit' || !/^\d+$/.test(value))))) return invalid();
-    const withGrant = async <T>(operation: Creation | 'read', run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
-      if (!authority.withGrant) throw new Error('Comments issuer unavailable');
+    const withGrant = <T>(operation: Creation | 'read', run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => current.run(page, async () => {
+      const capability = operation === 'annotation' ? 'revise' : operation === 'read' ? 'read' : 'comment';
+      if (!await capabilities.check(principal, capability, [resource])) return null;
+      const day = new Date(domainClock.now()).toISOString().slice(0, 10);
+      const operations = operation === 'read' ? ['read'] as const : ['read', 'write'] as const;
+      const token = 'pages:' + createHash('sha256').update(JSON.stringify(['grant-v1', scope.tenantId, scope.workspaceId, principal, operations, '1', '1', day])).digest('hex');
+      const grant: CommentsGrant = { token, moduleId: 'comments', scope, principalId: principal, operations,
+        issuer: 'pages', authorityRevision: '1', policyRevision: '1', moduleAuthority: null,
+        lifetime: { kind: 'lease', expiresAt: new Date(Date.parse(day) + (24 * 60 + 10) * 60_000).toISOString() } };
       const runtime = await opened;
-      return authority.withGrant(runtime, actor, page, operation, (grant) => run(runtime, grant));
-    };
+      await runtime.storageRoot.bindNew(grant);
+      return run(runtime, grant);
+    });
     try {
       let body: Uint8Array<ArrayBuffer> | undefined;
       if (creation) {

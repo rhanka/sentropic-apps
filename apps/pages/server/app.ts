@@ -87,17 +87,17 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           return writer.put(consentKey(prefix, page, actor), { contentType: 'application/json', bytes: Buffer.from('{}') });
         },
       };
-      // Keep canonical authority denied until CPa and CP2b supply the ports and issuer.
-      const comments = openPagesComments<SiteActor>(env, {
-        capabilities: { check: async () => false },
-        resolver: { resolve: async () => 'unavailable' },
-        decisions: { resolve: async () => null },
-      }, { authority: { async open(actor, id) {
+      // TEMPORARY (M2a): use v0 sharing for the comments authority port.
+      const comments = openPagesComments<SiteActor>(env, undefined, { authority: { async open(actor, id) {
         const page = await pages.getPage(id);
         if (!page || page.id !== id) return null;
         const owner = userKeyFor(page.ownerIss, page.ownerSub);
-        if (!actor.admin && owner !== userKeyFor(actor.iss, actor.sub) && !await access.readerGrant(id, actor)) return null;
-        return { pageId: id, releaseId: page.releaseId, consented: await consent.has(page, actor),
+        const principal = userKeyFor(actor.iss, actor.sub);
+        const grantId = owner === principal || actor.admin ? undefined : await access.readerGrant(id, actor);
+        const role = grantId && (await access.listAccess(id, owner)).find((entry) => entry.grantId === grantId && !entry.pending)?.role;
+        if (owner !== principal && !actor.admin && !role) return null;
+        return { pageId: id, releaseId: page.releaseId, principal, canComment: owner === principal || role === 'commenter',
+          consented: await consent.has(page, actor), labels: (principals) => access.commentLabels(id, owner, principals),
           scope: { tenantId: site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod', workspaceId: `personal:${owner}` } };
       } } });
       return {
