@@ -64,7 +64,6 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
 
   function adapters() {
     try {
-      const comments = openPagesComments(env);
       const { writer, reader, prefix } = createS3ClientsFromEnv(env, (input, init) =>
         s3Fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) }));
       const pageWrites = createKeyMutex();
@@ -88,6 +87,12 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           return writer.put(consentKey(prefix, page, actor), { contentType: 'application/json', bytes: Buffer.from('{}') });
         },
       };
+      // Deny all authority while Pages serves the placeholder and CPa is pending.
+      const comments = openPagesComments(env, {
+        capabilities: { check: async () => false },
+        resolver: { resolve: async () => 'unavailable' },
+        decisions: { resolve: async () => null },
+      });
       return {
         comments,
         siteRoute: createSiteRouter({

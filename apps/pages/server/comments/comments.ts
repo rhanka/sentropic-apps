@@ -1,7 +1,6 @@
-// CP1c: comments storage and module opened ONCE at server start with the
-// frozen capacity bounds (CP0 D5), the clock and the cursor secret (CP0 D6).
-// The routes themselves are CP2: this lot only mounts a placeholder.
-import { createCommentsModule, createCommentsPostgresStorage } from '@sentropic/cluster-mesh/comments';
+// Open the comments runtime once at server start. The Pages route remains a placeholder.
+import { createCanonicalCommentsRouter, createCommentsModule, createCommentsPostgresStorage } from '@sentropic/cluster-mesh/comments';
+import type { CommentsServiceOptions } from '@sentropic/cluster-mesh/comments';
 import type { CapacityDescriptor } from '@sentropic/comments';
 import { COMMENTS_LAYOUT, commentsHostHistory } from './migrate.ts';
 import { createCommentsPgDriver } from './driver.ts';
@@ -23,23 +22,48 @@ function cursorSecret(value: string): string {
   throw new Error('COMMENTS_CURSOR_KEY must encode 32 bytes in hex or base64');
 }
 
-export interface PagesComments { readonly enabled: boolean; readonly route: () => Promise<Response>; readonly close: () => Promise<void> }
+type CommentsPorts = Required<Pick<CommentsServiceOptions, 'capabilities' | 'resolver' | 'decisions'>>;
+type CommentsStorageRoot = Awaited<ReturnType<typeof createCommentsPostgresStorage>>;
+type CommentsGrant = Parameters<CommentsStorageRoot['bindNew']>[0];
 
-export function openPagesComments(env: Record<string, string | undefined>, now: () => string = () => new Date().toISOString()): PagesComments {
+interface OpenedComments {
+  readonly storageRoot: CommentsStorageRoot;
+  readonly module: ReturnType<typeof createCommentsModule>;
+  readonly router: ReturnType<typeof createCanonicalCommentsRouter>;
+  readonly fetch: (grant: CommentsGrant, request: Request) => Promise<Response>;
+}
+
+export interface PagesComments {
+  readonly enabled: boolean;
+  readonly opened: Promise<OpenedComments> | null;
+  readonly route: () => Promise<Response>;
+  readonly close: () => Promise<void>;
+}
+
+export function openPagesComments(
+  env: Record<string, string | undefined>,
+  { capabilities, resolver, decisions }: CommentsPorts,
+  { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() } }: {
+    clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string };
+  } = {},
+): PagesComments {
   if (env.PAGES_COMMENTS !== 'on' || !env.DATABASE_URL || !env.COMMENTS_CURSOR_KEY) {
-    return { enabled: false, route: async () => commentsMissing(), close: async () => {} };
+    return { enabled: false, opened: null, route: async () => commentsMissing(), close: async () => {} };
   }
   const secret = cursorSecret(env.COMMENTS_CURSOR_KEY);
   const { driver, close } = createCommentsPgDriver(env.DATABASE_URL);
-  const opened = (async () => {
-    const storage = await createCommentsPostgresStorage({
-      driver, layout: COMMENTS_LAYOUT, cursorSecret: secret, history: commentsHostHistory(), domainClock: { now },
+  const opened = (async (): Promise<OpenedComments> => {
+    const storageRoot = await createCommentsPostgresStorage({
+      driver, layout: COMMENTS_LAYOUT, cursorSecret: secret, history: commentsHostHistory(), domainClock,
+      services: { capacity: COMMENTS_CAPACITY, capabilities, resolver, decisions, clock },
     });
-    return createCommentsModule({ storage, capacity: COMMENTS_CAPACITY });
+    const module = createCommentsModule({ storage: storageRoot.adapter(), capacity: COMMENTS_CAPACITY });
+    const router = createCanonicalCommentsRouter({ store: module.store, capabilities, resolver, decisions }, { capacity: COMMENTS_CAPACITY });
+    return { storageRoot, module, router, fetch: (grant, request) => module.withContext(grant, async () => router.fetch(request)) };
   })();
   opened.then(undefined, () => undefined);
-  // Placeholder until CP2 mounts the canonical router: 503 either way.
-  return { enabled: true, route: async () => {
+  // The placeholder returns 503 whether opening succeeds or fails.
+  return { enabled: true, opened, route: async () => {
     await opened.then(undefined, () => undefined);
     return commentsUnavailable();
   }, close };
