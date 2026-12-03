@@ -20,7 +20,7 @@ const inM = (v: unknown): v is number => typeof v === 'number' && Number.isSafeI
 const obj = (v: unknown, l: string): Record<string, unknown> => { if (typeof v !== 'object' || v === null || Array.isArray(v)) fail(l); return v as Record<string, unknown>; };
 const exact = (o: object, ks: string[]): void => { const a = Object.keys(o).sort(); const b = [...ks].sort(); if (a.length !== b.length || a.some((k, i) => k !== b[i])) fail(`keys ${a} want ${b}`); };
 const eq = (a: unknown, b: unknown): boolean => { if (a === b) return true; if (typeof a !== typeof b || a === null || b === null) return false; if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === (b as unknown[]).length && (a as unknown[]).every((v, i) => eq(v, (b as unknown[])[i])); if (typeof a === 'object') { const ak = Object.keys(a as object).sort(); const bk = Object.keys(b as object).sort(); return ak.length === bk.length && ak.every((k, i) => k === bk[i] && eq((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])); } return false; };
-const pageResource = (ctx: D12Ctx) => ({ scope: ctx.scope, namespace: 'artifacts', kind: 'artifact', id: ctx.pageId });
+export const pageResource = (ctx: D12Ctx) => ({ scope: ctx.scope, namespace: 'artifacts', kind: 'artifact', id: ctx.pageId });
 const currentSource = (ctx: D12Ctx) => ({ variant: 'observed', sourceVersion: ctx.releaseId, evidence: 'reader-consent' });
 async function readPin<T>(read: () => T | null | Promise<T | null>): Promise<T> {
   try {
