@@ -66,7 +66,7 @@ export async function signIn(call: Client, authorize: (url: URL) => Promise<URL>
 
 export const testHtml = '<!doctype html><title>Pages smoke</title><h1>Release served by the raw host</h1>';
 
-export async function publishAndRead(call: Client, session: string, html = testHtml) {
+export async function publishAndRead(call: Client, session: string, html = testHtml, expectedHtml = html) {
   const siteHeaders = { ...sameOrigin(site), Cookie: session };
   const post = (path: string, body: object) => call(path, {
     method: 'POST', headers: { ...siteHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -117,7 +117,7 @@ export async function publishAndRead(call: Client, session: string, html = testH
   const grant = cookie(active.headers, grantName);
   const raw = await call('/index.html', { host, headers: { Cookie: grant, 'Sec-Fetch-Dest': 'iframe' } });
   assert.equal(raw.status, 200);
-  assert.equal(raw.body, html);
+  assert.equal(raw.body, expectedHtml);
   const csp = String(raw.headers['content-security-policy']);
   assert.match(csp, /^sandbox allow-scripts allow-same-origin;/);
   assert.ok(csp.endsWith(`frame-ancestors ${site}`));
