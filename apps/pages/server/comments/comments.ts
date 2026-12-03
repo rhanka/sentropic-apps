@@ -61,7 +61,7 @@ type CommentsPage = D12Ctx & {
 };
 
 type CommentsAuthority<Actor> = {
-  open(actor: Actor, pageId: string): Promise<CommentsPage | null>;
+  open(actor: Actor, pageId: string, releaseId?: string): Promise<CommentsPage | null>;
   labels(pageId: string, principals: ReadonlySet<string>): Promise<Record<string, string>>;
 };
 
@@ -79,8 +79,8 @@ export function pagesCommentsConfigured(env: Record<string, string | undefined>)
 export function openPagesComments<Actor>(
   env: Record<string, string | undefined>,
   ports: CommentsPorts,
-  { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() }, authority }: {
-    clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>;
+  { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() }, authority, artifactAuthority = false }: {
+    clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>; artifactAuthority?: boolean;
   } = {},
 ): PagesComments<Actor> {
   if (!pagesCommentsConfigured(env)) {
@@ -103,7 +103,9 @@ export function openPagesComments<Actor>(
     if (actor === null) return Response.json({ code: 'unauthorized' }, { status: 401 });
     const [, pageId, tail = '/'] = mountPath.exec(request.path) ?? [];
     if (!pageId) return commentsMissing();
-    const page = await authority?.open(actor, pageId);
+    const release = artifactAuthority ? request.req.headers['x-pages-release'] : undefined;
+    if (release !== undefined && (typeof release !== 'string' || !new RegExp(`^${uuid}$`).test(release))) return invalid();
+    const page = await authority?.open(actor, pageId, release);
     if (!page || !authority) return commentsMissing();
     if (!page.consented) return Response.json({ code: 'forbidden' }, { status: 403 });
     return page.withContext(() => routePage(request, tail, page, authority));
@@ -118,6 +120,11 @@ export function openPagesComments<Actor>(
       const params = new URLSearchParams(query);
       if ([...params.keys()].some((key) => key !== 'principal')) return invalid();
       return Response.json(await authority.labels(page.pageId, new Set(params.getAll('principal'))));
+    }
+    // CP3a: thread reads use the 0.4.0 runtime. CP2 internal head reads for
+    // validating writes continue to use the current runtime.
+    if (artifactAuthority && req.method === 'GET' && (tail === '/threads' || tail.startsWith('/threads/'))) {
+      return Response.json({ code: 'thread_read_unavailable' }, { status: 501 });
     }
     const read = req.method === 'GET' ? readPath.exec(tail) : null;
     const creation = req.method === 'POST' ? creations.get(tail) : undefined;

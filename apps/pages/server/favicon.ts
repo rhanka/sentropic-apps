@@ -21,7 +21,8 @@ function iconLinks(html: string): string[] {
   return links.reverse();
 }
 
-export async function publishedIcon(reader: ReleaseReaderPort, page: PageMetadata, origin: string) {
+export async function publishedIcon(reader: ReleaseReaderPort, page: Pick<PageMetadata, 'id' | 'releaseId'> &
+  Partial<Pick<PageMetadata, 'files'>>, origin: string) {
   const index = await reader.getFile(page.id, page.releaseId, 'index.html');
   if (!index) return;
   for (const href of iconLinks(new TextDecoder().decode(index.bytes))) {
@@ -48,7 +49,7 @@ export async function publishedIcon(reader: ReleaseReaderPort, page: PageMetadat
       continue;
     }
     const type = assetMime(path);
-    if (!imageTypes.has(type) || !page.files.some((asset) => asset.path === path)) continue;
+    if (!imageTypes.has(type) || (page.files && !page.files.some((asset) => asset.path === path))) continue;
     const file = await reader.getFile(page.id, page.releaseId, path);
     if (file) return { type, bytes: Buffer.from(file.bytes) };
   }
