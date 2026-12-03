@@ -72,6 +72,10 @@ export interface PagesComments<Actor> {
   readonly close: () => Promise<void>;
 }
 
+export function pagesCommentsConfigured(env: Record<string, string | undefined>): env is { DATABASE_URL: string; COMMENTS_CURSOR_KEY: string } {
+  return env.PAGES_COMMENTS === 'on' && !!env.DATABASE_URL && !!env.COMMENTS_CURSOR_KEY;
+}
+
 export function openPagesComments<Actor>(
   env: Record<string, string | undefined>,
   ports: CommentsPorts,
@@ -79,7 +83,7 @@ export function openPagesComments<Actor>(
     clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>;
   } = {},
 ): PagesComments<Actor> {
-  if (env.PAGES_COMMENTS !== 'on' || !env.DATABASE_URL || !env.COMMENTS_CURSOR_KEY) {
+  if (!pagesCommentsConfigured(env)) {
     return { enabled: false, opened: null, route: async () => commentsMissing(), close: async () => {} };
   }
   const { capabilities, resolver, decisions } = ports;
