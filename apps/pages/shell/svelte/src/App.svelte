@@ -1,18 +1,19 @@
 <script lang="ts">
   import { Alert, AppChrome, IdentityMenu, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
   import { entropicTheme } from '@sentropic/design-system-themes';
-  import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
-  import { artifactId, loginUrl, logout, pageError, pages, siteLogin } from './api.ts';
+  import type { ReaderGate } from '../../../core/src/ports/pages.ts';
+  import { artifactId, artifactPublication, loginUrl, logout, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
   import { locale, setLocale, translate } from './locale.ts';
   import PublishVersion from './PublishVersion.svelte';
   import Reader from './Reader.svelte';
   import Sharing from './Sharing.svelte';
   import Upload from './Upload.svelte';
+  import ArtifactPublication from './ArtifactPublication.svelte';
 
   const reader = document.body.dataset.mode === 'artifact';
   const standalone = !!artifactId && new URLSearchParams(location.search).get('view') === 'page';
   const accountReady = reader && !artifactId ? Promise.resolve(null) : siteLogin.siteAccount();
-  let account = $state<Account | null>(null);
+  let account = $state<SiteAccount | null>(null);
   let gate = $state<ReaderGate>();
   let sharingOpen = $state(false);
   // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
@@ -39,7 +40,9 @@
     copyStatus = '';
     error = '';
     try {
-      await navigator.clipboard.writeText(new URL(location.pathname, location.origin).href);
+      const page = new URL(location.href);
+      page.searchParams.delete('view');
+      await navigator.clipboard.writeText(page.href);
       copyStatus = $translate('Lien copié.', 'Link copied.');
     } catch {
       error = $translate('Impossible de copier le lien.', 'The link could not be copied.');
@@ -53,7 +56,8 @@
     pageActionBusy = true;
     error = '';
     try {
-      await pages.artifacts_delete({ artifactId, workspaceRef: 'personal' });
+      if (account?.artifacts) await artifactPublication.remove(artifactId);
+      else await pages.artifacts_delete({ artifactId, workspaceRef: 'personal' });
       location.assign('/');
     } catch (cause) {
       error = pageError(cause, $translate('Impossible de supprimer la page.', 'The page could not be deleted.'));
@@ -64,10 +68,15 @@
   const actions = $derived([
     { value: 'copy', label: $translate('Copier le lien', 'Copy link'), onclick: copyPage },
     { value: 'standalone', label: $translate('Ouvrir seule', 'Open on its own'),
-      onclick: () => window.open(location.pathname + '?view=page', '_blank', 'noopener') },
+      onclick: () => {
+        const page = new URL(location.href);
+        page.searchParams.set('view', 'page');
+        window.open(page.href, '_blank', 'noopener');
+      } },
     // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
     ...(artifactId && gate?.owner?.isYou ? [{
-      value: 'version', label: $translate('Publier une nouvelle version', 'Publish a new version'),
+      value: 'version', label: account?.artifacts ? $translate('Versions', 'Versions') :
+        $translate('Publier une nouvelle version', 'Publish a new version'),
       onclick: () => { versionOpen = true; },
     }] : []),
     ...(page?.canDelete ? [{
@@ -127,7 +136,10 @@
       {#if sharingOpen && page && gate?.owner}
         <Sharing title={page.title} author={page.author} owner={gate.owner} onclose={() => { sharingOpen = false; }} />
       {/if}
-      {#if versionOpen && artifactId && page && gate?.owner?.isYou}
+      {#if versionOpen && artifactId && page && gate?.owner?.isYou && account?.artifacts}
+        <ArtifactPublication pageId={artifactId} onclose={() => { versionOpen = false; }}
+          onpublished={() => location.assign(location.pathname)} />
+      {:else if versionOpen && artifactId && page && gate?.owner?.isYou}
         <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
         <PublishVersion pageId={artifactId} pageTitle={page.title}
           onclose={() => { versionOpen = false; }} onpublished={() => location.reload()} />

@@ -1,8 +1,10 @@
 import type { Account, ArtifactSession, PageAccessChange, PageAccessEntry, PageSummary, PagesApiPort, SharePerson, SiteLoginPort } from '../../../core/src/ports/pages.ts';
 
-export type SiteAccount = Account & { admin?: boolean };
+export type SiteAccount = Account & { admin?: boolean; artifacts?: true };
 export const artifactId = typeof document === 'undefined' ? undefined : document.body.dataset.artifactId;
 const pageQuery = artifactId ? '?' + new URLSearchParams({ pageId: artifactId }) : '';
+const pinnedRelease = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('releaseId');
+const readerQuery = pinnedRelease && pageQuery ? pageQuery + '&' + new URLSearchParams({ releaseId: pinnedRelease }) : pageQuery;
 
 class RequestError extends Error {
   constructor(readonly status: number, readonly code?: string) {
@@ -13,7 +15,7 @@ class RequestError extends Error {
 async function check(response: Response) {
   if (response.ok) return;
   const error = await response.json().catch(() => null);
-  throw new RequestError(response.status, error?.code);
+  throw new RequestError(response.status, error?.code ?? error?.error?.code);
 }
 
 async function send(path: string, body?: object, signal?: AbortSignal): Promise<Response> {
@@ -52,7 +54,7 @@ export const siteLogin = {
 } satisfies SiteLoginPort;
 
 export function loginUrl() {
-  return '/auth/login?' + new URLSearchParams({ return_to: location.pathname });
+  return '/auth/login?' + new URLSearchParams({ return_to: location.pathname + location.search });
 }
 
 export async function logout() {
@@ -109,7 +111,7 @@ export const pages: PagesApiPort = {
   artifacts_create_upload_page: (input) => json('/api/artifacts_create_upload_page', input),
   artifacts_list_assets: (input) => json('/api/artifacts_list_assets', input),
   artifacts_publish_bundle_v2: (input) => json('/api/artifacts_publish_bundle_v2', input),
-  readerGate: () => json('/reader-gate' + pageQuery),
+  readerGate: () => json('/reader-gate' + readerQuery),
   grantReaderConsent: async () => {
     const response = await send('/reader-consents/grant', {});
     if (!response.ok) throw new Error('Reader consent could not be saved.');
@@ -120,3 +122,76 @@ export const pages: PagesApiPort = {
 export function grantPageConsent(releaseId: string) {
   return artifactId ? mutate('/reader-consents/grant', { pageId: artifactId, releaseId }) : pages.grantReaderConsent();
 }
+
+type ArtifactVersion = {
+  releaseId: string;
+  isCurrent: boolean;
+  createdAt: string;
+  versionUrl: string | null;
+};
+type ArtifactReceipt<T> = { output: T };
+type StagedAsset = { path: string; mimeType: string; size: number; uploadId: string };
+type Versions = { currentReleaseId: string | null; versions: ArtifactVersion[]; nextCursor: string | null };
+
+async function artifactTool<T>(name: string, input?: object) {
+  return (await json<ArtifactReceipt<T>>('/api/artifacts_' + name, input)).output;
+}
+
+export const artifactPublication = {
+  async list() {
+    const entries: PageSummary[] = [];
+    let offset = 0;
+    let total = 0;
+    do {
+      const result = await artifactTool<{ total: number; artifacts: {
+        artifactId: string; title: string; createdAt: string; permissions: { write: boolean };
+      }[] }>('list', { limit: 50, offset });
+      total = result.total;
+      if (!result.artifacts.length) break;
+      offset += result.artifacts.length;
+      entries.push(...result.artifacts.filter(({ permissions }) => permissions.write)
+        .map(({ artifactId, title, createdAt }) => ({ id: artifactId, title, createdAt })));
+    } while (offset < total);
+    return entries;
+  },
+  ensure: (title: string, key: string) => artifactTool<{ artifactId: string }>('ensure', {
+    bindingName: key, idempotencyKey: key, title,
+  }),
+  uploadPage: (artifactId: string) => artifactTool<{ pageSessionId: string; uploadPageUrl: string }>('create_upload_page', { artifactId }),
+  async staged(artifactId: string, pageSessionId: string) {
+    const assets: StagedAsset[] = [];
+    let cursor: string | undefined;
+    do {
+      const result: { assets: StagedAsset[]; nextCursor?: string } = await artifactTool('list_assets', {
+        artifactId, pageSessionId, state: 'staged', limit: 100, cursor,
+      });
+      assets.push(...result.assets);
+      cursor = result.nextCursor;
+    } while (cursor);
+    return assets;
+  },
+  versions: (artifactId: string, cursor?: string) => artifactTool<Versions>('list_versions', { artifactId, cursor }),
+  publish: (input: { artifactId: string; expectedCurrentReleaseId: string | null; idempotencyKey: string; title?: string; assets: StagedAsset[] }) => {
+    const { assets, ...args } = input;
+    return artifactTool<{ stableUrl: string }>('publish_bundle_v2', {
+      ...args, assets: assets.map(({ path, uploadId }) => ({ path, uploadId })),
+    });
+  },
+  revert: (artifactId: string, targetReleaseId: string, expectedCurrentReleaseId: string | null, idempotencyKey: string) =>
+    artifactTool('revert', { artifactId, targetReleaseId, expectedCurrentReleaseId, idempotencyKey }),
+  async remove(artifactId: string) {
+    const { currentReleaseId: expectedCurrentReleaseId } = await artifactPublication.versions(artifactId);
+    const input = { artifactId, expectedCurrentReleaseId, idempotencyKey: crypto.randomUUID() };
+    const response = await send('/api/artifacts_delete', input);
+    if (response.ok) return;
+    if (response.status !== 409) return check(response);
+    const { error } = await response.json();
+    const confirmationRef: unknown = error?.details?.confirmationRef;
+    if (error?.code !== 'confirmation_required' || typeof confirmationRef !== 'string' ||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(confirmationRef)) {
+      throw new RequestError(response.status, error?.code);
+    }
+    await mutate('/api/v1/artifacts/control/delete-confirmations/' + confirmationRef, {});
+    await mutate('/api/artifacts_delete', { ...input, confirmationRef });
+  },
+};

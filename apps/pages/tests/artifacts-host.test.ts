@@ -5,6 +5,8 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { userKeyFor } from '../server/adapters/s3.ts';
+import { createPagesArtifactRoutes } from '../server/v1/artifact-routes.ts';
+import { sameOrigin, site } from './fixtures/v0/server-http.ts';
 
 const testDatabaseUrl = process.env.DATABASE_URL;
 
@@ -58,6 +60,7 @@ test('Pages installs the artifacts database twice and commits a replayable S3 pu
     PAGES_ARTIFACTS: 'on', DATABASE_URL: databaseUrl,
     PUBLIC_URL: 'https://preprod.pages.sent-tech.ca', OIDC_ISSUER: 'https://auth.sent-tech.ca',
     PAGES_MAX_PAGES_PER_USER: '1',
+    READER_TICKET_HMAC_KEY: 'ab'.repeat(32),
     S3_ENDPOINT: `http://127.0.0.1:${address.port}`, S3_REGION: 'bhs', S3_BUCKET: 'pages',
     S3_WRITER_ACCESS_KEY: 'writer', S3_WRITER_SECRET_KEY: 'test-writer-secret',
     S3_READER_ACCESS_KEY: 'reader', S3_READER_SECRET_KEY: 'test-reader-secret',
@@ -143,4 +146,64 @@ test('Pages installs the artifacts database twice and commits a replayable S3 pu
   assert.deepEqual(await receipts(), committed);
   assert.equal((await db.query('SELECT release_id FROM artifacts.artifact_current WHERE artifact_id = $1', [artifactId])).rows[0].release_id,
     output.releaseId);
+
+  await t.test('browser and MCP publish, paginate, revert and confirm deletion on one artifact', async () => {
+    beforeWrite = undefined;
+    await db.query('UPDATE pages_app.artifact_principals SET approved = true WHERE actor_id = $1', [userKeyFor(actor.iss, actor.sub)]);
+    const route = createPagesArtifactRoutes({ ...host, actor: async () => actor });
+    const endpoint = '/api/v1/mcp/apps/pages';
+    const browser = (name: string, args: Record<string, unknown>) =>
+      route(new Request(site + '/api/artifacts_' + name, { method: 'POST', headers: sameOrigin(site) }), async () => args);
+    const rpc = async (name: string, args: Record<string, unknown>) => {
+      const response = await route(new Request(site + endpoint, { method: 'POST', headers: { Authorization: 'Bearer fixture' } }),
+        async () => ({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'artifacts_' + name, arguments: args } }));
+      assert.equal(response?.status, 200);
+      return (await response?.json()).result;
+    };
+    const a = output.releaseId;
+    const publication = { ...publish.body, expectedCurrentReleaseId: a, idempotencyKey: 'edition-b',
+      files: [{ path: 'index.html', mimeType: 'text/html', text: '<!doctype html><title>Edition B</title>' }] };
+    const bResult = await rpc('publish_bundle_v2', publication);
+    assert.equal(bResult.isError, false, JSON.stringify(bResult));
+    const b = bResult.structuredContent.output.releaseId;
+    assert.notEqual(a, b);
+    assert.equal(bResult.structuredContent.output.artifactId, artifactId);
+    const stale = await browser('publish_bundle_v2', { ...publication, idempotencyKey: 'stale-edition' });
+    assert.equal(stale?.status, 409);
+
+    const history = await browser('list_versions', { artifactId, limit: 1 });
+    const latest = (await history?.json()).output;
+    assert.equal(latest.currentReleaseId, b);
+    assert.deepEqual(latest.versions.map((version: { releaseId: string }) => version.releaseId), [b]);
+    assert.equal(latest.versions[0].isCurrent, true);
+    const older = (await rpc('list_versions', { artifactId, cursor: latest.nextCursor })).structuredContent.output;
+    assert.deepEqual(older.versions.map((version: { releaseId: string }) => version.releaseId), [a]);
+
+    const reverted = await browser('revert', { artifactId, targetReleaseId: a,
+      expectedCurrentReleaseId: b, idempotencyKey: 'browser-revert' });
+    assert.equal(reverted?.status, 201);
+    const c = (await reverted?.json()).output.releaseId;
+    const next = await rpc('revert', { artifactId, targetReleaseId: b, expectedCurrentReleaseId: c, idempotencyKey: 'mcp-revert' });
+    assert.equal(next.isError, false, JSON.stringify(next));
+    const d = next.structuredContent.output.releaseId;
+    const lineage = (await rpc('list_versions', { artifactId })).structuredContent.output.versions;
+    assert.equal(lineage[0].isCurrent, true);
+    assert.equal(lineage[0].releaseId, d);
+    assert.equal(lineage[0].parentReleaseId, c);
+    assert.equal(lineage[0].revertedFromReleaseId, b);
+
+    const deleteArgs = { artifactId, expectedCurrentReleaseId: d, idempotencyKey: 'confirm-deletion' };
+    const challenged = await browser('delete', deleteArgs);
+    assert.equal(challenged?.status, 409);
+    const { confirmationRef, managementUrl } = (await challenged?.json()).error.details;
+    const premature = await rpc('delete', { ...deleteArgs, confirmationRef });
+    assert.equal(premature.isError, true);
+    const confirm = (method: string) => route(new Request(managementUrl, { method, headers: sameOrigin(site) }), async () => ({}));
+    assert.equal((await confirm('GET'))?.status, 200);
+    assert.equal((await confirm('POST'))?.status, 204);
+    const deleted = await rpc('delete', { ...deleteArgs, confirmationRef });
+    assert.equal(deleted.isError, false, JSON.stringify(deleted));
+    assert.equal(deleted.structuredContent.output.terminal, true);
+    assert.equal((await confirm('POST'))?.status, 404);
+  });
 });
