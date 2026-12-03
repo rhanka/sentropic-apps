@@ -42,7 +42,9 @@ const emailHint = ({ email }: DirectoryPerson) => email ? maskEmailHint(email) :
 const publicIdentity = (person: DirectoryPerson) => JSON.stringify([fold(person.displayName), emailHint(person)]);
 
 
-export function createPageAccess(store: SiteObjectStorePort, prefix: string, pageWrites: KeyMutex, now = Date.now): PageAccessPort {
+export function createPageAccess(store: SiteObjectStorePort, prefix: string, pageWrites: KeyMutex, now = Date.now): PageAccessPort & {
+  commentLabels(id: string, owner: string, principals: ReadonlySet<string>): Promise<Record<string, string>>;
+} {
   const peoplePrefix = `${prefix}/directory/`;
   const personKey = (principal: string) => `${peoplePrefix}${principal}.json`;
   const grantsPrefix = (id: string) => `${pagePrefix(prefix, id)}/access/`;
@@ -142,6 +144,18 @@ export function createPageAccess(store: SiteObjectStorePort, prefix: string, pag
 
   return {
     readerGrant,
+    async commentLabels(id, owner, principals) {
+      const eligible = new Set(principals.has(owner) ? [owner] : []);
+      for await (const { row } of entries(grantsPrefix(id), isGrant)) {
+        if ('principalId' in row && principals.has(row.principalId)) eligible.add(row.principalId);
+      }
+      const labels: Record<string, string> = {};
+      for (const principal of eligible) {
+        const name = (await read(personKey(principal), isPerson))?.displayName.trim();
+        if (name && !name.includes('@')) labels[principal] = name;
+      }
+      return labels;
+    },
     async hasReaderGrant(id, grantId) {
       const grant = await read(grantKey(id, grantId), isGrant);
       return !!grant && 'principalId' in grant && grant.grant === 'read';
