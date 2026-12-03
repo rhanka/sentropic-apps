@@ -22,6 +22,7 @@
   let error = $state('');
   let copyStatus = $state('');
   const page = $derived(gate?.page);
+  const managedArtifactId = $derived(gate?.artifactId ?? artifactId);
   const nav = $derived(page ? [{ label: page.title, href: location.pathname, active: true }] : []);
 
   void accountReady.then((current) => { account = current; }, () => {});
@@ -50,14 +51,14 @@
   }
 
   async function removePage() {
-    if (!artifactId || !page?.canDelete || pageActionBusy || !window.confirm($translate(
+    if (!managedArtifactId || !page?.canDelete || pageActionBusy || !window.confirm($translate(
       `Supprimer « ${page.title} » ?`, `Delete “${page.title}”?`,
     ))) return;
     pageActionBusy = true;
     error = '';
     try {
-      if (account?.artifacts) await artifactPublication.remove(artifactId);
-      else await pages.artifacts_delete({ artifactId, workspaceRef: 'personal' });
+      if (account?.artifacts) await artifactPublication.remove(managedArtifactId);
+      else await pages.artifacts_delete({ artifactId: managedArtifactId, workspaceRef: 'personal' });
       location.assign('/');
     } catch (cause) {
       error = pageError(cause, $translate('Impossible de supprimer la page.', 'The page could not be deleted.'));
@@ -136,8 +137,8 @@
       {#if sharingOpen && page && gate?.owner}
         <Sharing title={page.title} author={page.author} owner={gate.owner} onclose={() => { sharingOpen = false; }} />
       {/if}
-      {#if versionOpen && artifactId && page && gate?.owner?.isYou && account?.artifacts}
-        <ArtifactPublication pageId={artifactId} onclose={() => { versionOpen = false; }}
+      {#if versionOpen && managedArtifactId && page && gate?.owner?.isYou && account?.artifacts}
+        <ArtifactPublication pageId={managedArtifactId} onclose={() => { versionOpen = false; }}
           onpublished={() => location.assign(location.pathname)} />
       {:else if versionOpen && artifactId && page && gate?.owner?.isYou}
         <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->

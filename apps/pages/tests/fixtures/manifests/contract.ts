@@ -49,7 +49,9 @@ export const routes = {
     ['GET', '/comments/thread', 404],
   ],
   artifact: [
-    ['GET', '/', 'pages-shell'],
+    ['GET', '/', 'pages-api'],
+    ['HEAD', '/index.html', 'pages-api'],
+    ['GET', '/_reader/bridge.js', 'pages-api'],
     ['GET', '/_session/start', 'pages-api'],
     ['GET', '/_session/accept' + handoffQuery, 'pages-api'],
     ['POST', '/_session/logout', 'pages-api'],

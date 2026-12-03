@@ -8,7 +8,7 @@ spec:
   entryPoints: [websecure]
   routes:
     - kind: Rule
-      match: 'Host(`site.invalid`) && Method(`GET`) && PathRegexp(`^/(auth/(login|callback|oauth/callback|me)|_session/mint|reader-consents|reader-gate)$`)'
+      match: 'Host(`site.invalid`) && Method(`GET`) && PathRegexp(`^/(auth/(login|callback|oauth/callback|me|logout/done)|_session/mint|reader-consents|reader-gate|api/artifacts_favicon)$`)'
       services: &site-api
         - name: pages-api
           port: 8080
@@ -20,7 +20,7 @@ spec:
       match: 'Host(`site.invalid`) && PathRegexp(`^/(api/(workspaces_(create|list|shared_with_me|members_(list|add|update|remove))|artifacts_(list|ensure|create_upload(_page)?|commit_upload|list_assets|get(_source)?|delete|set_access|lookup_people|list_access|publish(_bundle(_v2)?)?|list_versions|revert|revoke_reader_consent))|tenants/pages/membership/(request|status))$`)'
       services: *site-api
     - kind: Rule
-      match: 'Host(`site.invalid`) && PathRegexp(`^/(admin|upload|api/v1/mcp/apps/pages|enrolment/v1)(/|$)`)'
+      match: 'Host(`site.invalid`) && PathRegexp(`^/(admin|upload|api/comments|api/v1/mcp/apps/pages|enrolment/v1)(/|$)`)'
       services: *site-api
     - kind: Rule
       match: 'Host(`site.invalid`) && PathRegexp(`^/api/v1/artifacts/(upload/[0-9a-f-]{36}(/exchange|/files(/[0-9a-f-]{36}/commit)?)?|control/delete-confirmations/[0-9a-f-]{36})$`)'
@@ -74,11 +74,11 @@ spec:
       match: 'HostRegexp(`^artifact.invalid$`) && PathRegexp(`^/comments(/|$)`)'
       services: *artifact-api
     - kind: Rule
+      match: 'HostRegexp(`^artifact.invalid$`) && PathRegexp(`^/_reader/(bridge|bridge[.]js|agent[.]js|nonce|activate)$`)'
+      services: *artifact-api
+    - kind: Rule
       match: 'HostRegexp(`^artifact.invalid$`) && !PathRegexp(`^/(api|auth|_session|workspaces|tenants|comments|reader-consents|reader-gate|reader-activation|report|admin|upload|enrolment|trunk|__reader|_reader)(/|$)`)'
-      services:
-        - name: pages-shell
-          port: 8080
-          passHostHeader: true
+      services: *artifact-api
   tls:
     secretName: pages-artifact-page-tls
     domains:
@@ -100,7 +100,7 @@ spec:
           port: 8080
           passHostHeader: true
     - kind: Rule
-      match: 'HostRegexp(`^raw.invalid$`) && PathRegexp(`^/_reader/(bridge(\.js)?|nonce|activate)$`)'
+      match: 'HostRegexp(`^raw.invalid$`) && PathRegexp(`^/_reader/(bridge|bridge[.]js|agent[.]js|nonce|activate)$`)'
       middlewares: *raw-permissions
       services: &raw-content
         - name: pages-content
