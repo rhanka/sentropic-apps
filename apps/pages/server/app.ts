@@ -2,10 +2,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createKeyMutex } from '@sentropic/artifacts/server/ports';
 import { createShell, pageIdPattern } from '../shell/svelte/host.ts';
 import { createOidcSession } from './adapters/oidc.ts';
-import { createPageStore, createS3ClientsFromEnv, userKeyFor, type FetchFn } from './adapters/s3.ts';
+import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
 import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
 import { openPagesComments } from './comments/comments.ts';
+import { createV0CommentsAuthority } from './comments-authority-v0.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
 import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp } from './router.ts';
@@ -87,19 +88,9 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           return writer.put(consentKey(prefix, page, actor), { contentType: 'application/json', bytes: Buffer.from('{}') });
         },
       };
-      // TEMPORARY (M2a): use v0 sharing for the comments authority port.
-      const comments = openPagesComments<SiteActor>(env, undefined, { authority: { async open(actor, id) {
-        const page = await pages.getPage(id);
-        if (!page || page.id !== id) return null;
-        const owner = userKeyFor(page.ownerIss, page.ownerSub);
-        const principal = userKeyFor(actor.iss, actor.sub);
-        const grantId = owner === principal || actor.admin ? undefined : await access.readerGrant(id, actor);
-        const role = grantId && (await access.listAccess(id, owner)).find((entry) => entry.grantId === grantId && !entry.pending)?.role;
-        if (owner !== principal && !actor.admin && !role) return null;
-        return { pageId: id, releaseId: page.releaseId, principal, canComment: owner === principal || role === 'commenter',
-          consented: await consent.has(page, actor), labels: (principals) => access.commentLabels(id, owner, principals),
-          scope: { tenantId: site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod', workspaceId: `personal:${owner}` } };
-      } } });
+      // TEMPORARY (M2a): bind comments authority to v0 site sharing.
+      const authority = createV0CommentsAuthority(site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod', pages, access, consent.has);
+      const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver, decisions: { resolve: async () => null } }, { authority });
       return {
         comments,
         siteRoute: createSiteRouter({

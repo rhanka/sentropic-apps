@@ -1,5 +1,4 @@
 // Open the comments runtime once at server start.
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
@@ -27,7 +26,7 @@ function cursorSecret(value: string): string {
   throw new Error('COMMENTS_CURSOR_KEY must encode 32 bytes in hex or base64');
 }
 
-type CommentsPorts = Required<Pick<CommentsServiceOptions, 'capabilities' | 'resolver' | 'decisions'>>;
+export type CommentsPorts = Required<Pick<CommentsServiceOptions, 'capabilities' | 'resolver' | 'decisions'>>;
 type CommentsStorageRoot = Awaited<ReturnType<typeof createCommentsPostgresStorage>>;
 type CommentsGrant = Parameters<CommentsStorageRoot['bindNew']>[0];
 
@@ -57,10 +56,14 @@ async function readBytes(req: IncomingMessage) {
 
 type CommentsPage = D12Ctx & {
   principal: string; consented: boolean; canComment: boolean;
-  labels(principals: ReadonlySet<string>): Promise<Record<string, string>>;
+  resource: ReturnType<typeof pageResource>;
+  withContext<T>(run: () => Promise<T>): Promise<T>;
 };
 
-type CommentsAuthority<Actor> = { open(actor: Actor, pageId: string): Promise<CommentsPage | null> };
+type CommentsAuthority<Actor> = {
+  open(actor: Actor, pageId: string): Promise<CommentsPage | null>;
+  labels(pageId: string, principals: ReadonlySet<string>): Promise<Record<string, string>>;
+};
 
 export interface PagesComments<Actor> {
   readonly enabled: boolean;
@@ -71,7 +74,7 @@ export interface PagesComments<Actor> {
 
 export function openPagesComments<Actor>(
   env: Record<string, string | undefined>,
-  ports: CommentsPorts | undefined,
+  ports: CommentsPorts,
   { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() }, authority }: {
     clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>;
   } = {},
@@ -79,17 +82,7 @@ export function openPagesComments<Actor>(
   if (env.PAGES_COMMENTS !== 'on' || !env.DATABASE_URL || !env.COMMENTS_CURSOR_KEY) {
     return { enabled: false, opened: null, route: async () => commentsMissing(), close: async () => {} };
   }
-  const current = new AsyncLocalStorage<CommentsPage>();
-  const matches = (principal: string, target: unknown) => {
-    const page = current.getStore();
-    return page?.principal === principal && isDeepStrictEqual(target, pageResource(page));
-  };
-  const { capabilities, resolver, decisions } = ports ?? {
-    capabilities: { check: async (principal, capability, targets) => targets.length > 0 && targets.every((target) => matches(principal, target)) &&
-      (capability === 'read' || !!current.getStore()?.canComment && (capability === 'comment' || capability === 'revise')) },
-    resolver: { resolve: async (principal, target) => matches(principal, target) ? 'exact' : 'unavailable' },
-    decisions: { resolve: async () => null },
-  } satisfies CommentsPorts;
+  const { capabilities, resolver, decisions } = ports;
   const secret = cursorSecret(env.COMMENTS_CURSOR_KEY);
   const { driver, close } = createCommentsPgDriver(env.DATABASE_URL);
   const opened = (async (): Promise<OpenedComments> => {
@@ -102,28 +95,31 @@ export function openPagesComments<Actor>(
     return { storageRoot, module, router, fetch: (grant, request) => module.withContext(grant, async () => router.fetch(request)) };
   })();
   opened.then(undefined, () => undefined);
-  return { enabled: true, opened, close, route: async ({ req, origin, target, path }, actor) => {
+  return { enabled: true, opened, close, route: async (request, actor) => {
     if (actor === null) return Response.json({ code: 'unauthorized' }, { status: 401 });
-    const [, pageId, tail = '/'] = mountPath.exec(path) ?? [];
+    const [, pageId, tail = '/'] = mountPath.exec(request.path) ?? [];
     if (!pageId) return commentsMissing();
     const page = await authority?.open(actor, pageId);
-    if (!page) return commentsMissing();
+    if (!page || !authority) return commentsMissing();
     if (!page.consented) return Response.json({ code: 'forbidden' }, { status: 403 });
+    return page.withContext(() => routePage(request, tail, page, authority));
+  } };
+
+  async function routePage({ req, origin, target, path }: MountRequest, tail: string, page: CommentsPage, authority: CommentsAuthority<Actor>) {
     const query = target.slice(path.length);
-    const { scope, principal, canComment, releaseId } = page;
-    const resource = pageResource(page);
+    const { scope, resource, principal, canComment, releaseId } = page;
     if (req.method === 'GET' && tail === '/context') return query ? invalid() :
       Response.json({ scope, resource, principal, canComment, releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
     if (req.method === 'GET' && tail === '/labels') {
       const params = new URLSearchParams(query);
       if ([...params.keys()].some((key) => key !== 'principal')) return invalid();
-      return Response.json(await page.labels(new Set(params.getAll('principal'))));
+      return Response.json(await authority.labels(page.pageId, new Set(params.getAll('principal'))));
     }
     const read = req.method === 'GET' ? readPath.exec(tail) : null;
     const creation = req.method === 'POST' ? creations.get(tail) : undefined;
     if (!read && !creation) return commentsMissing();
     if (query && (!read?.[1] || [...new URLSearchParams(query)].some(([key, value]) => key !== 'cursor' && (key !== 'limit' || !/^\d+$/.test(value))))) return invalid();
-    const withGrant = <T>(operation: Creation | 'read', run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => current.run(page, async () => {
+    const withGrant = async <T>(operation: Creation | 'read', run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
       const capability = operation === 'annotation' ? 'revise' : operation === 'read' ? 'read' : 'comment';
       if (!await capabilities.check(principal, capability, [resource])) return null;
       const day = new Date(domainClock.now()).toISOString().slice(0, 10);
@@ -135,7 +131,7 @@ export function openPagesComments<Actor>(
       const runtime = await opened;
       await runtime.storageRoot.bindNew(grant);
       return run(runtime, grant);
-    });
+    };
     try {
       let body: Uint8Array<ArrayBuffer> | undefined;
       if (creation) {
@@ -169,5 +165,5 @@ export function openPagesComments<Actor>(
     } catch (error) {
       return (error as { code?: string } | null)?.code === 'invalid-request' ? invalid() : commentsUnavailable();
     }
-  } };
+  }
 }
