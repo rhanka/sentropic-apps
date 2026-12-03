@@ -38,7 +38,9 @@ async function fixture(t: TestContext) {
     try {
       await Promise.all(close.map((stop) => stop()));
       await pool.end();
-      await databases.query(`DROP DATABASE ${name} WITH (FORCE)`);
+      // Pool shutdown can resolve while PostgreSQL is still closing its sessions.
+      // A normal drop lets those sessions disconnect without terminating them.
+      await databases.query(`DROP DATABASE ${name}`);
     } finally {
       await databases.end();
     }
