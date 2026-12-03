@@ -13,6 +13,7 @@ import {
 import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
 import { publishedIcon } from './favicon.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
+import type { PagesComments } from './comments/comments.ts';
 
 const rawControls = new Set(['auth', '_session', 'api', 'upload', 'comments', 'admin']);
 const nonceCookie = '__Host-artifacts_nonce';
@@ -92,12 +93,12 @@ const sameOrigin = ({ req, origin }: Route) =>
 
 const mutation = (method: string | undefined) => method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
 
-function webRequest({ req, origin, target }: Route) {
+function webRequest({ req, origin, target }: Route, method = req.method) {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
     if (typeof value === 'string') headers.set(name, value);
   }
-  return new Request(origin + target, { method: req.method, headers });
+  return new Request(origin + target, { method, headers });
 }
 
 function checkLength(req: IncomingMessage, limit: number) {
@@ -230,7 +231,7 @@ type SiteOptions = {
   consent: ConsentStore;
   access: PageAccessPort;
   pageWrites: KeyMutex;
-  comments: () => Promise<Response>;
+  comments: PagesComments<SiteActor>;
   ready: () => Promise<unknown>;
   uploadAttemptsPerHour: number;
   lookupAttemptsPerHour: number;
@@ -461,7 +462,10 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
   return async (route: Route) => {
     const method = route.req.method;
     const path = route.path;
+    const isComments = path === '/api/comments' || path.startsWith('/api/comments/');
+    if (isComments && !comments.enabled) return comments.route(route, null);
     if (mutation(method) && !sameOrigin(route)) return errorResponse(403, 'origin_forbidden');
+    if (isComments) return comments.route(route, await auth.session(webRequest(route, 'GET')));
     switch (path) {
       case '/auth/login': return auth.login(webRequest(route));
       case OAUTH_CALLBACK_PATH: return auth.callback(webRequest(route));
@@ -478,8 +482,6 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     const id = path.startsWith('/p/') ? path.slice(3) : '';
     const actor = await auth.session(webRequest(route));
     if (method === 'GET' && pageIdPattern.test(id)) return pageShell(route, id, actor);
-    // CP1c placeholder until CP2 mounts the canonical comments router.
-    if (path === '/api/comments' || path.startsWith('/api/comments/')) return comments();
     const endpoint = `${method} ${path}`;
     switch (endpoint) {
       case 'GET /auth/me': return actor ? Response.json({

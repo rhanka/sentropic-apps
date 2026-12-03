@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createKeyMutex } from '@sentropic/artifacts/server/ports';
 import { createShell, pageIdPattern } from '../shell/svelte/host.ts';
 import { createOidcSession } from './adapters/oidc.ts';
-import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
+import { createPageStore, createS3ClientsFromEnv, userKeyFor, type FetchFn } from './adapters/s3.ts';
 import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
 import { openPagesComments } from './comments/comments.ts';
@@ -87,17 +87,24 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           return writer.put(consentKey(prefix, page, actor), { contentType: 'application/json', bytes: Buffer.from('{}') });
         },
       };
-      // Deny all authority while Pages serves the placeholder and CPa is pending.
-      const comments = openPagesComments(env, {
+      // Keep canonical authority denied until CPa and CP2b supply the ports and issuer.
+      const comments = openPagesComments<SiteActor>(env, {
         capabilities: { check: async () => false },
         resolver: { resolve: async () => 'unavailable' },
         decisions: { resolve: async () => null },
-      });
+      }, { authority: { async open(actor, id) {
+        const page = await pages.getPage(id);
+        if (!page || page.id !== id) return null;
+        const owner = userKeyFor(page.ownerIss, page.ownerSub);
+        if (!actor.admin && owner !== userKeyFor(actor.iss, actor.sub) && !await access.readerGrant(id, actor)) return null;
+        return { pageId: id, releaseId: page.releaseId, consented: await consent.has(page, actor),
+          scope: { tenantId: site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod', workspaceId: `personal:${owner}` } };
+      } } });
       return {
         comments,
         siteRoute: createSiteRouter({
           shell, auth, pages, zip: createZipReader(), reader, tickets, consent, access, pageWrites,
-          comments: comments.route,
+          comments,
           ready: () => writer.list(`${prefix}/pages/.readiness/`),
           uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
           lookupAttemptsPerHour: limit('PAGES_LOOKUP_ATTEMPTS_PER_HOUR', env.PAGES_LOOKUP_ATTEMPTS_PER_HOUR, 30),
