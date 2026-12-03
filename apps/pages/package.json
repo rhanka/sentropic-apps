@@ -10,15 +10,19 @@
     "start": "node shell/svelte/serve.ts"
   },
   "dependencies": {
-    "@sentropic/artifacts": "0.2.25",
+    "@aws-sdk/client-s3": "3.1053.0",
+    "@aws-sdk/s3-request-presigner": "3.1053.0",
+    "@sentropic/artifacts": "0.2.28",
     "@sentropic/design-system-review-core": "0.2.0",
     "@sentropic/design-system-svelte": "0.58.0",
     "@sentropic/design-system-themes": "0.20.0",
     "jose": "6.2.18",
-    "parse5": "7.3.0"
+    "parse5": "7.3.0",
+    "pg": "8.23.1"
   },
   "devDependencies": {
     "@types/node": "22.19.17",
+    "@types/pg": "8.23.1",
     "esbuild": "0.28.1",
     "playwright-core": "1.63.0",
     "selfsigned": "3.0.1",

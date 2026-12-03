@@ -15,6 +15,10 @@ export type SiteSession = {
 /** The admin flag is computed for each request from the verified email. */
 export type SiteActor = SiteSession & { admin: boolean };
 
+export const ARTIFACT_READ_SCOPE = 'pages:artifacts:read';
+export const ARTIFACT_WRITE_SCOPE = 'pages:artifacts:write';
+export type ArtifactActor = SiteActor & { scopes: readonly string[] };
+
 export interface OidcSessionPort {
   login(request: Request): Promise<Response>;
   callback(request: Request): Promise<Response>;

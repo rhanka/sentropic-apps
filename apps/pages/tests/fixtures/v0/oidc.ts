@@ -104,6 +104,11 @@ export async function startFakeIdp(t: TestContext, siteOrigin: string, port = 0,
   return {
     issuer,
     get tokenRequests() { return tokenRequests; },
+    async accessToken(claims: JWTPayload = {}) {
+      return new SignJWT({ iss: issuer, aud: 'pages', sub: 'account-42',
+        exp: Math.floor(Date.now() / 1000) + 300, scope: 'pages:artifacts:read', ...claims })
+        .setProtectedHeader({ alg: 'EdDSA', kid: KEY_ID }).sign(privateKey);
+    },
     async authorize(url: URL, options?: TokenOptions) {
       const response = await fetch(url, { redirect: 'manual' });
       assert.equal(response.status, 302);

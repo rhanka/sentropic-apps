@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+import { userKeyFor } from '../server/adapters/s3.ts';
+
+const testDatabaseUrl = process.env.DATABASE_URL;
+
+test('Pages pins artifacts 0.2.28', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.dependencies['@sentropic/artifacts'], '0.2.28');
+});
+
+test('Pages installs the artifacts database twice and commits a replayable S3 publication receipt', {
+  skip: !testDatabaseUrl && 'needs the pinned Pages PostgreSQL runner',
+}, async (t) => {
+  const { openPagesArtifacts } = await import('../server/v1/artifacts.ts');
+  const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url))('pg') as
+    typeof import('../server/comments/node_modules/@types/pg/index.d.ts');
+  const admin = new Pool({ connectionString: testDatabaseUrl });
+  try {
+    await admin.query('CREATE DATABASE pages_pa1');
+  } finally {
+    await admin.end();
+  }
+  const databaseUrl = new URL('/pages_pa1', testDatabaseUrl).href;
+  const db = new Pool({ connectionString: databaseUrl });
+  t.after(() => db.end());
+
+  const objects = new Map<string, Buffer>();
+  const writes: string[] = [];
+  const reads: string[] = [];
+  let beforeWrite: (() => Promise<unknown>) | undefined;
+  const s3 = createServer(async (req, res) => {
+    const key = new URL(req.url!, 'http://storage').pathname;
+    if (req.method === 'PUT') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      objects.set(key, Buffer.concat(chunks));
+      writes.push(key);
+      await beforeWrite?.();
+      res.end();
+    } else if (req.method === 'GET' && objects.has(key)) {
+      reads.push(req.headers.authorization ?? '');
+      res.end(objects.get(key));
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/xml' }).end('<Error><Code>NoSuchKey</Code></Error>');
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => { s3.close(); });
+  await once(s3, 'listening');
+  const address = s3.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const env = {
+    PAGES_ARTIFACTS: 'on', DATABASE_URL: databaseUrl,
+    PUBLIC_URL: 'https://preprod.pages.sent-tech.ca', OIDC_ISSUER: 'https://auth.sent-tech.ca',
+    PAGES_MAX_PAGES_PER_USER: '1',
+    S3_ENDPOINT: `http://127.0.0.1:${address.port}`, S3_REGION: 'bhs', S3_BUCKET: 'pages',
+    S3_WRITER_ACCESS_KEY: 'writer', S3_WRITER_SECRET_KEY: 'test-writer-secret',
+    S3_READER_ACCESS_KEY: 'reader', S3_READER_SECRET_KEY: 'test-reader-secret',
+  };
+  assert.equal(openPagesArtifacts({ ...env, PAGES_ARTIFACTS: undefined }), undefined);
+  const open = async () => {
+    const host = openPagesArtifacts(env);
+    assert.ok(host);
+    t.after(() => host.close());
+    await host.ready;
+    return host;
+  };
+  const journal = async () => (await db.query(`SELECT filename, sha256, applied_at FROM pages_app.schema_migrations
+    WHERE package = 'artifacts' ORDER BY filename`)).rows;
+  const host = await open();
+  const firstInstall = await journal();
+  assert.equal(firstInstall.length, 10);
+  assert.equal(firstInstall.at(-1)?.filename, '0014_db_blob_placement.sql');
+  const restarted = await open();
+  assert.deepEqual(await journal(), firstInstall);
+
+  const actor = {
+    iss: env.OIDC_ISSUER, sub: 'lot-one-owner', name: 'Owner', email: 'owner@example.test', emailVerified: true,
+    exp: Math.floor(Date.now() / 1000) + 600, admin: false,
+    scopes: ['pages:artifacts:read', 'pages:artifacts:write'],
+  };
+  const ensure = { method: 'POST', path: '/ensure', body: { bindingName: 'first-page', idempotencyKey: 'ensure-first' } };
+  assert.equal((await host.handle(ensure, actor)).status, 403);
+  await host.recordSignIn(actor);
+  assert.equal((await host.handle(ensure, { ...actor, scopes: ['pages:artifacts:read'] })).status, 403);
+  const ensuredTogether = await Promise.all([host.handle(ensure, actor), restarted.handle({
+    ...ensure, body: { bindingName: 'second-page', idempotencyKey: 'ensure-second' },
+  }, actor)]);
+  assert.deepEqual(ensuredTogether.map(({ status }) => status).sort(), [201, 409], JSON.stringify(ensuredTogether));
+  const ensured = ensuredTogether.find(({ status }) => status === 201)!;
+  const { artifactId } = (ensured.body as { output: { artifactId: string } }).output;
+  for (const principalId of ['sentropic:public', 'sentropic:platform', userKeyFor(actor.iss, actor.sub)]) {
+    const sharing = await host.handle({ method: 'POST', path: '/set_access',
+      body: { artifactId, action: 'grant', principalId, idempotencyKey: 'deny-wide' } }, actor);
+    assert.equal(sharing.status, 403);
+  }
+  const publish = { method: 'POST', path: '/publish', body: {
+    artifactId, idempotencyKey: 'first-release', expectedCurrentReleaseId: null,
+    files: [{ path: 'index.html', mimeType: 'text/html', text: '<!doctype html><title>First release</title>' }],
+  } };
+  const published = await host.handle(publish, actor);
+  assert.equal(published.status, 201, JSON.stringify(published.body));
+  const { output, commitState, replayed } = published.body as {
+    output: { releaseId: string; stableUrl: string; versionUrl: string }; commitState: string; replayed: boolean;
+  };
+  assert.equal(commitState, 'committed');
+  assert.equal(replayed, false);
+  assert.match(output.releaseId, /^[a-f0-9-]{36}$/);
+  assert.equal(output.stableUrl, `https://${artifactId}.preprod.pages.sent-tech.ca/`);
+  assert.equal(output.versionUrl, `https://${output.releaseId}.preprod.pages.sent-tech.ca/`);
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /^\/pages\/artifacts\/pages-preprod\/blobs\/sha256\/[a-f0-9]{64}$/);
+  const key = writes[0].slice('/pages/'.length);
+  assert.deepEqual(Buffer.from((await host.rawBlobs.getBlob(key))!), objects.get(writes[0]));
+  assert.match(reads.at(-1)!, /Credential=reader\//);
+  assert.equal(await host.rawBlobs.getBlob(key.replace('pages-preprod', 'pages-prod')), undefined);
+  const receipts = async () => (await db.query('SELECT * FROM artifacts.operation_receipts ORDER BY internal_key')).rows;
+  const committed = await receipts();
+  assert.equal(committed.length, 2);
+  assert.match(JSON.stringify(committed), new RegExp(output.releaseId));
+  assert.equal((await db.query('SELECT release_id FROM artifacts.artifact_current WHERE artifact_id = $1', [artifactId])).rows[0].release_id,
+    output.releaseId);
+  assert.equal((await db.query('SELECT placement FROM artifacts.blobs')).rows[0].placement, 'object');
+
+  const replay = await restarted.handle(publish, actor);
+  assert.equal(replay.status, 201, JSON.stringify(replay.body));
+  assert.deepEqual(replay.body, { ...published.body as object, replayed: true,
+    invocationId: (replay.body as { invocationId: string }).invocationId });
+  assert.equal(writes.length, 1);
+  beforeWrite = () => db.query('UPDATE pages_app.artifact_principals SET approved = false WHERE actor_id = $1',
+    [userKeyFor(actor.iss, actor.sub)]);
+  const revokedDuringWrite = await restarted.handle({ ...publish, body: {
+    ...publish.body, expectedCurrentReleaseId: output.releaseId, idempotencyKey: 'next-release',
+    files: [{ path: 'index.html', mimeType: 'text/html', text: '<!doctype html><title>Next release</title>' }],
+  } }, actor);
+  assert.equal(revokedDuringWrite.status, 403, JSON.stringify(revokedDuringWrite.body));
+  assert.equal((await restarted.handle(publish, actor)).status, 403);
+  assert.deepEqual(await receipts(), committed);
+  assert.equal((await db.query('SELECT release_id FROM artifacts.artifact_current WHERE artifact_id = $1', [artifactId])).rows[0].release_id,
+    output.releaseId);
+});
