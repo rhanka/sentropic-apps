@@ -43,6 +43,7 @@ const publicIdentity = (person: DirectoryPerson) => JSON.stringify([fold(person.
 
 
 export function createPageAccess(store: SiteObjectStorePort, prefix: string, pageWrites: KeyMutex, now = Date.now): PageAccessPort & {
+  readerRole(id: string, actor: SiteActor): Promise<ShareRole | undefined>;
   commentLabels(id: string, owner: string, principals: ReadonlySet<string>): Promise<Record<string, string>>;
 } {
   const peoplePrefix = `${prefix}/directory/`;
@@ -103,11 +104,16 @@ export function createPageAccess(store: SiteObjectStorePort, prefix: string, pag
     await store.delete(grantKey(id, grantId));
   }
 
-  async function readerGrant(id: string, actor: Pick<SiteActor, 'iss' | 'sub'>) {
+  // TEMPORARY (M2a): share the read-only bound-grant scan with comments authority.
+  async function findReaderGrant(id: string, actor: Pick<SiteActor, 'iss' | 'sub'>) {
     const principal = principalId(actor);
     for await (const entry of entries(grantsPrefix(id), isGrant)) {
-      if ('principalId' in entry.row && entry.row.principalId === principal && entry.row.grant === 'read') return entry.id;
+      if ('principalId' in entry.row && entry.row.principalId === principal && entry.row.grant === 'read') return entry;
     }
+  }
+
+  async function readerGrant(id: string, actor: Pick<SiteActor, 'iss' | 'sub'>) {
+    return (await findReaderGrant(id, actor))?.id;
   }
 
   async function bindPending(person: DirectoryRow) {
@@ -144,6 +150,12 @@ export function createPageAccess(store: SiteObjectStorePort, prefix: string, pag
 
   return {
     readerGrant,
+    // TEMPORARY (M2a): read the role from the same row as the reader grant.
+    async readerRole(id, actor) {
+      const grant = await findReaderGrant(id, actor);
+      return grant && roleOf(grant.row);
+    },
+    // TEMPORARY (M2a): project display names for the owner and bound grantees only.
     async commentLabels(id, owner, principals) {
       const eligible = new Set(principals.has(owner) ? [owner] : []);
       for await (const { row } of entries(grantsPrefix(id), isGrant)) {
