@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, join, relative } from 'node:path';
 
-const { parseAllDocuments } = createRequire('/tmp/repo-lint/package.json')('yaml');
+const { parseAllDocuments } = createRequire(join(process.env.HOME, 'repo-lint/package.json'))('yaml');
 const root = process.argv[2] ?? process.cwd();
 const ignored = new Set([
   '.git', '.tmp', 'tmp', '.h2a', '.claude', '.codex', '.agents', '.aws',

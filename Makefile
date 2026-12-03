@@ -6,14 +6,17 @@ override SCOPE := $(value SCOPE)
 export ENV SCOPE
 TEST_SETUP =
 TEST_ENV =
-override RUN_NODE = $(TEST_SETUP) docker run --rm -i --env ENV --env SCOPE --env HOME=/tmp $(TEST_ENV) \
+override NODE_SCRATCH := /var/cache/sentropic-node
+NODE_HOME := /tmp
+override RUN_NODE = $(TEST_SETUP) docker run --rm -i --env ENV --env SCOPE --env HOME=$(NODE_HOME) \
+	--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec $(TEST_ENV) \
 	--user "$$(id -u):$$(id -g)" \
 	--mount "type=bind,source=$(REPO_ROOT),target=/repo$(MOUNT_MODE)" \
 	--workdir /repo "$(NODE_IMAGE)"
 override RUN_KUSTOMIZE = docker run --rm --env ENV --user "$$(id -u):$$(id -g)" \
 	--mount "type=bind,source=$(REPO_ROOT),target=/repo,readonly" \
 	--workdir /repo "$(KUSTOMIZE_IMAGE)" build
-override RUN_LINTER_DEPS := npm install --prefix /tmp/repo-lint --ignore-scripts --no-audit --no-fund --loglevel=error yaml@2.8.2 >/dev/null
+override RUN_LINTER_DEPS = npm install --prefix $(NODE_HOME)/repo-lint --ignore-scripts --no-audit --no-fund --loglevel=error yaml@2.8.2 >/dev/null
 TEST_FILES = apps/$(APP)/tests/$(TEST_PATTERN).test.*
 
 .DEFAULT_GOAL := build
@@ -97,3 +100,23 @@ test-pages-db: check-env
 	[ $$status -eq 0 ]; printf '%s\n' "$$out" | grep -q '^# pass [1-9][0-9]*$$'
 test-pages-cutover: check-env
 	@$(RUN_NODE) node apps/pages/tests/fixtures/db-runner.mjs --gate test-pages-cutover apps/pages/tests/v0-import.test.ts
+
+PAGES_DB_TESTS += apps/pages/tests/v0-import.test.ts
+
+PAGES_V0_SOURCE_ENV := PAGES_V0_SOURCE_PREFIX PAGES_V0_S3_ENDPOINT PAGES_V0_S3_REGION PAGES_V0_S3_BUCKET PAGES_V0_S3_ACCESS_KEY PAGES_V0_S3_SECRET_KEY
+PAGES_V1_TARGET_ENV := PAGES_V1_S3_ENDPOINT PAGES_V1_S3_REGION PAGES_V1_S3_BUCKET PAGES_V1_S3_ACCESS_KEY PAGES_V1_S3_SECRET_KEY
+PAGES_V0_IMPORT_TARGETS := pages-inventory-v0 pages-prepare-v0-import pages-import-v0-dry-run pages-import-v0
+lint-repo $(PACKAGE_TARGETS) install-pages-comments test-pages-db test-pages-cutover $(PAGES_V0_IMPORT_TARGETS): NODE_HOME := $(NODE_SCRATCH)
+
+.PHONY: $(PAGES_V0_IMPORT_TARGETS)
+pages-inventory-v0: MIGRATION_MODE := inventory
+pages-inventory-v0: TEST_ENV = $(addprefix --env ,$(PAGES_V0_SOURCE_ENV))
+pages-prepare-v0-import: MIGRATION_MODE := prepare
+pages-prepare-v0-import: TEST_ENV = --env DATABASE_URL
+pages-import-v0-dry-run: MIGRATION_MODE := --dry-run
+pages-import-v0: MIGRATION_MODE := apply
+pages-import-v0: TARGET_ENV = $(addprefix --env ,$(PAGES_V1_TARGET_ENV))
+pages-import-v0-dry-run pages-import-v0: TEST_ENV = --env DATABASE_URL --env PAGES_V1_STORAGE_SCOPE \
+	--env PAGES_V0_EVIDENCE $(addprefix --env ,$(PAGES_V0_SOURCE_ENV)) $(TARGET_ENV)
+$(PAGES_V0_IMPORT_TARGETS):
+	@$(RUN_NODE) sh -ec 'cd apps/pages; npm ci >&2; exec node server/v1/import-v0/cli.ts "$$1"' sh "$(MIGRATION_MODE)"
