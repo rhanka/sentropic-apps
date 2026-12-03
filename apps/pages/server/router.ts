@@ -4,7 +4,7 @@ import type { IncomingMessage } from 'node:http';
 import { maskEmailHint, type KeyMutex } from '@sentropic/artifacts/server/ports';
 import { defaultTreeAdapter, parse } from 'parse5';
 import type { PageAccessChange } from '../core/src/ports/pages.ts';
-import { assetMime, bundleError } from '../core/src/ports/profile.ts';
+import { assetMime, bundleError, maxReleaseBytes } from '../core/src/ports/profile.ts';
 import { pageIdPattern, type createShell } from '../shell/svelte/host.ts';
 import { noncePattern, readerCookieAge, type ReaderGrantVerifier } from './reader-grant.ts';
 import {
@@ -16,6 +16,7 @@ import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
 import { publishedIcon } from './favicon.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
+import { createPagesArtifactRoutes, type PagesArtifactHost } from './v1/artifact-routes.ts';
 
 const rawControls = new Set(['auth', '_session', 'api', 'upload', 'comments', 'admin']);
 const readerAgentPath = '/_reader/agent.js';
@@ -25,6 +26,8 @@ const nonceCookie = '__Host-artifacts_nonce';
 const grantCookie = '__Host-artifacts_grant';
 const personal = 'personal';
 const jsonLimit = 64 * 1024;
+// Inline byte arrays can take four JSON bytes per decoded byte, plus file metadata.
+const publicationJsonLimit = 4 * maxReleaseBytes + 1024 * 1024;
 
 export const permissionsPolicy = 'publickey-credentials-get=(), publickey-credentials-create=()';
 export const rawCsp = (site: string) => `sandbox allow-scripts allow-same-origin; default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors ${site}`;
@@ -123,8 +126,8 @@ async function body(req: IncomingMessage, limit: number) {
   return Buffer.concat(chunks, length);
 }
 
-async function json(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const bytes = await body(req, jsonLimit);
+async function json(req: IncomingMessage, limit = jsonLimit): Promise<Record<string, unknown>> {
+  const bytes = await body(req, limit);
   try {
     const value: unknown = JSON.parse(bytes.toString('utf8'));
     if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -265,6 +268,7 @@ type SiteOptions = {
   access: PageAccessPort;
   pageWrites: KeyMutex;
   comments: PagesComments<SiteActor>;
+  artifacts?: PagesArtifactHost;
   ready: () => Promise<unknown>;
   uploadAttemptsPerHour: number;
   lookupAttemptsPerHour: number;
@@ -309,9 +313,10 @@ function hourlyBudget(attemptsPerHour: number) {
   };
 }
 
-export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, comments, ready, uploadAttemptsPerHour, lookupAttemptsPerHour }: SiteOptions) {
+export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, consent, access, pageWrites, comments, artifacts, ready, uploadAttemptsPerHour, lookupAttemptsPerHour }: SiteOptions) {
   const countUpload = hourlyBudget(uploadAttemptsPerHour);
   const countLookup = hourlyBudget(lookupAttemptsPerHour);
+  const artifactsRoute = artifacts && createPagesArtifactRoutes(artifacts);
 
   async function loadPage(id: string) {
     const page = await pages.getPage(id);
@@ -483,10 +488,35 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
 
   async function pageShell(route: Route, id: string, actor: SiteActor | null) {
     if (!actor) {
-      const returnTo = route.path + (query(route).get('view') === 'page' ? '?view=page' : '');
+      const params = new URLSearchParams();
+      const requested = query(route);
+      if (requested.get('view') === 'page') params.set('view', 'page');
+      const release = requested.get('releaseId');
+      if (release && pageIdPattern.test(release)) params.set('releaseId', release);
+      const returnTo = route.path + (params.size ? `?${params}` : '');
       return new Response(null, {
         status: 302, headers: { Location: `/auth/login?${new URLSearchParams({ return_to: returnTo })}` },
       });
+    }
+    if (artifacts) {
+      const requested = query(route);
+      const releaseId = requested.get('releaseId');
+      const edition = await artifacts.release(releaseId === null ? id : pageId(releaseId));
+      if (releaseId !== null && edition?.artifactId !== id) return notFound();
+      const artifactId = edition?.artifactId ?? id;
+      const principal = await artifacts.actor(webRequest(route));
+      if (principal) {
+        const result = await artifacts.invoke('artifacts_get', { artifactId }, principal);
+        if (result.ok && (result.result.body as { permissions?: { read?: boolean } }).permissions?.read === true) {
+          if (edition && releaseId === null) {
+            const params = new URLSearchParams({ releaseId: edition.releaseId });
+            if (requested.get('view') === 'page') params.set('view', 'page');
+            return new Response(null, { status: 302, headers: { Location: `/p/${artifactId}?${params}` } });
+          }
+          return await shell.render(route.path, artifactId, edition?.releaseId) ?? notFound();
+        }
+      }
+      if (edition) return notFound();
     }
     await requireReadablePage(id, actor);
     return await shell.render(route.path, id) ?? notFound();
@@ -496,6 +526,11 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     const method = route.req.method;
     const path = route.path;
     const isComments = path === '/api/comments' || path.startsWith('/api/comments/');
+    if (artifactsRoute) {
+      const canPublish = /^\/api\/(?:artifacts_publish(?:_bundle(?:_v2)?)?|v1\/mcp\/apps\/pages)$/.test(path);
+      const result = await artifactsRoute(webRequest(route), () => json(route.req, canPublish ? publicationJsonLimit : jsonLimit));
+      if (result) return result;
+    }
     if (isComments && !comments.enabled) return comments.route(route, null);
     if (mutation(method) && !sameOrigin(route)) return errorResponse(403, 'origin_forbidden');
     if (isComments) return comments.route(route, await auth.session(webRequest(route, 'GET')));
@@ -519,6 +554,7 @@ export function createSiteRouter({ shell, auth, pages, zip, reader, tickets, con
     switch (endpoint) {
       case 'GET /auth/me': return actor ? Response.json({
         displayName: actor.name, email: actor.email, approved: actor.emailVerified, admin: actor.admin,
+        ...(artifacts && { artifacts: true }),
       }) : unauthorized();
       case 'GET /api/workspaces_list': return actor ? Response.json([{ ref: personal, name: 'Personal workspace', canPublish: actor.emailVerified }]) : unauthorized();
       case 'POST /api/artifacts_list': return actor ? listPages(route, actor) : unauthorized();
