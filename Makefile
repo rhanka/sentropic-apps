@@ -9,7 +9,7 @@ TEST_ENV =
 override NODE_SCRATCH := /var/cache/sentropic-node
 NODE_HOME := /tmp
 override RUN_NODE = $(TEST_SETUP) docker run --rm -i --env ENV --env SCOPE --env HOME=$(NODE_HOME) \
-	--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777 $(TEST_ENV) \
+	--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec $(TEST_ENV) \
 	--user "$$(id -u):$$(id -g)" \
 	--mount "type=bind,source=$(REPO_ROOT),target=/repo$(MOUNT_MODE)" \
 	--workdir /repo "$(NODE_IMAGE)"
