@@ -1,9 +1,10 @@
 import type { Asset } from './pages.ts';
 
 export const maxFileBytes = 4 * 1024 * 1024;
-const maxFiles = 120;
+export const maxFiles = 120;
 export const maxReleaseBytes = 16 * 1024 * 1024;
-const reserved = new Set(['api', '__artifacts', '__reader', 'livez', 'health', '_reader']);
+export const reservedFirstSegments = ['api', '__artifacts', '__reader', 'livez', 'health', '_reader'] as const;
+const reserved = new Set<string>(reservedFirstSegments);
 
 function isAssetPath(path: string): boolean {
   const segments = path.split('/');
