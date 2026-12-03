@@ -5,7 +5,7 @@ import { createOidcSession } from './adapters/oidc.ts';
 import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
 import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
-import { openPagesComments } from './comments/comments.ts';
+import { openPagesComments, pagesCommentsConfigured } from './comments/comments.ts';
 import { createV0CommentsAuthority } from './comments-authority-v0.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
@@ -88,6 +88,9 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           return writer.put(consentKey(prefix, page, actor), { contentType: 'application/json', bytes: Buffer.from('{}') });
         },
       };
+      // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+      const rawRoute = createRawRouter(site, reader, verifier, access.hasReaderGrant,
+        async (id, releaseId) => (await pages.getPage(id))?.releaseId === releaseId, pagesCommentsConfigured(env));
       // TEMPORARY (M2a): bind comments authority to v0 site sharing.
       const authority = createV0CommentsAuthority(site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod', pages, access, consent.has);
       const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver, decisions: { resolve: async () => null } }, { authority });
@@ -100,9 +103,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
           lookupAttemptsPerHour: limit('PAGES_LOOKUP_ATTEMPTS_PER_HOUR', env.PAGES_LOOKUP_ATTEMPTS_PER_HOUR, 30),
         }),
-        // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
-        rawRoute: createRawRouter(site, reader, verifier, access.hasReaderGrant,
-          async (id, releaseId) => (await pages.getPage(id))?.releaseId === releaseId),
+        rawRoute,
       };
     } finally {
       for (const name of secretNames) delete env[name];

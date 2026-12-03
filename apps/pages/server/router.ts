@@ -1,6 +1,8 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import { maskEmailHint, type KeyMutex } from '@sentropic/artifacts/server/ports';
+import { defaultTreeAdapter, parse } from 'parse5';
 import type { PageAccessChange } from '../core/src/ports/pages.ts';
 import { assetMime, bundleError } from '../core/src/ports/profile.ts';
 import { pageIdPattern, type createShell } from '../shell/svelte/host.ts';
@@ -16,6 +18,9 @@ import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 
 const rawControls = new Set(['auth', '_session', 'api', 'upload', 'comments', 'admin']);
+const readerAgentPath = '/_reader/agent.js';
+// @sentropic/design-system-review-core 0.2.0, ./agent export (22,630 bytes).
+const readerAgentDigest = '71ffc921c7afca1a56c63d1d329900834353d9403bbdb1e5da4094b02032fc11';
 const nonceCookie = '__Host-artifacts_nonce';
 const grantCookie = '__Host-artifacts_grant';
 const personal = 'personal';
@@ -162,9 +167,34 @@ function releaseMime(segments: string[]) {
   return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
 }
 
+function injectReaderAgent(bytes: Buffer) {
+  const prefix = bytes.subarray(0, 3).toString('hex');
+  const utf16 = prefix.startsWith('fffe') ? 'utf-16le' : prefix.startsWith('feff') ? 'utf-16be' : undefined;
+  const bom = utf16 ? 2 : prefix === 'efbbbf' ? 3 : 0;
+  // Preserve the original bytes. For ASCII-compatible encodings, Latin-1 gives parser offsets in bytes.
+  const html = utf16 ? new TextDecoder(utf16).decode(bytes) : bytes.toString('latin1', bom);
+  const { childNodes } = parse(html, { sourceCodeLocationInfo: true });
+  const root = childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'html');
+  const head = root?.childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'head');
+  const doctype = childNodes.find(defaultTreeAdapter.isDocumentTypeNode);
+  const position = head?.sourceCodeLocation?.endTag?.startOffset ?? head?.sourceCodeLocation?.startTag?.endOffset ??
+    root?.sourceCodeLocation?.startTag?.endOffset ?? doctype?.sourceCodeLocation?.endOffset ?? 0;
+  const offset = bom + position * (utf16 ? 2 : 1);
+  const tag = Buffer.from(`<script defer src="${readerAgentPath}"></script>`, utf16 ? 'utf16le' : 'ascii');
+  if (utf16 === 'utf-16be') tag.swap16();
+  return Buffer.concat([bytes.subarray(0, offset), tag, bytes.subarray(offset)]);
+}
+
 // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
 export function createRawRouter(site: string, reader: ReleaseReaderPort, verifier: ReaderGrantVerifier,
-  hasReaderGrant: PageAccessPort['hasReaderGrant'], isCurrentRelease: (id: string, releaseId: string) => Promise<boolean>) {
+  hasReaderGrant: PageAccessPort['hasReaderGrant'], isCurrentRelease: (id: string, releaseId: string) => Promise<boolean>,
+  commentsEnabled: boolean) {
+  const agent = commentsEnabled
+    ? Buffer.from(readFileSync(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent'))))
+    : undefined;
+  if (agent && createHash('sha256').update(agent).digest('hex') !== readerAgentDigest) {
+    throw new Error('Pages reader agent digest mismatch');
+  }
   const document = (route: Route) => route.req.headersDistinct['sec-fetch-dest']?.includes('document');
   const active = (id: string, grantId: string | null) => grantId === null || hasReaderGrant(id, grantId);
 
@@ -196,7 +226,8 @@ export function createRawRouter(site: string, reader: ReleaseReaderPort, verifie
     if (document(route)) return forbidden();
     const file = await reader.getFile(id, grant.releaseId, segments.join('/'));
     if (!file) return notFound();
-    return new Response(Buffer.from(file.bytes), { headers: { 'Content-Type': mime } });
+    const bytes = Buffer.from(file.bytes);
+    return new Response(agent && mime === 'text/html' ? injectReaderAgent(bytes) : bytes, { headers: { 'Content-Type': mime } });
   }
 
   return async (route: Route, id: string) => {
@@ -209,6 +240,8 @@ export function createRawRouter(site: string, reader: ReleaseReaderPort, verifie
         { headers: { 'Content-Type': 'text/html; charset=utf-8' } },
       );
       case 'GET /_reader/bridge.js': return new Response(bridge, { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } });
+      case `GET ${readerAgentPath}`: return agent
+        ? new Response(agent, { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }) : notFound();
       case 'GET /_reader/nonce': return newNonce();
       case 'POST /_reader/activate': return activate(route, id);
       default: return releaseFile(route, id, segments);

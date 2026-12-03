@@ -13,7 +13,9 @@ import { createPagesServer } from '../server/app.ts';
 import { buildInstallScript } from '../server/v1/migrations/runner.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
-import { client, publishAndRead, signIn, site, rawBase, sameOrigin } from './fixtures/v0/server-http.ts';
+import { client, publishAndRead, signIn, site, rawBase, sameOrigin, testHtml } from './fixtures/v0/server-http.ts';
+
+const commentedHtml = testHtml.replace('<!doctype html>', '<!doctype html><script defer src="/_reader/agent.js"></script>');
 
 test('comments capacity matches CP0 D5 and is frozen', () => {
   assert.deepEqual(COMMENTS_CAPACITY, {
@@ -47,8 +49,8 @@ test('CP2b issues scoped daily grants after admission and serves page context an
   const viewerCookie = await sign('viewer', 'Page Viewer');
   // TEMPORARY (M2a): a signed-in principal without access gets the missing-page response.
   const otherCookie = await sign('other', 'Unrelated Person');
-  const { artifactId, releaseId, post } = await publishAndRead(call, owner);
-  const sibling = await publishAndRead(call, owner);
+  const { artifactId, releaseId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);
+  const sibling = await publishAndRead(call, owner, testHtml, commentedHtml);
   const principal = userKeyFor(idp.issuer, 'owner'), viewer = userKeyFor(idp.issuer, 'viewer'), other = userKeyFor(idp.issuer, 'other');
   assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'viewer@example.test', role: 'viewer' })).status, 204);
   const scope = { tenantId: 'pages-preprod', workspaceId: `personal:${principal}` };
@@ -123,7 +125,7 @@ test('comments admission runs before canonical storage and the page still render
     PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl.replace(/\/pages$/, '/pages_cp1c_empty'), COMMENTS_CURSOR_KEY: '03'.repeat(32),
   });
   const owner = await signIn(call, idp.authorize);
-  const { artifactId, post } = await publishAndRead(call, owner);
+  const { artifactId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);
   const mount = `/api/comments/${artifactId}`;
   const head = `${mount}/annotations/${artifactId}`;
   const headers = { ...sameOrigin(site), Cookie: owner, 'Content-Type': 'application/json' };
