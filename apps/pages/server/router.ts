@@ -518,6 +518,7 @@ export function createSiteRouter(options: SiteOptions) {
     const canManage = owner || actor.admin;
     return Response.json({
       consentRequired: !await hasConsent(page, actor), releaseId: page.releaseId, targetOrigin: shell.rawOrigin(page.id),
+      ...(comments.enabled && { commentsEnabled: true }),
       canShare: canManage,
       ...(canManage && { owner: { emailHint: maskEmailHint(page.ownerEmail ?? ''), isYou: owner } }),
       page: { title: page.title, author: page.ownerName, createdAt: page.createdAt, canDelete: canManage },
@@ -636,7 +637,7 @@ export function createSiteRouter(options: SiteOptions) {
       case 'GET /reader-gate': {
         if (!actor) return unauthorized();
         const gate = await reader.gate(selector(), actor);
-        return gate ? Response.json(gate) : notFound();
+        return gate ? Response.json({ ...gate, ...(comments.enabled && { commentsEnabled: true }) }) : notFound();
       }
       case 'POST /reader-consents/grant': {
         if (readOnly) return readOnlyResponse();

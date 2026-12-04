@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { readRemoteConfig } from '../src/config/startup.ts';
 import { negativeFixtures } from './fixtures/manifests/negative.ts';
 
-const { parse, parseAllDocuments } = createRequire('/tmp/repo-lint/package.json')('yaml');
+const { parse, parseAllDocuments } = createRequire(`${process.env.HOME}/repo-lint/package.json`)('yaml');
 const k8s = new URL('../deploy/k8s/', import.meta.url);
 const kustomization = { apiVersion: 'kustomize.config.k8s.io/v1beta1', kind: 'Kustomization' };
 const image = 'ghcr.io/rhanka/sentropic-apps-remote@sha256:' + '0'.repeat(64);

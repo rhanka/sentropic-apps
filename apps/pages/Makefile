@@ -3,12 +3,14 @@ include $(dir $(lastword $(MAKEFILE_LIST)))../../Makefile
 .DEFAULT_GOAL := build-pages
 else
 PACKAGE_TARGETS += build-pages typecheck-pages lint-pages
-TEST_TARGETS += test-pages test-pages-dossiers test-pages-manifests
+TEST_TARGETS += test-pages test-pages-dossiers test-pages-frame test-pages-manifests
 MANIFEST_TARGETS += render-pages-manifests
 
-build-pages typecheck-pages lint-pages test-pages test-pages-dossiers test-pages-manifests render-pages-manifests: APP := pages
+build-pages typecheck-pages lint-pages test-pages test-pages-dossiers test-pages-frame test-pages-manifests render-pages-manifests: APP := pages
 test-pages: TEST_PATTERN := *
 test-pages-dossiers: TEST_PATTERN := dossiers
+test-pages-frame: TEST_PATTERN := artifact-frame
+test-pages-frame: build-pages
 test-pages-manifests: TEST_FILES := apps/pages/tests/manifests.test.ts apps/pages/tests/v1-manifests.test.ts
 test-pages-manifests: TEST_ENV = --env PAGES_RENDERED_MANIFESTS="/repo/$$render_dir"
 test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
