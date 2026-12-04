@@ -36,7 +36,6 @@ type OidcOptions = {
   revokeSession?: (id: string) => Promise<void>;
   sessions?: {
     issue(id: string, session: SiteSession): Promise<void>;
-    revoke(id: string): Promise<void>;
     active(id: string, session: SiteSession): Promise<boolean>;
   };
   now?: () => number;
@@ -331,7 +330,7 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort & {
       const sealed = cookies.get(SESSION_COOKIE);
       if (sealed && (['v1', 'v1-readonly'] as const).some((audience) =>
         open<SiteSession>(SESSION_COOKIE, sealed, audience)?.iss === issuer)) {
-        const revoke = options.sessions?.revoke ?? options.revokeSession;
+        const revoke = options.revokeSession;
         if (!revoke) return reject(headers, 503, 'storage_unavailable');
         try {
           await revoke(sessionId(sealed));

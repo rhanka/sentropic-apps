@@ -31,7 +31,7 @@ import { RequestError } from '../router.ts';
 import { createPagesArtifactApplication } from './artifact-application.ts';
 import { approvedImportQuery, approvedV0Import } from './cutover.ts';
 import type { PagesModerationOptions } from './moderation.ts';
-import { revokeReaderSession, type PagesReaderOptions } from './reader.ts';
+import type { PagesReaderOptions } from './reader.ts';
 import { createPagesManagementUnit, finalizeClient, principalOf, transaction } from './sharing.ts';
 
 export type PagesArtifactsReaderHost = PagesReaderOptions & PagesModerationOptions & {
@@ -330,7 +330,6 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   };
   const readerHost: PagesArtifactsReaderHost = {
     pool, storageScopeId, directory, coordinator, profileDigest: profile.profileDigest,
-    revokeSession: (id) => revokeReaderSession(pool, storageScopeId, policyRevision, importApproval, id),
     content: { acls: store, lifecycle, publication, blobs: rawReader }, recordSignIn,
     async approved(principalId, tx) {
       const { rows } = await (tx ?? db).query<{ approved: boolean }>(`SELECT approved FROM pages_app.artifact_principals

@@ -255,10 +255,11 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   let importDigest = '0'.repeat(64);
   let completionId: string = randomUUID();
   async function start(mode: 'off' | 'readonly' | 'on', readyStatus = 200, tier = site,
-    destination = url, approvedId = completionId) {
+    destination = url, approvedId = completionId, sessionRegistry = destination) {
     const tierHost = new URL(tier).host;
     const server = createPagesServer({ log: () => {}, env: {
       PAGES_ARTIFACTS: mode, PUBLIC_URL: tier, PAGES_RAW_BASE: tierHost, OIDC_ISSUER: idp.issuer, DATABASE_URL: destination,
+      PAGES_SESSION_DATABASE_URL: sessionRegistry,
       PAGES_V0_IMPORT_DIGEST: importDigest, PAGES_V0_IMPORT_COMPLETION_ID: approvedId,
       ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'on',
       S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'legacy-source', S3_PREFIX: prefix,
@@ -294,6 +295,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
     method: 'POST', headers: { ...sameOrigin(site), Cookie: session, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   const get = (call: ReturnType<typeof client>, session: string, path: string) => call(path, { headers: { Cookie: session } });
+  const sessionId = (cookie: string) => createHash('sha256').update(cookie.split('=')[1]).digest('hex');
   const token = await idp.accessToken({ sub: 'owner', email: 'owner@example.test', email_verified: true,
     scope: 'pages:artifacts:read pages:artifacts:write' });
   const mcp = (call: ReturnType<typeof client>, method: string, params: object = {}) => call('/api/v1/mcp/apps/pages', {
@@ -381,8 +383,43 @@ test('switches imported links, grants, versions, creation and MCP together, and 
     const restored = await start(mode, 200, site, restoreUrl);
     const restoredOwner = await login(restored, 'owner');
     assert.equal(JSON.parse((await get(restored, restoredOwner, '/reader-gate?pageId=' + pageId)).body).releaseId, releaseB);
+    await restored.stop();
   }
   assert.equal((await get(rehearsalCall, rehearsalOwner, '/auth/me')).status, 200);
+
+  await t.test('logout on a writable snapshot requires revocation on the issuing registry', async (t) => {
+    const beforeSnapshot = await start('readonly', 200, site, restoreUrl);
+    const sessions = [await login(beforeSnapshot, 'owner'), await login(beforeSnapshot, 'viewer')];
+    await beforeSnapshot.stop();
+    const snapshotAdmin = new pg.Pool({ connectionString: databaseUrl });
+    try {
+      await snapshotAdmin.query('CREATE DATABASE pages_pa4_session_restore TEMPLATE pages_pa4_restore');
+    } finally {
+      await snapshotAdmin.end();
+    }
+    const snapshotUrl = new URL('/pages_pa4_session_restore', databaseUrl).href;
+    const unavailableRegistry = new URL('/pages_pa4_unavailable_registry', databaseUrl).href;
+    const snapshot = new pg.Pool({ connectionString: snapshotUrl });
+    t.after(() => snapshot.end());
+    assert.equal((await snapshot.query('SHOW transaction_read_only')).rows[0].transaction_read_only, 'off');
+    const issuer = await start('readonly', 200, site, restoreUrl);
+    for (const [mode, session] of [['on', sessions[0]], ['off', sessions[1]]] as const) {
+      assert.equal((await snapshot.query(`SELECT 1 FROM pages_app.reader_sessions
+        WHERE storage_scope_id='pages-preprod' AND session_id=$1 AND revoked_at IS NULL`, [sessionId(session)])).rowCount, 1);
+      const unavailable = await start(mode, 200, site, snapshotUrl, completionId, unavailableRegistry);
+      const failed = await post(unavailable, session, '/auth/logout', {});
+      assert.equal(failed.status, 503, `${mode} logout requires the issuing registry`);
+      assert.equal(failed.headers['set-cookie'], undefined);
+      assert.equal((await get(issuer, session, '/auth/me')).status, 200);
+
+      const rollback = await start(mode, 200, site, snapshotUrl, completionId, restoreUrl);
+      const retried = await post(rollback, session, '/auth/logout', {});
+      assert.equal(retried.status, 200, retried.body);
+      assert.match(retried.headers['set-cookie']?.[0] ?? '', /__Host-pages_session=;.*Max-Age=0/);
+      assert.equal((await get(issuer, session, '/auth/me')).status, 401);
+    }
+  });
+
   await start('readonly', 503, 'https://pages.sent-tech.ca');
   await start('on', 503, 'https://pages.sent-tech.ca');
 
@@ -569,7 +606,6 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   assert.equal((await post(active, viewerSession, '/auth/logout', {})).status, 200);
   assert.equal((await get(active, viewerSession, '/auth/me')).status, 401);
   // A request routed to the incoming mode must revoke the exact session in the issuing mode.
-  const sessionId = (cookie: string) => createHash('sha256').update(cookie.split('=')[1]).digest('hex');
   const registered = async (cookie: string) => (await pool.query(
     'SELECT 1 FROM pages_app.reader_sessions WHERE storage_scope_id=$1 AND session_id=$2 AND revoked_at IS NULL',
     ['pages-preprod', sessionId(cookie)],

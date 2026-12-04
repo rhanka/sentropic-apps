@@ -39,7 +39,9 @@ async function fixture(t: TestContext) {
     try {
       await Promise.all(close.map((stop) => stop()));
       await pool.end();
-      await databases.query(`DROP DATABASE ${name} WITH (FORCE)`);
+      // Pool shutdown can resolve while PostgreSQL is still closing its sessions.
+      // A normal drop lets those sessions disconnect without terminating them.
+      await databases.query(`DROP DATABASE ${name}`);
     } finally {
       await databases.end();
     }
@@ -74,6 +76,7 @@ async function fixture(t: TestContext) {
   assert.ok(address && typeof address !== 'string');
   const env = {
     PAGES_ARTIFACTS: 'on', DATABASE_URL: db.href, ...importEnv, PUBLIC_URL: site, PAGES_RAW_BASE: rawBase,
+    PAGES_SESSION_DATABASE_URL: db.href,
     OIDC_ISSUER: idp.issuer, ADMIN_EMAILS: adminEmail, PAGES_LOOKUP_ATTEMPTS_PER_HOUR: '1',
     PAGES_V1_S3_ENDPOINT: `http://127.0.0.1:${address.port}`, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'pages',
     PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_READER_ACCESS_KEY: 'reader',
