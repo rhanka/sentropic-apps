@@ -7,7 +7,7 @@ export ENV SCOPE
 TEST_SETUP =
 TEST_ENV =
 override NODE_SCRATCH := /var/cache/sentropic-node
-NODE_HOME := /tmp
+NODE_HOME := $(NODE_SCRATCH)
 override RUN_NODE = $(TEST_SETUP) docker run --rm -i --env ENV --env SCOPE --env HOME=$(NODE_HOME) \
 	--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec $(TEST_ENV) \
 	--user "$$(id -u):$$(id -g)" \
@@ -21,13 +21,13 @@ TEST_FILES = apps/$(APP)/tests/$(TEST_PATTERN).test.*
 
 .DEFAULT_GOAL := build
 
-include $(REPO_ROOT)/apps/remote/Makefile $(REPO_ROOT)/apps/pages/Makefile
+include $(REPO_ROOT)/apps/remote/Makefile $(REPO_ROOT)/apps/pages/Makefile $(REPO_ROOT)/apps/lms/Makefile
 
 .PHONY: build typecheck test lint lint-repo down-volumes check-env
-build: build-remote build-pages
-typecheck: typecheck-remote typecheck-pages
-test: test-remote test-pages
-lint: lint-repo lint-remote lint-pages
+build: build-remote build-pages build-lms
+typecheck: typecheck-remote typecheck-pages typecheck-lms
+test: test-remote test-pages test-lms
+lint: lint-repo lint-remote lint-pages lint-lms
 
 check-env:
 	$(if $(filter 1,$(words $(ENV))),,$(error ENV must match test-* or e2e-* with a nonempty suffix))
@@ -106,8 +106,6 @@ PAGES_DB_TESTS += apps/pages/tests/v0-import.test.ts
 PAGES_V0_SOURCE_ENV := PAGES_V0_SOURCE_PREFIX PAGES_V0_S3_ENDPOINT PAGES_V0_S3_REGION PAGES_V0_S3_BUCKET PAGES_V0_S3_ACCESS_KEY PAGES_V0_S3_SECRET_KEY
 PAGES_V1_TARGET_ENV := PAGES_V1_S3_ENDPOINT PAGES_V1_S3_REGION PAGES_V1_S3_BUCKET PAGES_V1_S3_ACCESS_KEY PAGES_V1_S3_SECRET_KEY
 PAGES_V0_IMPORT_TARGETS := pages-inventory-v0 pages-prepare-v0-import pages-import-v0-dry-run pages-import-v0
-lint-repo $(PACKAGE_TARGETS) install-pages-comments test-pages-db test-pages-cutover $(PAGES_V0_IMPORT_TARGETS): NODE_HOME := $(NODE_SCRATCH)
-
 .PHONY: $(PAGES_V0_IMPORT_TARGETS)
 pages-inventory-v0: MIGRATION_MODE := inventory
 pages-inventory-v0: TEST_ENV = $(addprefix --env ,$(PAGES_V0_SOURCE_ENV))

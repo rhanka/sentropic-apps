@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const { parse } = createRequire('/tmp/repo-lint/package.json')('yaml');
+const { parse } = createRequire(`${process.env.HOME}/repo-lint/package.json`)('yaml');
 const workflows = new URL('../../../.github/workflows/', import.meta.url);
 const fixtures = new URL('./fixtures/workflows/', import.meta.url);
 const imageDigest = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
