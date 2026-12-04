@@ -18,6 +18,7 @@ export type ReaderGate = {
   consentRequired: boolean;
   releaseId: string;
   targetOrigin: string;
+  commentsEnabled?: true;
   canShare?: boolean;
   owner?: { emailHint: string; isYou: boolean };
   page?: { title: string; author: string; createdAt: string; canDelete: boolean };
