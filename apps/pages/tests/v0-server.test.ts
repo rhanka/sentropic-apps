@@ -3,15 +3,21 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { TestContext } from 'node:test';
 import { test } from 'node:test';
+import { userKeyFor, userPageKey } from '../server/adapters/s3.ts';
 import { createPagesServer } from '../server/app.ts';
 import { createReaderGrant } from '../server/reader-grant.ts';
+import { inventoryV0Pages } from '../server/v1/import-v0/inventory.ts';
+import { openPagesBrowser } from './fixtures/v0/browser.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
 import { client, rawBase, readPublishedPage, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
 
-async function start(t: TestContext, overrides: Record<string, string> = {}) {
-  const idp = await startFakeIdp(t, site);
-  const storage = new FakeS3Store();
+async function start(t: TestContext, overrides: Record<string, string> = {}, shared?: {
+  idp: Awaited<ReturnType<typeof startFakeIdp>>;
+  storage: FakeS3Store;
+}) {
+  const idp = shared?.idp ?? await startFakeIdp(t, site);
+  const storage = shared?.storage ?? new FakeS3Store();
   const s3 = createFakeS3Fetch(storage, {
     endpoint: 'https://s3.example.test', bucket: 'pages', writerKey: 'writer', readerKey: 'reader',
   });
@@ -36,12 +42,14 @@ async function start(t: TestContext, overrides: Record<string, string> = {}) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise<void>((resolve, reject) => {
+    if (!server.listening) return resolve();
     server.close((error) => error ? reject(error) : resolve());
     server.closeAllConnections();
   }));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { call: client(address.port), idp, s3, storage, logs, disconnectStorage: () => { unavailable = true; } };
+  return { call: client(address.port), idp, s3, storage, server, port: address.port, logs,
+    disconnectStorage: () => { unavailable = true; } };
 }
 
 test('routes probes and shell by exact Host and redacts request data on storage errors', async (t) => {
@@ -113,6 +121,85 @@ test('the default rollout preserves legacy publishing, versions, consent and inv
   const published = await readPublishedPage(call, invitee, artifactId,
     { grantConsent: true, expectedHtml: replacement, documentStatus: 403 });
   assert.notEqual(published.releaseId, original.releaseId);
+});
+
+test('a Recreate rollout drains a legacy publication before a replacement can publish to the same page', async (t) => {
+  const previous = await start(t);
+  const owner = await signIn(previous.call, (url) => previous.idp.authorize(url, { claims: { sub: 'owner' } }));
+  const publish = (call: typeof previous.call, title: string, pageId = '') => call('/upload/publish?' + new URLSearchParams({
+    title, ...(pageId && { pageId }),
+  }), { method: 'POST', headers: { ...sameOrigin(site), Cookie: owner, 'Content-Type': 'text/html' }, body: `<title>${title}</title>` });
+  const initial = await publish(previous.call, 'Original');
+  assert.equal(initial.status, 201, initial.body);
+  const { artifactId } = JSON.parse(initial.body);
+  const ownerKey = userKeyFor(previous.idp.issuer, 'owner');
+  const index = userPageKey('preprod', ownerKey, artifactId);
+  let pause = true;
+  let indexReached!: () => void;
+  let releaseIndex!: () => void;
+  const writingIndex = new Promise<void>((resolve) => { indexReached = resolve; });
+  const resume = new Promise<void>((resolve) => { releaseIndex = resolve; });
+  const put = previous.storage.put.bind(previous.storage);
+  t.mock.method(previous.storage, 'put', async (...args: Parameters<typeof put>) => {
+    if (args[0] === index && pause) {
+      pause = false;
+      indexReached();
+      await resume;
+    }
+    return put(...args);
+  });
+
+  const first = publish(previous.call, 'First', artifactId);
+  await Promise.race([writingIndex, first.then(() => assert.fail('The first publication never reached its index write'))]);
+  const drained = once(previous.server, 'close');
+  previous.server.close();
+  // Recreate starts the replacement only when the old process exits. Queue a
+  // second publication during the first one's index write to exercise that boundary.
+  let replacementStarted = false;
+  const second = drained.then(async () => {
+    replacementStarted = true;
+    const replacement = await start(t, {}, previous);
+    return publish(replacement.call, 'Second', artifactId);
+  });
+  try {
+    await assert.rejects(publish(previous.call, 'Late', artifactId), { code: 'ECONNREFUSED' });
+    assert.equal(replacementStarted, false);
+  } finally {
+    releaseIndex();
+  }
+  for (const reply of await Promise.all([first, second])) assert.equal(reply.status, 201, reply.body);
+  const inventory = await inventoryV0Pages(previous.storage, 'preprod');
+  assert.deepEqual(inventory.issues, []);
+  assert.equal(inventory.pages[0].meta.title, 'Second');
+});
+
+test('an open legacy reader asks for new consent and activates the republished release', async (t) => {
+  const { call, idp, port } = await start(t);
+  const owner = await signIn(call, idp.authorize);
+  const publish = (query: string, heading: string) => call('/upload/publish?' + query, {
+    method: 'POST', headers: { ...sameOrigin(site), Cookie: owner, 'Content-Type': 'text/html' }, body: `<h1>${heading}</h1>`,
+  });
+  const first = await publish('title=Open+reader', 'First edition');
+  assert.equal(first.status, 201, first.body);
+  const { url, artifactId } = JSON.parse(first.body);
+  const page = await openPagesBrowser(t, port, owner);
+  await page.clock.install();
+  await page.goto(url);
+  const consent = page.getByRole('button', { name: 'Allow reader' });
+  const reader = page.frameLocator('iframe.published-page');
+  await consent.click();
+  await reader.getByRole('heading', { name: 'First edition' }).waitFor();
+
+  const replacement = await publish('pageId=' + artifactId, 'Second edition');
+  assert.equal(replacement.status, 201, replacement.body);
+  const navigations: string[] = [];
+  page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) navigations.push(frame.url()); });
+  await page.clock.fastForward(40_000);
+  await consent.waitFor();
+  assert.equal(await page.locator('iframe.published-page').count(), 0);
+  await consent.click();
+  await reader.getByRole('heading', { name: 'Second edition' }).waitFor();
+  assert.deepEqual(navigations, []);
 });
 
 test('verifies independent ticket and grant expiry and binds the host, release and nonce', async () => {

@@ -5,10 +5,8 @@ metadata:
 spec:
   replicas: 1
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+    # Legacy publication locks and spent reader tickets are process-local.
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: pages

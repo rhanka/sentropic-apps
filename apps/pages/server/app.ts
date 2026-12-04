@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createKeyMutex } from '@sentropic/artifacts/server/ports';
+import pg from 'pg';
 import { createShell, pageIdPattern } from '../shell/svelte/host.ts';
 import { createOidcSession } from './adapters/oidc.ts';
 import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
@@ -13,7 +14,7 @@ import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPol
 import { artifactStorageEnv, openPagesArtifacts, pagesArtifactsMode } from './v1/artifacts.ts';
 import { createArtifactCommentsAuthority } from './v1/comments-authority.ts';
 import { createPagesModeration } from './v1/moderation.ts';
-import { createPagesReader } from './v1/reader.ts';
+import { createPagesReader, revokeReaderSession } from './v1/reader.ts';
 import { createPagesSharing } from './v1/sharing.ts';
 
 type AppOptions = {
@@ -102,10 +103,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
             v1: { artifacts: { ...artifacts, actor: auth.artifactsActor }, reader, sharing, browserUpload: artifacts.browserUpload,
               moderation: createPagesModeration(host), countUpload: artifacts.countUpload,
               publishUploadedFiles: artifacts.publishUploadedFiles, readOnly },
-            ready: async () => {
-              await artifacts.ready;
-              return host.pool.query('SELECT 1');
-            },
+            ready: artifacts.ready,
           }),
           rawRoute: createRawRouter(site, { artifactReader: reader, commentsEnabled: pagesCommentsConfigured(env) }),
         };
@@ -115,21 +113,24 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         s3Fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) }));
       const readOnly = mode === 'off';
       const pageWrites = createKeyMutex();
-      const access = createPageAccess(writer, prefix, pageWrites);
+      const access = createPageAccess(writer, prefix, pageWrites, Date.now, { readOnly });
       const pages = createPageStore(writer, {
         prefix, maxPagesPerUser: limit('PAGES_MAX_PAGES_PER_USER', env.PAGES_MAX_PAGES_PER_USER, 50),
       });
       const hasConsent = async (page: PageMetadata, actor: SiteActor) => !!await writer.head(consentKey(prefix, page, actor));
       const scope = site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod';
+      const sessionPool = env.DATABASE_URL ? new pg.Pool({ connectionString: env.DATABASE_URL, max: 2, connectionTimeoutMillis: 2000 }) : undefined;
+      sessionPool?.on('error', () => log('Pages session database connection failed'));
       const authority = createV0CommentsAuthority(scope, pages, access, hasConsent);
       const commentsEnv = { ...env, DATABASE_URL: env.PAGES_V0_COMMENTS_DATABASE_URL || env.DATABASE_URL };
       const comments = openPagesComments(commentsEnv, { capabilities: authority.capabilities, resolver: authority.resolver,
         decisions: { resolve: async () => null } }, { authority, readOnly });
       const { issuer: tickets, verifier } = createReaderGrant(readerKey);
       return {
-        comments,
+        comments, sessionPool,
         siteRoute: createSiteRouter({
-          shell, auth: createOidcSession({ ...sessionOptions, recordSignIn: readOnly ? undefined : access.recordSignIn }), zip, comments,
+          shell, auth: createOidcSession({ ...sessionOptions, recordSignIn: readOnly ? undefined : access.recordSignIn,
+            revokeSession: sessionPool && ((id) => revokeReaderSession(sessionPool, scope, id)) }), zip, comments,
           legacy: {
             pages, reader, tickets, access, hasConsent, pageWrites, readOnly,
             grantConsent: (page, actor) =>
@@ -146,8 +147,8 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       for (const name of secretNames) delete env[name];
     }
   }
-  const { siteRoute, rawRoute, comments, artifacts } = adapters();
-  const requireImport = async () => artifacts?.ready.catch(() => { throw new RequestError(503, 'storage_unavailable'); });
+  const { siteRoute, rawRoute, comments, artifacts, sessionPool } = adapters();
+  const requireImport = async () => artifacts?.ready().catch(() => { throw new RequestError(503, 'storage_unavailable'); });
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const host = req.headersDistinct.host?.length === 1 ? req.headers.host : undefined;
@@ -171,7 +172,8 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         await requireImport();
         result = await rawRoute({ req, target, path, origin: shell.rawOrigin(rawId) }, rawId);
       } else {
-        if (path !== '/healthz' && path !== '/readyz') await requireImport();
+        const logout = path === '/auth/logout' && req.method === 'POST';
+        if (path !== '/healthz' && path !== '/readyz' && !logout) await requireImport();
         result = await siteRoute({ req, target, path, origin: site });
       }
     } catch (error) {
@@ -189,6 +191,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
     });
   });
   server.on('close', () => void comments?.close());
+  server.on('close', () => void sessionPool?.end().catch(() => log('Pages session database shutdown failed')));
   server.on('close', () => void artifacts?.close().catch(() => log('Pages Artifacts shutdown failed')));
   return server;
 }

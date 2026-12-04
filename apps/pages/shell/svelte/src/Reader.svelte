@@ -43,11 +43,6 @@
 
   async function refresh() {
     if (!artifactId || disposed) return;
-    if (!account?.artifacts) {
-      handshake += 1;
-      renew();
-      return;
-    }
     try {
       const access = await pages.readerGate();
       if (disposed) return;
@@ -57,9 +52,11 @@
         openRelease(artifactId, access);
       }
     } catch (cause) {
-      reading = false;
-      gate = undefined;
-      handleMessage = undefined;
+      if (gate?.channel) {
+        reading = false;
+        gate = undefined;
+        handleMessage = undefined;
+      }
       error = pageError(cause, 'Impossible de renouveler l’accès à la page.');
     }
     if (!disposed && gate && !gate.consentRequired) {

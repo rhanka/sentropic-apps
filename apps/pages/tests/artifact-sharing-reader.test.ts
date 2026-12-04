@@ -33,7 +33,7 @@ async function fixture(t: TestContext) {
   await databases.query(`CREATE DATABASE ${name}`);
   db.pathname = '/' + name;
   const pool = new pg.Pool({ connectionString: db.href });
-  await importEmptyPreprod(pool);
+  const importDigest = await importEmptyPreprod(pool);
   const close: (() => Promise<void>)[] = [];
   t.after(async () => {
     try {
@@ -73,7 +73,7 @@ async function fixture(t: TestContext) {
   const address = s3.address();
   assert.ok(address && typeof address !== 'string');
   const env = {
-    PAGES_ARTIFACTS: 'on', DATABASE_URL: db.href, PUBLIC_URL: site, PAGES_RAW_BASE: rawBase,
+    PAGES_ARTIFACTS: 'on', DATABASE_URL: db.href, PAGES_V0_IMPORT_DIGEST: importDigest, PUBLIC_URL: site, PAGES_RAW_BASE: rawBase,
     OIDC_ISSUER: idp.issuer, ADMIN_EMAILS: adminEmail, PAGES_LOOKUP_ATTEMPTS_PER_HOUR: '1',
     PAGES_V1_S3_ENDPOINT: `http://127.0.0.1:${address.port}`, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'pages',
     PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_READER_ACCESS_KEY: 'reader',
@@ -84,7 +84,7 @@ async function fixture(t: TestContext) {
   const artifacts = openPagesArtifacts(env);
   assert.ok(artifacts);
   close.push(artifacts.close);
-  await artifacts.ready;
+  await artifacts.ready();
   for (const [artifactId, title, releaseId] of [[id, 'Page', original], [sibling, 'Sibling', other]] as const) {
     await pool.query('INSERT INTO artifacts.artifacts (id,storage_scope_id,owner_id,binding_name,metadata) VALUES ($1,$2,$3,$4,$5)',
       [artifactId, storageScopeId, principalOf(owner), title, JSON.stringify({ title })]);

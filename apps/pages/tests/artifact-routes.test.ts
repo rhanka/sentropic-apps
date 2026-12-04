@@ -6,7 +6,6 @@ import { compileArtifactsProfile, RADAR_ARTIFACTS_PROFILE } from '@sentropic/art
 import { createHmacUploadPageCookieSigner } from '@sentropic/artifacts/server/upload-page';
 import { userKeyFor } from '../server/adapters/s3.ts';
 import { createPagesArtifactRoutes, type PagesArtifactHost } from '../server/v1/artifact-routes.ts';
-import { pagesBrowserUploadEnabled } from '../server/v1/artifacts.ts';
 import { createShell } from '../shell/svelte/host.ts';
 import { rawBase, sameOrigin, site } from './fixtures/v0/server-http.ts';
 import { browserOptions } from './fixtures/static-page/browser.ts';
@@ -189,73 +188,4 @@ test('an admin can reduce and revoke access from the page list without opening t
   assert.deepEqual(readerVisits, []);
 });
 
-test('browser uploads and publishes a new version after exchange and commit with package CSP', {
-  skip: !pagesBrowserUploadEnabled('on') && 'Waiting on the @sentropic/artifacts 0.2.29 pin for the renderer and CSP fix (§8).',
-}, async (t) => {
-  const { artifactId, sessionId, signer } = fixture();
-  const uploadId = randomUUID();
-  const path = '/api/v1/artifacts/upload/' + sessionId;
-  const text = '<!doctype html><title>Uploaded edition</title>';
-  const asset = { artifactId, uploadId, path: 'index.html', mimeType: 'text/html',
-    size: Buffer.byteLength(text), digest: 'sha256:' + '0'.repeat(64), pageSessionId: sessionId };
-  const { renderUploadPage, uploadPageCsp, buildUploadPageCookie } = await import('@sentropic/artifacts/server/upload-page');
-  const origins = ['https://storage.example'];
-  const browser = await chromium.launch(await browserOptions(t));
-  t.after(() => browser.close());
-  const page = await browser.newPage();
-  await page.addInitScript(() => localStorage.setItem('locale', 'en'));
-  const head = randomUUID();
-  const context = page.context();
-  let committed = false;
-  const publications: unknown[] = [];
-  await context.route(site + '/**', (route) => {
-    switch (new URL(route.request().url()).pathname) {
-      case '/auth/me': return route.fulfill({ json: { approved: true, admin: false, artifacts: true, browserUpload: true } });
-      case '/api/pages':
-        return route.fulfill({ json: [{ id: artifactId, title: 'Test page', createdAt: '2026-11-01T13:00:00.000Z' }] });
-      case '/api/artifacts_list_versions':
-        return route.fulfill({ json: { output: { versions: [], currentReleaseId: head } } });
-      case '/api/artifacts_create_upload_page':
-        return route.fulfill({ json: { output: { pageSessionId: sessionId, uploadPageUrl: site + path + '#t=fixture' } } });
-      case path:
-        return route.fulfill({ contentType: 'text/html', body: renderUploadPage({ s3Origins: origins }),
-          headers: { 'Content-Security-Policy': uploadPageCsp(origins) } });
-      case path + '/exchange':
-        return route.fulfill({ json: { ok: true }, headers: { 'Set-Cookie': buildUploadPageCookie(signer.sign(sessionId), 60) } });
-      case path + '/files':
-        return route.fulfill({ json: route.request().method() === 'GET' ? { assets: committed ? [asset] : [] } : {
-          uploadId, uploadUrl: origins[0] + '/put', requiredHeaders: { 'content-type': 'text/html' },
-        } });
-      case path + '/files/' + uploadId + '/commit':
-        committed = true;
-        return route.fulfill({ json: asset });
-      case '/api/artifacts_list_assets':
-        return route.fulfill({ json: { output: { assets: committed ? [asset] : [] } } });
-      case '/api/artifacts_publish_bundle_v2':
-        publications.push(route.request().postDataJSON());
-        return route.fulfill({ json: { output: { stableUrl: site + '/p/' + artifactId } } });
-      default: return serveShell(route);
-    }
-  });
-  await context.route(origins[0] + '/put', (route) => route.fulfill({
-    status: 200, headers: { 'Access-Control-Allow-Origin': site, 'Access-Control-Allow-Methods': 'PUT',
-      'Access-Control-Allow-Headers': 'content-type' },
-  }));
-  await page.goto(site);
-  await page.getByRole('button', { name: 'Versions' }).click();
-  await page.getByRole('button', { name: 'Prepare a new version' }).click();
-  const exchange = context.waitForEvent('requestfinished', (request) => request.url() === site + path + '/exchange');
-  const popup = context.waitForEvent('page');
-  await page.getByRole('link', { name: 'Open upload page' }).click();
-  const uploadPage = await popup;
-  assert.equal((await (await exchange).response())?.status(), 200);
-  const put = uploadPage.waitForResponse((response) => response.url() === origins[0] + '/put' && response.request().method() === 'PUT');
-  await uploadPage.locator('#picker').setInputFiles({ name: 'index.html', mimeType: 'text/html', buffer: Buffer.from(text) });
-  assert.equal((await put).request().postData(), text);
-  await uploadPage.getByText('index.html: staged').waitFor();
-  await page.getByRole('button', { name: 'Review files' }).click();
-  await page.getByRole('button', { name: 'Publish', exact: true }).click();
-  await page.getByRole('link', { name: 'Open page' }).waitFor();
-  assert.deepEqual(publications, [{ artifactId, expectedCurrentReleaseId: head,
-    idempotencyKey: (publications[0] as { idempotencyKey: string }).idempotencyKey, assets: [{ path: 'index.html', uploadId }] }]);
-});
+test.todo('§8 browser package upload through real exchange, storage PUT, commit and publish handlers, waiting on artifacts 0.2.29');

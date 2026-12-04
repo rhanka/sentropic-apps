@@ -265,6 +265,9 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
       return new Response(bytes, { status: result.status, headers });
     }
     if (!legacy || (!legacy.readOnly && method !== 'GET')) return notFound();
+    if (legacy.readOnly && route.path === '/') {
+      return new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } });
+    }
     const mime = releaseMime(segments);
     if (!mime) return notFound();
     const grant = legacy.verifier.verifyGrant(readCookie(route.req, grantCookie), id);

@@ -22,6 +22,8 @@ type Preauth = {
   exp: number;
 };
 
+type SessionAudience = 'v1' | 'v1-readonly';
+
 type OidcOptions = {
   siteOrigin: string;
   issuer?: string;
@@ -30,7 +32,8 @@ type OidcOptions = {
   previousSessionEncryptionKey?: Uint8Array;
   adminEmails?: string;
   recordSignIn?: (session: SiteSession) => Promise<void>;
-  sessionAudience?: 'v1' | 'v1-readonly';
+  sessionAudience?: SessionAudience;
+  revokeSession?: (id: string) => Promise<void>;
   sessions?: {
     issue(id: string, session: SiteSession): Promise<void>;
     revoke(id: string): Promise<void>;
@@ -146,9 +149,8 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort & {
   const callbackUri = siteOrigin + OAUTH_CALLBACK_PATH;
   const logoutDoneUri = siteOrigin + LOGOUT_DONE_PATH;
 
-  function aad(name: string) {
-    const audience = name === SESSION_COOKIE && options.sessionAudience ? ':' + options.sessionAudience : '';
-    return Buffer.from(`${name}:${siteOrigin}${audience}`);
+  function aad(name: string, audience = options.sessionAudience) {
+    return Buffer.from(`${name}:${siteOrigin}${name === SESSION_COOKIE && audience ? ':' + audience : ''}`);
   }
 
   function seal(name: string, data: Preauth | SiteSession) {
@@ -159,14 +161,14 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort & {
     return Buffer.concat([iv, ciphertext, cipher.getAuthTag()]).toString('base64url');
   }
 
-  function open<T extends { exp: number }>(name: string, value: string | undefined): T | null {
+  function open<T extends { exp: number }>(name: string, value: string | undefined, audience = options.sessionAudience): T | null {
     if (!value) return null;
     const bytes = Buffer.from(value, 'base64url');
     if (bytes.length <= IV_LENGTH + TAG_LENGTH || bytes.toString('base64url') !== value) return null;
     for (const decryptionKey of decryptionKeys) {
       try {
         const decipher = createDecipheriv('aes-256-gcm', decryptionKey, bytes.subarray(0, IV_LENGTH), { authTagLength: TAG_LENGTH });
-        decipher.setAAD(aad(name));
+        decipher.setAAD(aad(name, audience));
         decipher.setAuthTag(bytes.subarray(-TAG_LENGTH));
         const plaintext = Buffer.concat([decipher.update(bytes.subarray(IV_LENGTH, -TAG_LENGTH)), decipher.final()]);
         const data: T = JSON.parse(plaintext.toString('utf8'));
@@ -327,8 +329,15 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort & {
         return reject(headers, 403, 'origin_forbidden');
       }
       const sealed = cookies.get(SESSION_COOKIE);
-      if (sealed && options.sessions && open<SiteSession>(SESSION_COOKIE, sealed)?.iss === issuer) {
-        await options.sessions.revoke(sessionId(sealed));
+      if (sealed && (['v1', 'v1-readonly'] as const).some((audience) =>
+        open<SiteSession>(SESSION_COOKIE, sealed, audience)?.iss === issuer)) {
+        const revoke = options.sessions?.revoke ?? options.revokeSession;
+        if (!revoke) return reject(headers, 503, 'storage_unavailable');
+        try {
+          await revoke(sessionId(sealed));
+        } catch {
+          return reject(headers, 503, 'storage_unavailable');
+        }
       }
       headers.append('Set-Cookie', cookie(SESSION_COOKIE));
       try {

@@ -42,7 +42,8 @@ const emailHint = ({ email }: DirectoryPerson) => email ? maskEmailHint(email) :
 const publicIdentity = (person: DirectoryPerson) => JSON.stringify([fold(person.displayName), emailHint(person)]);
 
 
-export function createPageAccess(store: SiteObjectStorePort, prefix: string, pageWrites: KeyMutex, now = Date.now): PageAccessPort & {
+export function createPageAccess(store: SiteObjectStorePort, prefix: string, pageWrites: KeyMutex, now = Date.now,
+  { readOnly = false } = {}): PageAccessPort & {
   readerRole(id: string, actor: SiteActor): Promise<ShareRole | undefined>;
   commentLabels(id: string, owner: string, principals: ReadonlySet<string>): Promise<Record<string, string>>;
 } {
@@ -218,8 +219,11 @@ export function createPageAccess(store: SiteObjectStorePort, prefix: string, pag
         const access = [];
         for await (const { id: grantId, row } of entries(grantsPrefix(id), isGrant)) {
           if ('email' in row) {
-            if (isExpired(row)) await removePending(id, grantId, row.email);
-            else access.push({ grantId, displayName: '', emailHint: maskEmailHint(row.email), pending: true, role: roleOf(row) });
+            if (isExpired(row)) {
+              if (!readOnly) await removePending(id, grantId, row.email);
+              continue;
+            }
+            access.push({ grantId, displayName: '', emailHint: maskEmailHint(row.email), pending: true, role: roleOf(row) });
           } else if (row.principalId !== ownerPrincipal) {
             const person = await read(personKey(row.principalId), isPerson);
             access.push({ grantId, displayName: person?.displayName ?? 'Membre', emailHint: person ? emailHint(person) : '', pending: false, role: roleOf(row) });

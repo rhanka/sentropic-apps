@@ -152,9 +152,9 @@ test('comments admission runs before canonical storage and the page still render
   } finally { await admin.end(); }
   const url = new URL('/pages_cp1c_empty', databaseUrl).href;
   const prepared = new Pool({ connectionString: url });
-  try { await importEmptyPreprod(prepared); } finally { await prepared.end(); }
+  const importDigest = await importEmptyPreprod(prepared).finally(() => prepared.end());
   const { call, idp } = await start(t, {
-    PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: url, COMMENTS_CURSOR_KEY: '03'.repeat(32),
+    PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: url, PAGES_V0_IMPORT_DIGEST: importDigest, COMMENTS_CURSOR_KEY: '03'.repeat(32),
   });
   const owner = await signIn(call, idp.authorize);
   const { artifactId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);
