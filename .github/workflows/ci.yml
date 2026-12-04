@@ -35,13 +35,14 @@ jobs:
 
           paths=$(mktemp)
           trap 'rm -f "$paths"' EXIT
-          wave0=false remote=false pages=false pages_image=false
+          wave0=false remote=false pages=false lms=false pages_image=false
           if git diff --no-renames --name-only -z "$range" -- > "$paths"; then
             while IFS= read -r -d '' path; do
               case "$path" in
                 .github/*|tools/*|Makefile|.gitignore|.dockerignore) wave0=true ;;
                 apps/remote/*) remote=true ;;
                 apps/pages/*) pages=true ;;
+                apps/lms/*) lms=true ;;
               esac
               case "$path" in
                 apps/pages/*|.github/workflows/ci.yml|Makefile|.dockerignore) pages_image=true ;;
@@ -49,12 +50,13 @@ jobs:
             done < "$paths"
           else
             # The previous revision can be absent on new branches or force pushes.
-            wave0=true remote=true pages=true pages_image=true
+            wave0=true remote=true pages=true lms=true pages_image=true
           fi
-          scopes=$(jq -cn --argjson wave0 "$wave0" --argjson remote "$remote" --argjson pages "$pages" \
+          scopes=$(jq -cn --argjson wave0 "$wave0" --argjson remote "$remote" --argjson pages "$pages" --argjson lms "$lms" \
             '[if $wave0 then "wave0" else empty end,
               if $remote then "remote" else empty end,
-              if $pages then "pages" else empty end]')
+              if $pages then "pages" else empty end,
+              if $lms then "lms" else empty end]')
           printf 'scopes=%s\npages-image=%s\n' "$scopes" "$pages_image" >> "$GITHUB_OUTPUT"
 
   checks:
@@ -81,12 +83,15 @@ jobs:
         env:
           APP: ${{ matrix.scope }}
         run: |
-          make lint-repo "lint-$APP" "typecheck-$APP" "build-$APP" "test-$APP" "test-$APP-manifests" ENV="test-$APP"
+          make lint-repo "lint-$APP" "typecheck-$APP" "build-$APP" "test-$APP" ENV="test-$APP"
+          if [[ "$APP" == pages || "$APP" == remote ]]; then
+            make "test-$APP-manifests" ENV="test-$APP"
+          fi
       - name: Pages database tests (pinned PostgreSQL 17)
         if: matrix.scope == 'pages'
         run: make test-pages-db ENV=test-pages-db
       - name: Record candidate inputs
-        if: matrix.scope != 'wave0'
+        if: matrix.scope == 'pages' || matrix.scope == 'remote'
         env:
           APP: ${{ matrix.scope }}
         run: |
@@ -103,7 +108,7 @@ jobs:
                digest: null, wet2TextHash: null, sbom: null, provenance: null, vulnerabilityScan: null}
             ' > candidate-inputs.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: matrix.scope != 'wave0'
+        if: matrix.scope == 'pages' || matrix.scope == 'remote'
         with:
           name: ${{ matrix.scope }}-candidate-inputs
           path: candidate-inputs.json

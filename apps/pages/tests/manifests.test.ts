@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { parseEnv } from 'node:util';
 import { rawPermissions, secretKeys, tiers, uuid } from './fixtures/manifests/v0-contract.ts';
 
-const { parseAllDocuments } = createRequire('/tmp/repo-lint/package.json')('yaml');
+const { parseAllDocuments } = createRequire(`${process.env.HOME}/repo-lint/package.json`)('yaml');
 const renderDir = process.env.PAGES_RENDERED_MANIFESTS;
 
 type Manifest = {
