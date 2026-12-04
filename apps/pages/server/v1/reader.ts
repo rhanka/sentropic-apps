@@ -22,6 +22,10 @@ import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing
 export const readerScope = 'pages.read';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
+export async function revokeReaderSession(db: Pick<PoolClient, 'query'>, storageScopeId: string, id: string) {
+  await db.query('DELETE FROM pages_app.reader_sessions WHERE storage_scope_id=$1 AND session_id=$2', [storageScopeId, id]);
+}
+
 export function pageDisplayTitle(title: string, importedTitle?: string | null) {
   return importedTitle?.slice(0, 160).replace(/[\uD800-\uDBFF]$/u, '') === title ? importedTitle : title;
 }
@@ -160,9 +164,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
           SELECT storage_scope_id,session_id FROM pages_app.reader_sessions WHERE expires_at<=clock_timestamp()
           ORDER BY expires_at LIMIT 100)`);
       },
-      async revoke(id: string) {
-        await pool.query('DELETE FROM pages_app.reader_sessions WHERE storage_scope_id=$1 AND session_id=$2', [storageScopeId, id]);
-      },
+      revoke: (id: string) => revokeReaderSession(pool, storageScopeId, id),
       active: (id: string, session: SiteSession) => liveSession(pool, id, principalOf(session)),
     },
     async gate(id: string, actor: SiteActor): Promise<ReaderGate | undefined> {

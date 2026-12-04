@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
@@ -11,6 +11,7 @@ import { createPagesServer } from '../server/app.ts';
 import type { PageMetadata } from '../server/ports.ts';
 import { importV0Pages, prepareV0Import } from '../server/v1/import-v0/import.ts';
 import { inventoryV0Pages, sha256 } from '../server/v1/import-v0/inventory.ts';
+import { openPagesBrowser } from './fixtures/v0/browser.ts';
 import { seedV0Page } from './fixtures/v0/page.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
@@ -237,14 +238,23 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   for (const principalId of [ownerKey, viewerKey]) {
     await put(pageRoot + '/consents/' + releaseB + '/' + principalId + '.json', {});
   }
+  const expiredId = randomUUID();
+  const expiredEmail = 'expired@example.test';
+  const expiredGrant = `${pageRoot}/access/${expiredId}.json`;
+  const expiredPointer = `${prefix}/pending-access/${sha256(expiredEmail)}/${pageId}/${expiredId}`;
+  await put(expiredGrant, { email: expiredEmail, role: 'viewer', expiresAt: Date.now() - 1000,
+    createdAt: Date.parse(createdAt), grantedBy: ownerKey, grantedVia: 'email' });
+  await put(expiredPointer, {});
 
   const storage = await startStorage(t, store, { bucket: 'legacy-source', writerKey: 'legacy-metadata', readerKey: 'legacy-raw' });
   const target = await startStorage(t, new FakeS3Store(), { bucket: 'v1-target', writerKey: 'artifact-writer', readerKey: 'artifact-reader' });
 
+  let importDigest = '0'.repeat(64);
   async function start(mode: 'off' | 'readonly' | 'on', readyStatus = 200, tier = site) {
     const tierHost = new URL(tier).host;
     const server = createPagesServer({ log: () => {}, env: {
       PAGES_ARTIFACTS: mode, PUBLIC_URL: tier, PAGES_RAW_BASE: tierHost, OIDC_ISSUER: idp.issuer, DATABASE_URL: url,
+      PAGES_V0_IMPORT_DIGEST: importDigest,
       ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'on',
       S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'legacy-source', S3_PREFIX: prefix,
       S3_WRITER_ACCESS_KEY: 'legacy-metadata', S3_WRITER_SECRET_KEY: 'legacy-writer-secret',
@@ -265,7 +275,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
       assert.equal((await call('/p/' + pageId, { host: tierHost })).status, 503);
       assert.equal((await call('/upload/publish', { host: tierHost, method: 'POST' })).status, 503);
     }
-    return call;
+    return Object.assign(call, { port: address.port });
   }
 
   const login = (call: ReturnType<typeof client>, sub: string, email = sub + '@example.test') =>
@@ -320,11 +330,32 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   assert.equal(completion.rows[0].storage_scope_id, 'pages-preprod');
   assert.equal(completion.rows[0].page_count, 2);
   assert.match(completion.rows[0].manifest_digest, /^[0-9a-f]{64}$/);
+  importDigest = completion.rows[0].manifest_digest;
   await start('readonly', 503, 'https://pages.sent-tech.ca');
   await start('on', 503, 'https://pages.sent-tech.ca');
+
+  // Keep the tier, policy and journal count valid while simulating a restored rehearsal.
+  await pool.query('UPDATE pages_app.v0_import_completions SET manifest_digest=$1', ['e'.repeat(64)]);
+  const frozen = await start('readonly', 503);
+  const active = await start('on', 503);
+  const assertAdmission = async (status: number) => {
+    for (const call of [frozen, active]) {
+      assert.equal((await call('/healthz')).status, 200);
+      assert.equal((await call('/readyz')).status, status);
+      assert.equal((await call('/')).status, status);
+      assert.equal((await call('/_reader/bridge', { host: `${pageId}.${new URL(site).host}` })).status, status);
+    }
+  };
+  await assertAdmission(503);
+  await pool.query('DELETE FROM pages_app.v0_import_completions');
+  await importV0Pages(options);
+  await assertAdmission(200);
+  await pool.query('DELETE FROM pages_app.v0_import_completions');
+  await assertAdmission(503);
+  await importV0Pages(options);
+  await assertAdmission(200);
   store.ops.length = 0;
 
-  const frozen = await start('readonly');
   const frozenOwner = await login(frozen, 'owner');
   const frozenViewer = await login(frozen, 'viewer');
   const frozenCommenter = await login(frozen, 'commenter');
@@ -361,7 +392,6 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   assert.ok(!JSON.parse(listed.body).result.tools.some(({ name }: { name: string }) => name === 'artifacts_publish_bundle_v2'));
   assert.equal((await mcp(frozen, 'tools/call', { name: 'artifacts_set_access', arguments: {} })).status, 503);
 
-  const active = await start('on');
   const ownerSession = await login(active, 'owner');
   const viewerSession = await login(active, 'viewer');
   const commenterSession = await login(active, 'commenter');
@@ -454,21 +484,80 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   const nextGate = JSON.parse((await get(active, ownerSession, '/reader-gate?pageId=' + pageId)).body);
   assert.notEqual(nextGate.releaseId, releaseB);
   assert.equal(nextGate.page.title, 'New');
+
+  await t.test('the Versions dialog publishes HTML and ZIP to the same page while browser upload is gated', async (t) => {
+    const page = await openPagesBrowser(t, active.port, ownerSession);
+    await page.goto(site);
+    const entry = page.getByRole('listitem').filter({ has: page.locator(`a[href="/p/${pageId}"]`) });
+    const dialog = page.getByRole('dialog', { name: 'Page versions' });
+    let head: string = nextGate.releaseId;
+    for (const [name, mimeType, buffer] of [['edition.html', a.mime, a.bytes], ['edition.zip', 'application/zip', zip]] as const) {
+      await entry.getByRole('button', { name: 'Versions' }).click();
+      const uploader = dialog.getByLabel('HTML or ZIP file');
+      await uploader.setInputFiles({ name, mimeType, buffer });
+      assert.equal(await dialog.getByRole('button', { name: 'Prepare a new version' }).count(), 0);
+      const publication = page.waitForResponse((response) => response.request().method() === 'POST' &&
+        new URL(response.url()).pathname === '/upload/publish');
+      await dialog.getByRole('button', { name: 'Publish version' }).click();
+      const response = await publication;
+      assert.equal(response.status(), 201, await response.text());
+      assert.equal(new URL(response.url()).searchParams.get('expectedCurrentReleaseId'), head);
+      assert.deepEqual(await response.json(), { artifactId: pageId, url: `${site}/p/${pageId}` });
+      await dialog.waitFor({ state: 'hidden' });
+      const { releaseId } = JSON.parse((await get(active, ownerSession, '/reader-gate?pageId=' + pageId)).body);
+      assert.notEqual(releaseId, head);
+      head = releaseId;
+    }
+  });
   assert.ok(!store.ops.some(({ key }) => key.startsWith(prefix + '/')), 'v1 never reads or mutates the frozen v0 prefix');
   assert.deepEqual(new Set(target.requests.map(({ accessKey }) => accessKey)), new Set(['artifact-writer', 'artifact-reader']));
 
   assert.equal((await post(active, viewerSession, '/auth/logout', {})).status, 200);
   assert.equal((await get(active, viewerSession, '/auth/me')).status, 401);
+  // A request routed to the incoming mode must revoke the exact session in the issuing mode.
+  const sessionId = (cookie: string) => createHash('sha256').update(cookie.split('=')[1]).digest('hex');
+  const registered = async (cookie: string) => (await pool.query(
+    'SELECT 1 FROM pages_app.reader_sessions WHERE storage_scope_id=$1 AND session_id=$2',
+    ['pages-preprod', sessionId(cookie)],
+  )).rowCount;
+  assert.equal(await registered(frozenOwner), 1);
+  assert.equal((await get(frozen, frozenOwner, '/auth/me')).status, 200);
+  assert.equal((await post(active, frozenOwner, '/auth/logout', {})).status, 200);
+  assert.equal(await registered(frozenOwner), 0);
+  assert.equal((await get(frozen, frozenOwner, '/auth/me')).status, 401);
+  t.mock.method(store, 'put', async () => { throw new Error('Frozen source credential cannot put'); });
+  t.mock.method(store, 'delete', async () => { throw new Error('Frozen source credential cannot delete'); });
   store.ops.length = 0;
   const targetRequests = target.requests.length;
   const rollback = await start('off');
   assert.equal((await get(rollback, viewerSession, '/auth/me')).status, 401);
   assert.equal((await get(rollback, ownerSession, '/auth/me')).status, 401);
+  assert.equal(await registered(frozenViewer), 1);
+  const crossModeLogout = await post(rollback, frozenViewer, '/auth/logout', {});
+  assert.equal(crossModeLogout.status, 200);
+  assert.match(crossModeLogout.headers['set-cookie']?.[0] ?? '', /__Host-pages_session=;.*Max-Age=0/);
+  assert.equal(await registered(frozenViewer), 0);
+  assert.equal((await get(frozen, frozenViewer, '/auth/me')).status, 401);
+  assert.equal((await get(await start('readonly'), frozenViewer, '/auth/me')).status, 401);
   const rollbackOwner = await login(rollback, 'owner');
   const rollbackViewer = await login(rollback, 'viewer');
   const rollbackOutsider = await login(rollback, 'outsider');
   const restored = await readPublishedPage(rollback, rollbackViewer, pageId, { expectedHtml: b.bytes.toString() });
   assert.equal(restored.releaseId, releaseB);
+  for (const method of ['GET', 'HEAD']) {
+    const rawRoot = await rollback('/', { host: restored.host, method, headers: { 'Sec-Fetch-Dest': 'document' } });
+    assert.equal(rawRoot.status, 302);
+    assert.equal(rawRoot.headers.location, `${site}/p/${pageId}`);
+  }
+  const anonymousShell = await rollback('/p/' + pageId);
+  assert.equal(anonymousShell.status, 302);
+  assert.equal(new URL(anonymousShell.headers.location!, site).searchParams.get('return_to'), '/p/' + pageId);
+  const accessList = await get(rollback, rollbackOwner, access);
+  assert.equal(accessList.status, 200, accessList.body);
+  assert.ok(JSON.parse(accessList.body).some(({ grantId }: { grantId: string }) => grantId === viewerGrant));
+  assert.ok(JSON.parse(accessList.body).every(({ grantId }: { grantId: string }) => grantId !== expiredId));
+  assert.ok(store.objects.has(expiredGrant));
+  assert.ok(store.objects.has(expiredPointer));
   assert.equal((await get(rollback, rollbackOutsider, '/p/' + pageId)).status, 404);
   assert.equal((await get(rollback, rollbackOwner, '/p/' + newArtifactId)).status, 404);
   assert.equal((await get(rollback, rollbackOwner, '/p/' + releaseA)).status, 404);
