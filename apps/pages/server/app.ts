@@ -84,14 +84,14 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       };
       const zip = createZipReader();
       const artifacts = openPagesArtifacts(env, log);
-      // The content database can be a writable restore of the issuing registry.
       const contentPool = artifacts?.readerHost.pool;
-      const sessionRegistry = env.PAGES_SESSION_DATABASE_URL || env.DATABASE_URL;
+      const sessionRegistry = env.PAGES_SESSION_DATABASE_URL;
       const sessionPool = sessionRegistry && importApproval && (!contentPool || sessionRegistry !== env.DATABASE_URL)
         ? new pg.Pool({ connectionString: sessionRegistry, max: 2, connectionTimeoutMillis: 2000 }) : undefined;
       sessionPool?.on('error', () => log('Pages session database connection failed'));
       const registryPool = sessionPool ?? contentPool;
-      const revokeSession = registryPool && importApproval
+      // The content database can be a writable restore of the issuing registry.
+      const revokeSession = sessionRegistry && registryPool && importApproval
         ? (id: string) => revokeReaderSession(registryPool, scope, policyRevision, importApproval, id) : undefined;
       if (artifacts) {
         const host = artifacts.readerHost;

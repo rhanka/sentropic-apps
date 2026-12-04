@@ -255,11 +255,11 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   let importDigest = '0'.repeat(64);
   let completionId: string = randomUUID();
   async function start(mode: 'off' | 'readonly' | 'on', readyStatus = 200, tier = site,
-    destination = url, approvedId = completionId, sessionRegistry?: string) {
+    destination = url, approvedId = completionId, sessionRegistry: string | null = destination) {
     const tierHost = new URL(tier).host;
     const server = createPagesServer({ log: () => {}, env: {
       PAGES_ARTIFACTS: mode, PUBLIC_URL: tier, PAGES_RAW_BASE: tierHost, OIDC_ISSUER: idp.issuer, DATABASE_URL: destination,
-      PAGES_SESSION_DATABASE_URL: sessionRegistry,
+      ...(sessionRegistry === null ? {} : { PAGES_SESSION_DATABASE_URL: sessionRegistry }),
       PAGES_V0_IMPORT_DIGEST: importDigest, PAGES_V0_IMPORT_COMPLETION_ID: approvedId,
       ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'on',
       S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'legacy-source', S3_PREFIX: prefix,
@@ -407,6 +407,12 @@ test('switches imported links, grants, versions, creation and MCP together, and 
     for (const [mode, session] of [['on', sessions[0]], ['off', sessions[1]]] as const) {
       assert.equal((await snapshot.query(`SELECT 1 FROM pages_app.reader_sessions
         WHERE storage_scope_id='pages-preprod' AND session_id=$1 AND revoked_at IS NULL`, [sessionId(session)])).rowCount, 1);
+      for (const registry of [null, '']) {
+        const unconfigured = await start(mode, 200, site, snapshotUrl, completionId, registry);
+        const failed = await post(unconfigured, session, '/auth/logout', {});
+        assert.equal(failed.status, 503, `${mode} logout requires an explicitly configured registry`);
+        assert.equal(failed.headers['set-cookie'], undefined);
+      }
       const unavailable = await start(mode, 200, site, snapshotUrl, completionId, unavailableRegistry);
       const failed = await post(unavailable, session, '/auth/logout', {});
       assert.equal(failed.status, 503, `${mode} logout requires the issuing registry`);

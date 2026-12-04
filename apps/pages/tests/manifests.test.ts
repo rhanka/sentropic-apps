@@ -158,7 +158,10 @@ for (const [tier, expected] of Object.entries(tiers)) {
     const config = resource(docs, 'ConfigMap');
     const mode = (config.data as { PAGES_ARTIFACTS?: string }).PAGES_ARTIFACTS;
     assert.deepEqual(config.data, runtimeConfig(tier, expected, pagesArtifactsMode(mode)));
-    assert.equal(container.env, undefined, 'Use ConfigMap and Secret references for runtime configuration');
+    assert.deepEqual(container.env, [{
+      name: 'PAGES_SESSION_DATABASE_URL',
+      valueFrom: { secretKeyRef: { name: 'pages-db', key: 'DATABASE_URL', optional: true } },
+    }]);
     assert.deepEqual(container.envFrom, [
       { configMapRef: { name: config.metadata.name } },
       ...Object.keys(secretKeys).map((name) => ({ secretRef: { name } })),
