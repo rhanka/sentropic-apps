@@ -91,7 +91,7 @@ export function openPagesComments<Actor>(
   const { capabilities, resolver, decisions } = ports;
   const secret = cursorSecret(env.COMMENTS_CURSOR_KEY);
   const { driver, close } = createCommentsPgDriver(env.DATABASE_URL);
-  const opened = (async (): Promise<OpenedComments> => {
+  async function initialize(): Promise<OpenedComments> {
     const storageRoot = await createCommentsPostgresStorage({
       driver, layout: COMMENTS_LAYOUT, cursorSecret: secret, history: commentsHostHistory(), domainClock,
       services: { capacity: COMMENTS_CAPACITY, capabilities, resolver, decisions, clock },
@@ -99,9 +99,16 @@ export function openPagesComments<Actor>(
     const module = createCommentsModule({ storage: storageRoot.adapter(), capacity: COMMENTS_CAPACITY });
     const router = createCanonicalCommentsRouter({ store: module.store, capabilities, resolver, decisions }, { capacity: COMMENTS_CAPACITY });
     return { storageRoot, module, router, fetch: (grant, request) => module.withContext(grant, async () => router.fetch(request)) };
-  })();
-  opened.then(undefined, () => undefined);
-  return { enabled: true, opened, close, route: async (request, actor) => {
+  }
+  let opened: Promise<OpenedComments> | undefined;
+  function open() {
+    return opened ??= initialize().catch((error) => {
+      opened = undefined;
+      throw error;
+    });
+  }
+  void open().catch(() => undefined);
+  return { enabled: true, get opened() { return open(); }, close, route: async (request, actor) => {
     if (actor === null) return Response.json({ code: 'unauthorized' }, { status: 401 });
     const [, pageId, tail = '/'] = mountPath.exec(request.path) ?? [];
     if (!pageId) return commentsMissing();
@@ -142,7 +149,7 @@ export function openPagesComments<Actor>(
       const grant: CommentsGrant = { token, moduleId: 'comments', scope, principalId: principal, operations,
         issuer: 'pages', authorityRevision: '1', policyRevision: '1', moduleAuthority: null,
         lifetime: { kind: 'lease', expiresAt: new Date(Date.parse(day) + (24 * 60 + 10) * 60_000).toISOString() } };
-      const runtime = await opened;
+      const runtime = await open();
       await runtime.storageRoot.bindNew(grant);
       return run(runtime, grant);
     };

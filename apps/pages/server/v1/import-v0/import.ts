@@ -163,9 +163,10 @@ async function installDirectory(db: Db, inventory: V0Inventory, scope: PagesScop
 
 async function checkCompletion(db: Db, scope: PagesScope, digest: string, lock: boolean) {
   if (lock) await db.query("SELECT pg_advisory_xact_lock(hashtext('pages/v0-import-scope'), hashtext($1))", [scope]);
-  const { rows: [completion] } = await db.query<{ manifest_digest: string }>(`
-    SELECT manifest_digest FROM pages_app.v0_import_completions WHERE storage_scope_id=$1`, [scope]);
+  const { rows: [completion] } = await db.query<{ manifest_digest: string; completion_id: string | null }>(`
+    SELECT manifest_digest, completion_id FROM pages_app.v0_import_completions WHERE storage_scope_id=$1`, [scope]);
   if (completion && completion.manifest_digest !== digest) throw new Error(`A different manifest completed import for ${scope}`);
+  return completion?.completion_id;
 }
 
 async function targetDigest(db: Db, id: string) {
@@ -332,8 +333,8 @@ export async function importV0Pages(options: Destination & {
     });
     result.push({ pageId: id, status });
   }
-  await importTransaction(pool, false, async (db) => {
-    await checkCompletion(db, scope, digest, true);
+  const completionId = await importTransaction(pool, false, async (db) => {
+    const existingId = await checkCompletion(db, scope, digest, true);
     if (!isDeepStrictEqual(inventory, await inventoryV0Pages(source, prefix))) {
       throw new Error('V0 inventory changed before import completion');
     }
@@ -343,8 +344,13 @@ export async function importV0Pages(options: Destination & {
     for (const plan of plans) {
       if (await pageStatus(db, plan, scope) !== 'skipped') throw new Error('Destination import is incomplete');
     }
-    await db.query(`INSERT INTO pages_app.v0_import_completions (storage_scope_id, manifest_digest, page_count)
-      VALUES ($1,$2,$3) ON CONFLICT (storage_scope_id) DO NOTHING`, [scope, digest, plans.length]);
+    if (existingId) return existingId;
+    const { rows: [completion] } = await db.query<{ completion_id: string }>(`
+      INSERT INTO pages_app.v0_import_completions (storage_scope_id, manifest_digest, page_count, completion_id)
+      VALUES ($1,$2,$3,gen_random_uuid()) ON CONFLICT (storage_scope_id)
+      DO UPDATE SET completion_id=excluded.completion_id, completed_at=excluded.completed_at
+      RETURNING completion_id`, [scope, digest, plans.length]);
+    return completion.completion_id;
   });
-  return result;
+  return { pages: result, completion: { manifestDigest: digest, completionId } };
 }

@@ -162,7 +162,9 @@ test('PostgreSQL import should retain links, pinned bytes, order and ACLs, with 
   // A directory row from an earlier importer must recover its source timestamp on retry.
   await pool.query('UPDATE pages_app.artifact_principals SET verified_email_at=NULL WHERE actor_id=$1', [viewer]);
   failPut = false;
-  assert.deepEqual(await importV0Pages({ ...options, dryRun: false, blobs }), result('imported'));
+  const applied = await importV0Pages({ ...options, dryRun: false, blobs });
+  assert.ok('completion' in applied);
+  assert.deepEqual(applied.pages, result('imported'));
   assert.equal(objects.size, 3);
   const store = createPostgresArtifactStore(pool);
   const acl = await store.getArtifactAcl(pageId);
@@ -205,7 +207,8 @@ test('PostgreSQL import should retain links, pinned bytes, order and ACLs, with 
 
   const committed = await snapshot();
   const committedWrites = writes;
-  assert.deepEqual(await importV0Pages({ ...options, dryRun: false, blobs }), result('skipped'));
+  assert.deepEqual(await importV0Pages({ ...options, dryRun: false, blobs }),
+    { pages: result('skipped'), completion: applied.completion });
   assert.deepEqual(await importV0Pages({ ...options, dryRun: true }), result('skipped'));
   assert.deepEqual(await snapshot(), committed);
   assert.equal(writes, committedWrites);
@@ -220,7 +223,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   const admin = new pg.Pool({ connectionString: databaseUrl });
   try { await admin.query('CREATE DATABASE pages_pa4_cutover'); } finally { await admin.end(); }
   const url = new URL('/pages_pa4_cutover', databaseUrl).href;
-  const pool = new pg.Pool({ connectionString: url });
+  let pool = new pg.Pool({ connectionString: url });
   t.after(() => pool.end());
   assert.match((await pool.query('SHOW server_version')).rows[0].server_version, /^17\./);
 
@@ -250,11 +253,13 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   const target = await startStorage(t, new FakeS3Store(), { bucket: 'v1-target', writerKey: 'artifact-writer', readerKey: 'artifact-reader' });
 
   let importDigest = '0'.repeat(64);
-  async function start(mode: 'off' | 'readonly' | 'on', readyStatus = 200, tier = site) {
+  let completionId: string = randomUUID();
+  async function start(mode: 'off' | 'readonly' | 'on', readyStatus = 200, tier = site,
+    destination = url, approvedId = completionId) {
     const tierHost = new URL(tier).host;
     const server = createPagesServer({ log: () => {}, env: {
-      PAGES_ARTIFACTS: mode, PUBLIC_URL: tier, PAGES_RAW_BASE: tierHost, OIDC_ISSUER: idp.issuer, DATABASE_URL: url,
-      PAGES_V0_IMPORT_DIGEST: importDigest,
+      PAGES_ARTIFACTS: mode, PUBLIC_URL: tier, PAGES_RAW_BASE: tierHost, OIDC_ISSUER: idp.issuer, DATABASE_URL: destination,
+      PAGES_V0_IMPORT_DIGEST: importDigest, PAGES_V0_IMPORT_COMPLETION_ID: approvedId,
       ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'on',
       S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'legacy-source', S3_PREFIX: prefix,
       S3_WRITER_ACCESS_KEY: 'legacy-metadata', S3_WRITER_SECRET_KEY: 'legacy-writer-secret',
@@ -264,7 +269,12 @@ test('switches imported links, grants, versions, creation and MCP together, and 
       PAGES_V1_S3_READER_ACCESS_KEY: 'artifact-reader', PAGES_V1_S3_READER_SECRET_KEY: 'artifact-reader-secret',
       READER_TICKET_HMAC_KEY: '02'.repeat(32), SESSION_ENCRYPTION_KEY: '01'.repeat(32),
     } }).listen(0, '127.0.0.1');
-    t.after(() => { server.close(); server.closeAllConnections(); });
+    const stop = () => new Promise<void>((resolve, reject) => {
+      if (!server.listening) return resolve();
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+    t.after(stop);
     await once(server, 'listening');
     const address = server.address();
     assert.ok(address && typeof address !== 'string');
@@ -275,7 +285,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
       assert.equal((await call('/p/' + pageId, { host: tierHost })).status, 503);
       assert.equal((await call('/upload/publish', { host: tierHost, method: 'POST' })).status, 503);
     }
-    return Object.assign(call, { port: address.port });
+    return Object.assign(call, { port: address.port, stop });
   }
 
   const login = (call: ReturnType<typeof client>, sub: string, email = sub + '@example.test') =>
@@ -304,7 +314,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
     checkVersions(JSON.parse(rpc.body).result.structuredContent.output);
   }
 
-  for (const mode of ['readonly', 'on'] as const) await start(mode, 503);
+  for (const mode of ['readonly', 'on'] as const) await (await start(mode, 503)).stop();
   assert.equal((await pool.query("SELECT to_regnamespace('artifacts') AS schema")).rows[0].schema, null);
   assert.equal((await pool.query("SELECT to_regnamespace('pages_app') AS schema")).rows[0].schema, null);
   await prepareV0Import(pool);
@@ -323,18 +333,60 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   await assert.rejects(importV0Pages(options), /simulated interruption after first page/);
   assert.equal((await pool.query('SELECT 1 FROM pages_app.v0_imports')).rowCount, 1);
   assert.equal((await pool.query('SELECT 1 FROM pages_app.v0_import_completions')).rowCount, 0);
-  for (const mode of ['readonly', 'on'] as const) await start(mode, 503);
+  for (const mode of ['readonly', 'on'] as const) await (await start(mode, 503)).stop();
   interrupt = false;
-  await importV0Pages(options);
-  const completion = await pool.query('SELECT storage_scope_id, page_count, manifest_digest FROM pages_app.v0_import_completions');
-  assert.equal(completion.rows[0].storage_scope_id, 'pages-preprod');
-  assert.equal(completion.rows[0].page_count, 2);
-  assert.match(completion.rows[0].manifest_digest, /^[0-9a-f]{64}$/);
-  importDigest = completion.rows[0].manifest_digest;
+  const applied = await importV0Pages(options);
+  assert.ok('completion' in applied);
+  ({ manifestDigest: importDigest, completionId } = applied.completion);
+  const { rows: [completion] } = await pool.query('SELECT * FROM pages_app.v0_import_completions');
+  assert.equal(completion.storage_scope_id, 'pages-preprod');
+  assert.equal(completion.page_count, 2);
+  assert.match(importDigest, /^[0-9a-f]{64}$/);
+  assert.equal(completion.completion_id, completionId);
+
+  // Copy the approved final snapshot before any sessions exist.
+  await pool.end();
+  pool = new pg.Pool({ connectionString: url });
+  const restoreAdmin = new pg.Pool({ connectionString: databaseUrl });
+  try {
+    await restoreAdmin.query('CREATE DATABASE pages_pa4_restore TEMPLATE pages_pa4_cutover');
+    await restoreAdmin.query('CREATE DATABASE pages_pa4_rehearsal');
+  } finally { await restoreAdmin.end(); }
+  const restoreUrl = new URL('/pages_pa4_restore', databaseUrl).href;
+  const rehearsalUrl = new URL('/pages_pa4_rehearsal', databaseUrl).href;
+  const rehearsal = new pg.Pool({ connectionString: rehearsalUrl });
+  t.after(() => rehearsal.end());
+  await prepareV0Import(rehearsal);
+  const rehearsed = await importV0Pages({ ...options, pool: rehearsal });
+  assert.ok('completion' in rehearsed);
+  assert.equal(rehearsed.completion.manifestDigest, importDigest);
+  assert.notEqual(rehearsed.completion.completionId, completionId);
+  const rehearsalCall = await start('on', 200, site, rehearsalUrl, rehearsed.completion.completionId);
+  const rehearsalOwner = await login(rehearsalCall, 'owner');
+  const rehearsalEdition = await rehearsalCall('/upload/publish?' + new URLSearchParams({
+    pageId, expectedCurrentReleaseId: releaseB,
+  }), {
+    method: 'POST', headers: { ...sameOrigin(site), Cookie: rehearsalOwner, 'Content-Type': 'text/html' },
+    body: '<h1>Rehearsal edition</h1>',
+  });
+  assert.equal(rehearsalEdition.status, 201, rehearsalEdition.body);
+  assert.equal((await rehearsal.query('SELECT manifest_digest FROM pages_app.v0_import_completions')).rows[0].manifest_digest, importDigest);
+  assert.notEqual(await createPostgresArtifactStore(rehearsal).getCurrentReleaseId(pageId), releaseB);
+  assert.equal(await createPostgresArtifactStore(pool).getCurrentReleaseId(pageId), releaseB);
+  for (const mode of ['readonly', 'on'] as const) {
+    const rejected = await start(mode, 503, site, rehearsalUrl);
+    const logout = await post(rejected, rehearsalOwner, '/auth/logout', {});
+    assert.equal(logout.status, 503);
+    assert.equal(logout.headers['set-cookie'], undefined);
+    const restored = await start(mode, 200, site, restoreUrl);
+    const restoredOwner = await login(restored, 'owner');
+    assert.equal(JSON.parse((await get(restored, restoredOwner, '/reader-gate?pageId=' + pageId)).body).releaseId, releaseB);
+  }
+  assert.equal((await get(rehearsalCall, rehearsalOwner, '/auth/me')).status, 200);
   await start('readonly', 503, 'https://pages.sent-tech.ca');
   await start('on', 503, 'https://pages.sent-tech.ca');
 
-  // Keep the tier, policy and journal count valid while simulating a restored rehearsal.
+  // The correct run still needs the approved digest and journal.
   await pool.query('UPDATE pages_app.v0_import_completions SET manifest_digest=$1', ['e'.repeat(64)]);
   const frozen = await start('readonly', 503);
   const active = await start('on', 503);
@@ -347,13 +399,15 @@ test('switches imported links, grants, versions, creation and MCP together, and 
     }
   };
   await assertAdmission(503);
-  await pool.query('DELETE FROM pages_app.v0_import_completions');
-  await importV0Pages(options);
+  await pool.query('UPDATE pages_app.v0_import_completions SET manifest_digest=$1', [importDigest]);
   await assertAdmission(200);
   await pool.query('DELETE FROM pages_app.v0_import_completions');
   await assertAdmission(503);
-  await importV0Pages(options);
+  await pool.query(`INSERT INTO pages_app.v0_import_completions
+    (storage_scope_id, manifest_digest, page_count, completion_id, completed_at) VALUES ($1,$2,$3,$4,$5)`,
+  [completion.storage_scope_id, completion.manifest_digest, completion.page_count, completion.completion_id, completion.completed_at]);
   await assertAdmission(200);
+
   store.ops.length = 0;
 
   const frozenOwner = await login(frozen, 'owner');
@@ -517,11 +571,20 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   // A request routed to the incoming mode must revoke the exact session in the issuing mode.
   const sessionId = (cookie: string) => createHash('sha256').update(cookie.split('=')[1]).digest('hex');
   const registered = async (cookie: string) => (await pool.query(
-    'SELECT 1 FROM pages_app.reader_sessions WHERE storage_scope_id=$1 AND session_id=$2',
+    'SELECT 1 FROM pages_app.reader_sessions WHERE storage_scope_id=$1 AND session_id=$2 AND revoked_at IS NULL',
     ['pages-preprod', sessionId(cookie)],
   )).rowCount;
   assert.equal(await registered(frozenOwner), 1);
   assert.equal((await get(frozen, frozenOwner, '/auth/me')).status, 200);
+  // This restore has the approved completion, but predates the issuing session.
+  for (const mode of ['on', 'off'] as const) {
+    const stale = await start(mode, 200, site, restoreUrl);
+    const logout = await post(stale, frozenOwner, '/auth/logout', {});
+    assert.equal(logout.status, 503);
+    assert.equal(logout.headers['set-cookie'], undefined);
+    assert.equal((await get(frozen, frozenOwner, '/auth/me')).status, 200);
+  }
+  assert.equal((await post(active, frozenOwner, '/auth/logout', {})).status, 200);
   assert.equal((await post(active, frozenOwner, '/auth/logout', {})).status, 200);
   assert.equal(await registered(frozenOwner), 0);
   assert.equal((await get(frozen, frozenOwner, '/auth/me')).status, 401);

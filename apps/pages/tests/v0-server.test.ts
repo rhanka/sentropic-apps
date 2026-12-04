@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { createServer, request } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import type { TestContext } from 'node:test';
 import { test } from 'node:test';
-import { userKeyFor, userPageKey } from '../server/adapters/s3.ts';
+import { userKeyFor, userPagesPrefix } from '../server/adapters/s3.ts';
 import { createPagesServer } from '../server/app.ts';
 import { createReaderGrant } from '../server/reader-grant.ts';
 import { inventoryV0Pages } from '../server/v1/import-v0/inventory.ts';
 import { openPagesBrowser } from './fixtures/v0/browser.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
+import { startStorage } from './fixtures/v0/storage-http.ts';
 import { client, rawBase, readPublishedPage, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
 
 async function start(t: TestContext, overrides: Record<string, string> = {}, shared?: {
@@ -123,52 +128,96 @@ test('the default rollout preserves legacy publishing, versions, consent and inv
   assert.notEqual(published.releaseId, original.releaseId);
 });
 
-test('a Recreate rollout drains a legacy publication before a replacement can publish to the same page', async (t) => {
-  const previous = await start(t);
-  const owner = await signIn(previous.call, (url) => previous.idp.authorize(url, { claims: { sub: 'owner' } }));
-  const publish = (call: typeof previous.call, title: string, pageId = '') => call('/upload/publish?' + new URLSearchParams({
+test('quiesces a baseline writer before its first replacement and drains SIGTERM in the new entry point', { timeout: 20_000 }, async (t) => {
+  const idp = await startFakeIdp(t, site);
+  const storage = await startStorage(t);
+  const env = {
+    PATH: process.env.PATH, PUBLIC_URL: site, PAGES_RAW_BASE: rawBase, OIDC_ISSUER: idp.issuer,
+    S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
+    S3_WRITER_ACCESS_KEY: 'writer', S3_READER_ACCESS_KEY: 'reader',
+    S3_WRITER_SECRET_KEY: 'writer-test-secret', S3_READER_SECRET_KEY: 'reader-test-secret',
+    SESSION_ENCRYPTION_KEY: '01'.repeat(32), READER_TICKET_HMAC_KEY: '02'.repeat(32),
+  };
+  // Match the outgoing entry point: listen with no SIGTERM handler. Use an
+  // ephemeral port so the incoming entry point can bind its real port.
+  const appUrl = new URL('../server/app.ts', import.meta.url).href;
+  const baseline = spawn(process.execPath, ['--input-type=module', '--eval', `
+    import { createPagesServer } from ${JSON.stringify(appUrl)};
+    const server = createPagesServer().listen(0, '127.0.0.1', () => process.send(server.address().port));
+  `], { env, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+  t.after(() => { baseline.kill('SIGKILL'); });
+  const baselineExit = once(baseline, 'exit');
+  const [port] = await Promise.race([once(baseline, 'message'), baselineExit.then(() => assert.fail('baseline exited at startup'))]);
+  let maintenance = false;
+  const ingress = createServer((req, res) => {
+    if (maintenance) { res.writeHead(503).end(); return; }
+    const upstream = request({ host: '127.0.0.1', port: port as number, path: req.url, method: req.method, headers: req.headers },
+      (reply) => { res.writeHead(reply.statusCode!, reply.headers); reply.pipe(res); });
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  }).listen(0, '127.0.0.1');
+  t.after(() => { ingress.close(); ingress.closeAllConnections(); });
+  await once(ingress, 'listening');
+  const ingressAddress = ingress.address();
+  assert.ok(ingressAddress && typeof ingressAddress !== 'string');
+  const previous = client(ingressAddress.port);
+  const owner = await signIn(previous, (url) => idp.authorize(url, { claims: { sub: 'owner' } }));
+  const publish = (call: typeof previous, title: string, pageId = '') => call('/upload/publish?' + new URLSearchParams({
     title, ...(pageId && { pageId }),
   }), { method: 'POST', headers: { ...sameOrigin(site), Cookie: owner, 'Content-Type': 'text/html' }, body: `<title>${title}</title>` });
-  const initial = await publish(previous.call, 'Original');
-  assert.equal(initial.status, 201, initial.body);
-  const { artifactId } = JSON.parse(initial.body);
-  const ownerKey = userKeyFor(previous.idp.issuer, 'owner');
-  const index = userPageKey('preprod', ownerKey, artifactId);
-  let pause = true;
-  let indexReached!: () => void;
-  let releaseIndex!: () => void;
-  const writingIndex = new Promise<void>((resolve) => { indexReached = resolve; });
-  const resume = new Promise<void>((resolve) => { releaseIndex = resolve; });
-  const put = previous.storage.put.bind(previous.storage);
-  t.mock.method(previous.storage, 'put', async (...args: Parameters<typeof put>) => {
-    if (args[0] === index && pause) {
-      pause = false;
-      indexReached();
-      await resume;
-    }
+  const ownerKey = userKeyFor(idp.issuer, 'owner');
+  const indexPrefix = userPagesPrefix('preprod', ownerKey) + '/';
+  const put = storage.store.put.bind(storage.store);
+  let pauseIndex: (() => Promise<void>) | undefined;
+  t.mock.method(storage.store, 'put', async (...args: Parameters<typeof put>) => {
+    if (args[0].startsWith(indexPrefix)) await pauseIndex?.();
     return put(...args);
   });
-
-  const first = publish(previous.call, 'First', artifactId);
-  await Promise.race([writingIndex, first.then(() => assert.fail('The first publication never reached its index write'))]);
-  const drained = once(previous.server, 'close');
-  previous.server.close();
-  // Recreate starts the replacement only when the old process exits. Queue a
-  // second publication during the first one's index write to exercise that boundary.
-  let replacementStarted = false;
-  const second = drained.then(async () => {
-    replacementStarted = true;
-    const replacement = await start(t, {}, previous);
-    return publish(replacement.call, 'Second', artifactId);
-  });
-  try {
-    await assert.rejects(publish(previous.call, 'Late', artifactId), { code: 'ECONNREFUSED' });
-    assert.equal(replacementStarted, false);
-  } finally {
-    releaseIndex();
+  function armIndexPause() {
+    let signalReached!: () => void;
+    let resume!: () => void;
+    const reached = new Promise<void>((resolve) => { signalReached = resolve; });
+    const resumed = new Promise<void>((resolve) => { resume = resolve; });
+    pauseIndex = () => { signalReached(); return resumed; };
+    t.after(resume);
+    return { reached, resume };
   }
-  for (const reply of await Promise.all([first, second])) assert.equal(reply.status, 201, reply.body);
-  const inventory = await inventoryV0Pages(previous.storage, 'preprod');
+
+  const firstIndex = armIndexPause();
+  const first = publish(previous, 'First');
+  await Promise.race([firstIndex.reached, first.then(() => assert.fail('baseline did not reach its index write'))]);
+  maintenance = true;
+  assert.equal((await publish(previous, 'Blocked')).status, 503);
+  assert.equal(baseline.exitCode, null);
+  assert.ok((await inventoryV0Pages(storage.store, 'preprod')).issues.length > 0, 'the writer has not finished');
+  firstIndex.resume();
+  const initial = await first;
+  assert.equal(initial.status, 201, initial.body);
+  assert.deepEqual((await inventoryV0Pages(storage.store, 'preprod')).issues, []);
+  const { artifactId } = JSON.parse(initial.body);
+  assert.ok(baseline.kill('SIGTERM'));
+  assert.deepEqual(await baselineExit, [null, 'SIGTERM']);
+
+  const replacement = spawn(process.execPath, [fileURLToPath(new URL('../shell/svelte/serve.ts', import.meta.url))], { env, stdio: 'inherit' });
+  t.after(() => { replacement.kill('SIGKILL'); });
+  const replacementExit = once(replacement, 'exit');
+  const current = client(8080);
+  while (!await current('/readyz').then((res) => res.status === 200, () => false)) {
+    assert.equal(replacement.exitCode, null);
+    assert.equal(replacement.signalCode, null);
+    await delay(25, undefined, { signal: t.signal });
+  }
+  const secondIndex = armIndexPause();
+  const second = publish(current, 'Second', artifactId);
+  await Promise.race([secondIndex.reached, second.then(() => assert.fail('replacement did not reach its index write'))]);
+  assert.ok(replacement.kill('SIGTERM'));
+  // Observe SIGTERM closing the listener while the accepted publication is still paused.
+  while (await current('/healthz').then(() => true, () => false)) await delay(25, undefined, { signal: t.signal });
+  secondIndex.resume();
+  const published = await second;
+  assert.equal(published.status, 201, published.body);
+  assert.deepEqual(await replacementExit, [0, null]);
+  const inventory = await inventoryV0Pages(storage.store, 'preprod');
   assert.deepEqual(inventory.issues, []);
   assert.equal(inventory.pages[0].meta.title, 'Second');
 });
@@ -242,6 +291,24 @@ test('refuses signed reader credentials from before nominative sharing', () => {
   };
   assert.equal(verifier.redeem(legacy('ticket', { pageId, releaseId, nonce, exp }), pageId, nonce), null);
   assert.equal(verifier.verifyGrant(legacy('grant', { pageId, releaseId, exp }), pageId), null);
+});
+
+test('a replacement refuses old reader tickets and still accepts unexpired content grants', async () => {
+  const key = Buffer.alloc(32, 7);
+  const now = () => 100_000;
+  const binding = { pageId: randomUUID(), releaseId: randomUUID(), nonce: 'a'.repeat(43), accessGrantId: null };
+  const original = createReaderGrant(key, now);
+  const spent = await original.issuer.mint(binding);
+  const unused = await original.issuer.mint({ ...binding, nonce: 'b'.repeat(43) });
+  const grant = original.verifier.redeem(spent, binding.pageId, binding.nonce);
+  assert.ok(grant);
+
+  const replacement = createReaderGrant(key, now);
+  assert.equal(replacement.verifier.redeem(spent, binding.pageId, binding.nonce), null);
+  assert.equal(replacement.verifier.redeem(unused, binding.pageId, 'b'.repeat(43)), null);
+  assert.deepEqual(replacement.verifier.verifyGrant(grant.value, binding.pageId),
+    { releaseId: binding.releaseId, accessGrantId: null });
+  assert.ok(replacement.verifier.redeem(await replacement.issuer.mint(binding), binding.pageId, binding.nonce));
 });
 
 test('refuses redemption at capacity and frees expired entries while keeping live tickets burned', async () => {
