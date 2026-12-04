@@ -1,0 +1,10 @@
+{
+  "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "keyId": "21fe31dfa154a261",
+  "frames": [
+    {"v":1,"keyId":"21fe31dfa154a261","epoch":1,"sentAt":300,"kind":"grant","seq":0,"principalRef":"A:z_0.@*+/=-","deviceRef":"demo","grantId":"g","scopes":["kvm:screen:read","kvm:device:read"],"issuedAt":300,"assertedAt":300,"notAfter":3900,"idpSub":"SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS","authTime":0,"acr":"urn:sentropic:loa:passkey-fresh","sig":"g-sW8ZN9_h6hk-yQPeIGIVGMdkmCDtkeRM1_3LwLKvR3LNPhqDf3ou8YRWEJccW3aYPe9EKcIKawkCKUCKeuCQ"},
+    {"v":1,"keyId":"21fe31dfa154a261","epoch":1,"sentAt":300,"kind":"renew","seq":1,"grantIds":["g","other"],"sig":"rtE-og09ihLcpoHuqn-qLS7EKNIXLkpSiazwAWB7QxN8S1hfRukFbup7sT9IqM5nNkh02h-iGVkHBZ2XzTg8AQ"},
+    {"v":1,"keyId":"21fe31dfa154a261","epoch":1,"sentAt":300,"kind":"revoke","seq":2,"principalRef":"A:z_0.@*+/=-","grantId":"g","reason":"r","sig":"wUHrbhK1h5e-5eLaDn17nhJuXkNKoZiTsZiCaeQEDB3s85TgXxYkx9aFrTKXKOTzaAjME0vyKkQNPHCuxY8VAQ"},
+    {"v":1,"keyId":"21fe31dfa154a261","epoch":1,"sentAt":300,"kind":"kill","seq":9007199254740991,"killedAt":300,"reason":"operator","sig":"sEy2nCymAS4rUXHQTw5D6xjq-2FiBi3iSWwQRhLNb16qTv6p8u7TquSatLC0jh2pCQuk68OtajYOCfOOUD74Bw"}
+  ]
+}
