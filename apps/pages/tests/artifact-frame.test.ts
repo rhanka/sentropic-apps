@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { encodeAnchor, FRAME_PROTOCOL } from '@sentropic/design-system-review-core';
 import { chromium, type Browser } from 'playwright-core';
 import { rawCsp } from '../server/router.ts';
 import { createShell } from '../shell/svelte/host.ts';
@@ -28,18 +29,26 @@ test('Chromium allows the Pages shell and refuses a foreign frame ancestor', asy
   assert.match((await blocked).text(), /frame-ancestors/);
 });
 
-test('the visible review frame opens a composer and rebinds after navigation', { timeout: 60_000 }, async (t) => {
+const id = 'b0000000-0000-4000-8000-000000000001';
+const raw = `https://${id}.${rawBase}`;
+const attackerUrl = `${raw}/attacker.html`;
+
+async function openReviewPage(t: TestContext, inlineScript = '') {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
-  const id = 'b0000000-0000-4000-8000-000000000001';
-  const raw = `https://${id}.${rawBase}`;
   const shell = createShell(site, rawBase, 'v0');
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
   let releaseId = id;
+  const commentWrites: string[] = [];
   await page.route('**/*', async (route) => {
-    const { origin, pathname } = new URL(route.request().url());
+    const request = route.request();
+    const { origin, pathname } = new URL(request.url());
+    if (pathname.startsWith('/api/comments/') && request.method() !== 'GET') {
+      commentWrites.push(`${request.method()} ${pathname}`);
+      return route.abort();
+    }
     if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
     if (pathname === '/reader-gate') return route.fulfill({ json: { releaseId, targetOrigin: raw, consentRequired: false, commentsEnabled: true } });
     if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
@@ -48,24 +57,99 @@ test('the visible review frame opens a composer and rebinds after navigation', {
       parent.postMessage({type:'reader-nonce',nonce:'${'A'.repeat(43)}'}, '${site}');
       onmessage = () => parent.postMessage({type:'reader-active'}, '${site}');</script>` });
     if (origin === raw && pathname === '/_reader/agent.js') return route.fulfill({ contentType: 'text/javascript', body: agent });
+    if (request.url() === attackerUrl) return route.fulfill({ contentType: 'text/html',
+      body: await readFile(new URL('./fixtures/review/attacker.html', import.meta.url)) });
     if (origin === raw && pathname === '/index.html') return route.fulfill({ contentType: 'text/html', body:
-      '<h1 data-anchor-id="heading">Published page</h1><script defer src="/_reader/agent.js"></script>', headers: { 'Content-Security-Policy': rawCsp(site) } });
+      `<h1 data-anchor-id="heading">Published page</h1>${inlineScript}<script defer src="/_reader/agent.js"></script>`,
+      headers: { 'Content-Security-Policy': rawCsp(site) } });
     const response = await shell.render(pathname, id);
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
   });
   await page.clock.install();
   await page.goto(`${site}/p/${id}`);
+  return {
+    page, commentWrites,
+    arm: () => page.getByRole('button', { name: 'Add comment' }).click(),
+    heading: page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }),
+    composer: page.getByRole('dialog', { name: 'Add comment' }),
+    changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; },
+  };
+}
+
+test('the visible review frame opens a composer and rebinds after navigation', { timeout: 60_000 }, async (t) => {
+  const { page, arm, heading, composer, changeRelease } = await openReviewPage(t);
   const pick = async () => {
-    await page.getByRole('button', { name: 'Add comment' }).click();
-    await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).click();
-    const composer = page.getByRole('dialog', { name: 'Add comment' });
+    await arm();
+    await heading.click();
     await composer.getByRole('textbox').waitFor();
     await composer.getByRole('button', { name: 'Cancel' }).click();
   };
   await pick();
   await page.frame({ url: raw + '/index.html' })!.goto(raw + '/index.html');
   await pick();
-  releaseId = 'b0000000-0000-4000-8000-000000000002';
+  changeRelease();
   await Promise.all([page.waitForResponse(raw + '/index.html'), page.clock.fastForward(40_000)]);
   await pick();
+});
+
+test('a same-realm ready and forged picks can only open an empty composer for an in-viewport anchor', { timeout: 60_000 }, async (t) => {
+  const anchor = (aid: string) => encodeAnchor({ t: 'element', v: id, aid, sel: ':scope' });
+  // This inline variant registers before the deferred DS agent. Both share the iframe realm.
+  const { arm, composer, commentWrites } = await openReviewPage(t, `<script>
+    addEventListener('message', ({ source, origin, data, ports }) => {
+      if (source !== parent || origin !== ${JSON.stringify(site)} || data?.protocol !== ${JSON.stringify(FRAME_PROTOCOL)}) return;
+      if (data.kind === 'hello') parent.postMessage({ protocol: data.protocol, kind: 'ready', nonce: data.nonce }, origin);
+      if (data.kind !== 'bind' || ports.length !== 1) return;
+      const [port] = ports;
+      port.addEventListener('message', ({ data }) => {
+        const { type, pickId } = JSON.parse(data);
+        if (type !== 'arm') return;
+        const pick = (sectionKey, x) => port.postMessage(JSON.stringify({
+          type: 'picked', pickId, sectionKey, rect: { x, y: 1, width: 10, height: 10 }
+        }));
+        pick(${JSON.stringify(anchor('forged-offscreen'))}, innerWidth + 1000);
+        pick(${JSON.stringify(anchor('forged-visible'))}, 1);
+      });
+      port.start();
+    });
+  </script>`);
+
+  await arm();
+  // A host that accepts the first pick consumes the capture and displays its anchor instead.
+  await composer.getByRole('textbox').waitFor();
+  assert.equal(await composer.getByText('#forged-visible', { exact: true }).count(), 1);
+  assert.equal(await composer.getByRole('textbox').inputValue(), '');
+  assert.equal(await composer.getByRole('alert').count(), 0);
+  await composer.getByRole('button', { name: 'Cancel' }).click();
+  await composer.waitFor({ state: 'hidden' });
+  assert.deepEqual(commentWrites, []);
+});
+
+test('the DS wrong-origin frame is refused during a live capture', { timeout: 60_000 }, async (t) => {
+  const { page, arm, heading, composer } = await openReviewPage(t);
+  await page.addInitScript(({ url, protocol }) => {
+    if (location.href !== url) return;
+    addEventListener('DOMContentLoaded', () => { document.documentElement.dataset.bound ??= 'false'; });
+    addEventListener('message', ({ data }) => {
+      if (data?.protocol === protocol && data.kind === 'bind') document.documentElement.dataset.bound = 'true';
+    });
+  }, { url: attackerUrl, protocol: FRAME_PROTOCOL });
+  await arm();
+  const origin = await page.evaluate(({ url, protocol }) => new Promise<string>((resolve) => {
+    const iframe = document.createElement('iframe');
+    iframe.sandbox.add('allow-scripts'); // The DS fixture's frame has an opaque origin.
+    iframe.hidden = true;
+    iframe.src = url;
+    const ready = (event: MessageEvent) => {
+      if (event.source !== iframe.contentWindow || event.data?.protocol !== protocol || event.data.kind !== 'ready') return;
+      window.removeEventListener('message', ready);
+      resolve(event.origin);
+    };
+    window.addEventListener('message', ready);
+    document.body.append(iframe);
+  }), { url: attackerUrl, protocol: FRAME_PROTOCOL });
+  assert.equal(origin, 'null');
+  await heading.click();
+  await composer.getByText('#heading', { exact: true }).waitFor();
+  assert.equal(await page.frameLocator(`iframe[src="${attackerUrl}"]`).locator('html').getAttribute('data-bound'), 'false');
 });
