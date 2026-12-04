@@ -3,7 +3,8 @@ import { createServer } from 'node:http';
 import type { TestContext } from 'node:test';
 import { createFakeS3Fetch, FakeS3Store } from './s3.ts';
 
-export async function startStorage(t: TestContext, store = new FakeS3Store()) {
+export async function startStorage(t: TestContext, store = new FakeS3Store(),
+  keys = { bucket: 'pages', writerKey: 'writer', readerKey: 'reader' }) {
   const server = createServer(async (req, res) => {
     try {
       const chunks: Buffer[] = [];
@@ -26,6 +27,6 @@ export async function startStorage(t: TestContext, store = new FakeS3Store()) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing storage address');
   const endpoint = 'http://127.0.0.1:' + address.port;
-  const fetchS3 = createFakeS3Fetch(store, { endpoint, bucket: 'pages', writerKey: 'writer', readerKey: 'reader' });
+  const fetchS3 = createFakeS3Fetch(store, { endpoint, ...keys });
   return { endpoint, store, requests: fetchS3.requests };
 }

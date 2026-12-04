@@ -106,6 +106,9 @@ export const createFakeS3Fetch = (
     if (!authorization.startsWith('AWS4-HMAC-SHA256 ') || !credential || !scope) {
       return new Response('MissingAuthentication', { status: 403 });
     }
+    if (credential !== options.writerKey && credential !== options.readerKey) {
+      return new Response('AccessDenied', { status: 403 });
+    }
     if (!/^[0-9]{8}\/[^/]+\/s3\/aws4_request$/.test(scope)) {
       return new Response('BadScope', { status: 403 });
     }

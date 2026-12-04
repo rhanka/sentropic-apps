@@ -44,7 +44,7 @@ const setup = () => {
     readerKey: READER_KEY,
   });
   const clients = createS3Clients(baseConfig, fetchFn);
-  const pages = createPageStore(clients.writer, PREFIX);
+  const pages = createPageStore(clients.writer, { prefix: PREFIX, maxPagesPerUser: 50 });
   return { fake, fetchFn, clients, pages };
 };
 

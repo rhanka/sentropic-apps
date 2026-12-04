@@ -12,7 +12,7 @@ configMapGenerator:
     literals:
       - PUBLIC_URL=https://preprod.pages.sent-tech.ca
       - PAGES_RAW_BASE=preprod.pages.sent-tech.ca
-      - PAGES_ARTIFACTS=off
+      - PAGES_ARTIFACTS=legacy
       - OIDC_ISSUER=https://preprod.auth.sent-tech.ca
       - OIDC_CLIENT_ID=pages
       - S3_PREFIX=preprod

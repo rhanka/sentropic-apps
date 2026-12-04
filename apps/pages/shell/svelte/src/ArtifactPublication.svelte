@@ -4,10 +4,13 @@
   import { bundleError } from '../../../core/src/ports/profile.ts';
   import { artifactPublication, pageError } from './api.ts';
   import { translate } from './locale.ts';
+  import PublishVersion from './PublishVersion.svelte';
 
-  let { pageId, readOnly = false, onclose, onpublished }: {
+  let { pageId, pageTitle = '', readOnly = false, browserUpload = false, onclose, onpublished }: {
     pageId?: string;
+    pageTitle?: string;
     readOnly?: boolean;
+    browserUpload?: boolean;
     onclose: () => void;
     onpublished: (url?: string) => void;
   } = $props();
@@ -130,7 +133,7 @@
         <Button variant="secondary" onclick={more} disabled={busy}>{$translate('Plus de versions', 'More versions')}</Button>
       {/if}
     {/if}
-    {#if !readOnly}
+    {#if !readOnly && browserUpload}
       <form class="field-stack" onsubmit={prepare}>
         {#if !pageId}
           <Input label={$translate('Titre', 'Title')} bind:value={title} required maxlength={160} disabled={busy} />
@@ -139,6 +142,9 @@
           {pageId ? $translate('Préparer une nouvelle version', 'Prepare a new version') : $translate('Préparer l’envoi', 'Prepare upload')}
         </Button>
       </form>
+    {:else if !readOnly && pageId && history?.currentReleaseId}
+      <PublishVersion {pageId} {pageTitle} expectedCurrentReleaseId={history.currentReleaseId} bind:busy
+        onpublished={() => onpublished()} />
     {/if}
   {/if}
 </Modal>

@@ -11,9 +11,10 @@ import { applyCommentsMigrations } from '../server/comments/migrate.ts';
 import { userKeyFor } from '../server/adapters/s3.ts';
 import { createPagesServer } from '../server/app.ts';
 import { buildInstallScript } from '../server/v1/migrations/runner.ts';
+import { importEmptyPreprod } from './fixtures/v0/empty-import.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { startStorage } from './fixtures/v0/storage-http.ts';
-import { client, publishAndRead, signIn, site, rawBase, sameOrigin, testHtml } from './fixtures/v0/server-http.ts';
+import { client, publishAndRead, readPublishedPage, signIn, site, rawBase, sameOrigin, testHtml } from './fixtures/v0/server-http.ts';
 
 const commentedHtml = testHtml.replace('<!doctype html>', '<!doctype html><script defer src="/_reader/agent.js"></script>');
 
@@ -28,7 +29,7 @@ test('comments capacity matches CP0 D5 and is frozen', () => {
   assert.ok(Object.isFrozen(COMMENTS_CAPACITY));
 });
 
-test('CP2b issues scoped daily grants after admission and serves page context and labels', { skip: !process.env.DATABASE_URL }, async (t) => {
+test('CP2b issues scoped daily grants and frozen v0 rollback retains authorized comment reads and labels', { skip: !process.env.DATABASE_URL }, async (t) => {
   const url = process.env.DATABASE_URL!;
   const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('../server/comments/node_modules/@types/pg/index.d.ts');
   const admin = new Pool({ connectionString: url });
@@ -43,15 +44,23 @@ test('CP2b issues scoped daily grants after admission and serves page context an
   await db.query(buildInstallScript('pages_app', entries));
   const { driver, close } = createCommentsPgDriver(databaseUrl);
   try { await applyCommentsMigrations(driver); } finally { await close(); }
-  const { call, idp } = await start(t, { PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl, COMMENTS_CURSOR_KEY: '03'.repeat(32) });
+  const commentsEnv = { PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl, COMMENTS_CURSOR_KEY: '03'.repeat(32) };
+  const { call, idp, storage } = await start(t, commentsEnv);
   const sign = (sub: string, name: string) => signIn(call, (url) => idp.authorize(url, { claims: { sub, name, email: `${sub}@example.test` } }));
   const owner = await sign('owner', 'Page Owner');
   const viewerCookie = await sign('viewer', 'Page Viewer');
   const otherCookie = await sign('other', 'Unrelated Person');
-  const { artifactId, releaseId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);
-  const sibling = await publishAndRead(call, owner, testHtml, commentedHtml);
+  const publish = async () => {
+    const published = await call('/upload/publish?title=Legacy', { method: 'POST',
+      headers: { ...sameOrigin(site), Cookie: owner, 'Content-Type': 'text/html' }, body: testHtml });
+    assert.equal(published.status, 201, published.body);
+    return readPublishedPage(call, owner, JSON.parse(published.body).artifactId,
+      { grantConsent: true, expectedHtml: commentedHtml, documentStatus: 403 });
+  };
+  const { artifactId, releaseId, post } = await publish();
+  const sibling = await publish();
   const principal = userKeyFor(idp.issuer, 'owner'), viewer = userKeyFor(idp.issuer, 'viewer'), other = userKeyFor(idp.issuer, 'other');
-  assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'viewer@example.test', role: 'viewer' })).status, 204);
+  assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'viewer@example.test', role: 'commenter' })).status, 204);
   const scope = { tenantId: 'pages-preprod', workspaceId: `personal:${principal}` };
   const resource = { scope, namespace: 'artifacts', kind: 'artifact', id: artifactId };
   const mount = `/api/comments/${artifactId}`, annotationId = artifactId;
@@ -79,20 +88,43 @@ test('CP2b issues scoped daily grants after admission and serves page context an
   assert.equal((await read(`/api/comments/${sibling.artifactId}` + head)).status, 403);
   assert.equal((await read(mount + head)).status, 200);
   assert.deepEqual((await grants()).map(({ operations }) => operations).sort(), [['read'], ['read', 'write']]);
+  await readPublishedPage(call, viewerCookie, artifactId,
+    { grantConsent: true, expectedHtml: commentedHtml, documentStatus: 403 });
+  const viewerHeaders = { Cookie: viewerCookie };
+  assert.equal(JSON.parse((await call(mount + '/context', { headers: viewerHeaders })).body).canComment, true);
+  const { call: rollback } = await start(t, {
+    ...commentsEnv, DATABASE_URL: 'postgres://127.0.0.1:1/unavailable',
+    PAGES_V0_COMMENTS_DATABASE_URL: databaseUrl, PAGES_ARTIFACTS: 'off',
+  }, { idp, storage });
+  assert.equal(JSON.parse((await rollback(mount + '/context', { headers: viewerHeaders })).body).canComment, false);
+  assert.deepEqual(JSON.parse((await rollback(labels, { headers: viewerHeaders })).body),
+    { [principal]: 'Page Owner', [viewer]: 'Page Viewer' });
+  assert.deepEqual(await rollback(mount + head, { headers: viewerHeaders }).then(({ status, body }) => [status, body]),
+    await read(mount + head).then(({ status, body }) => [status, body]));
+  assert.equal((await rollback(mount + head, { headers: { Cookie: otherCookie } })).status, 404);
+  assert.equal((await rollback(mount + '/annotations', { method: 'POST',
+    headers: { ...sameOrigin(site), Cookie: owner } })).status, 503);
 });
 
-async function start(t: TestContext, overrides: Record<string, string> = {}) {
-  const idp = await startFakeIdp(t, site);
-  const storage = await startStorage(t);
+async function start(t: TestContext, overrides: Record<string, string> = {}, shared?: {
+  idp: Awaited<ReturnType<typeof startFakeIdp>>;
+  storage: Awaited<ReturnType<typeof startStorage>>;
+}) {
+  const idp = shared?.idp ?? await startFakeIdp(t, site);
+  const storage = shared?.storage ?? await startStorage(t);
   const env: Record<string, string | undefined> = { PUBLIC_URL: site, PAGES_RAW_BASE: rawBase, OIDC_ISSUER: idp.issuer,
     S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
     S3_WRITER_ACCESS_KEY: 'writer', S3_READER_ACCESS_KEY: 'reader', S3_WRITER_SECRET_KEY: 'writer-signing-test-value',
-    S3_READER_SECRET_KEY: 'reader-signing-test-value', SESSION_ENCRYPTION_KEY: '01'.repeat(32),
+    S3_READER_SECRET_KEY: 'reader-signing-test-value',
+    PAGES_V1_S3_ENDPOINT: storage.endpoint, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'pages',
+    PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_WRITER_SECRET_KEY: 'writer-secret',
+    PAGES_V1_S3_READER_ACCESS_KEY: 'reader', PAGES_V1_S3_READER_SECRET_KEY: 'reader-secret',
+    SESSION_ENCRYPTION_KEY: '01'.repeat(32),
     READER_TICKET_HMAC_KEY: '02'.repeat(32), ADMIN_EMAILS: 'admin@example.test', ...overrides };
   const server = createPagesServer({ env });
   for (const name of ['SESSION_ENCRYPTION_KEY', 'READER_TICKET_HMAC_KEY', 'ADMIN_EMAILS', 'S3_ENDPOINT', 'S3_REGION',
     'S3_BUCKET', 'S3_WRITER_ACCESS_KEY', 'S3_WRITER_SECRET_KEY', 'S3_READER_ACCESS_KEY', 'S3_READER_SECRET_KEY',
-    'DATABASE_URL', 'COMMENTS_CURSOR_KEY']) assert.equal(env[name], undefined, name);
+    'DATABASE_URL', 'PAGES_V0_COMMENTS_DATABASE_URL', 'COMMENTS_CURSOR_KEY']) assert.equal(env[name], undefined, name);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise<void>((resolve, reject) => {
@@ -101,7 +133,7 @@ async function start(t: TestContext, overrides: Record<string, string> = {}) {
   }));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { call: client(address.port), idp };
+  return { call: client(address.port), idp, storage };
 }
 
 test('without comments configuration the comments routes answer 404 and nothing connects', async (t) => {
@@ -112,14 +144,17 @@ test('without comments configuration the comments routes answer 404 and nothing 
 
 test('comments admission runs before canonical storage and the page still renders', { skip: process.env.DATABASE_URL ? false : 'needs DATABASE_URL' }, async (t) => {
   const databaseUrl = process.env.DATABASE_URL as string;
-  const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as { Pool: new (options: unknown) => { query(text: string): Promise<unknown>; end(): Promise<void> } };
+  const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('pg');
   const admin = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 2000 });
   try {
     await admin.query('DROP DATABASE IF EXISTS pages_cp1c_empty');
     await admin.query('CREATE DATABASE pages_cp1c_empty');
   } finally { await admin.end(); }
+  const url = new URL('/pages_cp1c_empty', databaseUrl).href;
+  const prepared = new Pool({ connectionString: url });
+  try { await importEmptyPreprod(prepared); } finally { await prepared.end(); }
   const { call, idp } = await start(t, {
-    PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl.replace(/\/pages$/, '/pages_cp1c_empty'), COMMENTS_CURSOR_KEY: '03'.repeat(32),
+    PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: url, COMMENTS_CURSOR_KEY: '03'.repeat(32),
   });
   const owner = await signIn(call, idp.authorize);
   const { artifactId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);

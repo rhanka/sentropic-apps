@@ -79,8 +79,10 @@ export function pagesCommentsConfigured(env: Record<string, string | undefined>)
 export function openPagesComments<Actor>(
   env: Record<string, string | undefined>,
   ports: CommentsPorts,
-  { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() }, authority, readOnly = false }: {
-    clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>; readOnly?: boolean;
+  { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() },
+    authority, readOnly = false, artifactAuthority = false }: {
+    clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>;
+    readOnly?: boolean; artifactAuthority?: boolean;
   } = {},
 ): PagesComments<Actor> {
   if (!pagesCommentsConfigured(env)) {
@@ -103,7 +105,7 @@ export function openPagesComments<Actor>(
     if (actor === null) return Response.json({ code: 'unauthorized' }, { status: 401 });
     const [, pageId, tail = '/'] = mountPath.exec(request.path) ?? [];
     if (!pageId) return commentsMissing();
-    const release = request.req.headers['x-pages-release'];
+    const release = artifactAuthority ? request.req.headers['x-pages-release'] : undefined;
     if (release !== undefined && (typeof release !== 'string' || !new RegExp(`^${uuid}$`).test(release))) return invalid();
     const page = await authority?.open(actor, pageId, release);
     if (!page || !authority) return commentsMissing();
@@ -124,7 +126,7 @@ export function openPagesComments<Actor>(
     }
     // CP3a: thread reads use the 0.4.0 runtime. CP2 internal head reads for
     // validating writes continue to use the current runtime.
-    if (req.method === 'GET' && (tail === '/threads' || tail.startsWith('/threads/'))) {
+    if (artifactAuthority && req.method === 'GET' && (tail === '/threads' || tail.startsWith('/threads/'))) {
       return Response.json({ code: 'thread_read_unavailable' }, { status: 501 });
     }
     const read = req.method === 'GET' ? readPath.exec(tail) : null;

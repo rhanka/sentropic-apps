@@ -15,7 +15,7 @@ import { seedV0Page } from './fixtures/v0/page.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
 import { startStorage } from './fixtures/v0/storage-http.ts';
-import { client, rawBase, readPublishedPage, sameOrigin, signIn, site } from './fixtures/v0/server-http.ts';
+import { client, readPublishedPage, sameOrigin, signIn, site } from './fixtures/v0/server-http.ts';
 
 const prefix = 'copy/preprod';
 const pageId = '07e9e61a-9916-41b2-bc02-20d1f9d5b44c';
@@ -58,7 +58,8 @@ async function fixture(sourceIssuer = issuer) {
   const b = file('index.html', 'text/html', '<title>B</title><link rel="icon" href="/favicon.svg">');
   const icon = file('favicon.svg', 'image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"/>');
   const page = (id: string, releaseId: string, files: typeof a[]): PageMetadata => ({
-    id, releaseId, title, createdAt, ownerIss: sourceIssuer, ownerSub: 'owner', ownerEmail: 'owner@example.test',
+    id, releaseId, title: id === pageId ? title : title + 'suite', createdAt,
+    ownerIss: sourceIssuer, ownerSub: 'owner', ownerEmail: 'owner@example.test',
     ownerName: 'Owner', files: files.map(({ bytes: _bytes, ...entry }) => entry),
   });
   await seedV0Page(store, prefix, page(pageId, releaseA, [a]), [a]);
@@ -127,7 +128,7 @@ test('PostgreSQL import should retain links, pinned bytes, order and ACLs, with 
   const tables = ['artifacts.storage_scopes', 'pages_app.artifact_policy', 'pages_app.artifact_principals', 'artifacts.artifacts',
     'artifacts.artifact_current', 'artifacts.releases', 'artifacts.blobs', 'artifacts.blob_ref_holders', 'artifacts.artifact_access',
     'pages_app.access_roles', 'pages_app.invitations', 'pages_app.access_audit', 'artifacts.reader_consents',
-    'artifacts.reader_consent_events', 'pages_app.v0_imports'];
+    'artifacts.reader_consent_events', 'pages_app.v0_imports', 'pages_app.v0_import_completions'];
   const snapshot = () => Promise.all(tables.map(async (table) => (await pool.query(
     `SELECT to_jsonb(r) AS row, r.xmin::text FROM ${table} r ORDER BY to_jsonb(r)`)).rows));
   const objects = new Map<string, Uint8Array>();
@@ -157,6 +158,8 @@ test('PostgreSQL import should retain links, pinned bytes, order and ACLs, with 
   await assert.rejects(importV0Pages({ ...options, dryRun: false, blobs }), /fixture storage write failed/);
   assert.equal((await pool.query('SELECT count(*)::int AS n FROM artifacts.artifacts')).rows[0].n, 0);
   assert.equal((await pool.query('SELECT count(*)::int AS n FROM artifacts.blob_ref_holders')).rows[0].n, 0);
+  // A directory row from an earlier importer must recover its source timestamp on retry.
+  await pool.query('UPDATE pages_app.artifact_principals SET verified_email_at=NULL WHERE actor_id=$1', [viewer]);
   failPut = false;
   assert.deepEqual(await importV0Pages({ ...options, dryRun: false, blobs }), result('imported'));
   assert.equal(objects.size, 3);
@@ -188,8 +191,10 @@ test('PostgreSQL import should retain links, pinned bytes, order and ACLs, with 
     [{ grant_id: viewerGrant, role: 'viewer' }, { grant_id: commenterGrant, role: 'commenter' }]);
   assert.deepEqual((await pool.query('SELECT * FROM pages_app.invitations')).rows, [{ artifact_id: pageId,
     grant_id: pendingGrant, email: address, grantor_id: ownerId, role: 'commenter', expires_at: new Date(expires) }]);
-  assert.deepEqual((await pool.query('SELECT user_ref, display_name FROM pages_app.artifact_principals')).rows,
-    [{ user_ref: viewerRef, display_name: 'Lecteur' }]);
+  assert.deepEqual((await pool.query('SELECT user_ref, display_name, verified_email_at FROM pages_app.artifact_principals WHERE actor_id=$1',
+    [viewer])).rows, [{ user_ref: viewerRef, display_name: 'Lecteur', verified_email_at: new Date(createdAt) }]);
+  assert.deepEqual((await pool.query('SELECT actor_id, email FROM pages_app.artifact_principals WHERE actor_id != $1 ORDER BY actor_id',
+    [viewer])).rows, [ownerId, commenter].sort().map((actor_id) => ({ actor_id, email: '' })));
   assert.deepEqual((await pool.query('SELECT reader_account_id, artifact_id, scope_version FROM artifacts.reader_consents')).rows,
     [{ reader_account_id: viewer, artifact_id: pageId, scope_version: releaseA }]);
   const { rows: [journal] } = await pool.query('SELECT display_title, releases, grant_audit FROM pages_app.v0_imports WHERE artifact_id=$1', [pageId]);
@@ -222,33 +227,31 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   const { source, store, history, a, b, icon, put } = await fixture(idp.issuer);
   const ownerKey = userKeyFor(idp.issuer, 'owner');
   const viewerKey = userKeyFor(idp.issuer, 'viewer');
-  await put(prefix + '/directory/' + ownerKey + '.json', {
-    iss: idp.issuer, sub: 'owner', displayName: 'Owner', email: 'owner@example.test',
-    userRef: randomUUID(), verifiedEmailAt: Date.parse(createdAt),
+  const formerKey = userKeyFor(idp.issuer, 'former-holder');
+  const staleEmail = 'recycled@example.test';
+  const staleDate = new Date(Date.now() - 31 * 86_400_000);
+  await put(prefix + '/directory/' + formerKey + '.json', {
+    iss: idp.issuer, sub: 'former-holder', displayName: 'Former holder', email: staleEmail,
+    userRef: randomUUID(), verifiedEmailAt: staleDate.getTime(),
   });
   for (const principalId of [ownerKey, viewerKey]) {
     await put(pageRoot + '/consents/' + releaseB + '/' + principalId + '.json', {});
   }
 
-  const storage = await startStorage(t, store);
-  await prepareV0Import(pool);
-  const manifest = await inventoryV0Pages(source, prefix);
-  const blobs = {
-    getBlob: async (key: string) => (await store.get(key))?.bytes,
-    putBlob: (key: string, bytes: Uint8Array) => store.put(key, { bytes, contentType: 'application/octet-stream' }),
-  };
-  await importV0Pages({ pool, scope: 'pages-preprod', source, prefix, manifest, history, blobs, dryRun: false });
-  store.ops.length = 0;
+  const storage = await startStorage(t, store, { bucket: 'legacy-source', writerKey: 'legacy-metadata', readerKey: 'legacy-raw' });
+  const target = await startStorage(t, new FakeS3Store(), { bucket: 'v1-target', writerKey: 'artifact-writer', readerKey: 'artifact-reader' });
 
-  async function start(mode: 'off' | 'readonly' | 'on') {
+  async function start(mode: 'off' | 'readonly' | 'on', readyStatus = 200, tier = site) {
+    const tierHost = new URL(tier).host;
     const server = createPagesServer({ log: () => {}, env: {
-      PAGES_ARTIFACTS: mode, PUBLIC_URL: site, PAGES_RAW_BASE: rawBase, OIDC_ISSUER: idp.issuer,
-      ...(mode !== 'off' && { DATABASE_URL: url }),
-      S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'pages',
-      // v1 must start with no v0 storage configuration.
-      ...(mode === 'off' && { S3_PREFIX: prefix }),
-      S3_WRITER_ACCESS_KEY: 'writer', S3_WRITER_SECRET_KEY: 'writer-secret',
-      S3_READER_ACCESS_KEY: 'reader', S3_READER_SECRET_KEY: 'reader-secret',
+      PAGES_ARTIFACTS: mode, PUBLIC_URL: tier, PAGES_RAW_BASE: tierHost, OIDC_ISSUER: idp.issuer, DATABASE_URL: url,
+      ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'on',
+      S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'legacy-source', S3_PREFIX: prefix,
+      S3_WRITER_ACCESS_KEY: 'legacy-metadata', S3_WRITER_SECRET_KEY: 'legacy-writer-secret',
+      S3_READER_ACCESS_KEY: 'legacy-raw', S3_READER_SECRET_KEY: 'legacy-reader-secret',
+      PAGES_V1_S3_ENDPOINT: target.endpoint, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'v1-target',
+      PAGES_V1_S3_WRITER_ACCESS_KEY: 'artifact-writer', PAGES_V1_S3_WRITER_SECRET_KEY: 'artifact-writer-secret',
+      PAGES_V1_S3_READER_ACCESS_KEY: 'artifact-reader', PAGES_V1_S3_READER_SECRET_KEY: 'artifact-reader-secret',
       READER_TICKET_HMAC_KEY: '02'.repeat(32), SESSION_ENCRYPTION_KEY: '01'.repeat(32),
     } }).listen(0, '127.0.0.1');
     t.after(() => { server.close(); server.closeAllConnections(); });
@@ -256,7 +259,12 @@ test('switches imported links, grants, versions, creation and MCP together, and 
     const address = server.address();
     assert.ok(address && typeof address !== 'string');
     const call = client(address.port);
-    assert.equal((await call('/readyz')).status, 200);
+    assert.equal((await call('/healthz', { host: tierHost })).status, 200);
+    assert.equal((await call('/readyz', { host: tierHost })).status, readyStatus);
+    if (readyStatus !== 200) {
+      assert.equal((await call('/p/' + pageId, { host: tierHost })).status, 503);
+      assert.equal((await call('/upload/publish', { host: tierHost, method: 'POST' })).status, 503);
+    }
     return call;
   }
 
@@ -286,9 +294,40 @@ test('switches imported links, grants, versions, creation and MCP together, and 
     checkVersions(JSON.parse(rpc.body).result.structuredContent.output);
   }
 
+  for (const mode of ['readonly', 'on'] as const) await start(mode, 503);
+  assert.equal((await pool.query("SELECT to_regnamespace('artifacts') AS schema")).rows[0].schema, null);
+  assert.equal((await pool.query("SELECT to_regnamespace('pages_app') AS schema")).rows[0].schema, null);
+  await prepareV0Import(pool);
+  const manifest = await inventoryV0Pages(source, prefix);
+  let interrupt = true;
+  const blobs = {
+    async getBlob(key: string) {
+      if (interrupt && (await pool.query('SELECT 1 FROM pages_app.v0_imports WHERE artifact_id=$1', [pageId])).rowCount) {
+        throw new Error('simulated interruption after first page');
+      }
+      return (await target.store.get(key))?.bytes;
+    },
+    putBlob: (key: string, bytes: Uint8Array) => target.store.put(key, { bytes, contentType: 'application/octet-stream' }),
+  };
+  const options = { pool, scope: 'pages-preprod' as const, source, prefix, manifest, history, blobs, dryRun: false as const };
+  await assert.rejects(importV0Pages(options), /simulated interruption after first page/);
+  assert.equal((await pool.query('SELECT 1 FROM pages_app.v0_imports')).rowCount, 1);
+  assert.equal((await pool.query('SELECT 1 FROM pages_app.v0_import_completions')).rowCount, 0);
+  for (const mode of ['readonly', 'on'] as const) await start(mode, 503);
+  interrupt = false;
+  await importV0Pages(options);
+  const completion = await pool.query('SELECT storage_scope_id, page_count, manifest_digest FROM pages_app.v0_import_completions');
+  assert.equal(completion.rows[0].storage_scope_id, 'pages-preprod');
+  assert.equal(completion.rows[0].page_count, 2);
+  assert.match(completion.rows[0].manifest_digest, /^[0-9a-f]{64}$/);
+  await start('readonly', 503, 'https://pages.sent-tech.ca');
+  await start('on', 503, 'https://pages.sent-tech.ca');
+  store.ops.length = 0;
+
   const frozen = await start('readonly');
   const frozenOwner = await login(frozen, 'owner');
   const frozenViewer = await login(frozen, 'viewer');
+  const frozenCommenter = await login(frozen, 'commenter');
   const frozenPending = await login(frozen, 'future');
   assert.equal(JSON.parse((await get(frozen, frozenOwner, '/auth/me')).body).readOnly, true);
   await versions(frozen, frozenOwner);
@@ -301,6 +340,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   assert.equal(pinned.releaseId, releaseA);
   assert.equal((await get(frozen, frozenViewer, '/p/' + pageId + '?releaseId=' + releaseA)).headers.location, '/p/' + releaseA);
   assert.equal((await get(frozen, frozenPending, '/p/' + pageId)).status, 404);
+  assert.equal((await get(frozen, frozenCommenter, '/p/' + pageId)).status, 200);
   assert.equal((await pool.query('SELECT 1 FROM pages_app.artifact_principals WHERE actor_id=$1',
     [userKeyFor(idp.issuer, 'future')])).rowCount, 0);
   const access = '/api/artifacts_list_access?pageId=' + pageId;
@@ -326,6 +366,51 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   const viewerSession = await login(active, 'viewer');
   const commenterSession = await login(active, 'commenter');
   const outsider = await login(active, 'outsider');
+  const adminSession = await login(active, 'admin');
+  assert.equal((await get(active, frozenPending, '/auth/me')).status, 401);
+  const pendingPage = await get(active, frozenPending, '/p/' + pageId);
+  assert.equal(pendingPage.status, 302);
+  assert.match(pendingPage.headers.location!, /^\/auth\/login\?/);
+  const invited = await login(active, 'future');
+  assert.equal((await get(active, invited, '/p/' + pageId)).status, 200);
+  assert.equal((await pool.query('SELECT role FROM pages_app.access_roles WHERE grant_id=$1',
+    [pendingGrant])).rows[0]?.role, 'commenter');
+  assert.equal(JSON.parse((await get(active, ownerSession, '/auth/me')).body).browserUpload, false);
+  assert.equal((await post(active, ownerSession, '/api/artifacts_create_upload_page', { artifactId: pageId })).status, 503);
+  assert.equal((await get(active, ownerSession, '/api/v1/artifacts/upload/' + randomUUID())).status, 503);
+  const lists = [
+    await get(active, ownerSession, '/api/pages'),
+    await get(active, adminSession, '/admin/pages'),
+  ];
+  for (const list of lists) {
+    assert.equal(list.status, 200);
+    assert.deepEqual(JSON.parse(list.body).map(({ title }: { title: string }) => title), [title, title + 'suite']);
+  }
+  assert.equal((await get(active, adminSession, '/p/' + pageId)).status, 404);
+  assert.equal((await get(active, adminSession, access)).status, 200);
+  assert.equal((await post(active, adminSession, '/api/artifacts_set_access', { pageId, grantId: pendingGrant, role: 'viewer' })).status, 204);
+  assert.equal((await post(active, adminSession, '/api/artifacts_set_access', { pageId, grantId: pendingGrant, role: 'commenter' })).status, 403);
+  assert.equal((await post(active, adminSession, '/api/artifacts_set_access', { pageId, email: 'someone@example.test' })).status, 403);
+  assert.equal((await post(active, adminSession, '/api/artifacts_set_access', { pageId, revoke: pendingGrant })).status, 204);
+  assert.deepEqual((await pool.query('SELECT action FROM pages_app.access_audit WHERE actor_id=$1 AND grant_id=$2 ORDER BY id',
+    [userKeyFor(idp.issuer, 'admin'), pendingGrant])).rows, [{ action: 'viewer' }, { action: 'revoke' }]);
+  assert.equal((await get(active, invited, '/p/' + pageId)).status, 404);
+
+  assert.equal((await pool.query('SELECT verified_email_at FROM pages_app.artifact_principals WHERE actor_id=$1',
+    [formerKey])).rows[0].verified_email_at.getTime(), staleDate.getTime());
+  assert.equal((await post(active, ownerSession, '/api/artifacts_set_access', { pageId, email: staleEmail, role: 'viewer' })).status, 204);
+  assert.equal((await pool.query('SELECT 1 FROM pages_app.invitations WHERE artifact_id=$1 AND email=$2', [pageId, staleEmail])).rowCount, 1);
+  assert.equal((await pool.query('SELECT 1 FROM pages_app.access_roles WHERE principal_id=$1', [formerKey])).rowCount, 0);
+  const recycled = await login(active, 'new-holder', staleEmail);
+  assert.equal((await get(active, recycled, '/p/' + pageId)).status, 200);
+  await login(active, 'former-holder', 'former@example.test');
+  assert.equal((await pool.query('SELECT email FROM pages_app.artifact_principals WHERE actor_id=$1',
+    [formerKey])).rows[0].email, 'former@example.test');
+  await signIn(active, (url) => idp.authorize(url, {
+    claims: { sub: 'former-holder', email: 'former@example.test', email_verified: false },
+  }));
+  assert.deepEqual((await pool.query('SELECT email, verified_email_at FROM pages_app.artifact_principals WHERE actor_id=$1',
+    [formerKey])).rows[0], { email: '', verified_email_at: null });
   await versions(active, ownerSession);
   assert.equal((await get(active, outsider, '/p/' + pageId)).status, 404);
   const current = await readPublishedPage(active, viewerSession, pageId, { expectedHtml: b.bytes.toString() });
@@ -359,19 +444,39 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   assert.equal(assets.status, 200, assets.body);
   assert.ok(JSON.parse(assets.body).output.assets.some(({ path }: { path: string }) => path === 'index.html'));
   assert.equal((await publish(b.bytes, b.mime, undefined, '&pageId=' + pageId)).status, 400);
+  const versionKey = randomUUID();
+  const edition = '&pageId=' + pageId + '&expectedCurrentReleaseId=' + releaseB;
+  const next = await publish(a.bytes, a.mime, versionKey, edition);
+  assert.equal(next.status, 201, next.body);
+  assert.equal(JSON.parse(next.body).artifactId, pageId);
+  assert.equal((await publish(a.bytes, a.mime, versionKey, edition)).status, 201);
+  assert.equal((await publish(b.bytes, b.mime, randomUUID(), edition)).status, 409);
+  const nextGate = JSON.parse((await get(active, ownerSession, '/reader-gate?pageId=' + pageId)).body);
+  assert.notEqual(nextGate.releaseId, releaseB);
+  assert.equal(nextGate.page.title, 'New');
   assert.ok(!store.ops.some(({ key }) => key.startsWith(prefix + '/')), 'v1 never reads or mutates the frozen v0 prefix');
+  assert.deepEqual(new Set(target.requests.map(({ accessKey }) => accessKey)), new Set(['artifact-writer', 'artifact-reader']));
 
+  assert.equal((await post(active, viewerSession, '/auth/logout', {})).status, 200);
+  assert.equal((await get(active, viewerSession, '/auth/me')).status, 401);
   store.ops.length = 0;
+  const targetRequests = target.requests.length;
   const rollback = await start('off');
-  // The existing sealed session works with the original v0 owner/grants again.
-  const restored = await readPublishedPage(rollback, viewerSession, pageId, { expectedHtml: b.bytes.toString() });
+  assert.equal((await get(rollback, viewerSession, '/auth/me')).status, 401);
+  assert.equal((await get(rollback, ownerSession, '/auth/me')).status, 401);
+  const rollbackOwner = await login(rollback, 'owner');
+  const rollbackViewer = await login(rollback, 'viewer');
+  const rollbackOutsider = await login(rollback, 'outsider');
+  const restored = await readPublishedPage(rollback, rollbackViewer, pageId, { expectedHtml: b.bytes.toString() });
   assert.equal(restored.releaseId, releaseB);
-  assert.equal((await get(rollback, outsider, '/p/' + pageId)).status, 404);
-  assert.equal((await get(rollback, ownerSession, '/p/' + newArtifactId)).status, 404);
-  assert.equal((await get(rollback, ownerSession, '/p/' + releaseA)).status, 404);
+  assert.equal((await get(rollback, rollbackOutsider, '/p/' + pageId)).status, 404);
+  assert.equal((await get(rollback, rollbackOwner, '/p/' + newArtifactId)).status, 404);
+  assert.equal((await get(rollback, rollbackOwner, '/p/' + releaseA)).status, 404);
   assert.equal((await mcp(rollback, 'tools/list')).status, 404);
   assert.equal((await post(rollback, ownerSession, '/upload/publish?title=Frozen', {})).status, 503);
   assert.equal((await post(rollback, ownerSession, '/api/artifacts_set_access', { pageId, revoke: viewerGrant })).status, 503);
   assert.ok(store.ops.length > 0 && store.ops.every(({ op, key }) =>
     ['get', 'head', 'list'].includes(op) && key.startsWith(prefix + '/')));
+  assert.deepEqual(new Set(storage.requests.map(({ accessKey }) => accessKey)), new Set(['legacy-metadata', 'legacy-raw']));
+  assert.equal(target.requests.length, targetRequests);
 });

@@ -1,14 +1,16 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createKeyMutex } from '@sentropic/artifacts/server/ports';
 import { createShell, pageIdPattern } from '../shell/svelte/host.ts';
 import { createOidcSession } from './adapters/oidc.ts';
 import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
 import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
+import { createV0CommentsAuthority } from './comments-authority-v0.ts';
 import { openPagesComments, pagesCommentsConfigured } from './comments/comments.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
-import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp } from './router.ts';
-import { openPagesArtifacts, pagesArtifactsMode } from './v1/artifacts.ts';
+import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp, RequestError } from './router.ts';
+import { artifactStorageEnv, openPagesArtifacts, pagesArtifactsMode } from './v1/artifacts.ts';
 import { createArtifactCommentsAuthority } from './v1/comments-authority.ts';
 import { createPagesModeration } from './v1/moderation.ts';
 import { createPagesReader } from './v1/reader.ts';
@@ -29,13 +31,20 @@ const secretNames = [
   'SESSION_ENCRYPTION_KEY', 'PREVIOUS_SESSION_ENCRYPTION_KEY', 'READER_TICKET_HMAC_KEY', 'ADMIN_EMAILS',
   'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET',
   'S3_WRITER_ACCESS_KEY', 'S3_WRITER_SECRET_KEY', 'S3_READER_ACCESS_KEY', 'S3_READER_SECRET_KEY',
-  'DATABASE_URL', 'COMMENTS_CURSOR_KEY',
+  ...Object.values(artifactStorageEnv),
+  'DATABASE_URL', 'PAGES_V0_COMMENTS_DATABASE_URL', 'COMMENTS_CURSOR_KEY',
 ];
 
 function secretKey(name: string, value = '') {
   if (/^[0-9a-f]{64}$/i.test(value)) return Buffer.from(value, 'hex');
   if (/^[A-Za-z0-9_-]{43}$/.test(value) || /^[A-Za-z0-9+/]{43}=$/.test(value)) return Buffer.from(value, 'base64');
   throw new Error(`${name} must encode 32 bytes in hex or base64`);
+}
+
+function limit(name: string, value: string | undefined, fallback: number) {
+  const number = Number(value ?? fallback);
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error(`${name} must be a positive integer`);
+  return number;
 }
 
 async function send(req: IncomingMessage, res: ServerResponse, response: Response) {
@@ -77,7 +86,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         const sharing = createPagesSharing(host);
         const readOnly = mode === 'readonly';
         const auth = createOidcSession({
-          ...sessionOptions, sessions: reader.sessions,
+          ...sessionOptions, sessions: reader.sessions, sessionAudience: readOnly ? 'v1-readonly' : 'v1',
           recordSignIn: readOnly ? undefined : async (session) => {
             await host.recordSignIn(session);
             await sharing.redeem(session);
@@ -85,12 +94,12 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         });
         const authority = createArtifactCommentsAuthority(host, reader);
         const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver,
-          decisions: { resolve: async () => null } }, { authority, readOnly });
+          decisions: { resolve: async () => null } }, { authority, readOnly, artifactAuthority: true });
         return {
           comments, artifacts,
           siteRoute: createSiteRouter({
-            shell, auth, zip,
-            v1: { artifacts: { ...artifacts, actor: auth.artifactsActor }, reader, sharing, comments,
+            shell, auth, zip, comments,
+            v1: { artifacts: { ...artifacts, actor: auth.artifactsActor }, reader, sharing, browserUpload: artifacts.browserUpload,
               moderation: createPagesModeration(host), countUpload: artifacts.countUpload,
               publishUploadedFiles: artifacts.publishUploadedFiles, readOnly },
             ready: async () => {
@@ -104,24 +113,41 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
 
       const { writer, reader, prefix } = createS3ClientsFromEnv({ ...env }, (input, init) =>
         s3Fetch(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) }));
-      const access = createPageAccess(writer, prefix);
+      const readOnly = mode === 'off';
+      const pageWrites = createKeyMutex();
+      const access = createPageAccess(writer, prefix, pageWrites);
+      const pages = createPageStore(writer, {
+        prefix, maxPagesPerUser: limit('PAGES_MAX_PAGES_PER_USER', env.PAGES_MAX_PAGES_PER_USER, 50),
+      });
+      const hasConsent = async (page: PageMetadata, actor: SiteActor) => !!await writer.head(consentKey(prefix, page, actor));
+      const scope = site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod';
+      const authority = createV0CommentsAuthority(scope, pages, access, hasConsent);
+      const commentsEnv = { ...env, DATABASE_URL: env.PAGES_V0_COMMENTS_DATABASE_URL || env.DATABASE_URL };
+      const comments = openPagesComments(commentsEnv, { capabilities: authority.capabilities, resolver: authority.resolver,
+        decisions: { resolve: async () => null } }, { authority, readOnly });
       const { issuer: tickets, verifier } = createReaderGrant(readerKey);
       return {
+        comments,
         siteRoute: createSiteRouter({
-          shell, auth: createOidcSession(sessionOptions), zip,
-          rollback: {
-            pages: createPageStore(writer, prefix), reader, tickets, access,
-            hasConsent: async (page: PageMetadata, actor: SiteActor) => !!await writer.head(consentKey(prefix, page, actor)),
+          shell, auth: createOidcSession({ ...sessionOptions, recordSignIn: readOnly ? undefined : access.recordSignIn }), zip, comments,
+          legacy: {
+            pages, reader, tickets, access, hasConsent, pageWrites, readOnly,
+            grantConsent: (page, actor) =>
+              writer.put(consentKey(prefix, page, actor), { contentType: 'application/json', bytes: Buffer.from('{}') }),
+            uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
+            lookupAttemptsPerHour: limit('PAGES_LOOKUP_ATTEMPTS_PER_HOUR', env.PAGES_LOOKUP_ATTEMPTS_PER_HOUR, 30),
           },
           ready: () => writer.list(prefix + '/pages/.readiness/'),
         }),
-        rawRoute: createRawRouter(site, { reader, verifier, access }),
+        rawRoute: createRawRouter(site, { reader, verifier, access, readOnly, commentsEnabled: comments.enabled,
+          isCurrentRelease: async (id, releaseId) => (await pages.getPage(id))?.releaseId === releaseId }),
       };
     } finally {
       for (const name of secretNames) delete env[name];
     }
   }
   const { siteRoute, rawRoute, comments, artifacts } = adapters();
+  const requireImport = async () => artifacts?.ready.catch(() => { throw new RequestError(503, 'storage_unavailable'); });
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const host = req.headersDistinct.host?.length === 1 ? req.headers.host : undefined;
@@ -142,10 +168,10 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       if ((!rawId && !isSite) || !target.startsWith('/') || target.startsWith('//') || /[\\#\u0000-\u0020\u007f]/u.test(target)) {
         result = Response.json({ code: 'not_found' }, { status: 404 });
       } else if (rawId) {
-        await artifacts?.ready;
+        await requireImport();
         result = await rawRoute({ req, target, path, origin: shell.rawOrigin(rawId) }, rawId);
       } else {
-        if (path !== '/healthz' && path !== '/readyz') await artifacts?.ready;
+        if (path !== '/healthz' && path !== '/readyz') await requireImport();
         result = await siteRoute({ req, target, path, origin: site });
       }
     } catch (error) {

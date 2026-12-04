@@ -14,11 +14,13 @@
 
   type Recipient = { email: string } | { userRef: string };
   type Suggestion = ComboboxOption & { detail: string; confirmation?: string; recipient: Recipient };
-  let { title, author, owner, onclose }: {
+  let { pageId, title, author, owner, onclose, moderation = false }: {
+    pageId: string;
     title: string;
-    author: string;
-    owner: { emailHint: string; isYou: boolean };
+    author?: string;
+    owner?: { emailHint: string; isYou: boolean };
     onclose: () => void;
+    moderation?: boolean;
   } = $props();
 
   let input = $state('');
@@ -79,11 +81,11 @@
     const q = query;
     lookup = undefined;
     lookupError = '';
-    if (!searching) return;
+    if (moderation || !searching) return;
     const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const results = await sharing.lookupPeople(q, controller.signal);
+        const results = await sharing.lookupPeople(pageId, q, controller.signal);
         if (!controller.signal.aborted) lookup = { query: q, people: results };
       } catch (cause) {
         if (!controller.signal.aborted) lookupError = lookupMessage(cause, $translate('La recherche a échoué.', 'Search failed.'));
@@ -109,7 +111,7 @@
   }
 
   onMount(() => {
-    void run(async () => { access = await sharing.listAccess(); }, $translate('Impossible de charger les accès.', 'Access could not be loaded.'));
+    void run(async () => { access = await sharing.listAccess(pageId); }, $translate('Impossible de charger les accès.', 'Access could not be loaded.'));
   });
 
   // The Combobox writes the chosen label into the input before calling onchange, which
@@ -124,13 +126,13 @@
 
   function change(change: PageAccessChange, resetRecipient = false) {
     void run(async () => {
-      await sharing.setAccess(change);
+      await sharing.setAccess(pageId, change);
       if (resetRecipient) {
         selected = undefined;
         input = '';
         addRole = 'commenter';
       }
-      access = await sharing.listAccess();
+      access = await sharing.listAccess(pageId);
     }, $translate('Impossible de modifier le partage.', 'Sharing could not be updated.'));
   }
 
@@ -163,9 +165,11 @@
   <option value="commenter">{$translate('Commentateur', 'Commenter')}</option>
 {/snippet}
 
-<Modal open class="share-dialog" title={$translate(`Partager « ${title} »`, `Share “${title}”`)}
+<Modal open class="share-dialog" title={moderation ? $translate(`Gérer les accès à « ${title} »`, `Manage access to “${title}”`) :
+  $translate(`Partager « ${title} »`, `Share “${title}”`)}
   closeLabel={$translate('Fermer', 'Close')} {onclose}>
   <div class="share-body">
+    {#if !moderation}
     <form class="share-form" onsubmit={share}>
       <DirectoryCombobox
         class="share-search"
@@ -195,11 +199,13 @@
       </Select>
       <Button type="submit" disabled={busy || !recipient}>{$translate('Partager', 'Share')}</Button>
     </form>
+    {/if}
 
     {#if error}<Alert tone="error" title={error} />{/if}
     <section aria-labelledby="share-access-label">
       <h3 class="share-access-label" id="share-access-label">{$translate('Accès', 'Access')}</h3>
       <ul class="access-list" role="list" aria-labelledby="share-access-label">
+        {#if owner && author}
         <li>
           <Avatar name={author} shape="circle" aria-hidden="true" />
           <div>
@@ -208,6 +214,7 @@
           </div>
           <Tag class="share-owner-role">{$translate('Propriétaire', 'Owner')}</Tag>
         </li>
+        {/if}
         {#each access as entry (entry.grantId)}
           {@const name = entry.pending ? $translate('Invité', 'Guest') : entry.displayName}
           {@const identity = entry.pending ? entry.emailHint : name}
@@ -217,10 +224,20 @@
               <span>{name}{entry.pending ? ` · ${$translate('en attente de première connexion', 'awaiting first sign-in')}` : ''}</span>
               {#if entry.emailHint}<span class="share-detail">{entry.emailHint}</span>{/if}
             </div>
-            <Select size="sm" aria-label={$translate(`Rôle de ${identity}`, `Role for ${identity}`)} value={entry.role}
-              disabled={busy} onchange={(event) => updateRole(entry, event)}>
-              {@render roles()}
-            </Select>
+            {#if moderation}
+              {#if entry.role === 'commenter'}
+                <Button size="sm" variant="secondary" disabled={busy} onclick={() => change({ grantId: entry.grantId, role: 'viewer' })}>
+                  {$translate('Passer en lecteur', 'Change to viewer')}
+                </Button>
+              {:else}
+                <Tag>{$translate('Lecteur', 'Viewer')}</Tag>
+              {/if}
+            {:else}
+              <Select size="sm" aria-label={$translate(`Rôle de ${identity}`, `Role for ${identity}`)} value={entry.role}
+                disabled={busy} onchange={(event) => updateRole(entry, event)}>
+                {@render roles()}
+              </Select>
+            {/if}
             <Button size="sm" variant="ghost" disabled={busy} onclick={() => change({ revoke: entry.grantId })}
               aria-label={$translate(`Retirer ${identity}`, `Remove ${identity}`)}><span aria-hidden="true">✕</span></Button>
           </li>
@@ -230,9 +247,11 @@
   </div>
   {#snippet footer()}
     <div class="share-footer">
-      <p class="field-hint">{$translate('Seules les personnes listées peuvent ouvrir ce lien.', 'Only the people listed can open this link.')}</p>
-      <Button variant="secondary" onclick={copyLink}>{$translate('Copier le lien', 'Copy link')}</Button>
-      {#if copied}<p class="field-hint" role="status">{$translate('Lien copié.', 'Link copied.')}</p>{/if}
+      {#if !moderation}
+        <p class="field-hint">{$translate('Seules les personnes listées peuvent ouvrir ce lien.', 'Only the people listed can open this link.')}</p>
+        <Button variant="secondary" onclick={copyLink}>{$translate('Copier le lien', 'Copy link')}</Button>
+        {#if copied}<p class="field-hint" role="status">{$translate('Lien copié.', 'Link copied.')}</p>{/if}
+      {/if}
     </div>
   {/snippet}
 </Modal>

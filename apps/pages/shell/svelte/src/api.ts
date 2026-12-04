@@ -1,6 +1,6 @@
 import type { Account, ArtifactSession, PageAccessChange, PageAccessEntry, PageSummary, PagesApiPort, SharePerson, SiteLoginPort } from '../../../core/src/ports/pages.ts';
 
-export type SiteAccount = Account & { admin?: boolean; artifacts?: true; readOnly?: boolean };
+export type SiteAccount = Account & { admin?: boolean; artifacts?: true; readOnly?: boolean; browserUpload?: boolean };
 export const artifactId = typeof document === 'undefined' ? undefined : document.body.dataset.artifactId;
 const pageQuery = artifactId ? '?' + new URLSearchParams({ pageId: artifactId }) : '';
 
@@ -67,12 +67,16 @@ export function pageError(cause: unknown, fallback: string, messages: Record<str
 }
 
 export const sitePages = {
-  async publish(title: string, file: File, idempotencyKey: string) {
+  async publish(title: string, file: File, idempotencyKey: string, version?: { pageId: string; expectedCurrentReleaseId?: string }) {
     const extension = /\.(html|zip)$/i.exec(file.name)?.[1].toLowerCase();
     if (!extension) throw new Error('Choisissez un fichier .html ou .zip.');
     try {
       const query = new URLSearchParams();
       query.set('title', title);
+      if (version) {
+        query.set('pageId', version.pageId);
+        if (version.expectedCurrentReleaseId) query.set('expectedCurrentReleaseId', version.expectedCurrentReleaseId);
+      }
       const response = await fetch('/upload/publish?' + query, {
         method: 'POST', credentials: 'same-origin', body: file,
         headers: { 'Content-Type': extension === 'zip' ? 'application/zip' : 'text/html', 'Idempotency-Key': idempotencyKey },
@@ -86,18 +90,21 @@ export const sitePages = {
         rate_limited: 'Votre compte a atteint la limite d’envois par heure. Réessayez plus tard.',
         body_too_large: 'Le fichier dépasse la limite de 16 Mio.',
         invalid_bundle: 'Fichier invalide. Le ZIP doit contenir un index.html à la racine. Chaque fichier est limité à 4 Mio.',
+        pointer_conflict: 'La version courante a changé. Rouvrez la liste des versions.',
+        conflict: 'La version courante a changé. Rouvrez la liste des versions.',
       }));
     }
   },
+  owned: () => json<PageSummary[]>('/api/pages'),
   all: () => json<PageSummary[]>('/admin/pages'),
   delete: (artifactId: string) => mutate('/admin/pages/delete', { artifactId }),
 };
 
 export const sharing = {
-  lookupPeople: (q: string, signal: AbortSignal) =>
-    json<SharePerson[]>('/api/artifacts_lookup_people?' + new URLSearchParams({ pageId: artifactId ?? '', q }), undefined, signal),
-  listAccess: () => json<PageAccessEntry[]>('/api/artifacts_list_access' + pageQuery),
-  setAccess: (change: PageAccessChange) => mutate('/api/artifacts_set_access', { pageId: artifactId, ...change }),
+  lookupPeople: (pageId: string, q: string, signal: AbortSignal) =>
+    json<SharePerson[]>('/api/artifacts_lookup_people?' + new URLSearchParams({ pageId, q }), undefined, signal),
+  listAccess: (pageId: string) => json<PageAccessEntry[]>('/api/artifacts_list_access?' + new URLSearchParams({ pageId })),
+  setAccess: (pageId: string, change: PageAccessChange) => mutate('/api/artifacts_set_access', { pageId, ...change }),
 };
 
 export const pages: PagesApiPort = {
@@ -135,22 +142,6 @@ async function artifactTool<T>(name: string, input?: object) {
 }
 
 export const artifactPublication = {
-  async list() {
-    const entries: PageSummary[] = [];
-    let offset = 0;
-    let total = 0;
-    do {
-      const result = await artifactTool<{ total: number; artifacts: {
-        artifactId: string; title: string; createdAt: string; permissions: { write: boolean };
-      }[] }>('list', { limit: 50, offset });
-      total = result.total;
-      if (!result.artifacts.length) break;
-      offset += result.artifacts.length;
-      entries.push(...result.artifacts.filter(({ permissions }) => permissions.write)
-        .map(({ artifactId, title, createdAt }) => ({ id: artifactId, title, createdAt })));
-    } while (offset < total);
-    return entries;
-  },
   ensure: (title: string, key: string) => artifactTool<{ artifactId: string }>('ensure', {
     bindingName: key, idempotencyKey: key, title,
   }),
