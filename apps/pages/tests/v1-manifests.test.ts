@@ -7,7 +7,7 @@ import {
   apexAddressTypes, artifactId, handoffQuery, routes, secretNames, tiers, trunk,
 } from './fixtures/manifests/contract.ts';
 
-const { parseAllDocuments } = createRequire('/tmp/repo-lint/package.json')('yaml');
+const { parseAllDocuments } = createRequire(`${process.env.HOME}/repo-lint/package.json`)('yaml');
 const renderDir = process.env.PAGES_RENDERED_MANIFESTS;
 const stagedRequest = new URL('../deploy/v1/requests/sentropic-pages.md', import.meta.url);
 
