@@ -17,13 +17,20 @@ import { noncePattern } from '../reader-grant.ts';
 import { pageIdPattern } from '../../shell/svelte/host.ts';
 import { publishedIcon } from '../favicon.ts';
 import { GRANT_COOKIE_NAME } from '@sentropic/artifacts/content/headers';
+import { approvedImportQuery, type ImportApproval } from './cutover.ts';
 import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing.ts';
 
 export const readerScope = 'pages.read';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
-export async function revokeReaderSession(db: Pick<PoolClient, 'query'>, storageScopeId: string, id: string) {
-  await db.query('DELETE FROM pages_app.reader_sessions WHERE storage_scope_id=$1 AND session_id=$2', [storageScopeId, id]);
+export async function revokeReaderSession(db: Pick<PoolClient, 'query'>, storageScopeId: string, policyRevision: string,
+  approval: ImportApproval, id: string) {
+  // Retain proof of revocation until expiry so a lost logout response can be retried.
+  const { rowCount } = await db.query(`UPDATE pages_app.reader_sessions
+    SET revoked_at=COALESCE(revoked_at, statement_timestamp())
+    WHERE storage_scope_id=$1 AND session_id=$5 AND EXISTS (${approvedImportQuery})`,
+  [storageScopeId, policyRevision, approval.digest, approval.completionId, id]);
+  if (rowCount !== 1) throw new Error('Pages session registry could not confirm revocation');
 }
 
 export function pageDisplayTitle(title: string, importedTitle?: string | null) {
@@ -35,6 +42,7 @@ export type PagesReaderOptions = PagesSharingOptions & {
     blobs: Pick<ContentHandlerDeps['blobs'], 'getBlob' | 'getBlobRange'>;
   };
   profileDigest: string;
+  revokeSession(id: string): Promise<void>;
 };
 
 export function createPagesReader(options: PagesReaderOptions, site: string, secret: Uint8Array) {
@@ -77,7 +85,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
 
   async function liveSession(db: Pick<PoolClient, 'query'>, id: string, principal: string, lock = false) {
     return (await db.query(`SELECT 1 FROM pages_app.reader_sessions
-      WHERE storage_scope_id=$1 AND session_id=$2 AND principal_id=$3 AND expires_at>clock_timestamp()
+      WHERE storage_scope_id=$1 AND session_id=$2 AND principal_id=$3 AND expires_at>clock_timestamp() AND revoked_at IS NULL
       ${lock ? 'FOR SHARE' : ''}`, [storageScopeId, id, principal])).rows.length === 1;
   }
 
@@ -164,7 +172,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
           SELECT storage_scope_id,session_id FROM pages_app.reader_sessions WHERE expires_at<=clock_timestamp()
           ORDER BY expires_at LIMIT 100)`);
       },
-      revoke: (id: string) => revokeReaderSession(pool, storageScopeId, id),
+      revoke: options.revokeSession,
       active: (id: string, session: SiteSession) => liveSession(pool, id, principalOf(session)),
     },
     async gate(id: string, actor: SiteActor): Promise<ReaderGate | undefined> {

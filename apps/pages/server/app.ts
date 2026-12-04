@@ -11,8 +11,9 @@ import { openPagesComments, pagesCommentsConfigured } from './comments/comments.
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
 import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp, RequestError } from './router.ts';
-import { artifactStorageEnv, openPagesArtifacts, pagesArtifactsMode } from './v1/artifacts.ts';
+import { artifactStorageEnv, openPagesArtifacts, pagesArtifactsMode, policyRevision } from './v1/artifacts.ts';
 import { createArtifactCommentsAuthority } from './v1/comments-authority.ts';
+import { approvedV0Import } from './v1/cutover.ts';
 import { createPagesModeration } from './v1/moderation.ts';
 import { createPagesReader, revokeReaderSession } from './v1/reader.ts';
 import { createPagesSharing } from './v1/sharing.ts';
@@ -119,6 +120,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       });
       const hasConsent = async (page: PageMetadata, actor: SiteActor) => !!await writer.head(consentKey(prefix, page, actor));
       const scope = site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod';
+      const importApproval = approvedV0Import(env);
       const sessionPool = env.DATABASE_URL ? new pg.Pool({ connectionString: env.DATABASE_URL, max: 2, connectionTimeoutMillis: 2000 }) : undefined;
       sessionPool?.on('error', () => log('Pages session database connection failed'));
       const authority = createV0CommentsAuthority(scope, pages, access, hasConsent);
@@ -130,7 +132,8 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         comments, sessionPool,
         siteRoute: createSiteRouter({
           shell, auth: createOidcSession({ ...sessionOptions, recordSignIn: readOnly ? undefined : access.recordSignIn,
-            revokeSession: sessionPool && ((id) => revokeReaderSession(sessionPool, scope, id)) }), zip, comments,
+            revokeSession: sessionPool && importApproval &&
+              ((id) => revokeReaderSession(sessionPool, scope, policyRevision, importApproval, id)) }), zip, comments,
           legacy: {
             pages, reader, tickets, access, hasConsent, pageWrites, readOnly,
             grantConsent: (page, actor) =>
@@ -184,14 +187,23 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
     await send(req, res, result);
   }
 
+  const requests = new Set<Promise<void>>();
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
-    void handle(req, res).catch(() => {
+    const request = handle(req, res).catch(() => {
       log('Pages response failed');
       res.destroy();
-    });
+    }).finally(() => { requests.delete(request); });
+    requests.add(request);
   });
-  server.on('close', () => void comments?.close());
-  server.on('close', () => void sessionPool?.end().catch(() => log('Pages session database shutdown failed')));
-  server.on('close', () => void artifacts?.close().catch(() => log('Pages Artifacts shutdown failed')));
+  server.once('close', () => {
+    // A disconnected caller can leave a handler running after its socket closes.
+    const closeAdapters = () => {
+      void comments?.close().catch(() => log('Pages comments database shutdown failed'));
+      void sessionPool?.end().catch(() => log('Pages session database shutdown failed'));
+      void artifacts?.close().catch(() => log('Pages Artifacts shutdown failed'));
+    };
+    if (requests.size) void Promise.allSettled(requests).then(closeAdapters);
+    else closeAdapters();
+  });
   return server;
 }

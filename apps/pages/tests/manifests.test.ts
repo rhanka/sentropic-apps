@@ -92,7 +92,7 @@ test('the environment example uses a valid live v0 mode and separate v1 storage 
   // PREVIOUS_SESSION_ENCRYPTION_KEY is optional: set only during a session key rotation.
   const keys = [...Object.keys(runtimeConfig('prod', tiers.prod)), ...Object.values(secretKeys).flat(),
     ...Object.values(artifactStorageEnv), 'PREVIOUS_SESSION_ENCRYPTION_KEY', 'DATABASE_URL', 'PAGES_V0_IMPORT_DIGEST',
-    'PAGES_V0_COMMENTS_DATABASE_URL'];
+    'PAGES_V0_IMPORT_COMPLETION_ID', 'PAGES_V0_COMMENTS_DATABASE_URL'];
   assert.deepEqual(env, { ...Object.fromEntries(keys.map((key) => [key, ''])),
     PAGES_ARTIFACTS: 'legacy', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'off' });
   assert.equal(pagesArtifactsMode(env.PAGES_ARTIFACTS), 'legacy');

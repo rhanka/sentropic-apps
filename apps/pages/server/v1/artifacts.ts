@@ -29,8 +29,9 @@ import { userKeyFor } from '../adapters/s3.ts';
 import { ARTIFACT_READ_SCOPE, ARTIFACT_WRITE_SCOPE, type ArtifactActor, type ReleaseFile, type SiteSession } from '../ports.ts';
 import { RequestError } from '../router.ts';
 import { createPagesArtifactApplication } from './artifact-application.ts';
+import { approvedImportQuery, approvedV0Import } from './cutover.ts';
 import type { PagesModerationOptions } from './moderation.ts';
-import type { PagesReaderOptions } from './reader.ts';
+import { revokeReaderSession, type PagesReaderOptions } from './reader.ts';
 import { createPagesManagementUnit, finalizeClient, principalOf, transaction } from './sharing.ts';
 
 export type PagesArtifactsReaderHost = PagesReaderOptions & PagesModerationOptions & {
@@ -117,8 +118,9 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   const uploadAttempts = limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', 20);
   const lookups = limit('PAGES_LOOKUP_ATTEMPTS_PER_HOUR', 30);
   const connectionString = required('DATABASE_URL');
-  const importDigest = required('PAGES_V0_IMPORT_DIGEST');
-  if (!/^[0-9a-f]{64}$/.test(importDigest)) throw new Error('Invalid PAGES_V0_IMPORT_DIGEST');
+  const importApproval = approvedV0Import(env);
+  if (!importApproval) throw new Error('Valid PAGES_V0_IMPORT_DIGEST and PAGES_V0_IMPORT_COMPLETION_ID are required');
+  const approvalParams = [storageScopeId, policyRevision, importApproval.digest, importApproval.completionId];
   const endpoint = required(artifactStorageEnv.endpoint);
   const cookieSecret = createHmac('sha256', required('READER_TICKET_HMAC_KEY')).update('pages-artifact-upload/v1').digest();
   const region = required(artifactStorageEnv.region);
@@ -147,11 +149,7 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   const sweeper = createUploadSweeper({ sessions, staging, refs, pages: uploadPages });
   let sweep: Promise<unknown> | undefined;
   async function ready() {
-    const { rowCount } = await pool.query(`SELECT 1 FROM pages_app.v0_import_completions c
-      JOIN pages_app.artifact_policy p USING (storage_scope_id)
-      WHERE c.storage_scope_id=$1 AND p.revision=$2 AND c.manifest_digest=$3 AND c.page_count=(
-        SELECT count(*) FROM pages_app.v0_imports i WHERE i.storage_scope_id=c.storage_scope_id
-      )`, [storageScopeId, policyRevision, importDigest]);
+    const { rowCount } = await pool.query(approvedImportQuery, approvalParams);
     if (!rowCount) throw new Error('Pages Artifacts import is not ready');
   }
   const timer = mode === 'on' ? setInterval(() => {
@@ -332,6 +330,7 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   };
   const readerHost: PagesArtifactsReaderHost = {
     pool, storageScopeId, directory, coordinator, profileDigest: profile.profileDigest,
+    revokeSession: (id) => revokeReaderSession(pool, storageScopeId, policyRevision, importApproval, id),
     content: { acls: store, lifecycle, publication, blobs: rawReader }, recordSignIn,
     async approved(principalId, tx) {
       const { rows } = await (tx ?? db).query<{ approved: boolean }>(`SELECT approved FROM pages_app.artifact_principals

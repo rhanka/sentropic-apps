@@ -31,7 +31,7 @@ test('Pages installs the artifacts database twice and commits a replayable S3 pu
   const databaseUrl = new URL('/pages_pa1', testDatabaseUrl).href;
   const db = new Pool({ connectionString: databaseUrl });
   t.after(() => db.end());
-  const importDigest = await importEmptyPreprod(db);
+  const importEnv = await importEmptyPreprod(db);
   await importEmptyPreprod(db);
 
   const objects = new Map<string, Buffer>();
@@ -60,7 +60,7 @@ test('Pages installs the artifacts database twice and commits a replayable S3 pu
   assert.ok(address && typeof address !== 'string');
 
   const env = {
-    PAGES_ARTIFACTS: 'on', DATABASE_URL: databaseUrl, PAGES_V0_IMPORT_DIGEST: importDigest,
+    PAGES_ARTIFACTS: 'on', DATABASE_URL: databaseUrl, ...importEnv,
     PUBLIC_URL: 'https://preprod.pages.sent-tech.ca', OIDC_ISSUER: 'https://auth.sent-tech.ca',
     PAGES_MAX_PAGES_PER_USER: '1',
     READER_TICKET_HMAC_KEY: 'ab'.repeat(32),

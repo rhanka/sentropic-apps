@@ -4,6 +4,7 @@ import type { TestContext } from 'node:test';
 import { test } from 'node:test';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
+import { connect, createServer } from 'node:net';
 import { COMMENTS_CAPACITY } from '../server/comments/comments.ts';
 import { ATTRIBUTION, BODY_CODEC } from '../server/comments/validate-d12.ts';
 import { createCommentsPgDriver } from '../server/comments/driver.ts';
@@ -92,13 +93,37 @@ test('CP2b issues scoped daily grants and frozen v0 rollback retains authorized 
     { grantConsent: true, expectedHtml: commentedHtml, documentStatus: 403 });
   const viewerHeaders = { Cookie: viewerCookie };
   assert.equal(JSON.parse((await call(mount + '/context', { headers: viewerHeaders })).body).canComment, true);
+  // The same rollback instance must recover its stored annotation reads when
+  // the comments database becomes reachable after startup.
+  const upstream = new URL(databaseUrl);
+  let databaseUp = false;
+  let rejectStartup!: () => void;
+  const startupAttempt = new Promise<void>((resolve) => { rejectStartup = resolve; });
+  const proxy = createServer((socket) => {
+    if (!databaseUp) { socket.destroy(); rejectStartup(); return; }
+    const backend = connect(Number(upstream.port || 5432), upstream.hostname);
+    socket.pipe(backend).pipe(socket);
+    socket.on('close', () => backend.destroy());
+    socket.on('error', () => backend.destroy());
+    backend.on('error', () => socket.destroy());
+    backend.on('close', () => socket.destroy());
+  }).listen(0, '127.0.0.1');
+  t.after(() => { proxy.close(); });
+  await once(proxy, 'listening');
+  const proxyAddress = proxy.address();
+  assert.ok(proxyAddress && typeof proxyAddress !== 'string');
+  const commentsUrl = new URL(databaseUrl);
+  commentsUrl.host = `127.0.0.1:${proxyAddress.port}`;
   const { call: rollback } = await start(t, {
     ...commentsEnv, DATABASE_URL: 'postgres://127.0.0.1:1/unavailable',
-    PAGES_V0_COMMENTS_DATABASE_URL: databaseUrl, PAGES_ARTIFACTS: 'off',
+    PAGES_V0_COMMENTS_DATABASE_URL: commentsUrl.href, PAGES_ARTIFACTS: 'off',
   }, { idp, storage });
+  await startupAttempt;
   assert.equal(JSON.parse((await rollback(mount + '/context', { headers: viewerHeaders })).body).canComment, false);
   assert.deepEqual(JSON.parse((await rollback(labels, { headers: viewerHeaders })).body),
     { [principal]: 'Page Owner', [viewer]: 'Page Viewer' });
+  assert.equal((await rollback(mount + head, { headers: viewerHeaders })).status, 503);
+  databaseUp = true;
   assert.deepEqual(await rollback(mount + head, { headers: viewerHeaders }).then(({ status, body }) => [status, body]),
     await read(mount + head).then(({ status, body }) => [status, body]));
   assert.equal((await rollback(mount + head, { headers: { Cookie: otherCookie } })).status, 404);
@@ -152,9 +177,9 @@ test('comments admission runs before canonical storage and the page still render
   } finally { await admin.end(); }
   const url = new URL('/pages_cp1c_empty', databaseUrl).href;
   const prepared = new Pool({ connectionString: url });
-  const importDigest = await importEmptyPreprod(prepared).finally(() => prepared.end());
+  const importEnv = await importEmptyPreprod(prepared).finally(() => prepared.end());
   const { call, idp } = await start(t, {
-    PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: url, PAGES_V0_IMPORT_DIGEST: importDigest, COMMENTS_CURSOR_KEY: '03'.repeat(32),
+    PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: url, ...importEnv, COMMENTS_CURSOR_KEY: '03'.repeat(32),
   });
   const owner = await signIn(call, idp.authorize);
   const { artifactId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);
