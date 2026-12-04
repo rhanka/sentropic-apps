@@ -1,16 +1,22 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Alert, Button } from '@sentropic/design-system-svelte';
+  import { Alert, Button, CommentLayer, type CommentLayerFrameSource } from '@sentropic/design-system-svelte';
+  import type { ReviewComment } from '@sentropic/design-system-review-core';
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
   import { controlReaderBridge } from './reader-bridge.ts';
+  import { connectReviewFrame } from './review-frame.ts';
 
-  let { gate = $bindable(), accountReady, onLegacyAccount }: {
+  let { gate = $bindable(), accountReady, onLegacyAccount, comments = [] }: {
     gate?: ReaderGate;
     onLegacyAccount: (account: Account) => void;
     accountReady: ReturnType<typeof siteLogin.siteAccount>;
+    comments?: readonly ReviewComment[];
   } = $props();
+  let anchorSource = $state.raw<CommentLayerFrameSource | null>(null);
+  let reviewAccess = $state<{ principal: string; canComment: boolean }>();
+  let stopReview: (() => void) | undefined;
   let bridge = $state<HTMLIFrameElement>();
   let reading = $state(false);
   let handshake = $state(0);
@@ -28,6 +34,7 @@
     void load();
     return () => {
       disposed = true;
+      stopReview?.();
       clearTimeout(renewal);
       window.removeEventListener('message', onMessage);
     };
@@ -53,6 +60,7 @@
       }
     } catch (cause) {
       if (gate?.channel) {
+        resetReview();
         reading = false;
         gate = undefined;
         handleMessage = undefined;
@@ -66,6 +74,7 @@
   }
 
   function openRelease(id: string, access: ReaderGate) {
+    resetReview();
     handleMessage = controlReaderBridge(
       () => bridge,
       { artifactId: access.artifactId ?? id, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: access.channel ?? 'stable' },
@@ -82,6 +91,29 @@
       },
     );
     gate = access;
+  }
+
+  function resetReview() {
+    stopReview?.();
+    stopReview = undefined;
+    anchorSource = null;
+    reviewAccess = undefined;
+  }
+
+  async function reviewLoaded(event: Event) {
+    resetReview();
+    const access = gate;
+    const id = access?.artifactId ?? artifactId;
+    if (disposed || !reading || !access?.commentsEnabled || !id) return;
+    const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; });
+    if (!close) return;
+    stopReview = close;
+    try {
+      const response = await fetch(`/api/comments/${id}/context`, { headers: { 'x-pages-release': access.releaseId } });
+      if (!response.ok) return;
+      const context = await response.json();
+      if (stopReview === close && context.releaseId === access.releaseId) reviewAccess = context;
+    } catch { /* Reader access is independent of the review context. */ }
   }
 
   async function load() {
@@ -149,7 +181,19 @@
       <iframe bind:this={bridge} title={artifactId ? 'Connexion au lecteur' : 'Reader bridge'} src={gate.targetOrigin + '/_reader/bridge'} {sandbox} hidden></iframe>
     {/key}
     {#if reading}
-      <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={gate.targetOrigin + '/index.html'} {sandbox} allow="clipboard-write"></iframe>
+      {@const { targetOrigin } = gate}
+      {#snippet frame()}
+        <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={targetOrigin + '/index.html'} {sandbox} allow="clipboard-write" onload={reviewLoaded}></iframe>
+      {/snippet}
+      {#if gate.commentsEnabled}
+        <CommentLayer class="reader-review" mode="review" {frame} {anchorSource} {comments}
+          target={{ kind: 'artifact', id: gate.artifactId ?? artifactId ?? '' }} artifactVersion={gate.releaseId}
+          currentUser={{ actorId: reviewAccess?.principal ?? '', kind: 'human', displayLabel: $translate('Vous', 'You'), color: '#64748b' }}
+          canComment={!!anchorSource && reviewAccess?.canComment === true} panelOpen={comments.length > 0}
+          onCreate={() => { throw new Error($translate('L’envoi de commentaires est indisponible.', 'Comment submission is unavailable.')); }} />
+      {:else}
+        {@render frame()}
+      {/if}
     {/if}
   {/if}
 </main>
