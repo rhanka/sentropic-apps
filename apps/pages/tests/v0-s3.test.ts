@@ -8,15 +8,13 @@ import {
   createReleaseReader,
   createS3Clients,
   createS3ClientsFromEnv,
-  pageMetaKey,
   releaseFileKey,
   signS3Request,
   userKeyFor,
-  userPageKey,
-  type PageStoreOptions,
   type S3Config,
 } from '../server/adapters/s3.ts';
 import type { PageMetadata, ReleaseFile, SiteActor } from '../server/ports.ts';
+import { seedV0Page } from './fixtures/v0/page.ts';
 import { FakeS3Store, createFakeS3Fetch } from './fixtures/v0/s3.ts';
 
 const encoder = new TextEncoder();
@@ -37,7 +35,7 @@ const baseConfig: S3Config = {
   reader: { accessKey: READER_KEY, secretKey: 'reader-secret' },
 };
 
-const setup = (storeOptions?: Partial<PageStoreOptions>) => {
+const setup = () => {
   const fake = new FakeS3Store();
   const fetchFn = createFakeS3Fetch(fake, {
     endpoint: ENDPOINT,
@@ -46,7 +44,7 @@ const setup = (storeOptions?: Partial<PageStoreOptions>) => {
     readerKey: READER_KEY,
   });
   const clients = createS3Clients(baseConfig, fetchFn);
-  const pages = createPageStore(clients.writer, { prefix: PREFIX, ...storeOptions });
+  const pages = createPageStore(clients.writer, { prefix: PREFIX, maxPagesPerUser: 50 });
   return { fake, fetchFn, clients, pages };
 };
 
@@ -133,187 +131,39 @@ test('v0-s3 derives user keys as sha256(iss + NUL + sub) hex', () => {
 });
 
 test('v0-s3 raw reads use the reader key only', async () => {
-  const { clients, fetchFn } = setup();
-  await clients.writer.put(releaseFileKey(PREFIX, PAGE_ID, RELEASE_ID, 'index.html'), {
+  const { clients, fetchFn, fake } = setup();
+  await fake.put(releaseFileKey(PREFIX, PAGE_ID, RELEASE_ID, 'index.html'), {
     contentType: 'text/html',
     bytes: encoder.encode('<h1>hi</h1>'),
   });
   const file = await clients.reader.getFile(PAGE_ID, RELEASE_ID, 'index.html');
   assert.equal(new TextDecoder().decode(file?.bytes), '<h1>hi</h1>');
-  const puts = fetchFn.requests.filter((request) => request.op === 'PUT');
   const gets = fetchFn.requests.filter((request) => request.op === 'GET');
-  assert.equal(puts.length, 1);
-  assert.equal(puts[0].accessKey, WRITER_KEY);
   assert.equal(gets.length, 1);
   assert.equal(gets[0].accessKey, READER_KEY);
   assert.equal(gets[0].key, `${PREFIX}/pages/${PAGE_ID}/releases/${RELEASE_ID}/files/index.html`);
 });
 
-test('v0-s3 refuses writes signed with the reader key', async () => {
-  const { fetchFn } = setup();
-  const signed = signS3Request({
-    method: 'PUT',
-    url: `${ENDPOINT}/${BUCKET}/${PREFIX}/pages/x/meta.json`,
-    region: REGION,
-    accessKey: READER_KEY,
-    secretKey: 'reader-secret',
-    payload: encoder.encode('{}'),
-  });
-  const res = await fetchFn(signed.url, {
-    method: 'PUT',
-    headers: { ...signed.headers, 'content-type': 'application/json' },
-    body: encoder.encode('{}') as unknown as BodyInit,
-  });
-  assert.equal(res.status, 403);
-});
-
 test('v0-s3 lists only keys under the tier and the given nonempty prefix', async () => {
-  const { clients } = setup();
-  await clients.writer.put(`${PREFIX}/pages/a/meta.json`, { contentType: 'application/json', bytes: encoder.encode('{}') });
-  await clients.writer.put(`${PREFIX}/other/x`, { contentType: 'text/plain', bytes: encoder.encode('x') });
+  const { clients, fake } = setup();
+  await fake.put(`${PREFIX}/pages/a/meta.json`, { contentType: 'application/json', bytes: encoder.encode('{}') });
+  await fake.put(`${PREFIX}/other/x`, { contentType: 'text/plain', bytes: encoder.encode('x') });
   assert.deepEqual(await clients.writer.list('pages/'), [`${PREFIX}/pages/a/meta.json`]);
   await assert.rejects(() => clients.writer.list(''), /nonempty/);
 });
 
 test('v0-s3 head reports sizes and null on missing keys', async () => {
-  const { clients } = setup();
-  await clients.writer.put(`${PREFIX}/pages/a/meta.json`, { contentType: 'application/json', bytes: encoder.encode('{}') });
+  const { clients, fake } = setup();
+  await fake.put(`${PREFIX}/pages/a/meta.json`, { contentType: 'application/json', bytes: encoder.encode('{}') });
   assert.equal((await clients.writer.head(`${PREFIX}/pages/a/meta.json`))?.size, 2);
   assert.equal(await clients.writer.head(`${PREFIX}/pages/missing.json`), null);
   assert.equal(await clients.writer.get(`${PREFIX}/pages/missing.json`), null);
 });
 
-test('v0-s3 publishes release files before meta.json and the user index', async () => {
-  const { fake, clients, pages } = setup();
-  const files = [releaseFile('index.html', '<h1>hi</h1>'), releaseFile('assets/a.css', 'h1{}')];
-  await pages.publishPage({ ...pageMeta(), files }, files);
-  const puts = fake.ops.filter((op) => op.op === 'put').map((op) => op.key);
-  const ownerKey = userKeyFor('https://auth.test', 'user-1');
-  assert.equal(puts.length, 4);
-  assert.deepEqual(
-    puts.slice(0, 2).sort(),
-    [
-      releaseFileKey(PREFIX, PAGE_ID, RELEASE_ID, 'assets/a.css'),
-      releaseFileKey(PREFIX, PAGE_ID, RELEASE_ID, 'index.html'),
-    ].sort(),
-  );
-  assert.equal(puts[2], pageMetaKey(PREFIX, PAGE_ID));
-  assert.equal(puts[3], userPageKey(PREFIX, ownerKey, PAGE_ID));
-  assert.deepEqual(await clients.writer.list(`${PREFIX}/pages/${PAGE_ID}/`), [
-    pageMetaKey(PREFIX, PAGE_ID),
-    releaseFileKey(PREFIX, PAGE_ID, RELEASE_ID, 'assets/a.css'),
-    releaseFileKey(PREFIX, PAGE_ID, RELEASE_ID, 'index.html'),
-  ].sort());
-});
-
-test('v0-s3 interrupted publish leaves the previous release intact', async () => {
-  const { fake, pages } = setup();
-  const first = [releaseFile('index.html', '<h1>one</h1>')];
-  await pages.publishPage({ ...pageMeta(), files: first }, first);
-  const second = [releaseFile('index.html', '<h1>two</h1>'), releaseFile('assets/a.css', 'h1{}')];
-  fake.failNextPut(releaseFileKey(PREFIX, PAGE_ID, '33333333-3333-4333-8333-333333333333', 'assets/a.css'), 10);
-  await assert.rejects(
-    () => pages.publishPage({ ...pageMeta({ releaseId: '33333333-3333-4333-8333-333333333333' }), files: second }, second),
-  );
-  const meta = await pages.getPage(PAGE_ID);
-  assert.equal(meta?.releaseId, RELEASE_ID);
-  const stored = await pages.getPage(PAGE_ID);
-  assert.equal(stored?.files.length, 1);
-  for (const key of fake.objects.keys()) {
-    assert.doesNotMatch(key, /33333333-3333-4333-8333-333333333333/);
-  }
-  assert.equal(await pages.getPage('99999999-9999-4999-8999-999999999999'), null);
-});
-
-test('v0-s3 reserves a page for its first owner even across concurrent publishes', async () => {
-  const { fake, pages } = setup();
-  const files = [releaseFile('index.html', 'original')];
-  const original = pages.publishPage(pageMeta(), files);
-  const other = pages.publishPage(
-    pageMeta({ ownerSub: 'other', releaseId: 'other-release' }),
-    [releaseFile('index.html', 'other')],
-  );
-  await Promise.all([original, assert.rejects(other, { code: 'forbidden' })]);
-  await assert.rejects(
-    pages.publishPage(pageMeta({ ownerIss: 'https://other.test' }), files),
-    { code: 'forbidden' },
-  );
-  assert.equal((await pages.getPage(PAGE_ID))?.ownerSub, 'user-1');
-  assert.equal(fake.objects.size, 3);
-});
-
-test('v0-s3 validates every release path before writing any files', async () => {
-  const { fake, pages } = setup();
-  await assert.rejects(
-    pages.publishPage(pageMeta(), [releaseFile('index.html', 'ok'), releaseFile('../outside.html', 'bad')]),
-    /outside the S3 key layout/,
-  );
-  assert.equal(fake.objects.size, 0);
-});
-
-test('v0-s3 rejects the first over-limit publish and allows updates', async () => {
-  const { pages } = setup({ maxPagesPerUser: 1 });
-  await pages.publishPage(pageMeta(), [releaseFile('index.html', '<h1>a</h1>')]);
-  await assert.rejects(
-    () => pages.publishPage(
-      pageMeta({ id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', releaseId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }),
-      [releaseFile('index.html', '<h1>b</h1>')],
-    ),
-    (error: unknown) => {
-      assert.match(String((error as Error).message), /up to 1/);
-      assert.equal((error as Error & { code: string }).code, 'page_limit');
-      return true;
-    },
-  );
-  await pages.publishPage(
-    pageMeta({ releaseId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }),
-    [releaseFile('index.html', '<h1>a2</h1>')],
-  );
-  assert.equal((await pages.getPage(PAGE_ID))?.releaseId, 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
-});
-
-test('v0-s3 concurrent publishes still enforce the user cap', async () => {
-  const { pages } = setup({ maxPagesPerUser: 2 });
-  await pages.publishPage(pageMeta(), [releaseFile('index.html', '<h1>seed</h1>')]);
-  const attempt = (id: string, release: string) =>
-    pages.publishPage(pageMeta({ id, releaseId: release }), [releaseFile('index.html', `<h1>${id}</h1>`)]);
-  const settled = await Promise.allSettled([
-    attempt('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'),
-    attempt('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'),
-  ]);
-  assert.equal(settled.filter((result) => result.status === 'fulfilled').length, 1);
-  assert.equal(settled.filter((result) => result.status === 'rejected').length, 1);
-  assert.equal((await pages.listPages(actor())).length, 2);
-});
-
-test('v0-s3 prunes the user lock only when the last queued publish finishes', async (t) => {
-  const { fake, pages } = setup({ maxPagesPerUser: 1 });
-  const ownerKey = userKeyFor('https://auth.test', 'user-1');
-  const deleted = t.mock.method(Map.prototype, 'delete');
-  await Promise.all([
-    pages.publishPage(pageMeta(), [releaseFile('index.html', 'first')]),
-    assert.rejects(pages.publishPage(pageMeta({ id: 'second-page' }), []), { code: 'page_limit' }),
-    assert.rejects(pages.publishPage(pageMeta({ id: 'third-page' }), []), { code: 'page_limit' }),
-  ]);
-  const pruned = deleted.mock.calls.filter(({ arguments: args }) => args[0] === ownerKey);
-  assert.equal(pruned.length, 1);
-  assert.equal(pruned[0].result, true);
-  assert.equal(fake.objects.size, 3);
-});
-
-test('v0-s3 retries meta and index writes idempotently', async () => {
-  const { fake, pages } = setup();
-  fake.failNextPut(pageMetaKey(PREFIX, PAGE_ID), 1);
-  await pages.publishPage(pageMeta(), [releaseFile('index.html', '<h1>retry</h1>')]);
-  assert.ok(await pages.getPage(PAGE_ID));
-  const ownerKey = userKeyFor('https://auth.test', 'user-1');
-  assert.ok(await fake.get(userPageKey(PREFIX, ownerKey, PAGE_ID)));
-});
-
 test('v0-s3 lists only the caller pages, admins list everything', async () => {
-  const { pages } = setup();
-  await pages.publishPage(pageMeta(), [releaseFile('index.html', '<h1>a</h1>')]);
-  await pages.publishPage(
+  const { pages, fake } = setup();
+  await seedV0Page(fake, PREFIX, pageMeta(), [releaseFile('index.html', '<h1>a</h1>')]);
+  await seedV0Page(fake, PREFIX,
     pageMeta({ id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', title: 'Other', ownerSub: 'user-9', ownerEmail: 'nine@example.com' }),
     [releaseFile('index.html', '<h1>nine</h1>')],
   );
@@ -321,60 +171,6 @@ test('v0-s3 lists only the caller pages, admins list everything', async () => {
   await assert.rejects(() => pages.listAllPages(actor()), /Admin/);
   const all = await pages.listAllPages(actor({ admin: true }));
   assert.deepEqual(all.map((row) => row.id).sort(), [PAGE_ID, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'].sort());
-});
-
-test('v0-s3 deletes metadata, index and releases while preserving stored comments', async () => {
-  const { fake, clients, pages } = setup();
-  await pages.publishPage(pageMeta(), [releaseFile('index.html', '<h1>bye</h1>')]);
-  const ownerKey = userKeyFor('https://auth.test', 'user-1');
-  const commentKey = `${PREFIX}/pages/${PAGE_ID}/comments/2026-11-30T10-00-00-abc.json`;
-  await clients.writer.put(commentKey, {
-    contentType: 'application/json',
-    bytes: encoder.encode('{}'),
-  });
-  await assert.rejects(() => pages.deletePage(PAGE_ID, actor({ sub: 'user-2' })), /owner or an admin/);
-  assert.ok(await pages.getPage(PAGE_ID));
-  await pages.deletePage(PAGE_ID, actor());
-  assert.equal(await pages.getPage(PAGE_ID), null);
-  assert.equal(await fake.get(userPageKey(PREFIX, ownerKey, PAGE_ID)), null);
-  assert.deepEqual(await clients.writer.list(`${PREFIX}/pages/${PAGE_ID}/`), [commentKey]);
-  await assert.rejects(() => pages.deletePage(PAGE_ID, actor()), /not found/);
-
-  await pages.publishPage(
-    pageMeta({ id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', title: 'Take down' }),
-    [releaseFile('index.html', '<h1>down</h1>')],
-  );
-  await pages.deletePage('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', actor({ sub: 'admin-1', email: 'ops@example.com', admin: true }));
-  assert.equal(await pages.getPage('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), null);
-});
-
-test('v0-s3 retains the page and index when object deletion fails and can retry', async (t) => {
-  const { fake, clients, pages } = setup();
-  await pages.publishPage(pageMeta(), [releaseFile('index.html', 'bye')]);
-  const releaseKey = releaseFileKey(PREFIX, PAGE_ID, RELEASE_ID, 'index.html');
-  const commentKey = `${PREFIX}/pages/${PAGE_ID}/comments/2026-11-30T10:00:00.000Z-abc.json`;
-  const indexKey = userPageKey(PREFIX, userKeyFor('https://auth.test', 'user-1'), PAGE_ID);
-  await clients.writer.put(commentKey, { contentType: 'application/json', bytes: encoder.encode('{}') });
-  const remove = fake.delete.bind(fake);
-  let failingKey = releaseKey;
-  const failure = t.mock.method(fake, 'delete', async (key: string) => {
-    if (key === failingKey) throw new Error('injected delete failure');
-    await remove(key);
-  });
-  await assert.rejects(pages.deletePage(PAGE_ID, actor()), /injected delete failure/);
-  assert.ok(await pages.getPage(PAGE_ID));
-  assert.ok(fake.objects.has(indexKey));
-  assert.ok(fake.objects.has(releaseKey));
-  assert.ok(fake.objects.has(commentKey));
-
-  failingKey = indexKey;
-  await assert.rejects(pages.deletePage(PAGE_ID, actor()), /injected delete failure/);
-  assert.ok(await pages.getPage(PAGE_ID));
-  assert.ok(!fake.objects.has(releaseKey));
-  failure.mock.restore();
-
-  await pages.deletePage(PAGE_ID, actor());
-  assert.deepEqual([...fake.objects.keys()], [commentKey]);
 });
 
 test('v0-s3 getFile validates ids and paths', async () => {

@@ -1,4 +1,4 @@
-import { createHmac, createSecretKey, timingSafeEqual } from 'node:crypto';
+import { createHmac, createSecretKey, randomBytes, timingSafeEqual } from 'node:crypto';
 import { pageIdPattern } from '../shell/svelte/host.ts';
 import type { ReaderGrantScope, ReaderTicketIssuerPort } from './ports.ts';
 
@@ -19,11 +19,13 @@ export interface ReaderGrantVerifier {
 export function createReaderGrant(bytes: Uint8Array, now = Date.now) {
   if (bytes.byteLength !== 32) throw new Error('READER_TICKET_HMAC_KEY must be 32 bytes');
   const key = createSecretKey(bytes);
+  // Only this issuer shares the verifier's spent-ticket map.
+  const ticketKey = createHmac('sha256', key).update(randomBytes(32)).digest();
   const redeemedTickets = new Map<string, number>();
   let nextExpiry = Infinity;
 
   function sign(kind: 'ticket' | 'grant', payload: string) {
-    return createHmac('sha256', key).update(`${kind}.${payload}`).digest('base64url');
+    return createHmac('sha256', kind === 'ticket' ? ticketKey : key).update(`${kind}.${payload}`).digest('base64url');
   }
 
   function seal(kind: 'ticket' | 'grant', claims: Grant | Ticket) {

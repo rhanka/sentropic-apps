@@ -9,14 +9,14 @@ import { deleteConfirmationPath } from './delete-confirmation.ts';
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const uploadPath = new RegExp(`^/api/v1/artifacts/upload/(${uuid})(/exchange|/files|/files/(${uuid})/commit)?$`);
 const confirmationPath = new RegExp(`^${deleteConfirmationPath}(${uuid})$`);
-const mcpPath = '/api/v1/mcp/apps/pages';
+export const pagesMcpPath = '/api/v1/mcp/apps/pages';
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const readScope = 'pages:artifacts:read';
 const writeScope = 'pages:artifacts:write';
 
 type Application = ReturnType<typeof createPagesArtifactApplication>;
 type Actor = SiteActor & { scopes: readonly string[] };
-export type PagesArtifactHost = Pick<Application, 'profile' | 'confirmation' | 'upload' | 'release'> & {
+export type PagesArtifactHost = Pick<Application, 'profile' | 'confirmation' | 'upload'> & {
   storageScopeId: string;
   actor(request: Request): Promise<Actor | null>;
   invoke(tool: ArtifactsToolName, args: unknown, actor: Actor): ReturnType<ArtifactApp['execute']>;
@@ -25,7 +25,10 @@ export type PagesArtifactHost = Pick<Application, 'profile' | 'confirmation' | '
 const error = (status: number, code: string) => Response.json({ code }, { status });
 const scopeFor = (name: ArtifactsToolName) => ARTIFACTS_TOOL_DEFINITIONS[name].mutability === 'read-only' ? readScope : writeScope;
 
-export function createPagesArtifactRoutes(host: PagesArtifactHost) {
+export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = false, browserUpload = false) {
+  const uploadPageEnabled = (name: ArtifactsToolName) => browserUpload || name !== 'artifacts_create_upload_page';
+  const allowedDuringCutover = (name: ArtifactsToolName) =>
+    scopeFor(name) === readScope && name !== 'artifacts_lookup_people';
   const manifest = createArtifactsManifest({ profile: host.profile, displayName: 'Pages' });
   const tools = new Map((manifest.tools as readonly { name: ArtifactsToolName }[]).map(({ name }) => {
     const { description, inputSchema, outputSchema, mutability } = ARTIFACTS_TOOL_DEFINITIONS[name];
@@ -59,11 +62,13 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost) {
       capabilities: { tools: {} }, serverInfo: { name: 'pages', version: manifest.version } });
       case 'ping': return reply({});
       case 'tools/list': return reply({ tools: [...tools.values()].filter(({ name }) =>
-        actor.scopes.includes(scopeFor(name))) });
+        actor.scopes.includes(scopeFor(name)) && (!readOnly || allowedDuringCutover(name)) && uploadPageEnabled(name)) });
       case 'tools/call': {
         const name = args.name as ArtifactsToolName;
         if (!tools.has(name)) return failure(-32602, 'Unknown tool');
         if (!actor.scopes.includes(scopeFor(name))) return error(403, 'insufficient_scope');
+        if (readOnly && !allowedDuringCutover(name)) return error(503, 'pages_read_only');
+        if (!uploadPageEnabled(name)) return error(503, 'browser_upload_unavailable');
         const result = await host.invoke(name, args.arguments ?? {}, actor);
         const projected = projectArtifactHttpOutcome(result, true).body;
         return reply({ isError: !result.ok, structuredContent: projected,
@@ -152,27 +157,28 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost) {
     const name = path.slice(5) as ArtifactsToolName;
     const tool = path.startsWith('/api/') && tools.has(name) &&
       !['artifacts_lookup_people', 'artifacts_list_access', 'artifacts_set_access'].includes(name);
-    if (!tool && !uploadMatch && !confirmationMatch && path !== mcpPath) return;
+    if (!tool && !uploadMatch && !confirmationMatch && path !== pagesMcpPath) return;
     const method = request.method;
     const bearer = request.headers.has('authorization');
     const origin = request.headers.get('origin');
     if (origin !== null && origin !== url.origin) return error(403, 'origin_forbidden');
-    if (path === mcpPath && method !== 'POST') return error(405, 'method_not_allowed');
-    if (path === mcpPath && !bearer) return new Response(null, { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } });
+    if (path === pagesMcpPath && method !== 'POST') return error(405, 'method_not_allowed');
+    if (path === pagesMcpPath && !bearer) return new Response(null, { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } });
     if ((uploadMatch || confirmationMatch) && bearer) return error(401, 'cookie_required');
     if (method === 'POST' && !bearer && (origin !== url.origin || request.headers.get('sec-fetch-site') !== 'same-origin')) {
       return error(403, 'origin_forbidden');
     }
     const actor = await host.actor(request);
-    if (!actor) return path === mcpPath
+    if (!actor) return path === pagesMcpPath
       ? new Response(null, { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } }) : error(401, 'unauthorized');
-    if (path === mcpPath) {
+    if (path === pagesMcpPath) {
       if (!actor.scopes.some((scope) => scope === readScope || scope === writeScope)) return error(403, 'insufficient_scope');
       return mcp(request, actor, read);
     }
     if (uploadMatch || confirmationMatch) {
       if (!actor.scopes.includes(writeScope)) return error(403, 'forbidden');
-      if (uploadMatch) return upload(request, actor, uploadMatch, read);
+      if (readOnly) return error(503, 'pages_read_only');
+      if (uploadMatch) return browserUpload ? upload(request, actor, uploadMatch, read) : error(503, 'browser_upload_unavailable');
       const ref = confirmationMatch![1];
       const actorId = userKeyFor(actor.iss, actor.sub);
       if (method === 'POST') return await host.confirmation.approve(ref, actorId)
@@ -190,6 +196,8 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost) {
     }
     if (method !== (name === 'artifacts_get' ? 'GET' : 'POST')) return error(405, 'method_not_allowed');
     if (!actor.scopes.includes(scopeFor(name))) return error(403, 'forbidden');
+    if (readOnly && !allowedDuringCutover(name)) return error(503, 'pages_read_only');
+    if (!uploadPageEnabled(name)) return error(503, 'browser_upload_unavailable');
     const { workspaceRef, ...args } = method === 'GET' ? Object.fromEntries(url.searchParams) : await read();
     if (workspaceRef !== undefined && workspaceRef !== 'personal') return error(403, 'forbidden');
     const result = projectArtifactHttpOutcome(await host.invoke(name, args, actor), true);

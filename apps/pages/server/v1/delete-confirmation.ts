@@ -6,6 +6,12 @@ import { buildInstallScript } from './migrations/runner.ts';
 
 export const deleteConfirmationPath = '/api/v1/artifacts/control/delete-confirmations/';
 
+export function deleteConfirmationInstallScript() {
+  const filename = '0005_delete_confirmations.sql';
+  const sql = readFileSync(new URL(`migrations/${filename}`, import.meta.url), 'utf8');
+  return buildInstallScript('pages_app', [{ filename, sql }]);
+}
+
 type Challenge = {
   ref: string;
   artifactId: string;
@@ -63,9 +69,7 @@ export function createPagesDeleteConfirmation(db: Pick<FinalizeTxClient, 'query'
   return {
     port,
     async install() {
-      const filename = '0005_delete_confirmations.sql';
-      const sql = readFileSync(new URL(`migrations/${filename}`, import.meta.url), 'utf8');
-      await db.query(buildInstallScript('pages_app', [{ filename, sql }]), []);
+      await db.query(deleteConfirmationInstallScript(), []);
     },
     async read(ref: string, actorId: string): Promise<Challenge | undefined> {
       const { rows } = await db.query<Challenge>(`SELECT d.ref, d.artifact_id AS "artifactId",

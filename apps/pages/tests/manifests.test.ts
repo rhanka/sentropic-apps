@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parseEnv } from 'node:util';
+import { artifactStorageEnv, pagesArtifactsMode } from '../server/v1/artifacts.ts';
 import { rawPermissions, secretKeys, tiers, uuid } from './fixtures/manifests/v0-contract.ts';
 
-const { parseAllDocuments } = createRequire(`${process.env.HOME}/repo-lint/package.json`)('yaml');
+const { parseAllDocuments } = createRequire(join(homedir(), 'repo-lint/package.json'))('yaml');
 const renderDir = process.env.PAGES_RENDERED_MANIFESTS;
 
 type Manifest = {
@@ -73,10 +75,11 @@ function resource<T extends Manifest = Manifest>(docs: Manifest[], kind: string)
   return found as T;
 }
 
-function runtimeConfig(tier: string, { site, raw, issuer }: typeof tiers.prod) {
+function runtimeConfig(tier: string, { site, raw, issuer }: typeof tiers.prod, mode = pagesArtifactsMode()) {
   return {
     PUBLIC_URL: 'https://' + site,
     PAGES_RAW_BASE: raw,
+    PAGES_ARTIFACTS: mode,
     OIDC_ISSUER: issuer,
     OIDC_CLIENT_ID: 'pages',
     S3_PREFIX: tier,
@@ -84,11 +87,16 @@ function runtimeConfig(tier: string, { site, raw, issuer }: typeof tiers.prod) {
   };
 }
 
-test('v0 environment example lists runtime variables with empty values', () => {
+test('the environment example uses a valid live v0 mode and separate v1 storage settings', () => {
   const env = parseEnv(readFileSync(new URL('../deploy/v0.env.example', import.meta.url), 'utf8'));
   // PREVIOUS_SESSION_ENCRYPTION_KEY is optional: set only during a session key rotation.
-  const keys = [...Object.keys(runtimeConfig('prod', tiers.prod)), ...Object.values(secretKeys).flat(), 'PREVIOUS_SESSION_ENCRYPTION_KEY'];
-  assert.deepEqual(env, Object.fromEntries(keys.map((key) => [key, ''])));
+  const keys = [...Object.keys(runtimeConfig('prod', tiers.prod)), ...Object.values(secretKeys).flat(),
+    ...Object.values(artifactStorageEnv), 'PREVIOUS_SESSION_ENCRYPTION_KEY', 'DATABASE_URL', 'PAGES_V0_IMPORT_DIGEST',
+    'PAGES_V0_IMPORT_COMPLETION_ID', 'PAGES_SESSION_DATABASE_URL', 'PAGES_V0_COMMENTS_DATABASE_URL'];
+  assert.deepEqual(env, { ...Object.fromEntries(keys.map((key) => [key, ''])),
+    PAGES_ARTIFACTS: 'legacy', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'off' });
+  assert.equal(pagesArtifactsMode(env.PAGES_ARTIFACTS), 'legacy');
+  assert.equal(pagesArtifactsMode(), 'legacy');
 });
 
 test('OIDC example registers only the public production client', () => {
@@ -148,12 +156,28 @@ for (const [tier, expected] of Object.entries(tiers)) {
     assert.deepEqual(container.readinessProbe.httpGet, { ...probe, path: '/readyz' });
 
     const config = resource(docs, 'ConfigMap');
-    assert.deepEqual(config.data, runtimeConfig(tier, expected));
-    assert.equal(container.env, undefined, 'Use ConfigMap and Secret references for runtime configuration');
+    const mode = (config.data as { PAGES_ARTIFACTS?: string }).PAGES_ARTIFACTS;
+    assert.deepEqual(config.data, runtimeConfig(tier, expected, pagesArtifactsMode(mode)));
+    assert.deepEqual(container.env, [{
+      name: 'PAGES_SESSION_DATABASE_URL',
+      valueFrom: { secretKeyRef: { name: 'pages-db', key: 'DATABASE_URL', optional: true } },
+    }]);
     assert.deepEqual(container.envFrom, [
       { configMapRef: { name: config.metadata.name } },
       ...Object.keys(secretKeys).map((name) => ({ secretRef: { name } })),
+      { secretRef: { name: 'pages-v1-s3', optional: true } },
+      { secretRef: { name: 'pages-db', optional: true } },
     ]);
+  });
+
+  test(tier + ' renders every documented mode with one replica and no rollout overlap', { skip }, () => {
+    for (const mode of ['legacy', 'off', 'readonly', 'on'] as const) {
+      const docs = readRender(`${tier}-${mode}`);
+      assert.deepEqual(resource(docs, 'ConfigMap').data, runtimeConfig(tier, expected, mode));
+      const { replicas, strategy } = resource<Deployment>(docs, 'Deployment').spec;
+      assert.equal(replicas, 1);
+      assert.deepEqual(strategy, { type: 'Recreate' });
+    }
   });
 
   test(tier + ' v0 routes site and UUID raw hosts to the same local Service over TLS', { skip }, () => {

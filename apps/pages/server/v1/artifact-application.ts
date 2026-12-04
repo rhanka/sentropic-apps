@@ -44,6 +44,5 @@ export function createPagesArtifactApplication(deps: HttpAppDeps, options: {
     ...deps, profile, management: { ...deps.management, confirmation: confirmation.port }, uploadPage,
   });
   return { app, profile, executor: createArtifactsToolExecutor({ app, profile }), confirmation,
-    release: deps.publication.getRelease,
     upload: { pages: uploadPage.pages, service, signer, s3Origins: uploadPage.s3Origins } };
 }

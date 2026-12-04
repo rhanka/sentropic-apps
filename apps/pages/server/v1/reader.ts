@@ -17,10 +17,25 @@ import { noncePattern } from '../reader-grant.ts';
 import { pageIdPattern } from '../../shell/svelte/host.ts';
 import { publishedIcon } from '../favicon.ts';
 import { GRANT_COOKIE_NAME } from '@sentropic/artifacts/content/headers';
+import { approvedImportQuery, type ImportApproval } from './cutover.ts';
 import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing.ts';
 
 export const readerScope = 'pages.read';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+
+export async function revokeReaderSession(db: Pick<PoolClient, 'query'>, storageScopeId: string, policyRevision: string,
+  approval: ImportApproval, id: string) {
+  // Retain proof of revocation until expiry so a lost logout response can be retried.
+  const { rowCount } = await db.query(`UPDATE pages_app.reader_sessions
+    SET revoked_at=COALESCE(revoked_at, statement_timestamp())
+    WHERE storage_scope_id=$1 AND session_id=$5 AND EXISTS (${approvedImportQuery})`,
+  [storageScopeId, policyRevision, approval.digest, approval.completionId, id]);
+  if (rowCount !== 1) throw new Error('Pages session registry could not confirm revocation');
+}
+
+export function pageDisplayTitle(title: string, importedTitle?: string | null) {
+  return importedTitle?.slice(0, 160).replace(/[\uD800-\uDBFF]$/u, '') === title ? importedTitle : title;
+}
 
 export type PagesReaderOptions = PagesSharingOptions & {
   content: Pick<ContentHandlerDeps, 'acls' | 'publication' | 'lifecycle'> & {
@@ -29,7 +44,7 @@ export type PagesReaderOptions = PagesSharingOptions & {
   profileDigest: string;
 };
 
-export function createPagesReader(options: PagesReaderOptions, site: string, secret: Uint8Array) {
+export function createPagesReader(options: PagesReaderOptions, site: string, secret: Uint8Array, sessionPool = options.pool) {
   const { content, pool, storageScopeId, approved, directory, profileDigest, policyRevision } = options;
   const baseDomain = new URL(site).hostname;
   const originFor = (id: string) => `https://${id}.${baseDomain}`;
@@ -69,7 +84,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
 
   async function liveSession(db: Pick<PoolClient, 'query'>, id: string, principal: string, lock = false) {
     return (await db.query(`SELECT 1 FROM pages_app.reader_sessions
-      WHERE storage_scope_id=$1 AND session_id=$2 AND principal_id=$3 AND expires_at>clock_timestamp()
+      WHERE storage_scope_id=$1 AND session_id=$2 AND principal_id=$3 AND expires_at>clock_timestamp() AND revoked_at IS NULL
       ${lock ? 'FOR SHARE' : ''}`, [storageScopeId, id, principal])).rows.length === 1;
   }
 
@@ -81,7 +96,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
     const selection = await select(input.channel === 'stable' ? input.artifactId : input.releaseId, subjectId);
     if (!selection || selection.artifactId !== input.artifactId || selection.releaseId !== input.releaseId ||
         selection.targetOrigin !== input.targetOrigin || selection.channel !== input.channel ||
-        !await liveSession(pool, actor.sessionId, subjectId) ||
+        !await liveSession(sessionPool, actor.sessionId, subjectId) ||
         !(await evaluateGate(input.artifactId, input.releaseId, subjectId)).allowed) return;
     const flow: BrowserFlowBinding = {
       artifactId: input.artifactId, releaseId: input.releaseId, channel: input.channel, subjectId,
@@ -110,13 +125,14 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       flowId, ticketId, expected: { ...flow, targetOrigin: originFor(selector), nonceDigest: digest(flowId), profileDigest },
     }, async ({ client }) => {
       const tx = finalizeClient(client);
+      const sessionDb = sessionPool === pool ? client : sessionPool;
       const unit = createPostgresManagementUnit(tx);
       await unit.lock(artifactId);
       const target = await unit.read(artifactId);
       if (target?.acl.storageScopeId !== storageScopeId || target.state !== 'active' || target.terminal ||
           (channel === 'stable' && target.currentReleaseId !== releaseId) || !await approved(subjectId, tx) ||
           flow.policyRevision !== await policyRevision(tx) ||
-          !await liveSession(client, flow.sessionId, subjectId, true)) return false;
+          !await liveSession(sessionDb, flow.sessionId, subjectId, true)) return false;
       const release = await client.query(`SELECT 1 FROM artifacts.releases
         WHERE artifact_id=$1 AND id=$2 AND state='ready' FOR SHARE`, [artifactId, releaseId]);
       if (!release.rowCount) return false;
@@ -150,16 +166,13 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
     sessions: {
       async issue(id: string, session: SiteSession) {
         // Use the expiration of the sealed OIDC session itself.
-        await pool.query(`INSERT INTO pages_app.reader_sessions (storage_scope_id,session_id,principal_id,expires_at)
+        await sessionPool.query(`INSERT INTO pages_app.reader_sessions (storage_scope_id,session_id,principal_id,expires_at)
           VALUES ($1,$2,$3,to_timestamp($4))`, [storageScopeId, id, principalOf(session), session.exp]);
-        await pool.query(`DELETE FROM pages_app.reader_sessions WHERE (storage_scope_id,session_id) IN (
+        await sessionPool.query(`DELETE FROM pages_app.reader_sessions WHERE (storage_scope_id,session_id) IN (
           SELECT storage_scope_id,session_id FROM pages_app.reader_sessions WHERE expires_at<=clock_timestamp()
           ORDER BY expires_at LIMIT 100)`);
       },
-      async revoke(id: string) {
-        await pool.query('DELETE FROM pages_app.reader_sessions WHERE storage_scope_id=$1 AND session_id=$2', [storageScopeId, id]);
-      },
-      active: (id: string, session: SiteSession) => liveSession(pool, id, principalOf(session)),
+      active: (id: string, session: SiteSession) => liveSession(sessionPool, id, principalOf(session)),
     },
     async gate(id: string, actor: SiteActor): Promise<ReaderGate | undefined> {
       if (!actor.emailVerified) return;
@@ -168,14 +181,21 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       if (!page) return;
       const { acl, artifactId, releaseId, channel, targetOrigin } = page;
       const isYou = acl.ownerId === principal;
-      const owner = await directory.describePrincipal(storageScopeId, acl.ownerId);
+      const [owner, imported] = await Promise.all([
+        directory.describePrincipal(storageScopeId, acl.ownerId),
+        acl.bindingName === 'v0/' + artifactId ? pool.query<{ display_title: string }>(
+          'SELECT display_title FROM pages_app.v0_imports WHERE artifact_id=$1 AND storage_scope_id=$2',
+          [artifactId, storageScopeId]) : undefined,
+      ]);
+      const title = acl.metadata?.title ?? acl.title ?? '';
+      const displayTitle = pageDisplayTitle(title, imported?.rows[0]?.display_title);
       const canManage = isYou || actor.admin;
       return {
         artifactId, releaseId, channel, targetOrigin,
         consentRequired: !(await evaluateGate(artifactId, releaseId, principal)).allowed,
         canShare: canManage,
         ...(canManage && { owner: { isYou, emailHint: owner?.email ? maskEmailHint(owner.email) : '' } }),
-        page: { title: acl.metadata?.title ?? acl.title ?? '', author: owner?.displayName ?? '',
+        page: { title: displayTitle, author: owner?.displayName ?? '',
           createdAt: acl.createdAt ?? '', canDelete: isYou },
       };
     },
