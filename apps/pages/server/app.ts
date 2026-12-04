@@ -34,7 +34,7 @@ const secretNames = [
   'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET',
   'S3_WRITER_ACCESS_KEY', 'S3_WRITER_SECRET_KEY', 'S3_READER_ACCESS_KEY', 'S3_READER_SECRET_KEY',
   ...Object.values(artifactStorageEnv),
-  'DATABASE_URL', 'PAGES_V0_COMMENTS_DATABASE_URL', 'COMMENTS_CURSOR_KEY',
+  'DATABASE_URL', 'PAGES_SESSION_DATABASE_URL', 'PAGES_V0_COMMENTS_DATABASE_URL', 'COMMENTS_CURSOR_KEY',
 ];
 
 function secretKey(name: string, value = '') {
@@ -74,11 +74,20 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
     try {
       const mode = pagesArtifactsMode(env.PAGES_ARTIFACTS);
       const readerKey = secretKey('READER_TICKET_HMAC_KEY', env.READER_TICKET_HMAC_KEY);
+      const scope = site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod';
+      const importApproval = approvedV0Import(env);
+      // The content database can be a writable restore of the issuing registry.
+      const sessionRegistry = env.PAGES_SESSION_DATABASE_URL;
+      const sessionPool = sessionRegistry && importApproval
+        ? new pg.Pool({ connectionString: sessionRegistry, max: 2, connectionTimeoutMillis: 2000 }) : undefined;
+      sessionPool?.on('error', () => log('Pages session database connection failed'));
       const sessionOptions = {
         siteOrigin: site, issuer: env.OIDC_ISSUER, adminEmails: env.ADMIN_EMAILS,
         sessionEncryptionKey: secretKey('SESSION_ENCRYPTION_KEY', env.SESSION_ENCRYPTION_KEY),
         previousSessionEncryptionKey: env.PREVIOUS_SESSION_ENCRYPTION_KEY === undefined ? undefined :
           secretKey('PREVIOUS_SESSION_ENCRYPTION_KEY', env.PREVIOUS_SESSION_ENCRYPTION_KEY),
+        revokeSession: sessionPool && importApproval
+          ? (id: string) => revokeReaderSession(sessionPool, scope, policyRevision, importApproval, id) : undefined,
       };
       const zip = createZipReader();
       const artifacts = openPagesArtifacts(env, log);
@@ -98,7 +107,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver,
           decisions: { resolve: async () => null } }, { authority, readOnly, artifactAuthority: true });
         return {
-          comments, artifacts,
+          comments, artifacts, sessionPool,
           siteRoute: createSiteRouter({
             shell, auth, zip, comments,
             v1: { artifacts: { ...artifacts, actor: auth.artifactsActor }, reader, sharing, browserUpload: artifacts.browserUpload,
@@ -119,10 +128,6 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         prefix, maxPagesPerUser: limit('PAGES_MAX_PAGES_PER_USER', env.PAGES_MAX_PAGES_PER_USER, 50),
       });
       const hasConsent = async (page: PageMetadata, actor: SiteActor) => !!await writer.head(consentKey(prefix, page, actor));
-      const scope = site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod';
-      const importApproval = approvedV0Import(env);
-      const sessionPool = env.DATABASE_URL ? new pg.Pool({ connectionString: env.DATABASE_URL, max: 2, connectionTimeoutMillis: 2000 }) : undefined;
-      sessionPool?.on('error', () => log('Pages session database connection failed'));
       const authority = createV0CommentsAuthority(scope, pages, access, hasConsent);
       const commentsEnv = { ...env, DATABASE_URL: env.PAGES_V0_COMMENTS_DATABASE_URL || env.DATABASE_URL };
       const comments = openPagesComments(commentsEnv, { capabilities: authority.capabilities, resolver: authority.resolver,
@@ -131,9 +136,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       return {
         comments, sessionPool,
         siteRoute: createSiteRouter({
-          shell, auth: createOidcSession({ ...sessionOptions, recordSignIn: readOnly ? undefined : access.recordSignIn,
-            revokeSession: sessionPool && importApproval &&
-              ((id) => revokeReaderSession(sessionPool, scope, policyRevision, importApproval, id)) }), zip, comments,
+          shell, auth: createOidcSession({ ...sessionOptions, recordSignIn: readOnly ? undefined : access.recordSignIn }), zip, comments,
           legacy: {
             pages, reader, tickets, access, hasConsent, pageWrites, readOnly,
             grantConsent: (page, actor) =>

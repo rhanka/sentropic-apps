@@ -42,7 +42,6 @@ export type PagesReaderOptions = PagesSharingOptions & {
     blobs: Pick<ContentHandlerDeps['blobs'], 'getBlob' | 'getBlobRange'>;
   };
   profileDigest: string;
-  revokeSession(id: string): Promise<void>;
 };
 
 export function createPagesReader(options: PagesReaderOptions, site: string, secret: Uint8Array) {
@@ -172,7 +171,6 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
           SELECT storage_scope_id,session_id FROM pages_app.reader_sessions WHERE expires_at<=clock_timestamp()
           ORDER BY expires_at LIMIT 100)`);
       },
-      revoke: options.revokeSession,
       active: (id: string, session: SiteSession) => liveSession(pool, id, principalOf(session)),
     },
     async gate(id: string, actor: SiteActor): Promise<ReaderGate | undefined> {
