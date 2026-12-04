@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Alert, Button, Card, Input, Link } from '@sentropic/design-system-svelte';
+  import { Alert, Button, Card, Input, Link, Modal } from '@sentropic/design-system-svelte';
   import type { PageSummary } from '../../../core/src/ports/pages.ts';
   import { artifactPublication, pageError, pages, sitePages, type SiteAccount } from './api.ts';
   import { locale, translate } from './locale.ts';
   import PageUploadFile, { uploadFileError } from './PageUploadFile.svelte';
   import ArtifactPublication from './ArtifactPublication.svelte';
+  import PublishVersion from './PublishVersion.svelte';
+  import Sharing from './Sharing.svelte';
 
   let { account }: { account: SiteAccount } = $props();
   const workspaceRef = 'personal';
@@ -19,6 +21,8 @@
   let listError = $state('');
   let copyStatus = $state('');
   let versionPage = $state<PageSummary>();
+  let versionBusy = $state(false);
+  let moderationPage = $state<PageSummary>();
   let creatingArtifact = $state(false);
   let publicationKey = '';
   const dateFormat = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium' }));
@@ -33,7 +37,7 @@
     listError = '';
     try {
       entries = all ? await sitePages.all() :
-        account.artifacts ? await artifactPublication.list() : await pages.artifacts_list({ workspaceRef });
+        account.artifacts ? await sitePages.owned() : await pages.artifacts_list({ workspaceRef });
     } catch (cause) {
       listError = pageError(cause, 'Impossible de charger les pages.');
     } finally {
@@ -87,7 +91,8 @@
     copyStatus = '';
     try {
       if (adminView) await sitePages.delete(entry.id);
-      else await artifactPublication.remove(entry.id);
+      else if (account.artifacts) await artifactPublication.remove(entry.id);
+      else await pages.artifacts_delete({ artifactId: entry.id, workspaceRef });
       entries = entries?.filter(({ id }) => id !== entry.id);
       if (publishedUrl && new URL(publishedUrl).pathname === `/p/${entry.id}`) publishedUrl = '';
     } catch (cause) {
@@ -107,13 +112,15 @@
   {:else if account.approved}
     <Card class="panel" aria-label={$translate('Publication', 'Publishing')}>
       <form class="field-stack" onsubmit={publish}>
-        <Input label={$translate('Titre', 'Title')} bind:value={title} maxlength={160} required disabled={busy} />
+        <Input label={$translate('Titre', 'Title')} bind:value={title} maxlength={account.artifacts ? 160 : 200} required disabled={busy} />
         <PageUploadFile bind:files {busy} />
         <Button type="submit" disabled={busy || !file || !!fileError}>{$translate('Publier une page', 'Publish a page')}</Button>
       </form>
-      <Button variant="secondary" onclick={() => { creatingArtifact = true; }} disabled={busy}>
-        {$translate('Envoyer des fichiers séparés', 'Upload individual files')}
-      </Button>
+      {#if account.browserUpload}
+        <Button variant="secondary" onclick={() => { creatingArtifact = true; }} disabled={busy}>
+          {$translate('Envoyer des fichiers séparés', 'Upload individual files')}
+        </Button>
+      {/if}
       {#if uploadError}<Alert tone="error" title={uploadError} />{/if}
       {#if publishedUrl}
         <Alert tone="success" title={$translate('Page publiée.', 'Page published.')}><Link href={publishedUrl}>{$translate('Ouvrir la page', 'Open page')}</Link></Alert>
@@ -146,11 +153,16 @@
                 </p>
                 <div class="page-actions">
                   <Button size="sm" variant="secondary" onclick={() => copy(entry)}>{$translate('Copier le lien', 'Copy link')}</Button>
-                  {#if !adminView && account.artifacts}
+                  {#if !adminView && (account.artifacts || !account.readOnly)}
                     <Button size="sm" variant="secondary" onclick={() => { versionPage = entry; }}
                       aria-haspopup="dialog" disabled={busy || !account.approved}>
-                      {$translate('Versions', 'Versions')}
+                      {account.artifacts ? $translate('Versions', 'Versions') :
+                        $translate('Publier une nouvelle version', 'Publish a new version')}
                     </Button>
+                  {/if}
+                  {#if adminView && account.artifacts && !account.readOnly}
+                    <Button size="sm" variant="secondary" onclick={() => { moderationPage = entry; }}
+                      aria-haspopup="dialog" disabled={busy}>{$translate('Gérer les accès', 'Manage access')}</Button>
                   {/if}
                   {#if !account.readOnly}
                     <Button size="sm" variant="danger" onclick={() => remove(entry)} disabled={busy}>{$translate('Supprimer', 'Delete')}</Button>
@@ -169,7 +181,7 @@
 </main>
 
 {#if account.artifacts && (versionPage || creatingArtifact)}
-  <ArtifactPublication pageId={versionPage?.id} readOnly={account.readOnly}
+  <ArtifactPublication pageId={versionPage?.id} pageTitle={versionPage?.title} readOnly={account.readOnly} browserUpload={account.browserUpload}
     onclose={() => { versionPage = undefined; creatingArtifact = false; }}
     onpublished={(url) => {
       if (url) publishedUrl = url;
@@ -177,4 +189,18 @@
       creatingArtifact = false;
       void loadList(adminView);
     }} />
+{:else if versionPage && !account.readOnly}
+  <Modal open title={$translate('Publier une nouvelle version', 'Publish a new version')}
+    closeLabel={$translate('Fermer', 'Close')} dismissible={!versionBusy} onclose={() => { if (!versionBusy) versionPage = undefined; }}>
+    <PublishVersion pageId={versionPage.id} pageTitle={versionPage.title} bind:busy={versionBusy}
+      onpublished={() => {
+        versionPage = undefined;
+        versionBusy = false;
+        copyStatus = $translate('Nouvelle version publiée.', 'New version published.');
+        void loadList(adminView);
+      }} />
+  </Modal>
+{/if}
+{#if moderationPage}
+  <Sharing pageId={moderationPage.id} title={moderationPage.title} moderation onclose={() => { moderationPage = undefined; }} />
 {/if}

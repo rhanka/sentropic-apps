@@ -30,6 +30,7 @@ type OidcOptions = {
   previousSessionEncryptionKey?: Uint8Array;
   adminEmails?: string;
   recordSignIn?: (session: SiteSession) => Promise<void>;
+  sessionAudience?: 'v1' | 'v1-readonly';
   sessions?: {
     issue(id: string, session: SiteSession): Promise<void>;
     revoke(id: string): Promise<void>;
@@ -146,7 +147,8 @@ export function createOidcSession(options: OidcOptions): OidcSessionPort & {
   const logoutDoneUri = siteOrigin + LOGOUT_DONE_PATH;
 
   function aad(name: string) {
-    return Buffer.from(`${name}:${siteOrigin}`);
+    const audience = name === SESSION_COOKIE && options.sessionAudience ? ':' + options.sessionAudience : '';
+    return Buffer.from(`${name}:${siteOrigin}${audience}`);
   }
 
   function seal(name: string, data: Preauth | SiteSession) {

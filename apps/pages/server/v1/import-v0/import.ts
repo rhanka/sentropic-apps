@@ -4,6 +4,7 @@ import { createPostgresPublicationUnitWriter, type PublicationBlobStore } from '
 import type { Pool, PoolClient } from 'pg';
 import { pageIdPattern } from '../../../shell/svelte/host.ts';
 import { policyRevision } from '../artifacts.ts';
+import { deleteConfirmationInstallScript } from '../delete-confirmation.ts';
 import { applyPagesArtifactsMigrations } from '../migrations/artifacts.ts';
 import { sharingReaderInstallScripts } from '../migrations/sharing-reader.ts';
 import { v0ImportInstallScript } from '../migrations/v0-import.ts';
@@ -20,7 +21,9 @@ export async function prepareV0Import(pool: Pool) {
   await applyPagesArtifactsMigrations(pool);
   const client = await pool.connect();
   try {
-    for (const script of [...sharingReaderInstallScripts(), v0ImportInstallScript()]) await client.query(script);
+    for (const script of [deleteConfirmationInstallScript(), ...sharingReaderInstallScripts(), v0ImportInstallScript()]) {
+      await client.query(script);
+    }
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
     throw error;
@@ -117,22 +120,52 @@ async function installDirectory(db: Db, inventory: V0Inventory, scope: PagesScop
   }
   for (const person of inventory.directory) {
     const { principalId, userRef, displayName, verifiedEmailAt } = person;
-    const email = verifiedEmailAt ? person.email : '';
-    const { rows } = await db.query<{ actor_id: string; user_ref: string; display_name: string; email: string }>(`
-      SELECT actor_id, user_ref, display_name, email FROM pages_app.artifact_principals
+    const email = verifiedEmailAt === null ? '' : person.email;
+    const verifiedAt = email && verifiedEmailAt !== null ? new Date(verifiedEmailAt) : null;
+    const { rows } = await db.query<{ actor_id: string; user_ref: string; display_name: string; email: string; verified_email_at: Date | null }>(`
+      SELECT actor_id, user_ref, display_name, email, verified_email_at FROM pages_app.artifact_principals
       WHERE storage_scope_id=$1 AND (actor_id=$2 OR user_ref=$3)`, [scope, principalId, userRef]);
     if (rows.length) {
       if (rows.length !== 1 || rows[0].actor_id !== principalId || rows[0].user_ref !== userRef ||
-          rows[0].display_name !== displayName || rows[0].email !== email) {
+          rows[0].display_name !== displayName || rows[0].email !== email ||
+          (rows[0].verified_email_at !== null && !isDeepStrictEqual(rows[0].verified_email_at, verifiedAt))) {
         throw new Error(`Destination directory conflicts for principal ${principalId}`);
+      }
+      // Earlier importer runs preserved the verified address without its date.
+      if (!dryRun && rows[0].verified_email_at === null && verifiedAt !== null) {
+        await db.query(`UPDATE pages_app.artifact_principals SET verified_email_at=$3
+          WHERE storage_scope_id=$1 AND actor_id=$2 AND verified_email_at IS NULL`, [scope, principalId, verifiedAt]);
       }
     } else if (!dryRun) {
       // v0 directory rows came from admitted OIDC logins. Preserve only verified email values.
       await db.query(`INSERT INTO pages_app.artifact_principals
-        (storage_scope_id, actor_id, user_ref, display_name, email) VALUES ($1,$2,$3,$4,$5)`,
-      [scope, principalId, userRef, displayName, email]);
+        (storage_scope_id, actor_id, user_ref, display_name, email, verified_email_at) VALUES ($1,$2,$3,$4,$5,$6)`,
+      [scope, principalId, userRef, displayName, email, verifiedAt]);
     }
   }
+  if (dryRun) return;
+  // Legacy owners and bound readers could predate the directory. Their existing
+  // grants establish the principal ID, but supply no verified email claim.
+  const missing = new Map<string, string>();
+  for (const page of inventory.pages) {
+    const name = page.meta.ownerName;
+    missing.set(page.ownerId, name && !name.includes('@') ? name : 'Membre');
+  }
+  for (const page of inventory.pages) {
+    for (const grant of page.grants) {
+      if (grant.kind === 'bound' && !missing.has(grant.principalId)) missing.set(grant.principalId, 'Membre');
+    }
+  }
+  await db.query(`INSERT INTO pages_app.artifact_principals (storage_scope_id, actor_id, display_name, email)
+    SELECT $1, actor_id, display_name, '' FROM unnest($2::text[], $3::text[]) AS p(actor_id, display_name)
+    ON CONFLICT (storage_scope_id, actor_id) DO NOTHING`, [scope, [...missing.keys()], [...missing.values()]]);
+}
+
+async function checkCompletion(db: Db, scope: PagesScope, digest: string, lock: boolean) {
+  if (lock) await db.query("SELECT pg_advisory_xact_lock(hashtext('pages/v0-import-scope'), hashtext($1))", [scope]);
+  const { rows: [completion] } = await db.query<{ manifest_digest: string }>(`
+    SELECT manifest_digest FROM pages_app.v0_import_completions WHERE storage_scope_id=$1`, [scope]);
+  if (completion && completion.manifest_digest !== digest) throw new Error(`A different manifest completed import for ${scope}`);
 }
 
 async function targetDigest(db: Db, id: string) {
@@ -267,7 +300,9 @@ export async function importV0Pages(options: Destination & {
   if (!isDeepStrictEqual(options.manifest, inventory)) throw new Error('V0 inventory differs from the source snapshot');
   if (inventory.issues.length) throw new Error(`V0 inventory has unresolved issues: ${inventory.issues.join('; ')}`);
   const plans = planPages(inventory, options.history === undefined ? {} : options.history, scope);
+  const digest = sha256(JSON.stringify([inventory, plans.map((plan) => plan.sourceDigest)]));
   const preview = await importTransaction(pool, true, async (db) => {
+    await checkCompletion(db, scope, digest, false);
     await installDirectory(db, inventory, scope, true);
     const result = [];
     for (const plan of plans) result.push({ pageId: plan.page.meta.id, status: await pageStatus(db, plan, scope) });
@@ -275,13 +310,14 @@ export async function importV0Pages(options: Destination & {
   });
   if (dryRun) return preview;
   await importTransaction(pool, false, async (db) => {
-    await db.query("SELECT pg_advisory_xact_lock(hashtext('pages/v0-import-scope'), hashtext($1))", [scope]);
+    await checkCompletion(db, scope, digest, true);
     await installDirectory(db, inventory, scope, false);
   });
   const result = [];
   for (const plan of plans) {
     const id = plan.page.meta.id;
     const status = await importTransaction(pool, false, async (db) => {
+      await checkCompletion(db, scope, digest, true);
       await db.query("SELECT pg_advisory_xact_lock(hashtext('pages/v0-import-page'), hashtext($1))", [id]);
       if (await pageStatus(db, plan, scope) === 'skipped') {
         for (const { files } of plan.releases) {
@@ -296,5 +332,19 @@ export async function importV0Pages(options: Destination & {
     });
     result.push({ pageId: id, status });
   }
+  await importTransaction(pool, false, async (db) => {
+    await checkCompletion(db, scope, digest, true);
+    if (!isDeepStrictEqual(inventory, await inventoryV0Pages(source, prefix))) {
+      throw new Error('V0 inventory changed before import completion');
+    }
+    const { rows: [{ count }] } = await db.query<{ count: number }>(`
+      SELECT count(*)::int AS count FROM pages_app.v0_imports WHERE storage_scope_id=$1`, [scope]);
+    if (count !== plans.length) throw new Error(`Destination journal does not match the final manifest for ${scope}`);
+    for (const plan of plans) {
+      if (await pageStatus(db, plan, scope) !== 'skipped') throw new Error('Destination import is incomplete');
+    }
+    await db.query(`INSERT INTO pages_app.v0_import_completions (storage_scope_id, manifest_digest, page_count)
+      VALUES ($1,$2,$3) ON CONFLICT (storage_scope_id) DO NOTHING`, [scope, digest, plans.length]);
+  });
   return result;
 }

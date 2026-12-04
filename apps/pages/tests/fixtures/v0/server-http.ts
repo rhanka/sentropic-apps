@@ -23,7 +23,7 @@ export function client(port: number) {
         res.on('error', reject);
         res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body: data }));
       });
-      req.setTimeout(5000, () => req.destroy(new Error('Pages HTTP fixture timed out')));
+      req.setTimeout(5000, () => req.destroy(new Error(`Pages HTTP fixture timed out: ${method} ${path.split('?', 1)[0]}`)));
       req.on('error', reject);
       if (typeof body === 'string' || body instanceof Uint8Array) req.end(body);
       else if (body) {
@@ -77,7 +77,7 @@ export async function publishAndRead(call: Client, session: string, html = testH
 }
 
 export async function readPublishedPage(call: Client, session: string, artifactId: string, {
-  selector = artifactId, channel = 'stable', expectedHtml = testHtml, grantConsent = false,
+  selector = artifactId, channel = 'stable', expectedHtml = testHtml, grantConsent = false, documentStatus = 302,
 } = {}) {
   const siteHeaders = { ...sameOrigin(site), Cookie: session };
   const post = (path: string, body: object) => call(path, {
@@ -130,6 +130,6 @@ export async function readPublishedPage(call: Client, session: string, artifactI
   assert.match(csp, /^sandbox allow-scripts allow-same-origin;/);
   assert.ok(csp.endsWith(`frame-ancestors ${site}`));
   assert.equal(raw.headers['permissions-policy'], 'publickey-credentials-get=(), publickey-credentials-create=()');
-  assert.equal((await call('/index.html', { host, headers: { Cookie: grant, 'Sec-Fetch-Dest': 'document' } })).status, 302);
+  assert.equal((await call('/index.html', { host, headers: { Cookie: grant, 'Sec-Fetch-Dest': 'document' } })).status, documentStatus);
   return { artifactId, releaseId, host, grant, post };
 }

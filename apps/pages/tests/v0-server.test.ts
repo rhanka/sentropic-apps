@@ -7,7 +7,7 @@ import { createPagesServer } from '../server/app.ts';
 import { createReaderGrant } from '../server/reader-grant.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
-import { client, rawBase, site } from './fixtures/v0/server-http.ts';
+import { client, rawBase, readPublishedPage, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
 
 async function start(t: TestContext, overrides: Record<string, string> = {}) {
   const idp = await startFakeIdp(t, site);
@@ -86,6 +86,33 @@ test('uses only its configured production hosts and readiness prefix', async (t)
   ]) {
     assert.equal((await call('/_reader/bridge', { host: denied })).status, 404, denied);
   }
+});
+
+test('the default rollout preserves legacy publishing, versions, consent and invitation redemption', async (t) => {
+  const { call, idp } = await start(t);
+  assert.equal((await call('/readyz')).status, 200);
+  const login = (sub: string) => signIn(call, (url) => idp.authorize(url, {
+    claims: { sub, email: sub + '@example.test', name: sub },
+  }));
+  const owner = await login('owner');
+  const publish = (path: string, body: string) => call('/upload/publish?' + path, {
+    method: 'POST', headers: { ...sameOrigin(site), Cookie: owner, 'Content-Type': 'text/html' }, body,
+  });
+  const first = await publish('title=Legacy', testHtml);
+  assert.equal(first.status, 201, first.body);
+  const { artifactId } = JSON.parse(first.body);
+  const original = await readPublishedPage(call, owner, artifactId, { grantConsent: true, documentStatus: 403 });
+  assert.equal((await original.post('/api/artifacts_set_access',
+    { pageId: artifactId, email: 'invitee@example.test', role: 'commenter' })).status, 204);
+  const access = () => call('/api/artifacts_list_access?pageId=' + artifactId, { headers: { Cookie: owner } });
+  assert.equal(JSON.parse((await access()).body)[0].pending, true);
+  const invitee = await login('invitee');
+  assert.equal(JSON.parse((await access()).body)[0].pending, false);
+  const replacement = '<!doctype html><h1>Legacy second edition</h1>';
+  assert.equal((await publish('pageId=' + artifactId, replacement)).status, 201);
+  const published = await readPublishedPage(call, invitee, artifactId,
+    { grantConsent: true, expectedHtml: replacement, documentStatus: 403 });
+  assert.notEqual(published.releaseId, original.releaseId);
 });
 
 test('verifies independent ticket and grant expiry and binds the host, release and nonce', async () => {

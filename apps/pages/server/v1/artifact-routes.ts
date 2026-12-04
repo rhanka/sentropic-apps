@@ -25,7 +25,8 @@ export type PagesArtifactHost = Pick<Application, 'profile' | 'confirmation' | '
 const error = (status: number, code: string) => Response.json({ code }, { status });
 const scopeFor = (name: ArtifactsToolName) => ARTIFACTS_TOOL_DEFINITIONS[name].mutability === 'read-only' ? readScope : writeScope;
 
-export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = false) {
+export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = false, browserUpload = false) {
+  const uploadPageEnabled = (name: ArtifactsToolName) => browserUpload || name !== 'artifacts_create_upload_page';
   const allowedDuringCutover = (name: ArtifactsToolName) =>
     scopeFor(name) === readScope && name !== 'artifacts_lookup_people';
   const manifest = createArtifactsManifest({ profile: host.profile, displayName: 'Pages' });
@@ -61,12 +62,13 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = fa
       capabilities: { tools: {} }, serverInfo: { name: 'pages', version: manifest.version } });
       case 'ping': return reply({});
       case 'tools/list': return reply({ tools: [...tools.values()].filter(({ name }) =>
-        actor.scopes.includes(scopeFor(name)) && (!readOnly || allowedDuringCutover(name))) });
+        actor.scopes.includes(scopeFor(name)) && (!readOnly || allowedDuringCutover(name)) && uploadPageEnabled(name)) });
       case 'tools/call': {
         const name = args.name as ArtifactsToolName;
         if (!tools.has(name)) return failure(-32602, 'Unknown tool');
         if (!actor.scopes.includes(scopeFor(name))) return error(403, 'insufficient_scope');
         if (readOnly && !allowedDuringCutover(name)) return error(503, 'pages_read_only');
+        if (!uploadPageEnabled(name)) return error(503, 'browser_upload_unavailable');
         const result = await host.invoke(name, args.arguments ?? {}, actor);
         const projected = projectArtifactHttpOutcome(result, true).body;
         return reply({ isError: !result.ok, structuredContent: projected,
@@ -176,7 +178,7 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = fa
     if (uploadMatch || confirmationMatch) {
       if (!actor.scopes.includes(writeScope)) return error(403, 'forbidden');
       if (readOnly) return error(503, 'pages_read_only');
-      if (uploadMatch) return upload(request, actor, uploadMatch, read);
+      if (uploadMatch) return browserUpload ? upload(request, actor, uploadMatch, read) : error(503, 'browser_upload_unavailable');
       const ref = confirmationMatch![1];
       const actorId = userKeyFor(actor.iss, actor.sub);
       if (method === 'POST') return await host.confirmation.approve(ref, actorId)
@@ -195,6 +197,7 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = fa
     if (method !== (name === 'artifacts_get' ? 'GET' : 'POST')) return error(405, 'method_not_allowed');
     if (!actor.scopes.includes(scopeFor(name))) return error(403, 'forbidden');
     if (readOnly && !allowedDuringCutover(name)) return error(503, 'pages_read_only');
+    if (!uploadPageEnabled(name)) return error(503, 'browser_upload_unavailable');
     const { workspaceRef, ...args } = method === 'GET' ? Object.fromEntries(url.searchParams) : await read();
     if (workspaceRef !== undefined && workspaceRef !== 'personal') return error(403, 'forbidden');
     const result = projectArtifactHttpOutcome(await host.invoke(name, args, actor), true);

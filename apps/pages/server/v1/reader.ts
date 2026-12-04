@@ -22,6 +22,10 @@ import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing
 export const readerScope = 'pages.read';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
+export function pageDisplayTitle(title: string, importedTitle?: string | null) {
+  return importedTitle?.slice(0, 160).replace(/[\uD800-\uDBFF]$/u, '') === title ? importedTitle : title;
+}
+
 export type PagesReaderOptions = PagesSharingOptions & {
   content: Pick<ContentHandlerDeps, 'acls' | 'publication' | 'lifecycle'> & {
     blobs: Pick<ContentHandlerDeps['blobs'], 'getBlob' | 'getBlobRange'>;
@@ -175,8 +179,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
           [artifactId, storageScopeId]) : undefined,
       ]);
       const title = acl.metadata?.title ?? acl.title ?? '';
-      const importedTitle = imported?.rows[0]?.display_title;
-      const displayTitle = importedTitle?.slice(0, 160).replace(/[\uD800-\uDBFF]$/u, '') === title ? importedTitle : title;
+      const displayTitle = pageDisplayTitle(title, imported?.rows[0]?.display_title);
       const canManage = isYou || actor.admin;
       return {
         artifactId, releaseId, channel, targetOrigin,

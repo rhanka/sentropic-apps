@@ -9,7 +9,7 @@ import { seedV0Page } from './page.ts';
 import { createFakeS3Fetch, FakeS3Store } from './s3.ts';
 import { client, readPublishedPage, signIn, site, testHtml } from './server-http.ts';
 
-test('the Pages image serves health, storage readiness and rollback reads', async (t) => {
+test('the default Pages image serves health, storage readiness and existing v0 pages', async (t) => {
   const idp = await startFakeIdp(t, site, 18081);
   const endpoint = 'http://127.0.0.1:18082';
   const data = new FakeS3Store();
@@ -57,7 +57,7 @@ test('the Pages image serves health, storage readiness and rollback reads', asyn
   assert.equal((await call('/favicon.ico')).headers['content-type'], 'image/x-icon');
   assert.deepEqual(s3.requests, [{ op: 'LIST', key: 'preprod/pages/.readiness/', accessKey: 'writer' }]);
   const session = await signIn(call, idp.authorize);
-  const { artifactId, releaseId } = await readPublishedPage(call, session, pageId);
+  const { artifactId, releaseId } = await readPublishedPage(call, session, pageId, { documentStatus: 403 });
   assert.deepEqual(s3.requests.filter(({ accessKey }) => accessKey === 'reader'), [
     { op: 'GET', key: `preprod/pages/${artifactId}/releases/${releaseId}/files/index.html`, accessKey: 'reader' },
   ]);

@@ -12,7 +12,7 @@ import { createArtifactCommentsAuthority } from '../server/v1/comments-authority
 import { createPagesReader } from '../server/v1/reader.ts';
 import { createPagesSharing, principalOf } from '../server/v1/sharing.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
-import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
+import { importEmptyPreprod } from './fixtures/v0/empty-import.ts';
 import { client, cookie, grantName, nonceName, rawBase, sameOrigin, signIn, site } from './fixtures/v0/server-http.ts';
 
 const databaseUrl = process.env.DATABASE_URL;
@@ -33,6 +33,7 @@ async function fixture(t: TestContext) {
   await databases.query(`CREATE DATABASE ${name}`);
   db.pathname = '/' + name;
   const pool = new pg.Pool({ connectionString: db.href });
+  await importEmptyPreprod(pool);
   const close: (() => Promise<void>)[] = [];
   t.after(async () => {
     try {
@@ -74,13 +75,12 @@ async function fixture(t: TestContext) {
   const env = {
     PAGES_ARTIFACTS: 'on', DATABASE_URL: db.href, PUBLIC_URL: site, PAGES_RAW_BASE: rawBase,
     OIDC_ISSUER: idp.issuer, ADMIN_EMAILS: adminEmail, PAGES_LOOKUP_ATTEMPTS_PER_HOUR: '1',
-    S3_ENDPOINT: `http://127.0.0.1:${address.port}`, S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
-    S3_WRITER_ACCESS_KEY: 'writer', S3_READER_ACCESS_KEY: 'reader', S3_WRITER_SECRET_KEY: 'writer-signing-test-value',
-    S3_READER_SECRET_KEY: 'reader-signing-test-value', SESSION_ENCRYPTION_KEY: '01'.repeat(32),
+    PAGES_V1_S3_ENDPOINT: `http://127.0.0.1:${address.port}`, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'pages',
+    PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_READER_ACCESS_KEY: 'reader',
+    PAGES_V1_S3_WRITER_SECRET_KEY: 'writer-signing-test-value', PAGES_V1_S3_READER_SECRET_KEY: 'reader-signing-test-value',
+    SESSION_ENCRYPTION_KEY: '01'.repeat(32),
     READER_TICKET_HMAC_KEY: secret.toString('hex'),
   };
-  const storage = new FakeS3Store();
-  const s3Fetch = createFakeS3Fetch(storage, { endpoint: env.S3_ENDPOINT, bucket: 'pages', writerKey: 'writer', readerKey: 'reader' });
   const artifacts = openPagesArtifacts(env);
   assert.ok(artifacts);
   close.push(artifacts.close);
@@ -98,7 +98,7 @@ async function fixture(t: TestContext) {
   }
 
   async function start() {
-    const server = createPagesServer({ env: { ...env }, s3Fetch });
+    const server = createPagesServer({ env: { ...env } });
     close.push(() => new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
       server.closeAllConnections();

@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
-import { maskEmailHint } from '@sentropic/artifacts/server/ports';
+import { maskEmailHint, type KeyMutex } from '@sentropic/artifacts/server/ports';
 import { projectArtifactHttpOutcome } from '@sentropic/artifacts/http';
 import { validateFileBytes } from '@sentropic/artifacts/server/mime';
 import { defaultTreeAdapter, parse } from 'parse5';
@@ -195,16 +195,16 @@ function injectReaderAgent(bytes: Buffer) {
   return Buffer.concat([bytes.subarray(0, offset), tag, bytes.subarray(offset)]);
 }
 
-type RollbackRaw = { reader: ReleaseReaderPort; verifier: ReaderGrantVerifier; access: PageAccessPort };
+type LegacyRaw = { reader: ReleaseReaderPort; verifier: ReaderGrantVerifier; access: PageAccessPort;
+  isCurrentRelease(id: string, releaseId: string): Promise<boolean>; readOnly: boolean };
 type RawOptions = {
   artifactReader: Pick<ReturnType<typeof createPagesReader>, 'redeem' | 'raw' | 'grantAge'>;
-  commentsEnabled: boolean;
-} | RollbackRaw;
+} | LegacyRaw;
 
-export function createRawRouter(site: string, options: RawOptions) {
+export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean }) {
   const artifactReader = 'artifactReader' in options ? options.artifactReader : undefined;
-  const rollback = 'reader' in options ? options : undefined;
-  const commentsEnabled = 'commentsEnabled' in options && options.commentsEnabled;
+  const legacy = 'reader' in options ? options : undefined;
+  const { commentsEnabled } = options;
   const agent = commentsEnabled
     ? Buffer.from(readFileSync(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent'))))
     : undefined;
@@ -212,7 +212,7 @@ export function createRawRouter(site: string, options: RawOptions) {
     throw new Error('Pages reader agent digest mismatch');
   }
   const document = (route: Route) => route.req.headersDistinct['sec-fetch-dest']?.includes('document');
-  const active = (id: string, grantId: string | null) => grantId === null || rollback?.access.hasReaderGrant(id, grantId);
+  const active = (id: string, grantId: string | null) => grantId === null || legacy?.access.hasReaderGrant(id, grantId);
 
   async function activate(route: Route, id: string) {
     if (!sameOrigin(route) || route.req.headers['x-artifact-activation'] !== '1') return forbidden();
@@ -227,8 +227,9 @@ export function createRawRouter(site: string, options: RawOptions) {
       headers.append('Set-Cookie', rawCookie(grantCookie, token, artifactReader.grantAge));
       return new Response(null, { status: 204, headers });
     }
-    const grant = rollback?.verifier.redeem(ticketId, id, nonce);
-    if (!grant || !await active(id, grant.accessGrantId)) return notFound();
+    const grant = legacy?.verifier.redeem(ticketId, id, nonce);
+    if (!legacy || !grant || !await active(id, grant.accessGrantId) ||
+        !await legacy.isCurrentRelease(id, grant.releaseId)) return notFound();
     const headers = new Headers();
     headers.append('Set-Cookie', rawCookie(nonceCookie, '', 0));
     headers.append('Set-Cookie', rawCookie(grantCookie, grant.value));
@@ -243,8 +244,8 @@ export function createRawRouter(site: string, options: RawOptions) {
   async function releaseFile(route: Route, id: string, segments: string[]) {
     const method = route.req.method;
     if (method !== 'GET' && method !== 'HEAD') return notFound();
-    if (document(route)) return new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } });
     if (artifactReader) {
+      if (document(route)) return new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } });
       const token = readCookie(route.req, grantCookie);
       const result = await artifactReader.raw(id, { method, host: new URL(route.origin).host, path: route.path,
         cookie: `${grantCookie}=${token}`, range: route.req.headers.range, accept: route.req.headers.accept }, token);
@@ -263,14 +264,18 @@ export function createRawRouter(site: string, options: RawOptions) {
       if (result.body !== undefined) return Response.json(result.body, { status: result.status, headers });
       return new Response(bytes, { status: result.status, headers });
     }
-    if (!rollback) return notFound();
+    if (!legacy || (!legacy.readOnly && method !== 'GET')) return notFound();
     const mime = releaseMime(segments);
     if (!mime) return notFound();
-    const grant = rollback.verifier.verifyGrant(readCookie(route.req, grantCookie), id);
+    const grant = legacy.verifier.verifyGrant(readCookie(route.req, grantCookie), id);
     if (!grant || !await active(id, grant.accessGrantId)) return notFound();
-    const file = await rollback.reader.getFile(id, grant.releaseId, segments.join('/'));
+    if (document(route)) return legacy.readOnly
+      ? new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } }) : forbidden();
+    const file = await legacy.reader.getFile(id, grant.releaseId, segments.join('/'));
     if (!file) return notFound();
-    return new Response(method === 'HEAD' ? null : Buffer.from(file.bytes), { headers: { 'Content-Type': mime } });
+    const bytes = Buffer.from(file.bytes);
+    return new Response(method === 'HEAD' ? null : agent && mime === 'text/html' ? injectReaderAgent(bytes) : bytes,
+      { headers: { 'Content-Type': mime } });
   }
 
   return async (route: Route, id: string) => {
@@ -292,7 +297,12 @@ export function createRawRouter(site: string, options: RawOptions) {
   };
 }
 
-type RollbackSite = {
+type LegacySite = {
+  readOnly: boolean;
+  grantConsent(page: PageMetadata, actor: SiteActor): Promise<void>;
+  pageWrites: KeyMutex;
+  uploadAttemptsPerHour: number;
+  lookupAttemptsPerHour: number;
   pages: PageStorePort;
   reader: ReleaseReaderPort;
   tickets: ReaderTicketIssuerPort;
@@ -305,7 +315,7 @@ type ArtifactSite = {
   reader: ReturnType<typeof createPagesReader>;
   sharing: ReturnType<typeof createPagesSharing>;
   moderation: ReturnType<typeof createPagesModeration>;
-  comments: PagesComments<SiteActor>;
+  browserUpload: boolean;
   countUpload: NonNullable<ReturnType<typeof openPagesArtifacts>>['countUpload'];
   publishUploadedFiles: NonNullable<ReturnType<typeof openPagesArtifacts>>['publishUploadedFiles'];
   readOnly: boolean;
@@ -316,7 +326,8 @@ type SiteOptions = {
   auth: OidcSessionPort;
   zip: ZipReaderPort;
   ready: () => Promise<unknown>;
-} & ({ rollback: RollbackSite } | { v1: ArtifactSite });
+  comments: PagesComments<SiteActor>;
+} & ({ legacy: LegacySite } | { v1: ArtifactSite });
 
 export const consentKey = (prefix: string, page: PageMetadata, actor: SiteActor) =>
   `${pagePrefix(prefix, page.id)}/consents/${page.releaseId}/${userKeyFor(actor.iss, actor.sub)}.json`;
@@ -339,16 +350,36 @@ function accessChange(input: Record<string, unknown>): PageAccessChange {
   throw new RequestError(400, 'invalid_access_change');
 }
 
+function hourlyBudget(attemptsPerHour: number) {
+  const attempts = new Map<string, number[]>();
+  let pruneAt = 0;
+  return (actor: SiteActor) => {
+    const now = Date.now();
+    const hour = 60 * 60 * 1000;
+    const cutoff = now - hour;
+    if (now >= pruneAt) {
+      for (const [user, stamps] of attempts) if (stamps.at(-1)! <= cutoff) attempts.delete(user);
+      pruneAt = now + hour;
+    }
+    const key = userKeyFor(actor.iss, actor.sub);
+    const recent = (attempts.get(key) ?? []).filter((stamp) => stamp > cutoff);
+    if (recent.length >= attemptsPerHour) throw new RequestError(429, 'rate_limited');
+    attempts.set(key, [...recent, now]);
+  };
+}
+
 export function createSiteRouter(options: SiteOptions) {
-  const { shell, auth, zip, ready } = options;
+  const { shell, auth, zip, ready, comments } = options;
   const v1 = 'v1' in options ? options.v1 : undefined;
-  const rollback = 'rollback' in options ? options.rollback : undefined;
-  const readOnly = v1?.readOnly ?? true;
-  const artifactsRoute = v1 && createPagesArtifactRoutes(v1.artifacts, readOnly);
+  const legacy = 'legacy' in options ? options.legacy : undefined;
+  const readOnly = v1?.readOnly ?? legacy!.readOnly;
+  const countLegacyUpload = hourlyBudget(legacy?.uploadAttemptsPerHour ?? 0);
+  const countLegacyLookup = hourlyBudget(legacy?.lookupAttemptsPerHour ?? 0);
+  const artifactsRoute = v1 && createPagesArtifactRoutes(v1.artifacts, readOnly, v1.browserUpload);
   const readOnlyResponse = () => errorResponse(503, 'pages_read_only');
 
   async function loadPage(id: string) {
-    const page = await rollback?.pages.getPage(id);
+    const page = await legacy?.pages.getPage(id);
     if (!page) return null;
     if (page.id !== id || typeof page.releaseId !== 'string') throw new RequestError(500, 'internal_error');
     assertSafeId('release id', page.releaseId);
@@ -359,9 +390,17 @@ export function createSiteRouter(options: SiteOptions) {
     const id = pageId(input);
     const page = await loadPage(id);
     if (page && (ownsPage(page, actor) || actor.admin)) return { page, accessGrantId: null };
-    const accessGrantId = actor.admin ? undefined : await rollback?.access.readerGrant(id, actor);
+    const accessGrantId = actor.admin ? undefined : await legacy?.access.readerGrant(id, actor);
     if (!page || !accessGrantId) throw new RequestError(404, 'page_not_found');
     return { page, accessGrantId };
+  }
+
+  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+  // Only the owner replaces content at the same link; admins can take a page down, not rewrite it.
+  async function requirePageOwner(input: unknown, actor: SiteActor) {
+    const page = await loadPage(pageId(input));
+    if (!page || !ownsPage(page, actor)) throw new RequestError(404, 'page_not_found');
+    return page;
   }
 
   async function requirePageManager(input: unknown, actor: SiteActor) {
@@ -370,14 +409,70 @@ export function createSiteRouter(options: SiteOptions) {
     return page;
   }
 
+  function writePage({ pageWrites }: LegacySite, input: unknown, write: (id: string) => Promise<Response>) {
+    const id = pageId(input);
+    // Consent and grants share the page prefix that takedown removes.
+    return pageWrites.runSerialized(id, () => write(id));
+  }
+
+  async function uploadLegacy(route: Route, actor: SiteActor, store: LegacySite) {
+    const { pages } = store;
+    if (!actor.emailVerified) return forbidden();
+    const params = query(route);
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+    const existingId = params.get('pageId');
+    if (existingId !== null) await requirePageOwner(existingId, actor);
+    countLegacyUpload(actor);
+    checkLength(route.req, ZIP_LIMITS.maxRequestBytes);
+    const title = params.get('title')?.trim() ?? '';
+    if ((!title && existingId === null) || title.length > 200) return errorResponse(400, 'invalid_title');
+    const format = route.req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+    if (format !== 'text/html' && format !== 'application/zip') return errorResponse(415, 'unsupported_media_type');
+    const bytes = await body(route.req, ZIP_LIMITS.maxRequestBytes);
+    let files: ReleaseFile[];
+    try {
+      files = format === 'application/zip'
+        ? await zip.read(bytes)
+        : [{ path: 'index.html', mime: 'text/html', size: bytes.length, bytes }];
+    } catch {
+      return errorResponse(400, 'invalid_bundle');
+    }
+    if (bundleError(files, true) || files.some(({ path }) => !releaseMime(path.split('/')))) {
+      return errorResponse(400, 'invalid_bundle');
+    }
+    const release = {
+      releaseId: randomUUID(),
+      files: files.map(({ path, size, mime }) => ({ path, size, mime })),
+    };
+    const published = (id: string) => Response.json({ artifactId: id, url: `${route.origin}/p/${id}` }, { status: 201 });
+    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
+    if (existingId !== null) {
+      return writePage(store, existingId, async (id) => {
+        const page = await requirePageOwner(id, actor);
+        await pages.publishPage({ ...page, ...release, title: title || page.title }, files);
+        return published(id);
+      });
+    }
+    const id = randomUUID();
+    await pages.publishPage({
+      ...release, id, title, createdAt: new Date().toISOString(),
+      ownerIss: actor.iss, ownerSub: actor.sub, ownerEmail: actor.email, ownerName: actor.name,
+    }, files);
+    return published(id);
+  }
+
   async function upload(route: Route, host: ArtifactSite) {
     const actor = await host.artifacts.actor(webRequest(route));
     if (!actor) return unauthorized();
     if (!actor.emailVerified) return forbidden();
     const params = query(route);
-    if (params.has('pageId')) return errorResponse(400, 'invalid_request');
+    const existingId = params.get('pageId');
+    const head = params.get('expectedCurrentReleaseId');
+    if (existingId !== null && (!pageIdPattern.test(existingId) || !head || !pageIdPattern.test(head))) {
+      return errorResponse(400, 'invalid_request');
+    }
     const title = params.get('title')?.trim() ?? '';
-    if (!title || title.length > 160) return errorResponse(400, 'invalid_title');
+    if ((!title && existingId === null) || title.length > 160) return errorResponse(400, 'invalid_title');
     const format = route.req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
     if (format !== 'text/html' && format !== 'application/zip') return errorResponse(415, 'unsupported_media_type');
     const key = route.req.headers['idempotency-key'] ?? randomUUID();
@@ -396,13 +491,17 @@ export function createSiteRouter(options: SiteOptions) {
     } catch {
       return errorResponse(400, 'invalid_bundle');
     }
-    const ensured = await host.artifacts.invoke('artifacts_ensure', { bindingName: key, idempotencyKey: key, title }, actor);
-    if (!ensured.ok) {
-      const result = projectArtifactHttpOutcome(ensured, true);
-      return Response.json(result.body, { status: result.status });
+    let artifactId = existingId;
+    if (artifactId === null) {
+      const ensured = await host.artifacts.invoke('artifacts_ensure', { bindingName: key, idempotencyKey: key, title }, actor);
+      if (!ensured.ok) {
+        const result = projectArtifactHttpOutcome(ensured, true);
+        return Response.json(result.body, { status: result.status });
+      }
+      artifactId = (ensured.result.body as { artifactId: string }).artifactId;
     }
-    const { artifactId } = ensured.result.body as { artifactId: string };
-    const published = await host.publishUploadedFiles(artifactId, key, files, actor);
+    const published = await host.publishUploadedFiles(artifactId, key, files, actor, existingId ? head : null,
+      existingId && title ? title : undefined);
     if (!published.ok) {
       const result = projectArtifactHttpOutcome(published, true);
       return Response.json(result.body, { status: result.status });
@@ -410,7 +509,7 @@ export function createSiteRouter(options: SiteOptions) {
     return Response.json({ artifactId, url: route.origin + '/p/' + artifactId }, { status: 201 });
   }
 
-  async function readerGate(route: Route, actor: SiteActor, { hasConsent }: RollbackSite) {
+  async function readerGate(route: Route, actor: SiteActor, { hasConsent }: LegacySite) {
     const { page } = await requireReadablePage(query(route).get('pageId'), actor);
     const owner = ownsPage(page, actor);
     const canManage = owner || actor.admin;
@@ -422,7 +521,7 @@ export function createSiteRouter(options: SiteOptions) {
     });
   }
 
-  async function favicon(route: Route, actor: SiteActor, { hasConsent, reader }: RollbackSite) {
+  async function favicon(route: Route, actor: SiteActor, { hasConsent, reader }: LegacySite) {
     const { page } = await requireReadablePage(query(route).get('pageId'), actor);
     const icon = await hasConsent(page, actor) && await publishedIcon(reader, page, shell.rawOrigin(page.id));
     if (!icon) return await shell.render('/favicon.ico') ?? notFound();
@@ -433,7 +532,17 @@ export function createSiteRouter(options: SiteOptions) {
     } });
   }
 
-  async function activate(route: Route, actor: SiteActor, { hasConsent, tickets }: RollbackSite) {
+  async function grantConsent(route: Route, actor: SiteActor, store: LegacySite) {
+    const { pageId, releaseId } = await json(route.req);
+    return writePage(store, pageId, async (id) => {
+      const { page } = await requireReadablePage(id, actor);
+      if (releaseId !== page.releaseId) return forbidden();
+      await store.grantConsent(page, actor);
+      return noContent();
+    });
+  }
+
+  async function activate(route: Route, actor: SiteActor, { hasConsent, tickets }: LegacySite) {
     const input = await json(route.req);
     const { page, accessGrantId } = await requireReadablePage(input.artifactId, actor);
     const targetOrigin = shell.rawOrigin(page.id);
@@ -442,6 +551,39 @@ export function createSiteRouter(options: SiteOptions) {
         typeof nonce !== 'string' || !noncePattern.test(nonce) || !await hasConsent(page, actor)) return forbidden();
     const ticketId = await tickets.mint({ pageId: page.id, releaseId: page.releaseId, nonce, accessGrantId });
     return Response.json({ flowId: nonce, ticketId, targetOrigin });
+  }
+
+  async function sharing(route: Route, actor: SiteActor, { access }: LegacySite, lookup = false) {
+    const params = query(route);
+    const page = await requirePageManager(params.get('pageId'), actor);
+    if (!lookup) return Response.json(await access.listAccess(page.id, ownerPrincipal(page)));
+    countLegacyLookup(actor);
+    return Response.json(await access.lookupPeople(params.get('q') ?? ''));
+  }
+
+  async function setAccess(route: Route, actor: SiteActor, store: LegacySite) {
+    const input = await json(route.req);
+    return writePage(store, input.pageId, async (id) => {
+      const page = await requirePageManager(id, actor);
+      await store.access.setAccess(id, accessChange(input), actor, ownerPrincipal(page));
+      return noContent();
+    });
+  }
+
+  async function listPages(route: Route, actor: SiteActor, { pages }: LegacySite) {
+    const { workspaceRef } = await json(route.req);
+    if (workspaceRef !== undefined && workspaceRef !== personal) return forbidden();
+    return Response.json(await pages.listPages(actor));
+  }
+
+  async function deletePage(route: Route, actor: SiteActor, store: LegacySite) {
+    const { artifactId, workspaceRef } = await json(route.req);
+    if (workspaceRef !== undefined && workspaceRef !== personal) return forbidden();
+    return writePage(store, artifactId, async (id) => {
+      await requireReadablePage(id, actor);
+      await store.pages.deletePage(id, actor);
+      return noContent();
+    });
   }
 
   async function readiness() {
@@ -477,7 +619,7 @@ export function createSiteRouter(options: SiteOptions) {
       }
       return await shell.render(route.path, id) ?? notFound();
     }
-    if (query(route).has('releaseId')) return notFound();
+    if (readOnly && query(route).has('releaseId')) return notFound();
     await requireReadablePage(id, actor);
     return await shell.render(route.path, id) ?? notFound();
   }
@@ -535,6 +677,8 @@ export function createSiteRouter(options: SiteOptions) {
       }
       case 'GET /admin/pages':
         return actor?.admin ? Response.json(await moderation.list(actor)) : forbidden();
+      case 'GET /api/pages':
+        return actor ? Response.json(await moderation.listOwned(actor)) : unauthorized();
       case 'POST /admin/pages/delete': {
         if (readOnly) return readOnlyResponse();
         if (!actor?.admin) return forbidden();
@@ -555,11 +699,11 @@ export function createSiteRouter(options: SiteOptions) {
       const result = await artifactsRoute(webRequest(route), () => json(route.req, canPublish ? publicationJsonLimit : jsonLimit));
       if (result) return result;
     }
-    if (isComments && !v1?.comments.enabled) return notFound();
+    if (isComments && !comments.enabled) return notFound();
     if (mutation(method) && !sameOrigin(route)) return errorResponse(403, 'origin_forbidden');
-    if (isComments && v1) {
+    if (isComments) {
       if (readOnly && mutation(method)) return readOnlyResponse();
-      return v1.comments.route(route, await auth.session(webRequest(route, 'GET')));
+      return comments.route(route, await auth.session(webRequest(route, 'GET')));
     }
     switch (path) {
       case '/auth/login': return auth.login(webRequest(route));
@@ -583,36 +727,32 @@ export function createSiteRouter(options: SiteOptions) {
     switch (endpoint) {
       case 'GET /auth/me': return actor ? Response.json({
         displayName: actor.name, email: actor.email, approved: actor.emailVerified, admin: actor.admin,
-        ...(v1 && { artifacts: true }), readOnly,
+        ...(v1 ? { artifacts: true, browserUpload: v1.browserUpload, readOnly } : readOnly && { readOnly }),
       }) : unauthorized();
       case 'GET /api/workspaces_list':
         return actor ? Response.json([{ ref: personal, name: 'Personal workspace', canPublish: actor.emailVerified && !readOnly }]) : unauthorized();
       case 'POST /upload/publish':
-        return v1 && !readOnly ? upload(route, v1) : readOnlyResponse();
+        if (readOnly) return readOnlyResponse();
+        if (v1) return upload(route, v1);
+        return actor ? uploadLegacy(route, actor, legacy!) : unauthorized();
     }
-    if (!rollback) return notFound();
+    if (!legacy) return notFound();
     switch (endpoint) {
-      case 'POST /api/artifacts_list': {
-        if (!actor) return unauthorized();
-        const { workspaceRef } = await json(route.req);
-        if (workspaceRef !== undefined && workspaceRef !== personal) return forbidden();
-        return Response.json(await rollback.pages.listPages(actor));
-      }
-      case 'GET /api/artifacts_list_access': {
-        if (!actor) return unauthorized();
-        const page = await requirePageManager(query(route).get('pageId'), actor);
-        return Response.json(await rollback.access.listAccess(page.id, ownerPrincipal(page)));
-      }
-      case 'GET /api/artifacts_favicon': return actor ? favicon(route, actor, rollback) : unauthorized();
-      case 'GET /reader-gate': return actor ? readerGate(route, actor, rollback) : unauthorized();
-      case 'POST /reader-activation': return actor ? activate(route, actor, rollback) : unauthorized();
-      case 'GET /admin/pages': return actor?.admin ? Response.json(await rollback.pages.listAllPages(actor)) : forbidden();
-      case 'POST /api/artifacts_delete':
-      case 'POST /api/artifacts_set_access':
-      case 'POST /reader-consents/grant':
-      case 'POST /reader-consents/revoke':
-      case 'POST /admin/pages/delete':
-        return readOnlyResponse();
+      case 'POST /api/artifacts_list': return actor ? listPages(route, actor, legacy) : unauthorized();
+      case 'GET /api/artifacts_list_access': return actor ? sharing(route, actor, legacy) : unauthorized();
+      case 'GET /api/artifacts_favicon': return actor ? favicon(route, actor, legacy) : unauthorized();
+      case 'GET /reader-gate': return actor ? readerGate(route, actor, legacy) : unauthorized();
+      case 'POST /reader-activation': return actor ? activate(route, actor, legacy) : unauthorized();
+      case 'GET /admin/pages': return actor?.admin ? Response.json(await legacy.pages.listAllPages(actor)) : forbidden();
+    }
+    if (readOnly && (mutation(method) || endpoint === 'GET /api/artifacts_lookup_people')) return readOnlyResponse();
+    switch (endpoint) {
+      case 'GET /api/artifacts_lookup_people': return actor ? sharing(route, actor, legacy, true) : unauthorized();
+      case 'POST /api/artifacts_delete': return actor ? deletePage(route, actor, legacy) : unauthorized();
+      case 'POST /api/artifacts_set_access': return actor ? setAccess(route, actor, legacy) : unauthorized();
+      case 'POST /reader-consents/grant': return actor ? grantConsent(route, actor, legacy) : unauthorized();
+      case 'POST /reader-consents/revoke': return readOnlyResponse();
+      case 'POST /admin/pages/delete': return actor?.admin ? deletePage(route, actor, legacy) : forbidden();
       default: return notFound();
     }
   };
