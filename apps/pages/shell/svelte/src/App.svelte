@@ -1,14 +1,14 @@
 <script lang="ts">
-  import { Alert, AppChrome, IdentityMenu, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
+  import { Alert, AppChrome, IdentityMenu, Modal, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
   import { entropicTheme } from '@sentropic/design-system-themes';
   import type { ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, artifactPublication, loginUrl, logout, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
   import { locale, setLocale, translate } from './locale.ts';
-  import PublishVersion from './PublishVersion.svelte';
   import Reader from './Reader.svelte';
   import Sharing from './Sharing.svelte';
   import Upload from './Upload.svelte';
   import ArtifactPublication from './ArtifactPublication.svelte';
+  import PublishVersion from './PublishVersion.svelte';
 
   const reader = document.body.dataset.mode === 'artifact';
   const standalone = !!artifactId && new URLSearchParams(location.search).get('view') === 'page';
@@ -16,8 +16,8 @@
   let account = $state<SiteAccount | null>(null);
   let gate = $state<ReaderGate>();
   let sharingOpen = $state(false);
-  // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
   let versionOpen = $state(false);
+  let versionBusy = $state(false);
   let pageActionBusy = $state(false);
   let error = $state('');
   let copyStatus = $state('');
@@ -74,13 +74,12 @@
         page.searchParams.set('view', 'page');
         window.open(page.href, '_blank', 'noopener');
       } },
-    // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
-    ...(artifactId && gate?.owner?.isYou ? [{
+    ...(artifactId && gate?.owner?.isYou && (account?.artifacts || !account?.readOnly) ? [{
       value: 'version', label: account?.artifacts ? $translate('Versions', 'Versions') :
         $translate('Publier une nouvelle version', 'Publish a new version'),
       onclick: () => { versionOpen = true; },
     }] : []),
-    ...(page?.canDelete ? [{
+    ...(page?.canDelete && !account?.readOnly ? [{
       value: 'delete', label: $translate('Supprimer', 'Delete'), danger: true,
       disabled: pageActionBusy, onclick: removePage,
     }] : []),
@@ -115,7 +114,7 @@
           {/snippet}
           {#snippet extraSelectors()}
             {#if page}
-              {#if gate?.canShare}
+              {#if gate?.canShare && !account?.readOnly}
                 <button type="button" class="st-appHeader__control" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
                   {$translate('Partager', 'Share')}
                 </button>
@@ -134,16 +133,19 @@
 
       {#if reader}<Reader bind:gate {accountReady} onLegacyAccount={(current) => { account = current; }} />{:else}<Upload {accountReady} />{/if}
 
-      {#if sharingOpen && page && gate?.owner}
-        <Sharing title={page.title} author={page.author} owner={gate.owner} onclose={() => { sharingOpen = false; }} />
+      {#if sharingOpen && managedArtifactId && page && gate?.owner}
+        <Sharing pageId={managedArtifactId} title={page.title} author={page.author} owner={gate.owner}
+          moderation={!!account?.artifacts && !gate.owner.isYou} onclose={() => { sharingOpen = false; }} />
       {/if}
       {#if versionOpen && managedArtifactId && page && gate?.owner?.isYou && account?.artifacts}
-        <ArtifactPublication pageId={managedArtifactId} onclose={() => { versionOpen = false; }}
-          onpublished={() => location.assign(location.pathname)} />
-      {:else if versionOpen && artifactId && page && gate?.owner?.isYou}
-        <!-- TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md -->
-        <PublishVersion pageId={artifactId} pageTitle={page.title}
-          onclose={() => { versionOpen = false; }} onpublished={() => location.reload()} />
+        <ArtifactPublication pageId={managedArtifactId} pageTitle={page.title} readOnly={account.readOnly}
+          browserUpload={account.browserUpload} onclose={() => { versionOpen = false; }}
+          onpublished={() => location.assign('/p/' + managedArtifactId)} />
+      {:else if versionOpen && managedArtifactId && page && gate?.owner?.isYou && !account?.readOnly}
+        <Modal open title={$translate('Publier une nouvelle version', 'Publish a new version')}
+          closeLabel={$translate('Fermer', 'Close')} dismissible={!versionBusy} onclose={() => { if (!versionBusy) versionOpen = false; }}>
+          <PublishVersion pageId={managedArtifactId} pageTitle={page.title} bind:busy={versionBusy} onpublished={() => location.reload()} />
+        </Modal>
       {/if}
     </div>
   {/snippet}

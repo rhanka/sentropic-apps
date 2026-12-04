@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { userKeyFor } from '../server/adapters/s3.ts';
 import { createPagesArtifactRoutes } from '../server/v1/artifact-routes.ts';
+import { importEmptyPreprod } from './fixtures/v0/empty-import.ts';
 import { sameOrigin, site } from './fixtures/v0/server-http.ts';
 
 const testDatabaseUrl = process.env.DATABASE_URL;
@@ -30,6 +31,8 @@ test('Pages installs the artifacts database twice and commits a replayable S3 pu
   const databaseUrl = new URL('/pages_pa1', testDatabaseUrl).href;
   const db = new Pool({ connectionString: databaseUrl });
   t.after(() => db.end());
+  const importEnv = await importEmptyPreprod(db);
+  await importEmptyPreprod(db);
 
   const objects = new Map<string, Buffer>();
   const writes: string[] = [];
@@ -57,20 +60,20 @@ test('Pages installs the artifacts database twice and commits a replayable S3 pu
   assert.ok(address && typeof address !== 'string');
 
   const env = {
-    PAGES_ARTIFACTS: 'on', DATABASE_URL: databaseUrl,
+    PAGES_ARTIFACTS: 'on', DATABASE_URL: databaseUrl, ...importEnv,
     PUBLIC_URL: 'https://preprod.pages.sent-tech.ca', OIDC_ISSUER: 'https://auth.sent-tech.ca',
     PAGES_MAX_PAGES_PER_USER: '1',
     READER_TICKET_HMAC_KEY: 'ab'.repeat(32),
-    S3_ENDPOINT: `http://127.0.0.1:${address.port}`, S3_REGION: 'bhs', S3_BUCKET: 'pages',
-    S3_WRITER_ACCESS_KEY: 'writer', S3_WRITER_SECRET_KEY: 'test-writer-secret',
-    S3_READER_ACCESS_KEY: 'reader', S3_READER_SECRET_KEY: 'test-reader-secret',
+    PAGES_V1_S3_ENDPOINT: `http://127.0.0.1:${address.port}`, PAGES_V1_S3_REGION: 'bhs', PAGES_V1_S3_BUCKET: 'pages',
+    PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_WRITER_SECRET_KEY: 'test-writer-secret',
+    PAGES_V1_S3_READER_ACCESS_KEY: 'reader', PAGES_V1_S3_READER_SECRET_KEY: 'test-reader-secret',
   };
   assert.equal(openPagesArtifacts({ ...env, PAGES_ARTIFACTS: undefined }), undefined);
   const open = async () => {
     const host = openPagesArtifacts(env);
     assert.ok(host);
     t.after(() => host.close());
-    await host.ready;
+    await host.ready();
     return host;
   };
   const journal = async () => (await db.query(`SELECT filename, sha256, applied_at FROM pages_app.schema_migrations

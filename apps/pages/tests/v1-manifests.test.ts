@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   apexAddressTypes, artifactId, handoffQuery, routes, secretNames, tiers, trunk,
 } from './fixtures/manifests/contract.ts';
 
-const { parseAllDocuments } = createRequire(`${process.env.HOME}/repo-lint/package.json`)('yaml');
+const { parseAllDocuments } = createRequire(join(homedir(), 'repo-lint/package.json'))('yaml');
 const renderDir = process.env.PAGES_RENDERED_MANIFESTS;
 const stagedRequest = new URL('../deploy/v1/requests/sentropic-pages.md', import.meta.url);
 

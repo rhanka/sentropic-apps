@@ -3,6 +3,7 @@ import { createPostgresManagementUnit } from '@sentropic/artifacts/adapters/post
 import type { ArtifactCommitCoordinator, AuthorizeCommit, FinalizeRequest, FinalizeTxClient } from '@sentropic/artifacts/server/commit-contract';
 import type { SiteActor } from '../ports.ts';
 import { RequestError } from '../router.ts';
+import { pageDisplayTitle } from './reader.ts';
 import { auditAccess, finalizeClient, principalOf, transaction, type PagesSharingOptions } from './sharing.ts';
 
 export type PagesModerationOptions = PagesSharingOptions & {
@@ -19,14 +20,28 @@ export function createPagesModeration(options: PagesModerationOptions) {
     }
   }
 
+  async function list(ownerId: string | null) {
+    const { rows } = await pool.query<{ id: string; title: string | null; display_title: string | null; created_at: Date }>(
+      `SELECT a.id, a.metadata->>'title' AS title, i.display_title, a.created_at
+         FROM artifacts.artifacts a LEFT JOIN pages_app.v0_imports i
+           ON i.artifact_id=a.id AND i.storage_scope_id=a.storage_scope_id AND a.binding_name='v0/' || a.id::text
+         WHERE a.storage_scope_id=$1 AND a.terminal_deleted_at IS NULL
+           AND (($2::text IS NULL AND a.lifecycle_state IN ('active','withdrawn'))
+              OR (a.owner_id=$2 AND a.lifecycle_state='active'))
+         ORDER BY a.created_at DESC,a.id`,
+      [storageScopeId, ownerId]);
+    return rows.map(({ id, title, display_title, created_at }) =>
+      ({ id, title: pageDisplayTitle(title ?? '', display_title), createdAt: created_at.toISOString() }));
+  }
+
   return {
     async list(actor: SiteActor) {
       await admin(actor);
-      const { rows } = await pool.query<{ id: string; title: string | null; created_at: Date }>(
-        `SELECT id,metadata->>'title' AS title,created_at FROM artifacts.artifacts WHERE storage_scope_id=$1
-           AND lifecycle_state IN ('active','withdrawn') AND terminal_deleted_at IS NULL ORDER BY created_at DESC,id`,
-        [storageScopeId]);
-      return rows.map(({ id, title, created_at }) => ({ id, title: title ?? '', createdAt: created_at.toISOString() }));
+      return list(null);
+    },
+    async listOwned(actor: SiteActor) {
+      const principal = principalOf(actor);
+      return actor.emailVerified && await approved(principal) ? list(principal) : [];
     },
     async withdraw(id: string, actor: SiteActor) {
       await admin(actor);
