@@ -255,7 +255,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   let importDigest = '0'.repeat(64);
   let completionId: string = randomUUID();
   async function start(mode: 'off' | 'readonly' | 'on', readyStatus = 200, tier = site,
-    destination = url, approvedId = completionId, sessionRegistry = destination) {
+    destination = url, approvedId = completionId, sessionRegistry?: string) {
     const tierHost = new URL(tier).host;
     const server = createPagesServer({ log: () => {}, env: {
       PAGES_ARTIFACTS: mode, PUBLIC_URL: tier, PAGES_RAW_BASE: tierHost, OIDC_ISSUER: idp.issuer, DATABASE_URL: destination,
@@ -403,6 +403,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
     t.after(() => snapshot.end());
     assert.equal((await snapshot.query('SHOW transaction_read_only')).rows[0].transaction_read_only, 'off');
     const issuer = await start('readonly', 200, site, restoreUrl);
+    const restored = await start('readonly', 200, site, snapshotUrl, completionId, restoreUrl);
     for (const [mode, session] of [['on', sessions[0]], ['off', sessions[1]]] as const) {
       assert.equal((await snapshot.query(`SELECT 1 FROM pages_app.reader_sessions
         WHERE storage_scope_id='pages-preprod' AND session_id=$1 AND revoked_at IS NULL`, [sessionId(session)])).rowCount, 1);
@@ -411,12 +412,14 @@ test('switches imported links, grants, versions, creation and MCP together, and 
       assert.equal(failed.status, 503, `${mode} logout requires the issuing registry`);
       assert.equal(failed.headers['set-cookie'], undefined);
       assert.equal((await get(issuer, session, '/auth/me')).status, 200);
+      assert.equal((await get(restored, session, '/auth/me')).status, 200);
 
       const rollback = await start(mode, 200, site, snapshotUrl, completionId, restoreUrl);
       const retried = await post(rollback, session, '/auth/logout', {});
       assert.equal(retried.status, 200, retried.body);
       assert.match(retried.headers['set-cookie']?.[0] ?? '', /__Host-pages_session=;.*Max-Age=0/);
       assert.equal((await get(issuer, session, '/auth/me')).status, 401);
+      assert.equal((await get(restored, session, '/auth/me')).status, 401);
     }
   });
 

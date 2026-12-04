@@ -44,7 +44,7 @@ export type PagesReaderOptions = PagesSharingOptions & {
   profileDigest: string;
 };
 
-export function createPagesReader(options: PagesReaderOptions, site: string, secret: Uint8Array) {
+export function createPagesReader(options: PagesReaderOptions, site: string, secret: Uint8Array, sessionPool = options.pool) {
   const { content, pool, storageScopeId, approved, directory, profileDigest, policyRevision } = options;
   const baseDomain = new URL(site).hostname;
   const originFor = (id: string) => `https://${id}.${baseDomain}`;
@@ -96,7 +96,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
     const selection = await select(input.channel === 'stable' ? input.artifactId : input.releaseId, subjectId);
     if (!selection || selection.artifactId !== input.artifactId || selection.releaseId !== input.releaseId ||
         selection.targetOrigin !== input.targetOrigin || selection.channel !== input.channel ||
-        !await liveSession(pool, actor.sessionId, subjectId) ||
+        !await liveSession(sessionPool, actor.sessionId, subjectId) ||
         !(await evaluateGate(input.artifactId, input.releaseId, subjectId)).allowed) return;
     const flow: BrowserFlowBinding = {
       artifactId: input.artifactId, releaseId: input.releaseId, channel: input.channel, subjectId,
@@ -125,13 +125,14 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       flowId, ticketId, expected: { ...flow, targetOrigin: originFor(selector), nonceDigest: digest(flowId), profileDigest },
     }, async ({ client }) => {
       const tx = finalizeClient(client);
+      const sessionDb = sessionPool === pool ? client : sessionPool;
       const unit = createPostgresManagementUnit(tx);
       await unit.lock(artifactId);
       const target = await unit.read(artifactId);
       if (target?.acl.storageScopeId !== storageScopeId || target.state !== 'active' || target.terminal ||
           (channel === 'stable' && target.currentReleaseId !== releaseId) || !await approved(subjectId, tx) ||
           flow.policyRevision !== await policyRevision(tx) ||
-          !await liveSession(client, flow.sessionId, subjectId, true)) return false;
+          !await liveSession(sessionDb, flow.sessionId, subjectId, true)) return false;
       const release = await client.query(`SELECT 1 FROM artifacts.releases
         WHERE artifact_id=$1 AND id=$2 AND state='ready' FOR SHARE`, [artifactId, releaseId]);
       if (!release.rowCount) return false;
@@ -165,13 +166,13 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
     sessions: {
       async issue(id: string, session: SiteSession) {
         // Use the expiration of the sealed OIDC session itself.
-        await pool.query(`INSERT INTO pages_app.reader_sessions (storage_scope_id,session_id,principal_id,expires_at)
+        await sessionPool.query(`INSERT INTO pages_app.reader_sessions (storage_scope_id,session_id,principal_id,expires_at)
           VALUES ($1,$2,$3,to_timestamp($4))`, [storageScopeId, id, principalOf(session), session.exp]);
-        await pool.query(`DELETE FROM pages_app.reader_sessions WHERE (storage_scope_id,session_id) IN (
+        await sessionPool.query(`DELETE FROM pages_app.reader_sessions WHERE (storage_scope_id,session_id) IN (
           SELECT storage_scope_id,session_id FROM pages_app.reader_sessions WHERE expires_at<=clock_timestamp()
           ORDER BY expires_at LIMIT 100)`);
       },
-      active: (id: string, session: SiteSession) => liveSession(pool, id, principalOf(session)),
+      active: (id: string, session: SiteSession) => liveSession(sessionPool, id, principalOf(session)),
     },
     async gate(id: string, actor: SiteActor): Promise<ReaderGate | undefined> {
       if (!actor.emailVerified) return;
