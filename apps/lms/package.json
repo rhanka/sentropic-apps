@@ -9,6 +9,9 @@
     "lint": "npm run typecheck",
     "start": "node src/lmsd.ts"
   },
+  "dependencies": {
+    "@sentropic/mcp-platform": "0.4.3"
+  },
   "devDependencies": {
     "@types/node": "22.19.17",
     "typescript": "5.9.3"
