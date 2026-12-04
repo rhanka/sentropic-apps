@@ -76,28 +76,30 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       const readerKey = secretKey('READER_TICKET_HMAC_KEY', env.READER_TICKET_HMAC_KEY);
       const scope = site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod';
       const importApproval = approvedV0Import(env);
-      // The content database can be a writable restore of the issuing registry.
-      const sessionRegistry = env.PAGES_SESSION_DATABASE_URL;
-      const sessionPool = sessionRegistry && importApproval
-        ? new pg.Pool({ connectionString: sessionRegistry, max: 2, connectionTimeoutMillis: 2000 }) : undefined;
-      sessionPool?.on('error', () => log('Pages session database connection failed'));
       const sessionOptions = {
         siteOrigin: site, issuer: env.OIDC_ISSUER, adminEmails: env.ADMIN_EMAILS,
         sessionEncryptionKey: secretKey('SESSION_ENCRYPTION_KEY', env.SESSION_ENCRYPTION_KEY),
         previousSessionEncryptionKey: env.PREVIOUS_SESSION_ENCRYPTION_KEY === undefined ? undefined :
           secretKey('PREVIOUS_SESSION_ENCRYPTION_KEY', env.PREVIOUS_SESSION_ENCRYPTION_KEY),
-        revokeSession: sessionPool && importApproval
-          ? (id: string) => revokeReaderSession(sessionPool, scope, policyRevision, importApproval, id) : undefined,
       };
       const zip = createZipReader();
       const artifacts = openPagesArtifacts(env, log);
+      // The content database can be a writable restore of the issuing registry.
+      const contentPool = artifacts?.readerHost.pool;
+      const sessionRegistry = env.PAGES_SESSION_DATABASE_URL || env.DATABASE_URL;
+      const sessionPool = sessionRegistry && importApproval && (!contentPool || sessionRegistry !== env.DATABASE_URL)
+        ? new pg.Pool({ connectionString: sessionRegistry, max: 2, connectionTimeoutMillis: 2000 }) : undefined;
+      sessionPool?.on('error', () => log('Pages session database connection failed'));
+      const registryPool = sessionPool ?? contentPool;
+      const revokeSession = registryPool && importApproval
+        ? (id: string) => revokeReaderSession(registryPool, scope, policyRevision, importApproval, id) : undefined;
       if (artifacts) {
         const host = artifacts.readerHost;
-        const reader = createPagesReader(host, site, readerKey);
+        const reader = createPagesReader(host, site, readerKey, registryPool);
         const sharing = createPagesSharing(host);
         const readOnly = mode === 'readonly';
         const auth = createOidcSession({
-          ...sessionOptions, sessions: reader.sessions, sessionAudience: readOnly ? 'v1-readonly' : 'v1',
+          ...sessionOptions, revokeSession, sessions: reader.sessions, sessionAudience: readOnly ? 'v1-readonly' : 'v1',
           recordSignIn: readOnly ? undefined : async (session) => {
             await host.recordSignIn(session);
             await sharing.redeem(session);
@@ -136,7 +138,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       return {
         comments, sessionPool,
         siteRoute: createSiteRouter({
-          shell, auth: createOidcSession({ ...sessionOptions, recordSignIn: readOnly ? undefined : access.recordSignIn }), zip, comments,
+          shell, auth: createOidcSession({ ...sessionOptions, revokeSession, recordSignIn: readOnly ? undefined : access.recordSignIn }), zip, comments,
           legacy: {
             pages, reader, tickets, access, hasConsent, pageWrites, readOnly,
             grantConsent: (page, actor) =>
