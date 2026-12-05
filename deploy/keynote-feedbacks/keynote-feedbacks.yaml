@@ -71,7 +71,7 @@ spec:
           readinessProbe: { httpGet: { path: /healthz, port: http }, initialDelaySeconds: 2, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: http }, initialDelaySeconds: 10, periodSeconds: 20 }
           resources:
-            requests: { cpu: 20m, memory: 64Mi }
+            requests: { cpu: 10m, memory: 64Mi }
             limits: { cpu: 200m, memory: 192Mi }
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
           volumeMounts:
