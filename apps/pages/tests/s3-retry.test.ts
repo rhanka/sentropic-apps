@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import {
+  createPageStore,
   createReleaseReader,
   createSiteStore,
   type FetchFn,
   type S3StoreConfig,
 } from '../server/adapters/s3.ts';
+import type { SiteObjectStorePort } from '../server/ports.ts';
+import { createSourceFetch } from '../server/v1/import-v0/cli.ts';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -312,4 +315,286 @@ test('s3-retry retries HEAD, PUT with Uint8Array body, DELETE, and createRelease
   const file = await reader.getFile('page-1', 'rel-1', 'index.html');
   assert.equal(readerCalls, 2);
   assert.equal(decoder.decode(file?.bytes), '<h1>ok</h1>');
+});
+
+test('s3-retry does not retry non-transient TypeError, redirect, TLS, non-allowlisted codes, or AbortError cause chains', async () => {
+  const nonRetryable: Array<() => unknown> = [
+    () => new TypeError('Invalid URL'),
+    () => new TypeError('fetch failed', { cause: new Error('unexpected redirect') }),
+    () => new TypeError('fetch failed', { cause: Object.assign(new Error('expired'), { code: 'CERT_HAS_EXPIRED' }) }),
+    () => new TypeError('fetch failed', { cause: Object.assign(new Error('altname'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }) }),
+    () => new TypeError('fetch failed', { cause: Object.assign(new Error('untrusted'), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' }) }),
+    () => Object.assign(new DOMException('The operation was aborted', 'AbortError'), {
+      cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+    }),
+    () => new TypeError('fetch failed', {
+      cause: Object.assign(new Error('aborted'), {
+        code: 'ABORT_ERR',
+        cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }),
+      }),
+    }),
+    () => new TypeError('fetch failed', {
+      cause: Object.assign(new Error('undici aborted'), {
+        code: 'UND_ERR_ABORTED',
+        cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }),
+      }),
+    }),
+    () => Object.assign(new Error('bad port socket'), { code: 'ERR_SOCKET_BAD_PORT' }),
+    () => new TypeError('fetch failed', { cause: Object.assign(new Error('overflow'), { code: 'UND_ERR_HEADERS_OVERFLOW' }) }),
+    () => new Error('plain socket mention without hang up'),
+  ];
+
+  for (const makeError of nonRetryable) {
+    let calls = 0;
+    const { store, sleeps } = makeStore(async () => {
+      calls += 1;
+      throw makeError();
+    });
+    await assert.rejects(() => store.get(`${PREFIX}/pages/p1/meta.json`));
+    assert.equal(calls, 1);
+    assert.equal(sleeps.length, 0);
+  }
+});
+
+test('s3-retry retries TypeError with UND_ERR_SOCKET cause, TimeoutError, and socket hang up without code', async () => {
+  const retryable: Array<() => unknown> = [
+    () => new TypeError('fetch failed', { cause: { code: 'UND_ERR_SOCKET' } }),
+    () => new TypeError('fetch failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }),
+    () => new TypeError('fetch failed', { cause: { code: 'UND_ERR_HEADERS_TIMEOUT' } }),
+    () => new TypeError('fetch failed', { cause: { code: 'UND_ERR_BODY_TIMEOUT' } }),
+    () => new TypeError('fetch failed', { cause: { code: 'UND_ERR_CLOSED' } }),
+    () => new TypeError('fetch failed', { cause: { code: 'UND_ERR_DESTROYED' } }),
+    () => new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+    () => new TypeError('fetch failed', { cause: new DOMException('timed out', 'TimeoutError') }),
+    () => new Error('socket hang up'),
+  ];
+
+  for (const makeError of retryable) {
+    let calls = 0;
+    const { store, sleeps } = makeStore(async () => {
+      calls += 1;
+      if (calls === 1) throw makeError();
+      return new Response(encoder.encode('recovered'), { status: 200 });
+    });
+    const obj = await store.get(`${PREFIX}/pages/p1/meta.json`);
+    assert.equal(calls, 2);
+    assert.equal(sleeps.length, 1);
+    assert.equal(decoder.decode(obj?.bytes), 'recovered');
+  }
+});
+
+test('s3-retry cancels discarded 503 response bodies and survives cancel errors', async () => {
+  let cancelCount = 0;
+  let calls = 0;
+  const { store, sleeps } = makeStore(async () => {
+    calls += 1;
+    if (calls <= 2) {
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelCount += 1;
+        },
+      });
+      return new Response(stream, { status: 503 });
+    }
+    return new Response(encoder.encode('ok-after-cancel'), { status: 200 });
+  });
+
+  const obj = await store.get(`${PREFIX}/pages/p1/meta.json`);
+  assert.equal(calls, 3);
+  assert.equal(sleeps.length, 2);
+  assert.equal(cancelCount, 2);
+  assert.equal(decoder.decode(obj?.bytes), 'ok-after-cancel');
+
+  // Synchronous throw from body.cancel() must not abort the retry loop.
+  let syncThrowCalls = 0;
+  const { store: syncStore } = makeStore(async () => {
+    syncThrowCalls += 1;
+    if (syncThrowCalls === 1) {
+      return {
+        status: 503,
+        ok: false,
+        headers: new Headers(),
+        body: {
+          cancel() {
+            throw new Error('sync cancel failure');
+          },
+        },
+      } as unknown as Response;
+    }
+    return new Response(encoder.encode('ok-after-sync-cancel-error'), { status: 200 });
+  });
+  const syncObj = await syncStore.get(`${PREFIX}/pages/p1/meta.json`);
+  assert.equal(syncThrowCalls, 2);
+  assert.equal(decoder.decode(syncObj?.bytes), 'ok-after-sync-cancel-error');
+});
+
+test('s3-retry uses exponential backoff caps of 200, 400 and 800 ms', async () => {
+  const originalRandom = Math.random;
+  Math.random = () => 1;
+  try {
+    let calls = 0;
+    const { store, sleeps } = makeStore(async () => {
+      calls += 1;
+      throw new TypeError('fetch failed');
+    });
+    await assert.rejects(() => store.get(`${PREFIX}/pages/p1/meta.json`), TypeError);
+    assert.equal(calls, 4);
+    assert.deepEqual(sleeps, [200, 400, 800]);
+  } finally {
+    Math.random = originalRandom;
+  }
+});
+
+test('s3-retry retries GET and LIST when streaming the response body fails with a socket reset', async () => {
+  // GET mid-body failure
+  let getCalls = 0;
+  {
+    const { store, sleeps } = makeStore(async () => {
+      getCalls += 1;
+      if (getCalls === 1) {
+        let pulled = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled += 1;
+            if (pulled === 1) {
+              controller.enqueue(encoder.encode('partial-'));
+              return;
+            }
+            controller.error(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }));
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/plain' } });
+      }
+      return new Response(encoder.encode('full-body'), { status: 200, headers: { 'content-type': 'text/plain' } });
+    });
+
+    const obj = await store.get(`${PREFIX}/pages/p1/index.html`);
+    assert.equal(getCalls, 2);
+    assert.equal(sleeps.length, 1);
+    assert.equal(decoder.decode(obj?.bytes), 'full-body');
+  }
+
+  // LIST mid-body failure
+  let listCalls = 0;
+  {
+    const { store, sleeps } = makeStore(async () => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.error(new TypeError('terminated', {
+              cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+            }));
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      const xml =
+        '<ListBucketResult>' +
+        `<Contents><Key>${PREFIX}/pages/p1/meta.json</Key></Contents>` +
+        '<IsTruncated>false</IsTruncated>' +
+        '</ListBucketResult>';
+      return new Response(xml, { status: 200, headers: { 'content-type': 'application/xml' } });
+    });
+
+    const keys = await store.list('pages/');
+    assert.equal(listCalls, 2);
+    assert.equal(sleeps.length, 1);
+    assert.deepEqual(keys, [`${PREFIX}/pages/p1/meta.json`]);
+  }
+});
+
+test('createPageStore defaults indexRetries to 1 outer put attempt and keeps the option', async () => {
+  const page = {
+    id: '11111111-1111-4111-8111-111111111111',
+    title: 'Page',
+    createdAt: '2026-12-05T10:00:00.000Z',
+    ownerIss: 'https://auth.test',
+    ownerSub: 'user-1',
+    ownerEmail: 'user@example.com',
+    ownerName: 'User One',
+    releaseId: '22222222-2222-4222-8222-222222222222',
+    files: [{ path: 'index.html', mime: 'text/html', size: 2 }],
+  };
+  const files = [{ path: 'index.html', mime: 'text/html', size: 2, bytes: encoder.encode('hi') }];
+
+  const makeMockStore = () => {
+    let metaPuts = 0;
+    const mockStore: SiteObjectStorePort = {
+      get: async () => null,
+      head: async () => null,
+      list: async () => [],
+      delete: async () => {},
+      put: async (key) => {
+        if (key.endsWith('/meta.json')) {
+          metaPuts += 1;
+          throw new Error('put failed');
+        }
+      },
+    };
+    return { mockStore, getMetaPuts: () => metaPuts };
+  };
+
+  {
+    const { mockStore, getMetaPuts } = makeMockStore();
+    const pages = createPageStore(mockStore, { prefix: PREFIX });
+    await assert.rejects(() => pages.publishPage(page, files), /put failed/);
+    assert.equal(getMetaPuts(), 1);
+  }
+
+  {
+    const { mockStore, getMetaPuts } = makeMockStore();
+    const pages = createPageStore(mockStore, { prefix: PREFIX, indexRetries: 3 });
+    await assert.rejects(() => pages.publishPage(page, files), /put failed/);
+    assert.equal(getMetaPuts(), 3);
+  }
+});
+
+test('createSourceFetch retries per-attempt TimeoutError but not caller AbortError', async () => {
+  // Per-attempt timeout produces TimeoutError and is retried.
+  let timeoutCalls = 0;
+  const timeoutFetch = createSourceFetch((_input, init) => {
+    timeoutCalls += 1;
+    if (timeoutCalls === 1) {
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        assert.ok(signal);
+        // AbortSignal.timeout uses an unref'd timer in Node, so keep the loop alive until it fires.
+        const keepAlive = setTimeout(() => {}, 1000);
+        signal.addEventListener('abort', () => {
+          clearTimeout(keepAlive);
+          reject(signal.reason);
+        }, { once: true });
+      });
+    }
+    return Promise.resolve(new Response(encoder.encode('after-timeout'), { status: 200 }));
+  }, 15);
+  const { store: timeoutStore, sleeps: timeoutSleeps } = makeStore(timeoutFetch);
+  const timeoutObj = await timeoutStore.get(`${PREFIX}/pages/p1/meta.json`);
+  assert.equal(timeoutCalls, 2);
+  assert.equal(timeoutSleeps.length, 1);
+  assert.equal(decoder.decode(timeoutObj?.bytes), 'after-timeout');
+
+  // Caller abort merges through AbortSignal.any and surfaces AbortError without retry.
+  const controller = new AbortController();
+  let abortCalls = 0;
+  const abortFetch = createSourceFetch((_input, init) => {
+    abortCalls += 1;
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      assert.ok(signal);
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  }, 5_000);
+  const wrappedForCallerAbort: FetchFn = (input, init) =>
+    abortFetch(input, { ...init, signal: controller.signal });
+  const { store: abortStore, sleeps: abortSleeps } = makeStore(wrappedForCallerAbort);
+  setTimeout(() => controller.abort(), 10);
+  await assert.rejects(() => abortStore.get(`${PREFIX}/pages/p1/meta.json`), { name: 'AbortError' });
+  assert.equal(abortCalls, 1);
+  assert.equal(abortSleeps.length, 0);
 });

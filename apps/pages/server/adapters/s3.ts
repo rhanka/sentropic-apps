@@ -177,7 +177,15 @@ const RETRYABLE_ERROR_CODES = new Set([
   'ENETUNREACH',
   'ENOTFOUND',
   'EAI_AGAIN',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CLOSED',
+  'UND_ERR_DESTROYED',
 ]);
+
+const RETRYABLE_SOCKET_MESSAGE = /\b(socket hang up|other side closed)\b/i;
 
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -185,25 +193,35 @@ const defaultSleep = (ms: number): Promise<void> =>
 const retryDelayMs = (attempt: number): number => {
   // Exponential backoff caps of 200 ms, 400 ms, 800 ms with full jitter.
   const cap = RETRY_BASE_DELAY_MS * 2 ** attempt;
-  return Math.floor(Math.random() * (cap + 1));
+  return Math.min(cap, Math.floor(Math.random() * (cap + 1)));
 };
 
-const isRetryableErrorNode = (node: unknown): boolean => {
-  if (node instanceof TypeError) return true;
-  if (typeof node !== 'object' || node === null) return false;
-  const record = node as { name?: unknown; code?: unknown; message?: unknown };
-  if (record.name === 'AbortError') return false;
-  if (record.name === 'TimeoutError' || record.name === 'SocketError') return true;
-  if (typeof record.code === 'string' && (RETRYABLE_ERROR_CODES.has(record.code) || record.code.startsWith('UND_ERR_'))) {
-    return true;
+const classifyErrorNode = (node: unknown): 'abort' | 'retry' | 'next' => {
+  if (typeof node !== 'object' || node === null) return 'next';
+  const record = node as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+  if (record.name === 'AbortError' || record.code === 'ABORT_ERR' || record.code === 'UND_ERR_ABORTED') {
+    return 'abort';
   }
-  return typeof record.message === 'string' && /\bsocket\b/i.test(record.message);
+  if (node instanceof TypeError) {
+    if (record.cause == null) {
+      return typeof node.message === 'string' && /^fetch failed\b/i.test(node.message) ? 'retry' : 'next';
+    }
+    return 'next';
+  }
+  if (record.name === 'TimeoutError' || record.name === 'SocketError') return 'retry';
+  if (typeof record.code === 'string' && RETRYABLE_ERROR_CODES.has(record.code)) return 'retry';
+  if (record.code == null && typeof record.message === 'string' && RETRYABLE_SOCKET_MESSAGE.test(record.message)) {
+    return 'retry';
+  }
+  return 'next';
 };
 
 const isRetryableFetchError = (error: unknown): boolean => {
   let current: unknown = error;
   for (let depth = 0; depth < 6 && current != null; depth += 1) {
-    if (isRetryableErrorNode(current)) return true;
+    const decision = classifyErrorNode(current);
+    if (decision === 'abort') return false;
+    if (decision === 'retry') return true;
     current = typeof current === 'object' ? (current as { cause?: unknown }).cause : undefined;
   }
   return false;
@@ -323,14 +341,15 @@ const parseListXml = (xml: string): { keys: string[]; truncated: boolean; nextTo
   return { keys, truncated, nextToken: token ? unescapeXml(token[1]) : null };
 };
 
-const signedFetch = async (
+const signedFetch = async <T = undefined>(
   config: ResolvedStoreConfig,
   method: string,
   key: string,
   query: ReadonlyArray<readonly [string, string]> | undefined,
   body: Uint8Array | null,
   contentType: string | null,
-): Promise<Response> => {
+  read?: (res: Response) => Promise<T>,
+): Promise<{ res: Response; value: T | undefined }> => {
   const baseUrl = keyUrl(config, key);
   const { attempts, sleep } = config.retry;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -352,11 +371,15 @@ const signedFetch = async (
         headers: { ...headers, ...(contentType ? { 'content-type': contentType } : {}) },
         body: (body ?? undefined) as BodyInit | undefined,
       });
-      if (!hasMoreAttempts || !RETRYABLE_STATUSES.has(res.status)) {
-        return res;
+      if (hasMoreAttempts && RETRYABLE_STATUSES.has(res.status)) {
+        // Drain/cancel discarded retry responses so sockets are not leaked.
+        try {
+          await res.body?.cancel();
+        } catch {}
+      } else {
+        const value = read && res.ok ? await read(res) : undefined;
+        return { res, value };
       }
-      // Drain/cancel discarded retry responses so sockets are not leaked.
-      await res.body?.cancel().catch(() => {});
     } catch (error) {
       if (!hasMoreAttempts || !isRetryableFetchError(error)) {
         throw error;
@@ -376,16 +399,24 @@ export function createSiteStore(raw: S3StoreConfig): SiteObjectStorePort {
   };
   return {
     async get(key: string): Promise<StoredObject | null> {
-      const res = await signedFetch(config, 'GET', key, undefined, null, null);
+      const { res, value } = await signedFetch(
+        config,
+        'GET',
+        key,
+        undefined,
+        null,
+        null,
+        async (response): Promise<StoredObject> => ({
+          contentType: response.headers.get('content-type') ?? 'application/octet-stream',
+          bytes: new Uint8Array(await response.arrayBuffer()),
+        }),
+      );
       if (res.status === 404) return null;
       if (!res.ok) await s3Error('GET', key, res);
-      return {
-        contentType: res.headers.get('content-type') ?? 'application/octet-stream',
-        bytes: new Uint8Array(await res.arrayBuffer()),
-      };
+      return value as StoredObject;
     },
     async head(key: string): Promise<{ contentType: string; size: number } | null> {
-      const res = await signedFetch(config, 'HEAD', key, undefined, null, null);
+      const { res } = await signedFetch(config, 'HEAD', key, undefined, null, null);
       if (res.status === 404) return null;
       if (!res.ok) await s3Error('HEAD', key, res);
       const size = Number(res.headers.get('content-length'));
@@ -393,11 +424,11 @@ export function createSiteStore(raw: S3StoreConfig): SiteObjectStorePort {
       return { contentType: res.headers.get('content-type') ?? 'application/octet-stream', size };
     },
     async put(key: string, object: StoredObject): Promise<void> {
-      const res = await signedFetch(config, 'PUT', key, undefined, object.bytes, object.contentType);
+      const { res } = await signedFetch(config, 'PUT', key, undefined, object.bytes, object.contentType);
       if (!res.ok) await s3Error('PUT', key, res);
     },
     async delete(key: string): Promise<void> {
-      const res = await signedFetch(config, 'DELETE', key, undefined, null, null);
+      const { res } = await signedFetch(config, 'DELETE', key, undefined, null, null);
       if (res.status === 404) return;
       if (!res.ok) await s3Error('DELETE', key, res);
     },
@@ -412,9 +443,17 @@ export function createSiteStore(raw: S3StoreConfig): SiteObjectStorePort {
           ['max-keys', String(S3_LIST_LIMIT)],
           ...(token ? [['continuation-token', token] as const] : []),
         ];
-        const res = await signedFetch(config, 'GET', '', query, null, null);
+        const { res, value } = await signedFetch(
+          config,
+          'GET',
+          '',
+          query,
+          null,
+          null,
+          (response) => response.text(),
+        );
         if (!res.ok) await s3Error('LIST', full, res);
-        const parsed = parseListXml(await res.text());
+        const parsed = parseListXml(value ?? '');
         for (const key of parsed.keys) {
           // Belt and braces: never leak keys outside the requested scope.
           if (key.startsWith(full)) keys.push(key);
@@ -505,7 +544,7 @@ export type PageStoreOptions = {
   prefix: string;
   /** Maximum published pages per user; the first over-limit publish throws. */
   maxPagesPerUser?: number;
-  /** Total PUT attempts for meta.json and the user index (idempotent retry). */
+  /** Total PUT attempts for meta.json and the user index (default: 1; store.put handles transient retries). */
   indexRetries?: number;
 };
 
@@ -538,7 +577,7 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
   const prefix = normalizePrefix(options.prefix);
   if (!prefix) throw new Error('Page store needs a tier prefix.');
   const maxPages = options.maxPagesPerUser ?? 50;
-  const attempts = Math.max(1, options.indexRetries ?? 3);
+  const attempts = Math.max(1, options.indexRetries ?? 1);
   const userLocks = new Map<string, Promise<void>>();
   const pageLocks = new Map<string, Promise<void>>();
 
