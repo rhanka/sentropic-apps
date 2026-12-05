@@ -67,6 +67,45 @@ test('should require names for credential references and keep supplied values ou
   }
 });
 
+test('should require an audit backend and fail closed on an absent or unknown value', () => {
+  assert.throws(() => readRemoteConfig({
+    ...preprodConfig, REMOTE_AUDIT_BACKEND: undefined,
+  }), /REMOTE_AUDIT_BACKEND/);
+  for (const value of ['', 'POSTGRES', 'postgresql', 'pg', 'none', ' http']) {
+    assert.throws(() => readRemoteConfig({
+      ...preprodConfig, REMOTE_AUDIT_BACKEND: value,
+    }), /REMOTE_AUDIT_BACKEND/);
+  }
+});
+
+test('should bind the postgres audit backend to the writer DSN reference file', () => {
+  const config = readRemoteConfig({ ...preprodConfig, REMOTE_AUDIT_BACKEND: 'postgres' });
+  assert.deepEqual(config.audit, {
+    backend: 'postgres',
+    credentialRef: 'REMOTE_AUDIT_DB_URL_REF',
+    credentialPath: '/run/remote/credentials/preprod-audit-db',
+  });
+  assert.throws(() => readRemoteConfig({
+    ...preprodConfig, REMOTE_AUDIT_BACKEND: 'postgres', REMOTE_AUDIT_DB_URL_REF: undefined,
+  }), /REMOTE_AUDIT_DB_URL_REF/);
+});
+
+test('should bind the http audit backend to the endpoint and credential reference files', () => {
+  const config = readRemoteConfig({ ...preprodConfig, REMOTE_AUDIT_BACKEND: 'http' });
+  assert.deepEqual(config.audit, {
+    backend: 'http',
+    endpointRef: 'REMOTE_AUDIT_APPEND_URL_REF',
+    endpointPath: '/run/remote/credentials/preprod-audit-url',
+    credentialRef: 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF',
+    credentialPath: '/run/remote/credentials/preprod-audit-writer',
+  });
+  for (const key of ['REMOTE_AUDIT_APPEND_URL_REF', 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF']) {
+    assert.throws(() => readRemoteConfig({
+      ...preprodConfig, REMOTE_AUDIT_BACKEND: 'http', [key]: undefined,
+    }), new RegExp(key));
+  }
+});
+
 test('should expose the frozen root, enrolment, login and trunk mount contract', () => {
   assert.deepEqual(remoteMounts, {
     clusterMesh: { path: '/', mounts: { '/apps': '/' } },
