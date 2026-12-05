@@ -24,3 +24,10 @@ replacements:
         fieldPaths:
           - spec.template.spec.containers.[name=pages].livenessProbe.httpGet.httpHeaders.[name=Host].value
           - spec.template.spec.containers.[name=pages].readinessProbe.httpGet.httpHeaders.[name=Host].value
+patches:
+  # Owner order (03/12, via k8s): lower CPU requests; preprod measured at 2–10m.
+  - target: { kind: Deployment, name: pages }
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/cpu
+        value: 10m
