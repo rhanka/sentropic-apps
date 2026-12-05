@@ -142,7 +142,17 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   const store = createPostgresArtifactStore(pool);
   const executor = createPostgresCommitExecutor(pool);
   const refs = createPostgresClaimGuardedRefs(store, executor);
-  const sessions = createPostgresUploadSessionStore(pool);
+  const sessionStore = createPostgresUploadSessionStore(pool);
+  // TEMPORARY until @sentropic/artifacts fixes dist/adapters/postgres-uploads.js:31-39,71-77 (reported 04/12).
+  // The package adapter drops the page binding of a staged file, yet the page
+  // and list_assets filter on it: read it back from the upload session row.
+  const sessions: typeof sessionStore = { ...sessionStore, async listStagedFiles(artifactId) {
+    const files = await sessionStore.listStagedFiles(artifactId);
+    const { rows } = await pool.query<{ id: string; page_session_id: string }>(
+      'SELECT id, page_session_id FROM artifacts.uploads WHERE artifact_id = $1 AND page_session_id IS NOT NULL', [artifactId]);
+    const bound = new Map(rows.map((row) => [row.id, row.page_session_id]));
+    return files.map((file) => bound.has(file.uploadId) ? { ...file, pageSessionId: bound.get(file.uploadId) } : file);
+  } };
   const readerConsent = createPostgresReaderConsentStore(pool);
   const uploadPages = createPostgresUploadPageStore(pool);
   const scopes = { scopes: [storageScopeId] };
