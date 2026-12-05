@@ -7,6 +7,7 @@ resources:
   - ingress.yaml
   - raw-origin.yaml
   - network-policy.yaml
+  - egress.yaml
 configMapGenerator:
   - name: pages-v0
     literals:
