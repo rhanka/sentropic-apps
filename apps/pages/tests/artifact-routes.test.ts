@@ -1,13 +1,25 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { getCACertificates, setDefaultCACertificates } from 'node:tls';
+import pg from 'pg';
 import { chromium, type Route } from 'playwright-core';
+import { createPostgresArtifactStore } from '@sentropic/artifacts/adapters/postgres';
+import { parseManifest } from '@sentropic/artifacts/codecs';
 import { compileArtifactsProfile, RADAR_ARTIFACTS_PROFILE } from '@sentropic/artifacts/mcp-core';
 import { createHmacUploadPageCookieSigner } from '@sentropic/artifacts/server/upload-page';
 import { userKeyFor } from '../server/adapters/s3.ts';
+import { createPagesServer } from '../server/app.ts';
 import { createPagesArtifactRoutes, type PagesArtifactHost } from '../server/v1/artifact-routes.ts';
 import { createShell } from '../shell/svelte/host.ts';
-import { rawBase, sameOrigin, site } from './fixtures/v0/server-http.ts';
+import { openPagesBrowser } from './fixtures/v0/browser.ts';
+import { importEmptyPreprod } from './fixtures/v0/empty-import.ts';
+import { startFakeIdp } from './fixtures/v0/oidc.ts';
+import { client, rawBase, sameOrigin, signIn, site } from './fixtures/v0/server-http.ts';
+import { FakeS3Store } from './fixtures/v0/s3.ts';
+import { startStorage } from './fixtures/v0/storage-http.ts';
 import { browserOptions } from './fixtures/static-page/browser.ts';
 
 const storageScopeId = 'pages-preprod';
@@ -188,4 +200,149 @@ test('an admin can reduce and revoke access from the page list without opening t
   assert.deepEqual(readerVisits, []);
 });
 
-test.todo('§8 browser package upload through real exchange, storage PUT, commit and publish handlers, waiting on artifacts 0.2.29');
+const testDatabaseUrl = process.env.DATABASE_URL;
+
+test('§8 Chromium stages and publishes a package through the real exchange, storage, commit and publish handlers', {
+  skip: !testDatabaseUrl && 'needs the pinned Pages PostgreSQL runner',
+}, async (t) => {
+  const admin = new pg.Pool({ connectionString: testDatabaseUrl });
+  try {
+    await admin.query('CREATE DATABASE pages_browser_upload');
+  } finally {
+    await admin.end();
+  }
+  const databaseUrl = new URL('/pages_browser_upload', testDatabaseUrl).href;
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  t.after(() => pool.end());
+  const importEnv = await importEmptyPreprod(pool);
+  const idp = await startFakeIdp(t, site);
+  // The upload page only renders for https storage origins, so the store speaks
+  // TLS and the server trusts its certificate for the run.
+  const storage = await startStorage(t, new FakeS3Store(), undefined, site);
+  const trusted = getCACertificates('default');
+  assert.ok(storage.certificate);
+  setDefaultCACertificates([...trusted, storage.certificate]);
+  t.after(() => setDefaultCACertificates(trusted));
+  const server = createPagesServer({ env: {
+    ...importEnv, DATABASE_URL: databaseUrl, PUBLIC_URL: site, PAGES_RAW_BASE: rawBase, OIDC_ISSUER: idp.issuer,
+    PAGES_ARTIFACTS: 'on', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'on',
+    S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
+    S3_WRITER_ACCESS_KEY: 'writer', S3_WRITER_SECRET_KEY: 'test-writer-secret',
+    S3_READER_ACCESS_KEY: 'reader', S3_READER_SECRET_KEY: 'test-reader-secret',
+    PAGES_V1_S3_ENDPOINT: storage.endpoint, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'pages',
+    PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_WRITER_SECRET_KEY: 'test-writer-secret',
+    PAGES_V1_S3_READER_ACCESS_KEY: 'reader', PAGES_V1_S3_READER_SECRET_KEY: 'test-reader-secret',
+    SESSION_ENCRYPTION_KEY: '01'.repeat(32), READER_TICKET_HMAC_KEY: '02'.repeat(32),
+  } }).listen(0, '127.0.0.1');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const session = await signIn(client(address.port), (url) => idp.authorize(url));
+  const page = await openPagesBrowser(t, address.port, session);
+  const context = page.context();
+  const cspBlocked: string[] = [];
+  context.on('console', (message) => {
+    if (/violates the following Content Security Policy/i.test(message.text())) cspBlocked.push(message.text());
+  });
+  type Exchange = { method: string; url: URL; status: number; csp?: string; type?: string; body?: string };
+  const exchanges: Exchange[] = [];
+  context.on('response', (response) => {
+    const request = response.request();
+    const url = new URL(response.url());
+    if (url.origin !== storage.endpoint && !url.pathname.startsWith('/api/v1/artifacts/upload/')) return;
+    const entry: Exchange = { method: request.method(), url, status: response.status(),
+      csp: response.headers()['content-security-policy'], type: request.resourceType() };
+    exchanges.push(entry);
+    if (entry.status >= 400) void response.text().then((body) => { entry.body = body; }, () => {});
+  });
+
+  const title = 'Browser package witness';
+  await page.goto(site);
+  await page.getByRole('button', { name: 'Upload individual files' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Publish a page' });
+  await dialog.getByRole('textbox', { name: 'Title' }).fill(title);
+  await dialog.getByRole('button', { name: 'Prepare upload' }).click();
+  const link = dialog.getByRole('link', { name: 'Open upload page' });
+  const href = await link.getAttribute('href');
+  assert.ok(href);
+  const uploadUrl = new URL(href);
+  assert.ok(uploadUrl.hash.startsWith('#t='));
+  const [upload] = await Promise.all([page.waitForEvent('popup'), link.click()]);
+
+  // The page document is served with the raw CSP header the host sends.
+  await upload.waitForLoadState();
+  // The page exchanges the fragment token for the upload cookie, then drops the
+  // fragment so the token stays out of history and referrers.
+  for (let wait = 0; wait < 15_000 && upload.url() !== site + uploadUrl.pathname; wait += 100) await delay(100);
+  assert.equal(upload.url(), site + uploadUrl.pathname,
+    JSON.stringify(exchanges.map(({ method, url, status, body }) => [method, url.pathname, status, body])));
+  const document = exchanges.find(({ method, url }) => method === 'GET' && url.pathname === uploadUrl.pathname);
+  assert.equal(document?.status, 200);
+  assert.equal(document?.type, 'document');
+  assert.match(document?.csp ?? '', /default-src 'none'/);
+  assert.ok(document?.csp?.includes(storage.endpoint));
+  const exchange = exchanges.find(({ url }) => url.pathname === uploadUrl.pathname + '/exchange');
+  assert.equal(exchange?.status, 200, exchange?.body);
+  const cookies = await context.cookies(site);
+  assert.ok(cookies.some(({ name }) => name === '__Host-artifacts_upload'));
+
+  const files = [
+    { name: 'index.html', mimeType: 'text/html',
+      buffer: Buffer.from('<!doctype html><link rel="stylesheet" href="page.css"><h1>Published package</h1>') },
+    { name: 'page.css', mimeType: 'text/css', buffer: Buffer.from('h1 { color: navy }') },
+  ];
+  await upload.locator('input[type=file][multiple]').setInputFiles(files);
+  for (const { name } of files) await upload.getByText(name + ': staged', { exact: true }).waitFor({ timeout: 30_000 });
+  assert.equal(await upload.locator('#error').textContent(), '');
+  assert.deepEqual(cspBlocked, [], 'Chromium blocked the upload page under its own CSP');
+
+  // Each file opened a staging session, the browser PUT its bytes to the signed
+  // URL, and the commit handler closed it: three handlers per file.
+  const pathname = uploadUrl.pathname;
+  assert.deepEqual(exchanges.filter(({ method, url }) => method === 'POST' && url.pathname === pathname + '/files')
+    .map(({ status }) => status), [201, 201]);
+  const puts = exchanges.filter(({ method, url }) => method === 'PUT' && url.searchParams.has('X-Amz-Signature'));
+  assert.deepEqual(puts.map(({ status }) => status), [200, 200]);
+  assert.deepEqual(exchanges.filter(({ method, url }) => method === 'POST' && url.pathname.endsWith('/commit'))
+    .map(({ status }) => status), [200, 200]);
+  // Commit promotes each staged object to its content-addressed blob, so the
+  // bytes the browser PUT are already in the store before any publish.
+  for (const { name, buffer } of files) {
+    const digest = createHash('sha256').update(buffer).digest('hex');
+    const object = await storage.store.get(`artifacts/${storageScopeId}/blobs/sha256/${digest}`);
+    assert.deepEqual(object && Buffer.from(object.bytes), buffer, 'the browser PUT of ' + name + ' did not reach the store');
+  }
+
+  const [listed] = await Promise.all([
+    page.waitForResponse((response) => new URL(response.url()).pathname === '/api/artifacts_list_assets'),
+    dialog.getByRole('button', { name: 'Review files' }).click(),
+  ]);
+  assert.equal(listed.status(), 200, await listed.text());
+  for (const { name } of files) await dialog.getByText(name, { exact: true }).waitFor();
+  const [published] = await Promise.all([
+    page.waitForResponse((response) => new URL(response.url()).pathname === '/api/artifacts_publish_bundle_v2'),
+    dialog.getByRole('button', { name: 'Publish', exact: true }).click(),
+  ]);
+  assert.equal(published.status(), 201, await published.text());
+  const receipt = await published.json();
+  assert.equal(receipt.commitState, 'committed');
+  const { artifactId, releaseId } = receipt.output;
+  await page.getByRole('link', { name: title }).waitFor();
+  assert.deepEqual(cspBlocked, []);
+
+  // The published package is the current release, byte-identical in the v1 bucket.
+  const releases = createPostgresArtifactStore(pool);
+  assert.equal(await releases.getCurrentReleaseId(artifactId), releaseId);
+  const release = await releases.getRelease(releaseId);
+  assert.ok(release);
+  const manifest = parseManifest(release.manifest);
+  const publishedFiles = manifest.files as Array<{ path: string; digest: string }>;
+  assert.deepEqual(publishedFiles.map(({ path }) => path).sort(), files.map(({ name }) => name).sort());
+  for (const { name, buffer } of files) {
+    const digest = createHash('sha256').update(buffer).digest('hex');
+    assert.equal(publishedFiles.find(({ path }) => path === name)?.digest, 'sha256:' + digest);
+    const object = await storage.store.get(`artifacts/${storageScopeId}/blobs/sha256/${digest}`);
+    assert.deepEqual(object?.bytes, buffer);
+  }
+});

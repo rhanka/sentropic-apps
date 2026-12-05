@@ -261,7 +261,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
       PAGES_ARTIFACTS: mode, PUBLIC_URL: tier, PAGES_RAW_BASE: tierHost, OIDC_ISSUER: idp.issuer, DATABASE_URL: destination,
       ...(sessionRegistry === null ? {} : { PAGES_SESSION_DATABASE_URL: sessionRegistry }),
       PAGES_V0_IMPORT_DIGEST: importDigest, PAGES_V0_IMPORT_COMPLETION_ID: approvedId,
-      ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'on',
+      ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS_BROWSER_UPLOAD: 'off',
       S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'legacy-source', S3_PREFIX: prefix,
       S3_WRITER_ACCESS_KEY: 'legacy-metadata', S3_WRITER_SECRET_KEY: 'legacy-writer-secret',
       S3_READER_ACCESS_KEY: 'legacy-raw', S3_READER_SECRET_KEY: 'legacy-reader-secret',

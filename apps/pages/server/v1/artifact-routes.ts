@@ -1,6 +1,6 @@
 import { projectArtifactHttpOutcome, type ArtifactApp } from '@sentropic/artifacts/http';
 import { ARTIFACTS_TOOL_DEFINITIONS, createArtifactsManifest, type ArtifactsToolName } from '@sentropic/artifacts/mcp-core';
-import { parseUploadPageCookie, renderUploadPage, uploadPageCsp } from '@sentropic/artifacts/server/upload-page';
+import { parseUploadPageCookie, renderUploadPageDocument } from '@sentropic/artifacts/server/upload-page';
 import { userKeyFor } from '../adapters/s3.ts';
 import type { SiteActor } from '../ports.ts';
 import type { createPagesArtifactApplication } from './artifact-application.ts';
@@ -102,9 +102,14 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = fa
       return error(404, 'not_found');
     }
     try {
-      if (navigation) return new Response(renderUploadPage({ s3Origins }), { headers: {
-        'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': uploadPageCsp(s3Origins),
-      } });
+      if (navigation) {
+        // The document and the header come from one render so the inline script
+        // and style carry the nonce the header authorizes.
+        const { html, csp } = renderUploadPageDocument({ s3Origins });
+        return new Response(html, { headers: {
+          'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': csp,
+        } });
+      }
       if (method === 'POST' && operation === '/exchange') {
         const { token } = await read();
         if (typeof token !== 'string' || !token) return error(400, 'invalid_request');
