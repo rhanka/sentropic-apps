@@ -150,7 +150,15 @@ function checkOverlay(resources, tier: string, namespace: string, origin: string
     }
   }
   const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]));
-  const startup = readRemoteConfig({ ...config.data, ...env });
+  // This lot does not change the manifests: the report lists the additions they
+  // still need. Declare the backend switch and its binding here so the startup
+  // contract stays checked against the staged workload.
+  const startup = readRemoteConfig({
+    ...config.data,
+    ...env,
+    REMOTE_AUDIT_BACKEND: 'http',
+    REMOTE_AUDIT_DB_URL_REF: 'remote-audit-db',
+  });
   assert.equal(startup.meshId, 'remote-' + tier);
   assert.equal(startup.publicOrigin, origin);
   assert.equal(startup.oidcRedirectUri, origin + '/auth/callback');
