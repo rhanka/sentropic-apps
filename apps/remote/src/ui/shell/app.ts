@@ -1,0 +1,128 @@
+import { mountRemote } from '../catalogue/index.ts';
+import type { ConnectionState } from '../catalogue/index.ts';
+import type { ConnectBrowser } from '../catalogue/transport.ts';
+import { action, confirmation } from '../session-controls/view.ts';
+import type { StopIfIncarnation } from '../session-controls/view.ts';
+import type { MountTerminal } from '../terminal/xterm.ts';
+
+export interface RemoteShellSessionInfo {
+  readonly userId: string;
+  readonly email: string;
+  readonly tenantId: string;
+  readonly expiresAt: number;
+}
+
+export interface BootstrapRemoteShellOptions {
+  readonly fetchImpl?: typeof fetch;
+  readonly connect?: ConnectBrowser;
+  readonly terminal?: MountTerminal;
+  readonly stopIfIncarnation?: StopIfIncarnation;
+  readonly schedule?: (delayMs: number, callback: () => void) => () => void;
+}
+
+const stateLabels: Record<ConnectionState, string> = {
+  connecting: 'Connecting…', live: '● live', reconnecting: 'Reconnecting…', closed: 'Disconnected',
+};
+
+function isSessionInfo(value: unknown): value is RemoteShellSessionInfo {
+  if (!value || typeof value !== 'object') return false;
+  const item = value as Record<string, unknown>;
+  return typeof item.userId === 'string' && typeof item.email === 'string' &&
+    typeof item.tenantId === 'string' && typeof item.expiresAt === 'number';
+}
+
+function renderSignIn(root: HTMLElement) {
+  const doc = root.ownerDocument;
+  const card = Object.assign(doc.createElement('section'), { className: 'remote-signin' });
+  card.append(
+    Object.assign(doc.createElement('h1'), { textContent: 'Sentropic Remote' }),
+    Object.assign(doc.createElement('p'), { textContent: 'Sign in with Passkey (auth.sent-tech.ca) to view and operate your live workstation sessions.' }),
+    Object.assign(doc.createElement('a'), { className: 'remote-cta', href: '/auth/login', textContent: 'Sign in with Passkey' }),
+  );
+  root.replaceChildren(card);
+}
+
+export async function bootstrapRemoteShell(
+  root: HTMLElement,
+  options: BootstrapRemoteShellOptions = {},
+): Promise<{ dispose(): void }> {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  let session: RemoteShellSessionInfo | null = null;
+  try {
+    const response = await fetchFn('/auth/session', { credentials: 'same-origin' });
+    if (response.status === 200) {
+      const payload: unknown = await response.json();
+      if (isSessionInfo(payload)) session = payload;
+    }
+  } catch { session = null; }
+  if (!session) {
+    renderSignIn(root);
+    return { dispose() { root.replaceChildren(); } };
+  }
+
+  const doc = root.ownerDocument;
+  const container = Object.assign(doc.createElement('div'), { className: 'remote-shell' });
+  const header = Object.assign(doc.createElement('header'), { className: 'remote-shell-header' });
+  const meta = Object.assign(doc.createElement('div'), { className: 'remote-actions' });
+  const pulse = Object.assign(doc.createElement('span'), { className: 'remote-badge remote-badge-live', textContent: stateLabels.connecting });
+  meta.append(
+    Object.assign(doc.createElement('strong'), { textContent: 'Sentropic Remote' }),
+    Object.assign(doc.createElement('span'), { className: 'remote-badge', textContent: session.tenantId }),
+    pulse,
+  );
+  const actions = Object.assign(doc.createElement('div'), { className: 'remote-actions' });
+  const status = doc.createElement('p');
+  status.setAttribute('role', 'status');
+  const workspace = doc.createElement('div');
+  header.append(meta, actions);
+  container.append(header);
+  root.replaceChildren(container);
+
+  let disposed = false;
+  let remote: ReturnType<typeof mountRemote> | undefined;
+  const stopAll = action(actions, 'Stop all remote control', () => {
+    killConfirm.show('Stop all remote control across all workstations and close active links?');
+  });
+  const signOut = action(actions, 'Sign out', () => {
+    signOut.disabled = true;
+    void fetchFn('/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined).finally(() => {
+      if (disposed) return;
+      remote?.dispose();
+      remote = undefined;
+      renderSignIn(root);
+    });
+  });
+  const killConfirm = confirmation(container, 'Confirm stop all', 'Cancel', () => {
+    stopAll.disabled = true;
+    void fetchFn('/api/v1/kill', { method: 'POST', credentials: 'same-origin' }).then((res) => {
+      if (disposed) return;
+      if (!res.ok) { stopAll.disabled = false; status.textContent = 'Stop all request failed'; return; }
+      remote?.dispose();
+      remote = undefined;
+      pulse.textContent = 'Stopped';
+      workspace.replaceChildren();
+      status.textContent = 'Remote control stopped across all workstations.';
+    }, () => { if (!disposed) { stopAll.disabled = false; status.textContent = 'Stop all request failed'; } });
+  });
+  container.append(status, workspace);
+
+  remote = mountRemote(workspace, {
+    connect: options.connect, terminal: options.terminal, stopIfIncarnation: options.stopIfIncarnation,
+    autoReconnect: true, schedule: options.schedule,
+    onConnectionState(next) { pulse.textContent = stateLabels[next]; },
+  });
+  return {
+    dispose() {
+      disposed = true;
+      killConfirm.hide();
+      remote?.dispose();
+      remote = undefined;
+      container.remove();
+    },
+  };
+}
+
+if (typeof document !== 'undefined') {
+  const mountPoint = document.getElementById('remote-root');
+  if (mountPoint) void bootstrapRemoteShell(mountPoint);
+}
