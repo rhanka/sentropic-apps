@@ -8,11 +8,23 @@ import { connectBrowser, receiveWindow } from './transport.ts';
 import type { BrowserTransport, ConnectBrowser } from './transport.ts';
 import { catalogueView } from './view.ts';
 
-interface RemoteOptions {
+export const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000] as const;
+export type ConnectionState = 'connecting' | 'live' | 'reconnecting' | 'closed';
+
+export interface RemoteOptions {
   connect?: ConnectBrowser;
   terminal?: MountTerminal;
   stopIfIncarnation?: StopIfIncarnation;
+  autoReconnect?: boolean;
+  schedule?: (delayMs: number, callback: () => void) => () => void;
+  onConnectionState?: (state: ConnectionState) => void;
 }
+
+const defaultSchedule = (delayMs: number, callback: () => void) => {
+  const timer = setTimeout(callback, delayMs);
+  (timer as { unref?: () => void }).unref?.();
+  return () => clearTimeout(timer);
+};
 
 // Load remote.css with the browser entry that mounts this view.
 export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
@@ -43,7 +55,17 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
   let scope = 0;
   let ready = false;
   let disposed = false;
+  let reconnectAttempt = 0;
+  let cancelReconnect: (() => void) | undefined;
+  const win = doc.defaultView;
+  const schedule = options.schedule ?? defaultSchedule;
   const catalogue = catalogueView(nodes, open);
+  const syncPane = () => {
+    list.hidden = Boolean(active) && (win?.innerWidth ?? 0) < 768;
+    shell.classList.toggle('remote-ui-split', Boolean(active));
+  };
+  win?.addEventListener('resize', syncPane);
+  const clearReconnect = () => { cancelReconnect?.(); cancelReconnect = undefined; };
 
   const send: BrowserTransport['send'] = (record) => {
     if (ready && connection?.send(record)) return true;
@@ -56,13 +78,14 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     const ch = nextChannel++;
     if (active) closeTerminal();
     activeRow = { ch, sid: row.sid, opener: doc.activeElement as HTMLElement | null };
+    catalogue.setActive({ nodeId, sid: row.sid });
     detail.hidden = false;
-    list.hidden = true;
     active = openTerminal(detail, {
       ch, nodeId, sid: row.sid, title: row.name || 'Unnamed session', send,
       terminal: options.terminal ?? createXterm, stopIfIncarnation: options.stopIfIncarnation,
       close: closeTerminal,
     });
+    syncPane();
     detail.querySelector('button')?.focus();
     active.start();
   }
@@ -72,8 +95,9 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     activeRow = undefined;
     active?.dispose();
     active = undefined;
+    catalogue.setActive(undefined);
     detail.hidden = true;
-    list.hidden = false;
+    syncPane();
     if (ready && row) send({ t: 'term.close', ch: row.ch, sid: row.sid });
     if (row?.opener?.isConnected) row.opener.focus();
     else title.focus();
@@ -82,13 +106,22 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
   function disconnect() {
     scope++;
     ready = false;
+    clearReconnect();
     const previous = connection;
     connection = undefined;
     previous?.close();
     catalogue.clear();
     active?.disconnected();
-    status.textContent = 'Connection closed';
     reconnect.hidden = false;
+    if (!disposed && options.autoReconnect) {
+      const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt++, RECONNECT_DELAYS_MS.length - 1)];
+      status.textContent = `Connection closed — reconnecting in ${Math.round(delay / 1000)}s…`;
+      options.onConnectionState?.('reconnecting');
+      cancelReconnect = schedule(delay, () => { cancelReconnect = undefined; connectSocket(false); });
+    } else {
+      status.textContent = 'Connection closed';
+      options.onConnectionState?.('closed');
+    }
   }
 
   function retireConnection() {
@@ -102,14 +135,17 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     previous?.close();
   }
 
-  function switchTenant() {
+  function connectSocket(resetBackoff: boolean) {
     if (disposed) return;
+    clearReconnect();
+    if (resetBackoff) reconnectAttempt = 0;
     // The caller switches its cookie-backed session before requesting a fresh socket.
     const current = ++scope;
     retireConnection();
     nextChannel = 2;
     reconnect.hidden = true;
     status.textContent = 'Connecting…';
+    options.onConnectionState?.('connecting');
     const credit = receiveWindow(1, send);
     // Browser-like transports deliver lifecycle callbacks after connect returns.
     try {
@@ -117,7 +153,10 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
         open() {
           if (current !== scope || ready) return;
           ready = true;
+          reconnectAttempt = 0;
+          clearReconnect();
           status.textContent = 'Waiting for sessions…';
+          options.onConnectionState?.('live');
           credit.grant();
         },
         frame(frame, bytes) {
@@ -139,6 +178,8 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     }
   }
 
+  function switchTenant() { connectSocket(true); }
+
   title.tabIndex = -1;
   switchTenant();
   return {
@@ -146,7 +187,10 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     dispose() {
       disposed = true;
       scope++;
+      clearReconnect();
+      win?.removeEventListener('resize', syncPane);
       retireConnection();
+      options.onConnectionState?.('closed');
       shell.remove();
     },
   };

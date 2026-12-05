@@ -4,6 +4,7 @@ import { receiveWindow } from '../catalogue/transport.ts';
 import type { BrowserTransport } from '../catalogue/transport.ts';
 import { action, confirmation, controlMessages } from '../session-controls/view.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
+import { mountPromptBar } from './prompt-bar.ts';
 import type { MountTerminal } from './xterm.ts';
 
 interface Options {
@@ -47,11 +48,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   host.setAttribute('aria-label', 'Terminal output');
   const controls = doc.createElement('div');
   controls.className = 'remote-actions';
-  const keys = doc.createElement('div');
-  keys.className = 'remote-actions';
-  keys.setAttribute('role', 'group');
-  keys.setAttribute('aria-label', 'Terminal keys');
-  view.append(header, status, delivery, outputStatus, host, controls, keys);
+  view.append(header, status, delivery, outputStatus, host, controls);
   parent.append(view);
 
   let opened: Opened | undefined;
@@ -84,7 +81,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     stop.disabled = !stopIfIncarnation || !canType() || !!stopRequest;
     const enabled = canType();
     surface.setInputEnabled(enabled);
-    for (const key of keyButtons) key.disabled = !enabled;
+    promptBar.setEnabled(enabled);
     if (!enabled) clearConfirmations();
   }
 
@@ -94,24 +91,26 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     stopPrompt.hide();
   }
 
-  function sendInput(bytes: Uint8Array, origin: 'user' | 'terminal-reply') {
+  function sendInput(bytes: Uint8Array, origin: 'user' | 'terminal-reply'): boolean {
     const target = address();
-    if (!target || !canType() || epoch === undefined || !bytes.length || bytes.length > maxInput) return;
+    if (!target || !canType() || epoch === undefined || !bytes.length || bytes.length > maxInput) return false;
     // Never keep the bytes of submitted input for a retry. These counters only bound in-flight input.
     if (pending.size >= inputRecords || pendingBytes + bytes.length > inputBytes) {
       if (origin === 'user') delivery.textContent = 'Input buffer full. Wait for the terminal to catch up.';
-      return;
+      return false;
     }
-    if (origin === 'terminal-reply' && pending.size) return;
+    if (origin === 'terminal-reply' && pending.size) return false;
     const next = inSeq + 1;
     if (send({ ...target, t: 'term.in', epoch, inSeq: next, ackThrough, origin, dataB64: encode(bytes) }) && !disposed) {
       inSeq = next;
       pending.set(next, bytes.length);
       pendingBytes += bytes.length;
+      return true;
     }
+    return false;
   }
 
-  function key(data: string) { sendInput(encoder.encode(data), 'user'); }
+  function key(data: string) { return sendInput(encoder.encode(data), 'user'); }
   function stagePaste(data: string) {
     if (!canType() || !data) return;
     paste = undefined;
@@ -150,10 +149,9 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     pastePrompt.hide();
     stopPrompt.show('Stop this running session? Any work still running in it will end.');
   });
-  const keyButtons = [
-    ['Esc', '\x1b'], ['Tab', '\t'], ['Ctrl+C', '\x03'], ['↑', '\x1b[A'],
-    ['↓', '\x1b[B'], ['←', '\x1b[D'], ['→', '\x1b[C'], ['Enter', '\r'],
-  ].map(([label, data]) => action(keys, label, () => { key(data); surface.focus(); }));
+  const promptBar = mountPromptBar(view, {
+    sendLine: key, sendKey: key, focusTerminal: () => surface.focus(),
+  });
 
   const pastePrompt = confirmation(view, 'Send paste', 'Cancel paste', () => {
     const bytes = paste;
@@ -315,6 +313,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       disposed = true;
       clearConfirmations();
       stopRequest?.abort();
+      promptBar.dispose();
       surface.dispose();
       view.remove();
     },
