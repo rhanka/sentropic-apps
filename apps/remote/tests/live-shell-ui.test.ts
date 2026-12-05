@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { bootstrapRemoteShell } from '../src/ui/shell/app.ts';
+import type { RemoteShellSessionInfo } from '../src/ui/shell/app.ts';
+import { address, browserFixture, button, opened, snapshotEnd, snapshotPart, work } from './fixtures/ui/browser.ts';
+
+const sessionOk: RemoteShellSessionInfo = {
+  userId: 'owner-1', email: 'owner@sent-tech.ca', tenantId: 'sentropic', expiresAt: 1_900_000_000_000,
+};
+
+function makeFetch(responses: Record<string, { status: number; body?: unknown }>) {
+  const calls: { url: string; method: string; credentials?: RequestCredentials }[] = [];
+  const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    calls.push({ url, method, credentials: init?.credentials });
+    const match = responses[`${method} ${url}`] ?? { status: 404 };
+    return new Response(match.body === undefined ? null : JSON.stringify(match.body), {
+      status: match.status, headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+function desktopFixture() {
+  const fixture = browserFixture();
+  fixture.window.happyDOM.setInnerWidth(1280);
+  fixture.window.happyDOM.setInnerHeight(800);
+  return fixture;
+}
+test('should render passkey login CTA and open zero sockets on 401 session probe', async (t) => {
+  const fixture = desktopFixture();
+  const { fetchImpl, calls } = makeFetch({ 'GET /auth/session': { status: 401 } });
+  const shell = await bootstrapRemoteShell(fixture.root, { fetchImpl, connect: fixture.connect, terminal: fixture.terminal });
+  t.after(async () => { shell.dispose(); await fixture.window.happyDOM.close(); });
+  assert.deepEqual(calls, [{ url: '/auth/session', method: 'GET', credentials: 'same-origin' }]);
+  assert.ok(fixture.root.querySelector('a[href="/auth/login"]'));
+  assert.match(fixture.root.textContent!, /Sign in with Passkey.*auth\.sent-tech\.ca/s);
+  assert.equal(fixture.sockets.length, 0);
+  assert.equal(fixture.window.localStorage.length + fixture.window.sessionStorage.length, 0);
+});
+test('should keep split-pane open on desktop, update cat.delta badges in-place, and toggle on 390px mobile', async (t) => {
+  const desktop = desktopFixture();
+  const { fetchImpl } = makeFetch({ 'GET /auth/session': { status: 200, body: sessionOk } });
+  const shell = await bootstrapRemoteShell(desktop.root, { fetchImpl, connect: desktop.connect, terminal: desktop.terminal });
+  t.after(async () => { shell.dispose(); await desktop.window.happyDOM.close(); });
+  const row = { ...work, cliHost: 'claude', workStatus: 'au travail' };
+  desktop.sockets[0].ready();
+  desktop.sockets[0].emit(snapshotPart(1, 'desk', 's1', [row]));
+  desktop.sockets[0].emit(snapshotEnd(2, 'desk', 's1'));
+  assert.match(desktop.root.textContent!, /sentropic/);
+  assert.match(desktop.root.textContent!, /claude.*au travail/s);
+  button(desktop.root, row.name!).click();
+  desktop.sockets[0].emit(opened);
+  const list = desktop.root.querySelector<HTMLElement>('.remote-catalogue')!;
+  assert.equal(list.hidden, false);
+  assert.equal(desktop.root.querySelector<HTMLElement>('.remote-detail')!.hidden, false);
+  assert.ok(desktop.root.querySelector('[aria-current="true"]'));
+  desktop.sockets[0].emit({ t: 'cat.delta', ch: 1, catSeq: 3, nodeId: 'desk', upserts: [{ ...row, workStatus: 'idle' }], removes: [] });
+  assert.match(list.textContent!, /claude.*idle/s);
+  assert.equal(desktop.surfaces[0].disposed, false);
+  assert.ok(desktop.root.querySelector('[aria-label="Terminal output"]'));
+  const mobile = browserFixture();
+  const mShell = await bootstrapRemoteShell(mobile.root, { fetchImpl, connect: mobile.connect, terminal: mobile.terminal });
+  t.after(async () => { mShell.dispose(); await mobile.window.happyDOM.close(); });
+  mobile.sockets[0].ready();
+  mobile.sockets[0].emit(snapshotPart(1, 'desk', 'm1', [row]));
+  mobile.sockets[0].emit(snapshotEnd(2, 'desk', 'm1'));
+  button(mobile.root, row.name!).click();
+  assert.equal(mobile.root.querySelector<HTMLElement>('.remote-catalogue')!.hidden, true);
+  button(mobile.root, 'Close terminal').click();
+  assert.equal(mobile.root.querySelector<HTMLElement>('.remote-catalogue')!.hidden, false);
+});
+test('should fence quick-prompt bar by control lease and send UTF-8 line with CR', async (t) => {
+  const fixture = desktopFixture();
+  const { fetchImpl } = makeFetch({ 'GET /auth/session': { status: 200, body: sessionOk } });
+  const shell = await bootstrapRemoteShell(fixture.root, { fetchImpl, connect: fixture.connect, terminal: fixture.terminal });
+  t.after(async () => { shell.dispose(); await fixture.window.happyDOM.close(); });
+  fixture.sockets[0].ready();
+  fixture.sockets[0].emit(snapshotPart(1, 'desk', 'p1', [work]));
+  fixture.sockets[0].emit(snapshotEnd(2, 'desk', 'p1'));
+  button(fixture.root, work.name!).click();
+  fixture.sockets[0].emit(opened);
+  const input = fixture.root.querySelector<HTMLInputElement>('input[aria-label="Send prompt or reply"]')!;
+  assert.equal(input.disabled, true);
+  for (const label of ['Send', '1 (Approve)', '2 (Deny)', 'Esc', 'Tab', '↑', '↓', 'Ctrl-C', 'Enter']) assert.equal(button(fixture.root, label).disabled, true);
+  button(fixture.root, 'Take control').click();
+  fixture.sockets[0].emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 1 });
+  assert.equal(input.disabled, false);
+  input.value = 'yes';
+  input.form!.dispatchEvent(new fixture.window.Event('submit', { bubbles: true, cancelable: true }));
+  const inputs = () => fixture.sockets[0].sent.filter((record) => record.t === 'term.in');
+  assert.equal(inputs()[0].origin, 'user');
+  assert.equal(inputs()[0].dataB64, btoa('yes\r'));
+  assert.equal(input.value, '');
+  button(fixture.root, '1 (Approve)').click();
+  assert.equal(inputs()[1].dataB64, btoa('1\r'));
+  fixture.sockets[0].emit({ t: 'term.in.ack', ch: 2, inSeq: 1, result: 'uncertain' });
+  assert.equal(input.disabled, true);
+  fixture.sockets[0].emit({ ...address, t: 'term.ctl.state', state: 'taken-back', epoch: 1 });
+  assert.equal(input.disabled, true);
+});
+test('should reconnect with bounded backoff, confirm Stop all, and build CSP-clean bundle', async (t) => {
+  const fixture = desktopFixture();
+  const { fetchImpl, calls } = makeFetch({
+    'GET /auth/session': { status: 200, body: sessionOk }, 'POST /api/v1/kill': { status: 200, body: { ok: true } },
+  });
+  const delays: number[] = [];
+  const callbacks: (() => void)[] = [];
+  const shell = await bootstrapRemoteShell(fixture.root, {
+    fetchImpl, connect: fixture.connect, terminal: fixture.terminal,
+    schedule(delayMs, fn) { delays.push(delayMs); callbacks.push(fn); return () => {}; },
+  });
+  t.after(async () => { shell.dispose(); await fixture.window.happyDOM.close(); });
+  fixture.sockets[0].ready();
+  for (let i = 0; i < 6; i++) { fixture.sockets.at(-1)!.handlers.close(); callbacks.at(-1)!(); }
+  assert.deepEqual(delays, [1000, 2000, 4000, 8000, 15000, 15000]);
+  fixture.sockets.at(-1)!.ready();
+  fixture.sockets.at(-1)!.handlers.close();
+  assert.equal(delays.at(-1), 1000);
+  button(fixture.root, 'Stop all remote control').click();
+  assert.equal(calls.some((call) => call.url === '/api/v1/kill'), false);
+  button(fixture.root, 'Confirm stop all').click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some((call) => call.method === 'POST' && call.url === '/api/v1/kill' && call.credentials === 'same-origin'));
+  assert.match(fixture.root.textContent!, /Remote control stopped/i);
+  assert.equal(fixture.window.localStorage.length + fixture.window.sessionStorage.length, 0);
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL('../build.mjs', import.meta.url))], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const distUi = fileURLToPath(new URL('../dist/ui/', import.meta.url));
+  for (const file of ['index.html', 'assets/app.js', 'assets/remote.css', 'assets/xterm.css']) assert.ok(existsSync(distUi + file));
+  const html = readFileSync(distUi + 'index.html', 'utf8');
+  assert.match(html, /href="\/assets\/xterm\.css"[\s\S]*href="\/assets\/remote\.css"[\s\S]*src="\/assets\/app\.js"/);
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>|<script[^>]*>[^<]+<\/script>|\bstyle\s*=|<style\b|\bon[a-z]+\s*=/i);
+});
