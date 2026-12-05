@@ -145,7 +145,7 @@ for (const [tier, expected] of Object.entries(tiers)) {
       readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] },
     });
     assert.deepEqual(container.resources, {
-      requests: { cpu: '25m', memory: '64Mi' },
+      requests: { cpu: tier === 'preprod' ? '10m' : '15m', memory: '64Mi' },
       limits: { cpu: '200m', memory: '192Mi' },
     });
     assert.deepEqual(container.ports, [{ name: 'http', containerPort: 8080 }]);
