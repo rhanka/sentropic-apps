@@ -11,9 +11,9 @@ import { sameOrigin, site } from './fixtures/v0/server-http.ts';
 
 const testDatabaseUrl = process.env.DATABASE_URL;
 
-test('Pages pins artifacts 0.2.28', () => {
+test('Pages pins artifacts 0.2.29', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.dependencies['@sentropic/artifacts'], '0.2.28');
+  assert.equal(manifest.dependencies['@sentropic/artifacts'], '0.2.29');
 });
 
 test('Pages installs the artifacts database twice and commits a replayable S3 publication receipt', {
