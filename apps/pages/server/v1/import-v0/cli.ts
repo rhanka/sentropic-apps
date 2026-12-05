@@ -1,10 +1,25 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { S3Client } from '@aws-sdk/client-s3';
 import { createS3BlobStore } from '@sentropic/artifacts/adapters/s3';
 import pg from 'pg';
-import { createSiteStore } from '../../adapters/s3.ts';
+import { createSiteStore, type FetchFn } from '../../adapters/s3.ts';
 import { importV0Pages, prepareV0Import, type PagesScope } from './import.ts';
 import { inventoryV0Pages } from './inventory.ts';
+
+export const SOURCE_ATTEMPT_TIMEOUT_MS = 30_000;
+
+/** Bound each source S3 attempt so stalled reads fail into retry instead of holding DB advisory locks. */
+export function createSourceFetch(
+  fetchFn: FetchFn = fetch,
+  timeoutMs = SOURCE_ATTEMPT_TIMEOUT_MS,
+): FetchFn {
+  return (input, init) => {
+    const attemptTimeout = AbortSignal.timeout(timeoutMs);
+    const signal = init?.signal ? AbortSignal.any([init.signal, attemptTimeout]) : attemptTimeout;
+    return fetchFn(input, { ...init, signal });
+  };
+}
 
 function required(name: string): string {
   const value = process.env[name];
@@ -34,9 +49,10 @@ async function main() {
     throw new Error('Expected inventory, prepare, --dry-run or apply');
   }
   const output = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+  const sourceFetch = createSourceFetch();
   if (mode === 'inventory') {
     const prefix = required('PAGES_V0_SOURCE_PREFIX');
-    output(await inventoryV0Pages(createSiteStore({ ...storage('PAGES_V0_S3'), prefix }), prefix));
+    output(await inventoryV0Pages(createSiteStore({ ...storage('PAGES_V0_S3'), prefix, fetchFn: sourceFetch }), prefix));
     return;
   }
   const pool = new pg.Pool({ connectionString: required('DATABASE_URL'), connectionTimeoutMillis: 5000 });
@@ -47,7 +63,7 @@ async function main() {
     }
     const scope = storageScope();
     const prefix = required('PAGES_V0_SOURCE_PREFIX');
-    const source = createSiteStore({ ...storage('PAGES_V0_S3'), prefix });
+    const source = createSiteStore({ ...storage('PAGES_V0_S3'), prefix, fetchFn: sourceFetch });
     const manifest: unknown = JSON.parse(readFileSync(0, 'utf8'));
     const proofFile = process.env.PAGES_V0_EVIDENCE;
     const history: unknown = proofFile ? JSON.parse(readFileSync(proofFile, 'utf8')) : undefined;
@@ -72,7 +88,18 @@ async function main() {
   }
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-});
+const isMain = (): boolean => {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+};
+
+if (isMain()) {
+  main().catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}
