@@ -304,6 +304,8 @@ for (const [tier, { namespace, workload }] of Object.entries(tiers)) {
     const dns = { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } };
     const traefik = { matchLabels: { 'kubernetes.io/metadata.name': 'traefik' } };
     const traefikPod = { matchLabels: { 'app.kubernetes.io/name': 'traefik' } };
+    const pagesPostgres = { matchLabels: { 'app.kubernetes.io/name': 'pages-postgres' } };
+    const sharedPostgres = { matchLabels: { 'app.kubernetes.io/name': 'sentropic', 'app.kubernetes.io/component': 'postgres' } };
     assert.deepEqual(spec.egress.map(({ to, ports }) => ({
       to: (to ?? []).map((peer) => peer.ipBlock ? { ipBlock: { cidr: peer.ipBlock.cidr } } : {
         ...(peer.namespaceSelector ? { namespaceSelector: peer.namespaceSelector } : {}), podSelector: peer.podSelector,
@@ -312,9 +314,9 @@ for (const [tier, { namespace, workload }] of Object.entries(tiers)) {
     })), [
       { to: [{ namespaceSelector: dns, podSelector: { matchLabels: { 'k8s-app': 'kube-dns' } } }],
         ports: [{ protocol: 'UDP', port: 53 }, { protocol: 'TCP', port: 53 }] },
-      // source-gap: prod has no database manifest yet, so its selector is a
-      // placeholder that matches nothing; preprod mirrors the real database.
-      { to: [{ podSelector: { matchLabels: { 'app.kubernetes.io/name': 'pages-postgres' } } }],
+      // The shared PG17 operated by sentropic; preprod also keeps pages-postgres
+      // during the v1 transition.
+      { to: [...(tier === 'preprod' ? [{ podSelector: pagesPostgres }] : []), { podSelector: sharedPostgres }],
         ports: [{ protocol: 'TCP', port: 5432 }] },
       { to: [{ namespaceSelector: traefik, podSelector: traefikPod }], ports: [{ protocol: 'TCP', port: 8443 }] },
       // Fallback for ipMode Proxy only: the Traefik LoadBalancer on 443.

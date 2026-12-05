@@ -25,16 +25,14 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # 2. PostgreSQL for DATABASE_URL and PAGES_SESSION_DATABASE_URL.
-    # source-gap: this repo ships no prod database manifest (deploy/db.md: the
-    # only instance is preprod, and a production database must be designed
-    # before it exists). The selector below is a deliberate placeholder: it
-    # matches nothing, so prod holds no database egress until the owner names
-    # the real pod and namespace labels at cutover.
+    # 2. PostgreSQL for DATABASE_URL and PAGES_SESSION_DATABASE_URL: the
+    # shared PG17 operated by sentropic (pod postgres-0, Service postgres).
+    # Its own ingress policy allow-pages-to-postgres admits this pod.
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: pages-postgres
+              app.kubernetes.io/name: sentropic
+              app.kubernetes.io/component: postgres
       ports:
         - protocol: TCP
           port: 5432

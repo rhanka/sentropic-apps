@@ -25,12 +25,18 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # 2. PostgreSQL: the same pod selector the database's own ingress policy
-    #    uses, so DATABASE_URL and PAGES_SESSION_DATABASE_URL reach exactly it.
+    # 2. PostgreSQL. Two peers during the v1 transition: the stp-apps
+    #    pages-postgres (v0 sessions, rehearsal 1) and the shared PG17 operated
+    #    by sentropic (pod postgres-0; its allow-pages-to-postgres admits this
+    #    pod). Drop pages-postgres when it is retired after the cutover.
     - to:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: pages-postgres
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sentropic
+              app.kubernetes.io/component: postgres
       ports:
         - protocol: TCP
           port: 5432
