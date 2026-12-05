@@ -90,20 +90,75 @@ test('should bind the postgres audit backend to the writer DSN reference file', 
   }), /REMOTE_AUDIT_DB_URL_REF/);
 });
 
-test('should bind the http audit backend to the endpoint and credential reference files', () => {
-  const config = readRemoteConfig({ ...preprodConfig, REMOTE_AUDIT_BACKEND: 'http' });
-  assert.deepEqual(config.audit, {
+test('should require only the active backend references and ignore the other backend', () => {
+  // Each backend starts without the other backend's refs.
+  const postgres = readRemoteConfig({
+    ...preprodConfig,
+    REMOTE_AUDIT_BACKEND: 'postgres',
+    REMOTE_AUDIT_APPEND_URL_REF: undefined,
+    REMOTE_AUDIT_APPEND_CREDENTIAL_REF: undefined,
+  });
+  assert.equal(postgres.audit.backend, 'postgres');
+  assert.equal(postgres.secretRefs.REMOTE_AUDIT_APPEND_URL_REF, undefined);
+  assert.equal(postgres.secretRefs.REMOTE_AUDIT_APPEND_CREDENTIAL_REF, undefined);
+  // Supplying the inactive refs is allowed and enters no binding.
+  assert.deepEqual(readRemoteConfig({ ...preprodConfig, REMOTE_AUDIT_BACKEND: 'postgres' }).audit,
+    postgres.audit);
+
+  const http = readRemoteConfig({
+    ...preprodConfig, REMOTE_AUDIT_BACKEND: 'http', REMOTE_AUDIT_DB_URL_REF: undefined,
+  });
+  assert.equal(http.audit.backend, 'http');
+  assert.equal(http.secretRefs.REMOTE_AUDIT_DB_URL_REF, undefined);
+  assert.deepEqual(readRemoteConfig({ ...preprodConfig, REMOTE_AUDIT_BACKEND: 'http' }).audit,
+    http.audit);
+
+  // Each backend still fails without its own refs.
+  for (const key of ['REMOTE_AUDIT_APPEND_URL_REF', 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF']) {
+    assert.throws(() => readRemoteConfig({
+      ...preprodConfig, REMOTE_AUDIT_BACKEND: 'http', [key]: undefined,
+    }), new RegExp(key));
+  }
+  assert.throws(() => readRemoteConfig({
+    ...preprodConfig, REMOTE_AUDIT_BACKEND: 'postgres', REMOTE_AUDIT_DB_URL_REF: undefined,
+  }), /REMOTE_AUDIT_DB_URL_REF/);
+});
+
+test('should reject a supplied reference name that is not a lowercase secret reference', () => {
+  for (const [key, value] of [
+    ['REMOTE_AUDIT_APPEND_URL_REF', 'Preprod-Audit-Url'],
+    ['REMOTE_AUDIT_APPEND_CREDENTIAL_REF', 'preprod_audit_writer'],
+    ['REMOTE_AUDIT_DB_URL_REF', 'preprod/audit-db'],
+    ['REMOTE_AUDIT_DB_URL_REF', '-preprod'],
+  ] as const) {
+    // Enforced on both backends: the binding path and the optional-ref check.
+    for (const backend of ['http', 'postgres']) {
+      const env: Record<string, string | undefined> = { ...preprodConfig, REMOTE_AUDIT_BACKEND: backend, [key]: value };
+      if (backend === 'http') {
+        env.REMOTE_AUDIT_DB_URL_REF = 'preprod-audit-db';
+        env.REMOTE_AUDIT_APPEND_URL_REF = 'preprod-audit-url';
+        env.REMOTE_AUDIT_APPEND_CREDENTIAL_REF = 'preprod-audit-writer';
+        env[key] = value;
+      }
+      assert.throws(() => readRemoteConfig(env), new RegExp(key));
+    }
+  }
+});
+
+test('should keep postgres and http bindings apart', () => {
+  const binding = (backend: string) => readRemoteConfig({ ...preprodConfig, REMOTE_AUDIT_BACKEND: backend }).audit;
+  assert.deepEqual(binding('postgres'), {
+    backend: 'postgres',
+    credentialRef: 'REMOTE_AUDIT_DB_URL_REF',
+    credentialPath: '/run/remote/credentials/preprod-audit-db',
+  });
+  assert.deepEqual(binding('http'), {
     backend: 'http',
     endpointRef: 'REMOTE_AUDIT_APPEND_URL_REF',
     endpointPath: '/run/remote/credentials/preprod-audit-url',
     credentialRef: 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF',
     credentialPath: '/run/remote/credentials/preprod-audit-writer',
   });
-  for (const key of ['REMOTE_AUDIT_APPEND_URL_REF', 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF']) {
-    assert.throws(() => readRemoteConfig({
-      ...preprodConfig, REMOTE_AUDIT_BACKEND: 'http', [key]: undefined,
-    }), new RegExp(key));
-  }
 });
 
 test('should expose the frozen root, enrolment, login and trunk mount contract', () => {

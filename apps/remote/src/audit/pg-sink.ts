@@ -7,7 +7,13 @@ export const auditInsertSql =
 
 const readinessCacheMs = 10_000;
 
-export type AuditPool = Pick<pg.Pool, 'query'> & { end?(): Promise<void> };
+/** Bounds a stalled query so one hung append cannot saturate `BrokerAudit`. */
+const queryTimeoutMs = 5000;
+
+export type AuditPool = Pick<pg.Pool, 'query'> & {
+  end?(): Promise<void>;
+  on?(event: 'error', listener: (error: Error) => void): unknown;
+};
 
 export interface AuditPgSinkOptions<Receipt> {
   /**
@@ -18,6 +24,8 @@ export interface AuditPgSinkOptions<Receipt> {
   readonly pool?: AuditPool;
   readonly now?: () => number;
   readonly serialize?: (receipt: Receipt) => unknown;
+  /** Never receives the error: only the fixed label, which carries no DSN. */
+  readonly log?: (message: string) => void;
 }
 
 interface EventRow {
@@ -41,7 +49,14 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
       ...(options.connectionString === undefined ? {} : { connectionString: options.connectionString }),
       max: 4,
       connectionTimeoutMillis: 2000,
+      // An idle backend disconnect emits 'error' on the pool; without a
+      // listener Node treats it as an uncaught exception and exits.
+      query_timeout: queryTimeoutMs,
+      statement_timeout: queryTimeoutMs,
     });
+    const log = options.log ?? (() => {});
+    // The pool error object is discarded: it can carry the DSN.
+    this.#pool.on?.('error', () => log('Remote audit pool error'));
     this.#now = options.now ?? Date.now;
     this.#serialize = options.serialize ?? ((receipt) => receipt);
   }
@@ -56,9 +71,16 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
 
   async append(receipt: Receipt): Promise<void> {
     // One parameterized INSERT per receipt. No interpolation, no RETURNING.
-    await this.#pool.query(auditInsertSql, [
-      receipt.event, receipt.count, JSON.stringify(this.#serialize(receipt)),
-    ]);
+    try {
+      await this.#pool.query(auditInsertSql, [
+        receipt.event, receipt.count, JSON.stringify(this.#serialize(receipt)),
+      ]);
+    } catch (error) {
+      // A failed append invalidates the cached readiness, so the next probe
+      // fences mutations immediately instead of trusting a stale `true`.
+      this.#readiness = undefined;
+      throw error;
+    }
   }
 
   async close(): Promise<void> {
