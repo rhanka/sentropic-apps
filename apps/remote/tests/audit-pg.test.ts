@@ -47,10 +47,27 @@ async function applySchema(role = superuserUrl!): Promise<void> {
   }
 }
 
-async function ensureDatabase(): Promise<void> {
+/**
+ * The DDL must also apply before `remote_app` exists: nothing may reference that
+ * role outside a guarded block. The writer role exists, because the grants need
+ * it; only the application role is absent.
+ */
+async function ensureDatabase(options: { withoutAppRole?: boolean } = {}): Promise<void> {
   const admin = new pg.Client({ connectionString: superuserUrl });
   await admin.connect();
   try {
+    if (options.withoutAppRole) {
+      // Dropping the schema first drops the grants that depend on the roles.
+      await admin.query('drop schema if exists audit cascade');
+      await admin.query('drop role if exists remote_app');
+      await admin.query(`do $$ begin
+        if not exists (select 1 from pg_roles where rolname = 'remote_audit_writer') then
+          create role remote_audit_writer login password '${password}'; end if;
+        if not exists (select 1 from pg_roles where rolname = 'audit_owner') then
+          create role audit_owner nologin; end if;
+      end $$;`);
+      return;
+    }
     for (const role of ['remote_audit_writer', 'remote_app']) {
       // The DDL creates the NOLOGIN owner; the login roles belong to the test.
       await admin.query(`do $$ begin if not exists (select 1 from pg_roles where rolname = '${role}') then
@@ -80,6 +97,36 @@ async function rowCount(): Promise<number> {
   });
 }
 
+/**
+ * Grant as audit_owner, then replay the guard. `audit.events` and its sequence
+ * belong to that role, so it can hand out a privilege the guard must reject.
+ */
+async function grantAsOwner(statement: string): Promise<void> {
+  const client = new pg.Client({ connectionString: superuserUrl });
+  await client.connect();
+  try {
+    await client.query('set role audit_owner');
+    await client.query(statement);
+    await client.query('reset role');
+  } finally {
+    await client.end();
+  }
+}
+
+/** Applies the DDL again and returns the guard's error message, if it raised. */
+async function replayGuard(): Promise<string | undefined> {
+  const client = new pg.Client({ connectionString: superuserUrl });
+  await client.connect();
+  try {
+    await client.query(schema);
+    return undefined;
+  } catch (error) {
+    return (error as Error).message;
+  } finally {
+    await client.end();
+  }
+}
+
 test('the schema file declares the owner, revokes PUBLIC and grants the writer insert only', () => {
   assert.match(schema, /create role audit_owner nologin/);
   assert.match(schema, /create schema if not exists audit authorization audit_owner/);
@@ -93,6 +140,21 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+sequence[^;]*remote_audit_writer/i);
   assert.doesNotMatch(schema, /grant\s+(?:select|update|delete|truncate|all)\s+on\s+audit\.events\s+to/i);
   assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+(?:schema\s+)?audit(?:\.[a-z_]+)?\s+to\s+remote_app/i);
+  // The sequence REVOKE lives inside the remote_app guard, so the DDL applies
+  // before that role exists.
+  assert.match(schema,
+    /if exists \(select 1 from pg_roles where rolname = 'remote_app'\) then[^$]*revoke all on all sequences in schema audit from remote_app;/i);
+  // The guard checks the writer's privileges, the sequence grants and CREATE.
+  assert.match(schema, /remote_audit_writer[\s\S]*privilege_type <> all \(writer_privileges\)/i);
+  assert.match(schema, /is_grantable = 'YES'/i);
+  // The sequence grants come from the ACL, not the information schema, because
+  // that view never reports a sequence SELECT.
+  assert.match(schema, /sequences\.relkind = 'S'/i);
+  assert.match(schema, /cross join lateral aclexplode\(sequences\.relacl\)/i);
+  assert.match(schema, /object_type = 'SEQUENCE'/i);
+  assert.match(schema, /acl\.privilege_type = 'CREATE'/i);
+  // The platform allowlist hook is declared and empty: no role is added today.
+  assert.match(schema, /platform_roles text\[\] := '\{\}'/i);
 });
 
 test('applying the DDL twice is idempotent', { skip }, async () => {
@@ -111,6 +173,114 @@ test('applying the DDL twice is idempotent', { skip }, async () => {
   assert.equal(owner.schema_owner, 'audit_owner');
   assert.equal(owner.table_owner, 'audit_owner');
   assert.equal(await rowCount(), before);
+});
+
+test('the DDL applies before remote_app exists', { skip }, async () => {
+  await ensureDatabase({ withoutAppRole: true });
+  const roles = await inspect(async (client) => {
+    const { rows } = await client.query<{ remote_app: boolean; audit_owner: boolean }>(
+      `select exists (select 1 from pg_roles where rolname = 'remote_app') as remote_app,
+              exists (select 1 from pg_roles where rolname = 'audit_owner') as audit_owner`,
+    );
+    return rows[0];
+  });
+  assert.deepEqual(roles, { remote_app: false, audit_owner: true });
+  // The DDL ran to completion (the table and the writer grant exist) and is a
+  // replay candidate before the role is created.
+  await applySchema();
+  const grants = await inspect(async (client) => {
+    const { rows } = await client.query<{ granted: boolean }>(
+      `select exists (select 1 from information_schema.role_table_grants
+        where table_schema = 'audit' and table_name = 'events'
+          and grantee = 'remote_audit_writer' and privilege_type = 'INSERT') as granted`,
+    );
+    return rows[0].granted;
+  });
+  assert.equal(grants, true);
+  // Restore the shared fixture for the following tests, which run in order.
+  await ensureDatabase();
+});
+
+test('the guard rejects a writer privilege beyond INSERT', { skip }, async () => {
+  for (const statement of [
+    'grant select on audit.events to remote_audit_writer',
+    'grant update on audit.events to remote_audit_writer',
+    'grant delete on audit.events to remote_audit_writer',
+    'grant truncate on audit.events to remote_audit_writer',
+    'grant select on audit.events to remote_audit_writer with grant option',
+  ]) {
+    await ensureDatabase();
+    assert.equal(await replayGuard(), undefined, 'the clean DDL must pass the guard');
+    await grantAsOwner(statement);
+    assert.match(String(await replayGuard()), /unexpected privilege .* for remote_audit_writer/u, statement);
+  }
+  await ensureDatabase();
+});
+
+test('the guard rejects a sequence grant and a schema CREATE', { skip }, async () => {
+  await ensureDatabase();
+  await inspect(async (client) => {
+    await client.query(`do $$ begin if not exists (select 1 from pg_roles where rolname = 'audit_probe') then
+      create role audit_probe nologin; end if; end $$;`);
+  });
+  const sequence = async () => {
+    const { rows } = await inspect(async (client) => client.query<{ seq: string }>(
+      `select quote_ident(n.nspname) || '.' || quote_ident(c.relname) as seq
+       from pg_class c join pg_namespace n on n.oid = c.relnamespace
+       where n.nspname = 'audit' and c.relkind = 'S'`));
+    assert.equal(rows.length, 1, 'the audit schema holds exactly one sequence');
+    return rows[0].seq;
+  };
+  for (const grant of ['grant usage on sequence %s to audit_probe', 'grant select on sequence %s to audit_probe']) {
+    await ensureDatabase();
+    await grantAsOwner(grant.replace('%s', await sequence()));
+    assert.match(String(await replayGuard()),
+      /unexpected sequence privilege on schema audit for audit_probe/u, grant);
+  }
+
+  await ensureDatabase();
+  await grantAsOwner('grant create on schema audit to audit_probe');
+  assert.match(String(await replayGuard()), /unexpected schema CREATE on audit for audit_probe/u);
+  // A schema CREATE grant must be revoked before the role can be dropped.
+  await grantAsOwner('revoke create on schema audit from audit_probe');
+  await inspect(async (client) => client.query('drop role if exists audit_probe'));
+
+  // Only the schema owner holds CREATE, never the writer. (A PUBLIC grant cannot
+  // be witnessed by a replay: the DDL revokes PUBLIC before the guard runs.)
+  await ensureDatabase();
+  await grantAsOwner('grant create on schema audit to remote_audit_writer');
+  assert.match(String(await replayGuard()), /unexpected schema CREATE on audit for remote_audit_writer/u);
+  await grantAsOwner('revoke create on schema audit from remote_audit_writer');
+  await ensureDatabase();
+});
+
+test('the guard allowlists a platform backup role without granting one now', { skip }, async () => {
+  await ensureDatabase();
+  await inspect(async (client) => {
+    await client.query(`do $$ begin if not exists (select 1 from pg_roles where rolname = 'audit_backup_probe') then
+      create role audit_backup_probe nologin; end if; end $$;`);
+  });
+  await grantAsOwner('grant select on audit.events to audit_backup_probe');
+  // With the allowlist empty the platform role is a back door.
+  assert.match(String(await replayGuard()), /unexpected privilege on audit\.events for audit_backup_probe/u);
+
+  // The hook is the declared array: a listed role passes the guard, including
+  // the schema USAGE a pg_dump backup needs. Both grants are still on the role.
+  const allowlisted = schema.replace("platform_roles text[] := '{}'",
+    "platform_roles text[] := array['audit_backup_probe']");
+  assert.notEqual(allowlisted, schema, 'the allowlist declaration moved');
+  await grantAsOwner('grant usage on schema audit to audit_backup_probe');
+  const guard = new pg.Client({ connectionString: superuserUrl });
+  await guard.connect();
+  try {
+    await guard.query(allowlisted);
+  } finally {
+    await guard.end();
+  }
+  // The grants are dependencies of the role: drop the schema, then the role.
+  await inspect(async (client) => client.query('drop schema if exists audit cascade'));
+  await inspect(async (client) => client.query('drop role if exists audit_backup_probe'));
+  await ensureDatabase();
 });
 
 test('the writer appends through the sink and cannot read, rewrite or erase', { skip }, async () => {
@@ -166,38 +336,46 @@ test('the application role has no privilege on the audit trail', { skip }, async
   await app.connect();
   try {
     // The application role holds nothing on schema audit, so PostgreSQL refuses
-    // at the schema before the table. The witness therefore proves the denial
+    // at the schema before the table. The witness therefore proves every denial
     // twice: once as the deployed role, and once with a temporary schema USAGE
-    // grant that isolates the missing TABLE INSERT grant.
-    await assert.rejects(
-      app.query("insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)"),
-      (error) => {
-        expectDenied(error, 'remote_app INSERT');
+    // grant that isolates the missing TABLE privilege.
+    for (const [capability, statement, schemaDenial] of [
+      ['remote_app INSERT', "insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)", true],
+      ['remote_app SELECT', 'select event from audit.events', true],
+      ['remote_app UPDATE', "update audit.events set event = 'forged'", true],
+      ['remote_app DELETE', 'delete from audit.events', true],
+      ['remote_app TRUNCATE', 'truncate audit.events', true],
+    ] as const) {
+      await assert.rejects(app.query(statement), (error) => {
+        expectDenied(error, capability);
         assert.match((error as Error).message, /permission denied for schema audit/);
-        return true;
+        return schemaDenial;
       });
+    }
+
     await inspect(async (client) => {
       await client.query('grant usage on schema audit to remote_app');
     });
     try {
-      await assert.rejects(
-        app.query("insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)"),
-        (error) => {
-          expectDenied(error, 'remote_app INSERT with schema usage');
+      for (const [capability, statement] of [
+        ['remote_app INSERT with schema usage', "insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)"],
+        ['remote_app SELECT with schema usage', 'select event from audit.events'],
+        ['remote_app UPDATE with schema usage', "update audit.events set event = 'forged'"],
+        ['remote_app DELETE with schema usage', 'delete from audit.events'],
+        ['remote_app TRUNCATE with schema usage', 'truncate audit.events'],
+      ] as const) {
+        await assert.rejects(app.query(statement), (error) => {
+          expectDenied(error, capability);
+          // The INSERT may report the sequence or the table: both are denials.
           assert.match((error as Error).message, /permission denied for (?:table|sequence) events/);
           return true;
         });
+      }
     } finally {
       await inspect(async (client) => {
         await client.query('revoke usage on schema audit from remote_app');
       });
     }
-    await assert.rejects(app.query('select event from audit.events'),
-      (error) => expectDenied(error, 'remote_app SELECT'));
-    await assert.rejects(app.query("update audit.events set event = 'forged'"),
-      (error) => expectDenied(error, 'remote_app UPDATE'));
-    await assert.rejects(app.query('delete from audit.events'),
-      (error) => expectDenied(error, 'remote_app DELETE'));
   } finally {
     await app.end();
   }
@@ -207,17 +385,52 @@ test('the application role has no privilege on the audit trail', { skip }, async
 test('the sink reports readiness from its probe and caches it for ten seconds', { skip }, async () => {
   await ensureDatabase();
   let now = 1_000;
+  const queries: string[] = [];
+  // A recording pool proves a cache hit without a real sleep: the fake clock
+  // advances past the window, and only an expired cache probes again.
   const sink = new AuditPgSink<BrokerReceipt>({
-    connectionString: writerUrl(),
     now: () => now,
+    pool: {
+      query: async (text: string) => {
+        queries.push(text);
+        return { rows: [], rowCount: 1 };
+      },
+    },
   });
-  try {
-    assert.equal(await sink.isReady(), true);
-    now += 9_000;
-    assert.equal(await sink.isReady(), true);
-  } finally {
-    await sink.close();
-  }
+  const probes = () => queries.filter((text) => text === 'select 1').length;
+
+  assert.equal(await sink.isReady(), true);
+  assert.equal(probes(), 1);
+  // A hit at 9 999 ms reuses the cached promise: no second probe.
+  now += 9_999;
+  assert.equal(await sink.isReady(), true);
+  assert.equal(probes(), 1);
+  // At exactly 10 000 ms the window is over and the probe runs again.
+  now += 1;
+  assert.equal(await sink.isReady(), true);
+  assert.equal(probes(), 2);
+  now += 9_000;
+  assert.equal(await sink.isReady(), true);
+  assert.equal(probes(), 2);
+  assert.equal(queries.filter((text) => text !== 'select 1').length, 0, 'readiness must not insert');
+
+  // A failed append clears the cache, so the next readiness call probes even
+  // though the 10 s window has not elapsed.
+  const failing = new AuditPgSink<BrokerReceipt>({
+    now: () => now,
+    pool: {
+      query: async (text: string) => {
+        queries.push(text);
+        if (text === 'select 1') return { rows: [], rowCount: 1 };
+        throw new Error('audit append failed');
+      },
+    },
+  });
+  assert.equal(await failing.isReady(), true);
+  assert.equal(probes(), 3);
+  await assert.rejects(failing.append({ event: 'draining', count: 1 }), /audit append failed/u);
+  assert.equal(await failing.isReady(), true);
+  assert.equal(probes(), 4, 'a rejected append must invalidate the readiness cache');
 
   const unreachable = new AuditPgSink<BrokerReceipt>({
     connectionString: 'postgres://remote_audit_writer:' + password + '@127.0.0.1:1/audit',
@@ -228,5 +441,53 @@ test('the sink reports readiness from its probe and caches it for ten seconds', 
     await assert.rejects(unreachable.append({ event: 'draining', count: 1 }));
   } finally {
     await unreachable.close();
+  }
+});
+
+test('the pool error listener logs a fixed label and a stalled query rejects', { skip }, async () => {
+  await ensureDatabase();
+  const messages: string[] = [];
+  // The same pool configuration as the sink, held directly so the test can
+  // subscribe to its events and prove the timeouts.
+  const pool = new pg.Pool({
+    connectionString: writerUrl(),
+    max: 1,
+    connectionTimeoutMillis: 2000,
+    query_timeout: 5000,
+    statement_timeout: 5000,
+  });
+  const sink = new AuditPgSink<BrokerReceipt>({ pool, log: (message) => messages.push(message) });
+  try {
+    // A stalled statement rejects within the configured timeout.
+    const started = Date.now();
+    await assert.rejects(pool.query('select pg_sleep(10)'), (error: unknown) => {
+      const failure = error as { code?: string; message?: string };
+      assert.ok(failure instanceof Error);
+      assert.match(String(failure.code ?? failure.message), /57014|canceling statement|read timeout/u);
+      return true;
+    });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 4_000 && elapsed < 9_000, 'the query must be cancelled near 5 s, took ' + elapsed);
+
+    // The client-side timeout ends the connection, so this opens a fresh idle
+    // backend. Terminating it emits 'error' on the pool: the listener logs one
+    // fixed line and the process does not throw. Nothing is read afterwards, so
+    // no second backend is opened before the termination query runs.
+    await pool.query('select 1');
+    const terminated = await inspect(async (client) => client.query(
+      `select pg_terminate_backend(pid) from pg_stat_activity
+       where usename = 'remote_audit_writer' and backend_type = 'client backend'
+         and state <> 'active' and pid <> pg_backend_pid()`));
+    assert.equal(terminated.rowCount, 1, 'the sink must hold exactly one idle backend to terminate');
+    for (let attempt = 0; attempt < 40 && messages.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(messages, ['Remote audit pool error']);
+    for (const message of messages) {
+      assert.ok(!message.includes(writerUrl()), 'the log leaked the DSN');
+      assert.ok(!message.includes(password), 'the log leaked the credential');
+    }
+  } finally {
+    await sink.close();
   }
 });
