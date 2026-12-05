@@ -3,7 +3,9 @@ import type { AuditSinkPort } from '../ports/remote.ts';
 type BrokerEvent =
   | 'upgrade-refused' | 'browser-connected' | 'trunk-connected' | 'link-disconnected'
   | 'control-granted' | 'control-refused' | 'taken-back' | 'lost-link' | 'idle-released'
-  | 'released' | 'uncertain' | 'protocol-error' | 'catalogue-omitted' | 'draining' | 'audit-unavailable';
+  | 'released' | 'uncertain' | 'protocol-error' | 'catalogue-omitted' | 'draining' | 'audit-unavailable'
+  // Monday static-key trunk admission (Option A compensations 2 and 3).
+  | 'auth-refused' | 'timebox-expired' | 'site-kill-all';
 
 export interface BrokerReceipt {
   readonly event: BrokerEvent;
