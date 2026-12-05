@@ -10,6 +10,8 @@ Preprod only. Owned and operated by stp-apps; the platform (k8s) only raised the
 - `Service/pages-postgres` (headless, port 5432).
 - `NetworkPolicy/pages-postgres-from-pages`: ingress on 5432 from `app.kubernetes.io/name: pages` pods only
   (the namespace is default-deny-ingress).
+  The Pages egress policy (`apps/pages/deploy/k8s/overlays/preprod/egress.yaml`) mirrors this selector;
+  rename the label in both files or the pod loses its database.
 - `Secret/pages-postgres-auth`: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` (server bootstrap).
 - `Secret/pages-db`: `DATABASE_URL` (consumed by Pages).
 
