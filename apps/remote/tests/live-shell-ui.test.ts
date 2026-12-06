@@ -110,7 +110,8 @@ test('should fence quick-prompt bar by control lease and send UTF-8 line with CR
 test('should reconnect with bounded backoff, confirm Stop all, and build CSP-clean bundle', async (t) => {
   const fixture = desktopFixture();
   const { fetchImpl, calls } = makeFetch({
-    'GET /auth/session': { status: 200, body: sessionOk }, 'POST /api/v1/kill': { status: 200, body: { ok: true } },
+    'GET /auth/session': { status: 200, body: sessionOk },
+    'POST /api/v1/kill': { status: 200, body: { fenced: true, persisted: true, workstationAcked: true, stateGeneration: '12' } },
   });
   const delays: number[] = [];
   const callbacks: (() => void)[] = [];
@@ -131,6 +132,12 @@ test('should reconnect with bounded backoff, confirm Stop all, and build CSP-cle
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.ok(calls.some((call) => call.method === 'POST' && call.url === '/api/v1/kill' && call.credentials === 'same-origin'));
   assert.match(fixture.root.textContent!, /Remote control stopped/i);
+  // The three kill facts render as separate lines, with the generation as a decimal string.
+  const facts = [...fixture.root.querySelectorAll<HTMLElement>('.remote-kill-facts p')].map((p) => p.textContent);
+  assert.ok(facts.includes('Arrêt actif sur ce broker.'));
+  assert.ok(facts.includes('Arrêt enregistré.'));
+  assert.ok(facts.includes('Poste de travail confirmé.'));
+  assert.ok(facts.some((line) => line === "Génération d'état : 12"));
   assert.equal(fixture.window.localStorage.length + fixture.window.sessionStorage.length, 0);
   const result = spawnSync(process.execPath, [fileURLToPath(new URL('../build.mjs', import.meta.url))], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
@@ -326,7 +333,7 @@ test('should disarm Stop all confirmation on reconnect so stale arming cannot tr
   const fixture = desktopFixture();
   const { fetchImpl, calls } = makeFetch({
     'GET /auth/session': { status: 200, body: sessionOk },
-    'POST /api/v1/kill': { status: 200, body: { ok: true } },
+    'POST /api/v1/kill': { status: 200, body: { fenced: true, persisted: true, workstationAcked: false, stateGeneration: '9' } },
   });
   const shell = await bootstrapRemoteShell(fixture.root, {
     fetchImpl, connect: fixture.connect, terminal: fixture.terminal,

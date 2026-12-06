@@ -1,0 +1,358 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { BrowserRecord } from '../src/broker/protocol.ts';
+import { latchBannerCopy, recoveryButtonLabels, recoveryDialogCopy, recoveryErrorCopy } from '../src/ui/catalogue/conn-state.ts';
+import { bootstrapRemoteShell } from '../src/ui/shell/app.ts';
+import type { RemoteShellSessionInfo } from '../src/ui/shell/app.ts';
+import { createBrowserStepUpClient } from '../src/ui/step-up/client.ts';
+import type { StepUpSchedule } from '../src/ui/step-up/client.ts';
+import {
+  STEP_UP_BLANK_PATH,
+  STEP_UP_DONE_MESSAGE,
+  STEP_UP_START_MESSAGE,
+  stepUpMessages,
+} from '../src/ui/step-up/port.ts';
+import type { StepUpBroadcastChannel, StepUpPopupWindow } from '../src/ui/step-up/port.ts';
+import { killFactCopy } from '../src/ui/session-controls/kill.ts';
+import { browserFixture, button } from './fixtures/ui/browser.ts';
+
+const sessionOk: RemoteShellSessionInfo = {
+  userId: 'owner-1', email: 'owner@sent-tech.ca', tenantId: 'sentropic', expiresAt: 1_900_000_000_000,
+};
+
+interface RecordedCall {
+  url: string;
+  method: string;
+  body?: unknown;
+}
+
+class FakeScheduler {
+  #now = 0;
+  #nextId = 1;
+  #timers = new Map<number, { at: number; callback: () => void }>();
+  readonly schedule: StepUpSchedule = (delayMs, callback) => {
+    const id = this.#nextId++;
+    this.#timers.set(id, { at: this.#now + delayMs, callback });
+    return () => { this.#timers.delete(id); };
+  };
+  advance(ms: number): void {
+    const target = this.#now + ms;
+    while (true) {
+      let earliestId: number | undefined;
+      let earliestAt = Infinity;
+      for (const [id, timer] of this.#timers) {
+        if (timer.at <= target && timer.at < earliestAt) { earliestAt = timer.at; earliestId = id; }
+      }
+      if (earliestId === undefined) break;
+      const timer = this.#timers.get(earliestId)!;
+      this.#timers.delete(earliestId);
+      this.#now = timer.at;
+      timer.callback();
+    }
+    this.#now = target;
+  }
+}
+
+class FakeBus {
+  readonly peers = new Set<{ deliver(data: unknown): void }>();
+  create = (): StepUpBroadcastChannel => {
+    const listeners = new Set<(event: { readonly data: unknown }) => void>();
+    const self = this;
+    const channel: StepUpBroadcastChannel = {
+      postMessage(message: unknown) { for (const peer of [...self.peers]) if (peer !== channel) peer.deliver(message); },
+      addEventListener(_t, listener) { listeners.add(listener); },
+      removeEventListener(_t, listener) { listeners.delete(listener); },
+      close() { listeners.clear(); self.peers.delete(channel as unknown as { deliver(data: unknown): void }); },
+      deliver(data: unknown) { for (const listener of [...listeners]) listener({ data }); },
+    };
+    this.peers.add(channel as unknown as { deliver(data: unknown): void });
+    return channel;
+  };
+  done(): void {
+    const sender = this.create();
+    sender.postMessage({ type: STEP_UP_DONE_MESSAGE });
+    sender.close();
+  }
+}
+
+class FakePopup implements StepUpPopupWindow {
+  closed = false;
+  readonly url: string;
+  readonly posted: { message: unknown; targetOrigin: string }[] = [];
+  constructor(url: string) { this.url = url; }
+  postMessage(message: unknown, targetOrigin: string): void { this.posted.push({ message, targetOrigin }); }
+  close(): void { this.closed = true; }
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+const ticket = 'tk_' + 'R'.repeat(19);
+const recoveryChallengeId = 'rc_' + 'R'.repeat(19);
+
+interface HarnessOptions {
+  killResponse?: { status: number; body?: unknown };
+  reactivateResponse?: { status: number; body?: unknown };
+  quarantineResponse?: { status: number; body?: unknown };
+}
+
+function harness(options: HarnessOptions = {}) {
+  const fixture = browserFixture();
+  const scheduler = new FakeScheduler();
+  const bus = new FakeBus();
+  const popups: FakePopup[] = [];
+  const calls: RecordedCall[] = [];
+  const routes: Record<string, { status: number; body?: unknown }> = {
+    'POST /api/v1/kill': options.killResponse ?? { status: 200, body: { fenced: true, persisted: true, workstationAcked: true, stateGeneration: '7' } },
+    'POST /api/v1/reactivate': options.reactivateResponse ?? { status: 200, body: { control: 'active', stateGeneration: '43' } },
+    'POST /api/v1/quarantine/recover': options.quarantineResponse ?? { status: 200, body: { control: 'active', stateGeneration: '44' } },
+  };
+  const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    let body: unknown;
+    if (typeof init?.body === 'string') {
+      try { body = JSON.parse(init.body); } catch { body = init.body; }
+    }
+    calls.push({ url, method, body });
+    if (url === '/auth/session' && method === 'GET') {
+      return new Response(JSON.stringify(sessionOk), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const route = routes[`${method} ${url}`];
+    if (!route) return new Response(null, { status: 404 });
+    return new Response(route.body === undefined ? null : JSON.stringify(route.body), {
+      status: route.status, headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+  const stepUp = createBrowserStepUpClient({
+    baseHref: 'https://remote.example/',
+    openPopup(url) {
+      const popup = new FakePopup(url);
+      popups.push(popup);
+      return popup;
+    },
+    createChannel: bus.create,
+    schedule: scheduler.schedule,
+  });
+  return { fixture, scheduler, bus, popups, calls, fetchImpl, stepUp };
+}
+
+function connState(latches: { killed: boolean; quarantined: boolean; recoveryRequired: boolean }, extra: Record<string, unknown> = {}) {
+  return {
+    t: 'conn.state', ch: 0, mode: 'restricted', controlGrant: false, latches, persisted: true,
+    ...extra,
+  } as const;
+}
+
+const noLatches = { killed: false, quarantined: false, recoveryRequired: false };
+const recoveryRequired = { killed: false, quarantined: false, recoveryRequired: true };
+const killed = { killed: true, quarantined: false, recoveryRequired: false };
+const quarantined = { killed: false, quarantined: true, recoveryRequired: false };
+
+function recoverState(op: string, extra: Record<string, unknown> = {}) {
+  return {
+    t: 'ctl.recover.state', ch: 0, op, state: 'step-up-required',
+    recoveryChallengeId, startTicket: ticket,
+    stateGeneration: '9007199254740993',
+    ticketExpiresAtMs: 1_900_000_060_000, expiresAtMs: 1_900_000_300_000,
+    ...extra,
+  } as const;
+}
+
+async function mountShell(h: ReturnType<typeof harness>) {
+  const shell = await bootstrapRemoteShell(h.fixture.root, {
+    fetchImpl: h.fetchImpl, connect: h.fixture.connect, terminal: h.fixture.terminal, stepUp: h.stepUp,
+  });
+  h.fixture.sockets[0].ready();
+  return shell;
+}
+
+test('should render fenced, persisted and workstationAcked as three distinct facts, and send revokeKey', async (t) => {
+  const h = harness({
+    killResponse: { status: 200, body: { fenced: true, persisted: false, workstationAcked: true, stateGeneration: '9007199254740993' } },
+  });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+
+  button(h.fixture.root, 'Stop all remote control').click();
+  const panel = h.fixture.root.querySelector<HTMLElement>('[role="group"][aria-label="Confirm stop all"]')!;
+  assert.equal(panel.hidden, false);
+  const checkbox = panel.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  assert.ok(checkbox, 'the danger checkbox for key revocation is offered');
+  checkbox.checked = true;
+  button(h.fixture.root, 'Confirm stop all').click();
+  await flush();
+  await flush();
+
+  const killCalls = h.calls.filter((call) => call.url === '/api/v1/kill');
+  assert.equal(killCalls.length, 1);
+  assert.deepEqual(killCalls[0].body, { revokeKey: true }, 'the checkbox state is sent as revokeKey');
+
+  const facts = [...h.fixture.root.querySelectorAll<HTMLElement>('.remote-kill-facts p')].map((p) => p.textContent);
+  assert.ok(facts.includes(killFactCopy.fenced), 'fenced fact rendered');
+  assert.ok(facts.includes(killFactCopy.persistedNo), 'persisted fact rendered separately');
+  assert.ok(facts.includes(killFactCopy.ackedYes), 'workstationAcked fact rendered separately');
+  assert.ok(facts.includes('Clé du poste révoquée.'), 'revocation fact rendered');
+  // The generation is a decimal string, rendered verbatim — never a JS number.
+  assert.ok(facts.some((line) => line === "Génération d'état : 9007199254740993"), 'stateGeneration stays an exact decimal string');
+  assert.match(h.fixture.root.textContent!, new RegExp(latchBannerCopy.persistedPending.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    'a red banner while the stop is not yet persisted');
+  assert.match(h.fixture.root.textContent!, /Remote control stopped/i);
+});
+
+test('should show the quarantine latch with its own copy and the 2FA recovery button', async (t) => {
+  const h = harness();
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+
+  h.fixture.sockets[0].emit(connState(quarantined, { stateGeneration: '42' }));
+  const banner = h.fixture.root.querySelector<HTMLElement>('.remote-latch-banner')!;
+  assert.equal(banner.hidden, false);
+  assert.match(banner.textContent!, /Deux connexions avec la clé du poste/);
+  assert.match(banner.textContent!, /Génération d'état : 42/);
+  assert.ok(button(h.fixture.root, recoveryButtonLabels.unquarantine), 'the 2FA recovery path is explicit');
+
+  h.fixture.sockets[0].emit(connState(noLatches, { mode: 'full', stateGeneration: '43' }));
+  assert.equal(banner.hidden, true, 'the banner clears when the latch set is empty');
+});
+
+test('should run the recovery-required 2FA path end to end on the frozen reactivate endpoint, without any acquire', async (t) => {
+  const h = harness();
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+
+  // Unclean server restart: the recovery-required latch shows the explicit 2FA path.
+  socket.emit(connState(recoveryRequired, { stateGeneration: '9007199254740993' }));
+  assert.match(h.fixture.root.textContent!, /peut ne pas avoir été enregistré/);
+  assert.ok(button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']));
+  assert.ok(button(h.fixture.root, recoveryDialogCopy.keepStopped));
+  assert.ok(button(h.fixture.root, recoveryDialogCopy.revokeKey));
+  // stateGeneration rendered verbatim, above 2^53.
+  assert.match(h.fixture.root.textContent!, /Génération d'état : 9007199254740993/);
+
+  button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
+  // The blank popup opened synchronously in the click, before any await...
+  assert.equal(h.popups.length, 1, 'popup opened by the click itself');
+  assert.equal(h.popups[0].url, 'https://remote.example' + STEP_UP_BLANK_PATH);
+  // ...and ctl.recover went out on the live socket with the op.
+  const recoverFrames = socket.sent.filter((record: BrowserRecord) => record.t === 'ctl.recover');
+  assert.deepEqual(recoverFrames, [{ t: 'ctl.recover', ch: 0, op: 'resume-after-unclean' }]);
+
+  socket.emit(recoverState('resume-after-unclean'));
+  assert.deepEqual(h.popups[0].posted, [{
+    message: { t: STEP_UP_START_MESSAGE, startTicket: ticket }, targetOrigin: 'https://remote.example',
+  }], 'the ticket is handed to the popup exactly once');
+
+  h.bus.done();
+  await flush();
+  await flush();
+
+  const reactivateCalls = h.calls.filter((call) => call.url === '/api/v1/reactivate');
+  assert.equal(reactivateCalls.length, 1, 'the frozen endpoint is executed once');
+  assert.equal(reactivateCalls[0].method, 'POST');
+  assert.deepEqual(reactivateCalls[0].body, { recoveryChallengeId }, 'only the challenge id crosses the request');
+  assert.match(h.fixture.root.textContent!, /Verrou levé/);
+  // Recovery never restores the previous control grant: no acquire was ever sent.
+  assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0, 'no acquire after a recovery');
+
+  // The next conn.state with an empty latch set clears the banner.
+  socket.emit(connState(noLatches, { mode: 'full', stateGeneration: '43' }));
+  assert.equal(h.fixture.root.querySelector<HTMLElement>('.remote-latch-banner')!.hidden, true);
+});
+
+test('should execute unquarantine on the frozen quarantine endpoint', async (t) => {
+  const h = harness();
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+
+  socket.emit(connState(quarantined));
+  button(h.fixture.root, recoveryButtonLabels.unquarantine).click();
+  assert.equal(h.popups.length, 1);
+  assert.deepEqual(socket.sent.filter((record: BrowserRecord) => record.t === 'ctl.recover'),
+    [{ t: 'ctl.recover', ch: 0, op: 'unquarantine' }]);
+  socket.emit(recoverState('unquarantine'));
+  h.bus.done();
+  await flush();
+  await flush();
+
+  const calls = h.calls.filter((call) => call.url === '/api/v1/quarantine/recover');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].body, { recoveryChallengeId });
+  assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 0);
+});
+
+test('should map 409 refused-state-changed, 409 key-rotation-required and 503 recovery-unavailable to distinct French copy', async (t) => {
+  for (const [response, copy] of [
+    [{ status: 409, body: { code: 'refused-state-changed' } }, recoveryErrorCopy['refused-state-changed']],
+    [{ status: 409, body: { code: 'key-rotation-required' } }, recoveryErrorCopy['key-rotation-required']],
+    [{ status: 503, body: { code: 'recovery-unavailable' } }, recoveryErrorCopy['recovery-unavailable']],
+  ] as const) {
+    const h = harness({ reactivateResponse: response });
+    const shell = await mountShell(h);
+    const socket = h.fixture.sockets[0];
+    socket.emit(connState(killed));
+    button(h.fixture.root, recoveryButtonLabels.reactivate).click();
+    socket.emit(recoverState('reactivate'));
+    h.bus.done();
+    await flush();
+    await flush();
+    assert.match(h.fixture.root.textContent!, new RegExp(copy.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), JSON.stringify(response));
+    // Nothing was re-enabled: the killed latch banner is still up and no grant was restored.
+    assert.equal(h.fixture.root.querySelector<HTMLElement>('.remote-latch-banner')!.hidden, false);
+    assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0);
+    shell.dispose();
+    await h.fixture.window.happyDOM.close();
+  }
+});
+
+test('should clear a pending recovery ceremony when a restrictive latch lands on the connection', async (t) => {
+  const h = harness();
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+
+  socket.emit(connState(recoveryRequired));
+  button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
+  assert.equal(h.popups.length, 1);
+  socket.emit(recoverState('resume-after-unclean'));
+  assert.equal(h.popups[0].posted.length, 1);
+  const callsBefore = h.calls.length;
+
+  // A kill lands while the recovery ceremony is pending: it clears ceremony and challenge.
+  socket.emit(connState(killed, { persisted: false }));
+  await flush();
+  assert.equal(h.popups[0].closed, true, 'the restrictive transition closed the recovery popup');
+  assert.match(h.fixture.root.textContent!, new RegExp(stepUpMessages.restricted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // A late wake-up must not execute the frozen endpoint and must not retry anything.
+  h.bus.done();
+  await flush();
+  await flush();
+  assert.equal(h.calls.length, callsBefore, 'no recovery execute after a restrictive transition');
+  assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 0);
+  assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0);
+});
+
+test('should post keep-stopped and revoke-key from the recovery-required dialog', async (t) => {
+  const h = harness();
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+  socket.emit(connState(recoveryRequired));
+
+  button(h.fixture.root, recoveryDialogCopy.keepStopped).click();
+  await flush();
+  await flush();
+  let killCalls = h.calls.filter((call) => call.url === '/api/v1/kill');
+  assert.equal(killCalls.length, 1);
+  assert.deepEqual(killCalls[0].body, { revokeKey: false });
+
+  socket.emit(connState(recoveryRequired));
+  button(h.fixture.root, recoveryDialogCopy.revokeKey).click();
+  await flush();
+  await flush();
+  killCalls = h.calls.filter((call) => call.url === '/api/v1/kill');
+  assert.equal(killCalls.length, 2);
+  assert.deepEqual(killCalls[1].body, { revokeKey: true });
+});
