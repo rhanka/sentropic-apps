@@ -5,16 +5,23 @@ import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Hono } from 'hono';
+import { createStubStepUpCeremonyBackend } from './auth/auth-hono-adapter.ts';
+import type { StepUpCeremonyBackend } from './auth/auth-hono-adapter.ts';
 import { BrokerAudit } from './audit/broker.ts';
 import type { BrokerReceipt } from './audit/broker.ts';
 import { AuditHttpSink } from './audit/http-sink.ts';
 import { AuditPgSink } from './audit/pg-sink.ts';
+import { createAuditReconciler } from './audit/reconciler.ts';
+import type { AuditReconciler } from './audit/reconciler.ts';
 import type { BrokerClock } from './broker/protocol.ts';
 import { systemClock } from './broker/protocol.ts';
 import { credentialDirectory, readRemoteConfig } from './config/startup.ts';
 import type { RemoteConfig } from './config/startup.ts';
 import { createRemoteHealth } from './health/probes.ts';
+import type { ControlPlaneStatus } from './health/probes.ts';
 import type { AuditSinkPort, StepUpGatePort } from './ports/remote.ts';
+import { createBrokerGeneration } from './server/broker-generation.ts';
+import type { BrokerGeneration } from './server/broker-generation.ts';
 import { mountControlRoutes } from './server/control-routes.ts';
 import { PgControlStateStore } from './server/control-state-store.ts';
 import type { ControlStateStore } from './server/control-state-store.ts';
@@ -22,7 +29,7 @@ import { createRemoteListeners, healthPort as defaultHealthPort, publicPort as d
 import type { RemoteListeners } from './server/listeners.ts';
 import { createRemoteServer } from './server/remote.ts';
 import { createSiteLoginAdapter } from './server/site-login-adapter.ts';
-import type { SiteLoginBackend } from './server/site-login-adapter.ts';
+import type { KillWireResult, SiteLoginBackend } from './server/site-login-adapter.ts';
 import {
   createStepUpGate,
   createUnavailableStepUpProofSource,
@@ -239,15 +246,21 @@ export interface MondayRuntimeDeps {
   readonly readCredential?: (path: string) => string;
   readonly clock?: BrokerClock;
   readonly siteLoginBackend?: SiteLoginBackend;
+  /** ADDENDUM 12:05 — auth-hono 0.19.0 ceremony surface (stub until published). */
+  readonly stepUpCeremony?: StepUpCeremonyBackend;
   readonly stepUpProofSource?: StepUpProofSource;
   readonly stepUpJtiStore?: StepUpJtiStore;
   readonly stepUpGate?: StepUpGatePort;
   readonly controlStateStore?: ControlStateStore;
+  readonly brokerGeneration?: BrokerGeneration;
+  readonly reconciler?: AuditReconciler;
   readonly auditSink?: AuditSinkPort<BrokerReceipt> & { close?(): Promise<void> };
   readonly host?: string;
   readonly log?: (message: string) => void;
   readonly termInBatchMs?: number;
   readonly auditTimeoutMs?: number;
+  /** §4.3.9: called once when this broker is superseded (the CLI exits 1). */
+  readonly onSuperseded?: () => void;
 }
 
 export interface MondayRemoteRuntime {
@@ -309,6 +322,43 @@ export function createMondayRemoteRuntime(
     jtiStore,
     clock,
   });
+  // ADDENDUM 12:05: the auth-hono 0.19.0 ceremony surface behind the local
+  // adapter; TODO(auth-hono-0.19.0) replaces the stub at the pin site.
+  const stepUpCeremony = deps.stepUpCeremony ?? createStubStepUpCeremonyBackend();
+
+  // §4.3.9 broker-generation fencing. The hooks close sockets and fence the
+  // broker the moment the generation can no longer be confirmed.
+  let superseded = false;
+  let generationLost = false;
+  const brokerGeneration = deps.brokerGeneration ?? createBrokerGeneration({
+    connectionString: dbConnectionString,
+    clock,
+    log,
+    hooks: {
+      onSuperseded: () => {
+        if (superseded) return;
+        superseded = true;
+        audit.record('broker-superseded');
+        server.releaseAllLeases();
+        trunk.closeTrunk('superseded');
+        listeners.closeBrowsers(1001);
+        deps.onSuperseded?.();
+      },
+      onGenerationLost: () => {
+        if (generationLost || superseded) return;
+        generationLost = true;
+        audit.record('broker-generation-unconfirmed');
+        server.closeTrunk();
+        trunk.closeTrunk('unconfirmed');
+      },
+    },
+  });
+  const reconciler = deps.reconciler ?? createAuditReconciler({
+    connectionString: dbConnectionString,
+    log,
+  });
+  /** `false` while the generation is unconfirmed or this broker was superseded. */
+  const generationConfirmed = () => !superseded && brokerGeneration.isConfirmed();
 
   const app = new Hono();
   const csp = buildContentSecurityPolicy(config.base.publicOrigin);
@@ -326,6 +376,7 @@ export function createMondayRemoteRuntime(
     clock,
     audit,
     controlState,
+    generationConfirmed,
   });
 
   const siteLogin = createSiteLoginAdapter({
@@ -339,10 +390,27 @@ export function createMondayRemoteRuntime(
     onLogout: (siteSessionId) => {
       server.logout(siteSessionId);
     },
-    kill: async ({ revokeKey }) => {
+    kill: async ({ revokeKey, siteSessionId }) => {
+      // M8: a kill invalidates grants and pending ceremonies of the session.
+      await stepUpCeremony.revokeStepUpAuthorizations(siteSessionId);
       server.killAll();
-      await trunk.killAll({ reason: 'owner-kill', revokeKey });
+      // §4.3.8: restrictive transition — in memory first (0 ms), persisted in
+      // the background; never waits for step-up or audit.
+      const restricted = await controlState.restrict('killed', {
+        reason: 'owner-kill',
+        ...(revokeKey ? { revokeKeyFingerprint: trunk.keyFingerprint } : {}),
+      });
+      const ack = await trunk.killAll({ reason: 'owner-kill', revokeKey });
       listeners.closeBrowsers(1000);
+      // §4.3.3: fenced / persisted / workstationAcked reported separately;
+      // stateGeneration serialized as a decimal string on the wire.
+      const result: KillWireResult = {
+        fenced: true,
+        persisted: restricted.persisted,
+        workstationAcked: ack.ackedByWorkstation,
+        stateGeneration: String(restricted.stateGeneration),
+      };
+      return result;
     },
   });
 
@@ -390,7 +458,34 @@ export function createMondayRemoteRuntime(
     },
     broker: {
       isAccepting: () => server.isAccepting(),
+      isSuperseded: () => superseded,
     },
+  }, async (): Promise<ControlPlaneStatus> => {
+    // §3.5 D6: /healthz/control reports pg, audit, brokerGenerationConfirmedAgeMs,
+    // latches, pendingRestrictive and runState. Always 200 — diagnostic only.
+    const snap = controlState.snapshot();
+    const gen = brokerGeneration.state();
+    let pgOk = true;
+    let auditOk = true;
+    try { pgOk = (await controlState.isReady()) === true; } catch { pgOk = false; }
+    // Mirror the audit check: a non-probing HTTP sink is never "up".
+    try {
+      auditOk = auditSink instanceof AuditHttpSink ? false : (await auditSink.isReady()) === true;
+    } catch { auditOk = false; }
+    const latches = [
+      ...(snap.killed ? ['killed'] as const : []),
+      ...(snap.quarantined ? ['quarantined'] as const : []),
+      ...(snap.recoveryRequired ? ['recovery_required'] as const : []),
+    ];
+    return {
+      pg: pgOk,
+      audit: auditOk,
+      brokerGenerationConfirmedAgeMs: gen.confirmedAgeMs,
+      latches,
+      pendingRestrictive: controlState.pendingRestrictive(),
+      runState: gen.runState ?? 'unknown',
+      superseded,
+    };
   });
 
   const listeners = createRemoteListeners({
@@ -414,6 +509,13 @@ export function createMondayRemoteRuntime(
     audit,
     controlState,
     stepUpGate,
+    stepUpCeremony,
+    recovery: {
+      takeRecoveryChallenge: (id) => server.takeRecoveryChallenge(id),
+      isConnectionLive: (connectionId, siteSessionId) => server.isConnectionLive(connectionId, siteSessionId),
+      redeemStartTicket: (ticket) => server.redeemStartTicket(ticket),
+    },
+    isGenerationConfirmed: () => generationConfirmed(),
     verifyOwnerSession: (request) => siteLogin.verifyOwnerSession(request),
     clock,
     auditTimeoutMs: deps.auditTimeoutMs,
@@ -434,6 +536,10 @@ export function createMondayRemoteRuntime(
     auditTimeoutMs: deps.auditTimeoutMs ?? 500,
     v1ExpiresAtMs: config.v1ExpiresAtMs,
     controlState,
+    isGenerationConfirmed: () => generationConfirmed(),
+    revokeStepUpAuthorizations: (siteSessionId) => {
+      void stepUpCeremony.revokeStepUpAuthorizations(siteSessionId).catch(() => undefined);
+    },
     onAuditUnavailable: () => {
       if (auditSink instanceof AuditPgSink) auditSink.invalidateReadiness();
     },
@@ -450,6 +556,7 @@ export function createMondayRemoteRuntime(
   mountStaticUi(app, config.uiDistDir, config.base.publicOrigin);
 
   let pruneTimer: ReturnType<typeof setInterval> | undefined;
+  let sweepTimer: ReturnType<typeof setInterval> | undefined;
   let stopped: Promise<void> | undefined;
 
   return {
@@ -459,7 +566,20 @@ export function createMondayRemoteRuntime(
     audit,
     controlState,
     async start() {
-      // Load persisted kill/quarantine/revoked-key state before opening listeners.
+      // §4.3.9 boot claim BEFORE any trunk link or operation is accepted. An
+      // unreachable database keeps the trunk closed: static UI, login and the
+      // emergency plane only.
+      const claim = await brokerGeneration.claim();
+      if (claim.kind === 'unavailable') {
+        log('broker generation claim unavailable: no /trunk/v1 handshake is accepted');
+      } else {
+        if (claim.claim.recoveryRequired) audit.record('recovery-required');
+        brokerGeneration.start();
+        // §4.3.5: reconcile at boot, right after the generation claim, then every 30 s.
+        void reconciler.runOnce(claim.claim.brokerGeneration).catch(() => 0);
+        reconciler.start(() => brokerGeneration.state().brokerGeneration ?? undefined);
+      }
+      // Load persisted latch / revoked-key state before opening listeners.
       await controlState.load().catch(() => false);
       if (jtiStore.pruneExpired) {
         pruneTimer = setInterval(() => {
@@ -467,6 +587,9 @@ export function createMondayRemoteRuntime(
         }, pruneIntervalMs);
         pruneTimer.unref();
       }
+      // §4.3.2: the 1 s active deadline sweep, second line behind per-lease timers.
+      sweepTimer = setInterval(() => server.sweep(), 1_000);
+      sweepTimer.unref();
       const boundHealthPort = await listeners.listenHealth(config.healthPort);
       const boundPublicPort = await listeners.listenPublic(config.publicPort);
       return { publicPort: boundPublicPort, healthPort: boundHealthPort };
@@ -477,14 +600,27 @@ export function createMondayRemoteRuntime(
           clearInterval(pruneTimer);
           pruneTimer = undefined;
         }
-        // Review #13: stop accepting new HTTP/WS upgrades before draining active sessions.
+        if (sweepTimer) {
+          clearInterval(sweepTimer);
+          sweepTimer = undefined;
+        }
+        // §7 item 2 drain order: stop accepting → release leases → close
+        // /ws/v1 and /trunk/v1 → persist pending restrictive transitions →
+        // close the HTTP listener → write the clean-stop marker → exit.
         listeners.stopAccepting();
         await server.drain();
         trunk.close();
+        await controlState.flushPending().catch(() => false);
         await listeners.close();
+        // If this marker cannot be written the process still exits and the
+        // next broker starts in recovery-required (fail-closed).
+        await brokerGeneration.markCleanStop().catch(() => false);
+        reconciler.stop();
+        await reconciler.close().catch(() => undefined);
         await auditSink.close?.();
         await jtiStore.close?.();
         await controlState.close?.();
+        await brokerGeneration.close();
       })();
       return stopped;
     },
@@ -493,13 +629,23 @@ export function createMondayRemoteRuntime(
 
 async function runCli(): Promise<void> {
   const config = readMondayServerConfig(process.env);
-  const runtime = createMondayRemoteRuntime(config);
+  let superseded = false;
+  let shutdownStarted = false;
+  const runtime = createMondayRemoteRuntime(config, {
+    // §4.3.9: a superseded broker fences itself, then exits 1.
+    onSuperseded: () => {
+      superseded = true;
+      shutdown();
+    },
+  });
   const shutdown = () => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
     const hardStop = setTimeout(() => { process.exit(1); }, shutdownTimeoutMs);
     hardStop.unref();
     void runtime.stop().finally(() => {
       clearTimeout(hardStop);
-      process.exit(0);
+      process.exit(superseded ? 1 : 0);
     });
   };
   process.once('SIGTERM', shutdown);

@@ -24,10 +24,23 @@ export interface SiteLoginAdapterOptions {
   readonly tenantId: 'sentropic';
   readonly ownerUserId: string;
   readonly audit: BrokerAudit;
-  readonly kill?: (options: { readonly revokeKey: boolean }) => Promise<void> | void;
+  readonly kill?: (options: { readonly revokeKey: boolean; readonly siteSessionId: string }) =>
+    Promise<KillWireResult | void> | KillWireResult | void;
   readonly onLogout?: (siteSessionId: string) => void;
   /** Set true when control routes mount `/api/v1/kill` separately. */
   readonly mountKillRoute?: boolean;
+}
+
+/**
+ * §4.3.3: the kill answer reports local fencing, confirmed persistence and the
+ * workstation acknowledgement separately. `stateGeneration` is serialized as
+ * a decimal string on the wire.
+ */
+export interface KillWireResult {
+  readonly fenced: boolean;
+  readonly persisted: boolean;
+  readonly workstationAcked: boolean;
+  readonly stateGeneration: string | null;
 }
 
 export interface SiteLoginAdapter extends SiteLoginPort<Hono, BrowserSession> {
@@ -134,8 +147,19 @@ export function createSiteLoginAdapter(options: SiteLoginAdapterOptions): SiteLo
             // Malformed optional body never blocks emergency kill.
           }
           // S3 / Review #5: kill runs OUTSIDE health.runMutation so outages never block it.
-          await kill({ revokeKey });
-          return new Response(null, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+          const result = await kill({ revokeKey, siteSessionId: session.siteSessionId });
+          // §4.3.3: fenced / persisted / workstationAcked reported separately.
+          const body: KillWireResult = result ?? {
+            fenced: true, persisted: false, workstationAcked: false, stateGeneration: null,
+          };
+          return new Response(JSON.stringify(body), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            },
+          });
         });
       }
     },

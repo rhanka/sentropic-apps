@@ -57,6 +57,15 @@ function createHarness(): Harness {
       audit: auditSink,
       broker: { isAccepting: () => server.isAccepting() },
     },
+    () => ({
+      pg: true,
+      audit: state.auditReady,
+      brokerGenerationConfirmedAgeMs: 0,
+      latches: [] as string[],
+      pendingRestrictive: false,
+      runState: 'running',
+      superseded: false,
+    }),
   );
 
   const controlState = new InMemoryControlStateStore();
@@ -242,7 +251,11 @@ test('should split the public and private listeners and fail /readyz closed on a
   assert.equal((await fetch('http://127.0.0.1:' + healthPort + '/shell')).status, 404);
 
   state.auditReady = false;
-  assert.equal((await fetch('http://127.0.0.1:' + healthPort + '/readyz')).status, 503);
+  // R3-X1 / SAT-06: an audit outage never removes the pod from the Service —
+  // /readyz stays 200 and /healthz/control reports `audit: false`.
+  assert.equal((await fetch('http://127.0.0.1:' + healthPort + '/readyz')).status, 200);
+  const control = await (await fetch('http://127.0.0.1:' + healthPort + '/healthz/control')).json() as { audit: boolean };
+  assert.equal(control.audit, false);
   assert.equal((await fetch('http://127.0.0.1:' + healthPort + '/livez')).status, 200);
   state.auditReady = true;
   assert.equal((await fetch('http://127.0.0.1:' + healthPort + '/readyz')).status, 200);

@@ -158,7 +158,8 @@ test('should fail /readyz and /startupz 503 when auth backends are placeholders 
   assert.equal((await fetch(`http://127.0.0.1:${ports1.healthPort}/readyz`)).status, 503);
   assert.equal((await fetch(`http://127.0.0.1:${ports1.healthPort}/livez`)).status, 200);
 
-  // 2. Non-probing AuditHttpSink -> 503 even with real auth backends.
+  // 2. Non-probing AuditHttpSink -> startupz 503; R3-X1: /readyz stays 200 so
+  // the pod is never removed from the Service on an audit failure.
   const rtHttpAudit = createMondayRemoteRuntime(config, {
     readCredential: readFakeCredential,
     clock,
@@ -172,7 +173,9 @@ test('should fail /readyz and /startupz 503 when auth backends are placeholders 
   const ports2 = await rtHttpAudit.start();
   t.after(() => rtHttpAudit.stop());
   assert.equal((await fetch(`http://127.0.0.1:${ports2.healthPort}/startupz`)).status, 503);
-  assert.equal((await fetch(`http://127.0.0.1:${ports2.healthPort}/readyz`)).status, 503);
+  assert.equal((await fetch(`http://127.0.0.1:${ports2.healthPort}/readyz`)).status, 200);
+  const control2 = await (await fetch(`http://127.0.0.1:${ports2.healthPort}/healthz/control`)).json() as { audit: boolean };
+  assert.equal(control2.audit, false);
 });
 
 test('should boot dual listeners with AuditPgSink fail-closed, strict UI CSP, popup HTML, and timebox health gate', async (t) => {
@@ -237,7 +240,9 @@ test('should boot dual listeners with AuditPgSink fail-closed, strict UI CSP, po
   assert.equal((await fetch(`http://127.0.0.1:${ports.publicPort}/../package.json`)).status, 404);
 
   // Popup step-up HTML routes serve CSP-clean HTML with zero inline scripts.
-  for (const path of ['/auth/step-up/launch', '/auth/step-up/done']) {
+  // S1: the r2 navigable launcher `GET /auth/step-up/launch` is deleted (404).
+  assert.equal((await fetch(`http://127.0.0.1:${ports.publicPort}/auth/step-up/launch?targetId=x`)).status, 404);
+  for (const path of ['/auth/step-up/blank', '/auth/step-up/done']) {
     const res = await fetch(`http://127.0.0.1:${ports.publicPort}${path}`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-security-policy'), buildContentSecurityPolicy(config.base.publicOrigin));
@@ -250,16 +255,20 @@ test('should boot dual listeners with AuditPgSink fail-closed, strict UI CSP, po
   assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/startupz`)).status, 200);
   assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 200);
 
-  // Missing remote.step_up_jti schema -> /startupz and /readyz return 503 (Review #8).
+  // Missing remote.step_up_jti schema -> /startupz 503 (Review #8); R3-X1:
+  // a database failure never turns /readyz 503 — the pod stays in the Service.
   schemaPresent = false;
   assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/startupz`)).status, 503);
-  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 503);
+  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 200);
   schemaPresent = true;
 
-  // AuditPgSink outage fails /readyz closed once readiness cache expires.
+  // AuditPgSink outage: /readyz stays 200 once the readiness cache expires
+  // (R3-X1) and /healthz/control reports `audit: false`; /livez stays 200.
   auditHealthy = false;
   clock.advance(10_000);
-  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 503);
+  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 200);
+  const controlOutage = await (await fetch(`http://127.0.0.1:${ports.healthPort}/healthz/control`)).json() as { audit: boolean };
+  assert.equal(controlOutage.audit, false);
   assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/livez`)).status, 200);
 
   auditHealthy = true;
