@@ -69,8 +69,8 @@ function readRender(tier: string): Manifest[] {
   });
 }
 
-function resource<T extends Manifest = Manifest>(docs: Manifest[], kind: string): T {
-  const found = docs.find((doc) => doc.kind === kind);
+function resource<T extends Manifest = Manifest>(docs: Manifest[], kind: string, name?: string): T {
+  const found = docs.find((doc) => doc.kind === kind && (!name || doc.metadata.name === name));
   assert.ok(found, 'Missing ' + kind);
   return found as T;
 }
@@ -120,7 +120,8 @@ for (const [tier, expected] of Object.entries(tiers)) {
   test(tier + ' v0 uses one digest-pinned pod with named Secrets in the existing namespace', { skip }, () => {
     const docs = readRender(tier);
     assert.deepEqual(docs.map(({ kind }) => kind).sort(), [
-      'Certificate', 'ConfigMap', 'Deployment', 'Ingress', 'IngressRoute', 'Middleware', 'NetworkPolicy', 'Service',
+      'Certificate', 'ConfigMap', 'Deployment', 'Ingress', 'IngressRoute', 'Middleware', 'NetworkPolicy', 'NetworkPolicy',
+      'Service',
     ]);
     for (const doc of docs) assert.equal(doc.metadata.namespace, namespace, doc.kind);
 
@@ -238,7 +239,7 @@ for (const [tier, expected] of Object.entries(tiers)) {
       secretName: rawTls,
     });
 
-    assert.deepEqual(resource(docs, 'NetworkPolicy').spec, {
+    assert.deepEqual(resource(docs, 'NetworkPolicy', 'pages-traefik-ingress').spec, {
       podSelector: { matchLabels: selector },
       policyTypes: ['Ingress'],
       ingress: [{
@@ -246,6 +247,91 @@ for (const [tier, expected] of Object.entries(tiers)) {
         ports: [{ protocol: 'TCP', port: 8080 }],
       }],
     });
+  });
+}
+
+// Literal addresses the Pages egress policy may not ship with. The S3 object
+// storage addresses and the ipMode Proxy fallback are still placeholders from
+// the documentation range; the strict gate below refuses them at cutover.
+const s3Placeholders = ['192.0.2.10/32', '192.0.2.11/32'];
+// s3.bhs.io.cloud.ovh.net, measured on 05/12 from inside the Pages pods.
+const s3Addresses = ['54.39.60.208/32', '2607:5300:205:700::1/128'];
+const traefikLoadBalancer = '51.79.100.177/32';
+
+type EgressRule = {
+  to?: { ipBlock?: { cidr: string }; namespaceSelector?: { matchLabels: Record<string, string> };
+    podSelector?: { matchLabels: Record<string, string> } }[];
+  ports?: { protocol: string; port: number }[];
+};
+
+type EgressPolicy = Manifest & {
+  spec: { podSelector: { matchLabels: Record<string, string> }; policyTypes: string[]; egress: EgressRule[] };
+};
+
+const egressPolicySkip = !renderDir && 'Run the dedicated Pages manifest target to supply Kustomize output';
+
+function egressPolicy(docs: Manifest[]): EgressPolicy {
+  return resource<EgressPolicy>(docs, 'NetworkPolicy', 'pages-egress');
+}
+
+function blockCidrs(rule: EgressRule): string[] {
+  return (rule.to ?? []).flatMap(({ ipBlock }) => (ipBlock ? [ipBlock.cidr] : []));
+}
+
+function pendingPlaceholders(tier: string): string[] {
+  const shipped = new Set(egressPolicy(readRender(tier)).spec.egress.flatMap(blockCidrs));
+  return [...s3Placeholders].filter((cidr) => shipped.has(cidr));
+}
+
+test('the Pages egress policy ships no placeholder address under the strict gate', { skip: !renderDir && egressPolicySkip }, () => {
+  const pending = Object.fromEntries(Object.keys(tiers).map((tier) => [tier, pendingPlaceholders(tier)]));
+  // Cutover gate: every placeholder is replaced by the measured S3 addresses.
+  assert.deepEqual(pending, { preprod: [], prod: [] });
+  for (const tier of Object.keys(tiers)) {
+    const shipped = egressPolicy(readRender(tier)).spec.egress.flatMap(blockCidrs);
+    for (const cidr of s3Addresses) assert.ok(shipped.includes(cidr), tier + ' egress allows S3 at ' + cidr);
+  }
+});
+
+for (const [tier, { namespace, workload }] of Object.entries(tiers)) {
+  test(tier + ' v0 pages-egress allows DNS, PostgreSQL, OIDC and S3 only', {
+    skip: !renderDir && egressPolicySkip,
+  }, () => {
+    const { spec } = egressPolicy(readRender(tier));
+    assert.deepEqual(spec.podSelector, { matchLabels: { 'app.kubernetes.io/name': workload } });
+    assert.deepEqual(spec.policyTypes, ['Egress']);
+    assert.equal(spec.egress.length, 5);
+
+    const dns = { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } };
+    const traefik = { matchLabels: { 'kubernetes.io/metadata.name': 'traefik' } };
+    const traefikPod = { matchLabels: { 'app.kubernetes.io/name': 'traefik' } };
+    const pagesPostgres = { matchLabels: { 'app.kubernetes.io/name': 'pages-postgres' } };
+    const sharedPostgres = { matchLabels: { 'app.kubernetes.io/name': 'sentropic', 'app.kubernetes.io/component': 'postgres' } };
+    assert.deepEqual(spec.egress.map(({ to, ports }) => ({
+      to: (to ?? []).map((peer) => peer.ipBlock ? { ipBlock: { cidr: peer.ipBlock.cidr } } : {
+        ...(peer.namespaceSelector ? { namespaceSelector: peer.namespaceSelector } : {}), podSelector: peer.podSelector,
+      }),
+      ports: ports ?? [],
+    })), [
+      { to: [{ namespaceSelector: dns, podSelector: { matchLabels: { 'k8s-app': 'kube-dns' } } }],
+        ports: [{ protocol: 'UDP', port: 53 }, { protocol: 'TCP', port: 53 }] },
+      // The shared PG17 operated by sentropic; preprod also keeps pages-postgres
+      // during the v1 transition.
+      { to: [...(tier === 'preprod' ? [{ podSelector: pagesPostgres }] : []), { podSelector: sharedPostgres }],
+        ports: [{ protocol: 'TCP', port: 5432 }] },
+      { to: [{ namespaceSelector: traefik, podSelector: traefikPod }], ports: [{ protocol: 'TCP', port: 8443 }] },
+      // Fallback for ipMode Proxy only: the Traefik LoadBalancer on 443.
+      { to: [{ ipBlock: { cidr: traefikLoadBalancer } }], ports: [{ protocol: 'TCP', port: 443 }] },
+      { to: s3Addresses.map((cidr) => ({ ipBlock: { cidr } })), ports: [{ protocol: 'TCP', port: 443 }] },
+    ]);
+
+    const ports = spec.egress.flatMap(({ ports: rule }) => rule ?? [])
+      .map(({ protocol, port }) => protocol + '/' + port).sort();
+    assert.deepEqual(ports, ['TCP/443', 'TCP/443', 'TCP/53', 'TCP/5432', 'TCP/8443', 'UDP/53']);
+    for (const rule of spec.egress) {
+      for (const cidr of blockCidrs(rule)) assert.notEqual(cidr, '0.0.0.0/0', tier);
+    }
+    for (const doc of readRender(tier)) assert.equal(doc.metadata.namespace, namespace, doc.kind);
   });
 }
 
