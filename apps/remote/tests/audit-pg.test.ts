@@ -26,6 +26,11 @@ import {
  */
 const schemaUrl = new URL('../deploy/sql/audit-schema.sql', import.meta.url);
 const schema = readFileSync(schemaUrl, 'utf8');
+// r4: the two-argument reconciler reads remote.v1_control_state (barrier guard
+// and fencing watermark), so the witness database also applies the remote
+// schema and seeds a claimed control row.
+const stepUpSchemaUrl = new URL('../deploy/sql/step-up-schema.sql', import.meta.url);
+const stepUpSchema = readFileSync(stepUpSchemaUrl, 'utf8');
 
 /** Application role suffix: the DDL must leave it with no privilege. */
 const appSuffix = 'app';
@@ -37,6 +42,7 @@ let app: string;
 let writer: string;
 /** The reviewed DDL with the cluster role names of this file. */
 let ddl: string;
+let stepUpDdl: string;
 
 const writerUrl = (): string => witness.urlFor(writer);
 const appUrl = (): string => witness.urlFor(app);
@@ -85,6 +91,15 @@ async function applySchema(role = witness.adminUrl): Promise<void> {
   await client.connect();
   try {
     await client.query(ddl);
+    await client.query(stepUpDdl);
+    // Seed a claimed control row so the reconciler's barrier guard passes for
+    // generation 1 / boot-x with the watermark covering generation 0.
+    await client.query(
+      `update remote.v1_control_state
+       set broker_generation = 1, boot_id = 'boot-x', run_state = 'running',
+           fenced_through_generation = 0, state_generation = state_generation + 1
+       where singleton_id = true`,
+    );
   } finally {
     await client.end();
   }
@@ -115,6 +130,7 @@ async function ensureDatabase(options: { withoutAppRole?: boolean } = {}): Promi
     if (options.withoutAppRole) {
       // Dropping the schema first drops the grants that depend on the roles.
       await admin.query('drop schema if exists audit cascade');
+      await admin.query('drop schema if exists remote cascade');
       await dropRole(app);
       await witness.ensureLoginRole(writer);
       return;
@@ -123,6 +139,7 @@ async function ensureDatabase(options: { withoutAppRole?: boolean } = {}): Promi
     await witness.ensureLoginRole(writer);
     await witness.ensureLoginRole(app);
     await admin.query('drop schema if exists audit cascade');
+      await admin.query('drop schema if exists remote cascade');
   });
   await applySchema();
 }
@@ -171,6 +188,7 @@ before(async () => {
   app = witness.role(appSuffix);
   writer = witness.role(writerSuffix);
   ddl = bindRoles(schema);
+  stepUpDdl = bindRoles(stepUpSchema);
 });
 
 after(async () => {
@@ -190,7 +208,7 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   // schema before it checks EXECUTE) plus EXECUTE, never a table privilege.
   assert.match(schema, /grant usage on schema audit to remote_app/i);
   assert.match(schema,
-    /grant execute on function audit\.reconcile_unmatched_intents\(bigint\) to remote_app/i);
+    /grant execute on function audit\.reconcile_unmatched_intents\(bigint, text\) to remote_app/i);
   // Its only reach on the table itself is removed explicitly: no row grant, no
   // sequence grant (checked by the guard below).
   assert.match(schema, /revoke all on audit\.events from remote_app/i);
@@ -342,7 +360,7 @@ test('the guard allowlists a platform backup role without granting one now', { s
     await guard.end();
   }
   // The grants are dependencies of the role: drop the schema, then the role.
-  await inspect(async (client) => client.query('drop schema if exists audit cascade'));
+  await inspect(async (client) => { await client.query('drop schema if exists audit cascade'); await client.query('drop schema if exists remote cascade'); });
   await dropRole(backup);
   await ensureDatabase();
 });
@@ -382,7 +400,7 @@ test('the writer appends through the sink and cannot read, rewrite or erase', { 
       (error) => expectDenied(error, 'writer SELECT'));
     // The restricted reconciliation function also inserts as audit_owner, so the
     // writer must not hold EXECUTE on it: that would be an indirect append.
-    await assert.rejects(connection.query('select audit.reconcile_unmatched_intents(1)'),
+    await assert.rejects(connection.query("select audit.reconcile_unmatched_intents(1::bigint, 'boot-x')"),
       (error) => expectDenied(error, 'writer EXECUTE reconcile_unmatched_intents'));
   } finally {
     await connection.end();
@@ -445,7 +463,7 @@ test('the application role has no privilege on the audit trail', { skip }, async
       // The restricted function is unreachable without schema USAGE: EXECUTE
       // alone is not enough, which is why the DDL grants the USAGE explicitly.
       await assert.rejects(
-        application.query('select audit.reconcile_unmatched_intents(1)'),
+        application.query("select audit.reconcile_unmatched_intents(1::bigint, 'boot-x')"),
         (error) => expectDenied(error, 'remote_app reconcile without schema usage'),
       );
     } finally {
@@ -455,7 +473,7 @@ test('the application role has no privilege on the audit trail', { skip }, async
     }
     // The restricted function is the one path the role holds, on the DDL's own grant.
     assert.equal(
-      (await application.query<{ result: number }>('select audit.reconcile_unmatched_intents(1) as result')).rows[0].result,
+      (await application.query<{ result: number }>("select audit.reconcile_unmatched_intents(1::bigint, 'boot-x') as result")).rows[0].result,
       0,
       'reconciliation runs for remote_app with no orphan intent',
     );

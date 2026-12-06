@@ -6,7 +6,9 @@ export type BrokerEvent =
   | 'released' | 'uncertain' | 'protocol-error' | 'catalogue-omitted' | 'draining' | 'audit-unavailable'
   // Monday Option B admission, kill, quarantine, step-up & write-ahead op audit.
   | 'auth-refused' | 'timebox-expired' | 'site-kill-all' | 'duplicate-key-quarantined'
-  | 'step-up-consumed' | 'site-reactivate' | 'quarantine-recovered'
+  | 'step-up-consumed' | 'step-up-consume-intent' | 'step-up-consume-outcome' | 'site-reactivate' | 'quarantine-recovered'
+  // r4 M8: the authorization fence advanced and every grant/ceremony/ticket died.
+  | 'authorizations-invalidated'
   | 'term-ctl-intent' | 'term-ctl-outcome'
   | 'term-in-intent' | 'term-in-outcome'
   | 'term-resize-intent' | 'term-resize-outcome'

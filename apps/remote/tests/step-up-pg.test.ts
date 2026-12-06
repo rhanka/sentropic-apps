@@ -103,7 +103,9 @@ test('should ship idempotent step-up and control-state DDL with least-privilege 
   // path; §4.3.8 drops the old single-enum columns.
   assert.match(schema, /grant select, insert on remote\.step_up_jti to remote_app/i);
   assert.doesNotMatch(schema, /grant[^;]*delete[^;]*on remote\.step_up_jti[^;]*to/i);
-  assert.match(schema, /grant select, insert, update on remote\.v1_control_state to remote_app/i);
+  assert.match(schema, /grant select, update on remote\.v1_control_state to remote_app/i);
+  assert.match(schema, /revoke insert, delete on remote\.v1_control_state from remote_app/i);
+  assert.match(schema, /fenced_through_generation bigint not null default 0/i);
   // The DDL is role-agnostic: every cluster role it names is guarded, so it
   // applies on a cluster where only some of them exist. See the live witness.
   assert.match(schema, /to remote_owner;/);

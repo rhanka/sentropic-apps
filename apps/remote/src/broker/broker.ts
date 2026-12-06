@@ -24,11 +24,12 @@ import { base64Bytes, CreditLedger, inputBytes, inputRecords, ordinal, recordByt
 import { BrokerOperationAuthorizer, WriteAheadAuditGate } from './operation-authorizer.ts';
 import {
   computeLeaseExpiresAtMs,
-  evaluateAcquire,
+  evaluateAcquireExecute,
+  evaluateAcquireInit,
   evaluateBase,
   evaluateMutate,
   evaluateOptIn,
-  evaluateRecover,
+  evaluateRecoverInit,
   evaluateRelease,
   type OperationClass,
   type OptInLookup,
@@ -37,10 +38,10 @@ import {
 } from './predicates.ts';
 import type {
   BrowserErrorCode, BrowserFrame, BrowserMessage, BrowserRecord, BrowserSession, BrokerClock, BrokerSocket,
-  ConnState, Control, ControlRefusalReason, ControlState, Input, InputAck, InputSync, Loss, LossOrLeaseExpired, Open, Opened, Output,
+  ConnLatch, ConnState, Control, ControlRefusalReason, ControlState, Input, InputAck, InputSync, Loss, LossOrLeaseExpired, Open, Opened, Output,
   RecoverRequest, RecoveryOpWire, Resize, Resume, Stop, TrunkFrame, TrunkRecord,
 } from './protocol.ts';
-import { leaseExpiredLoss } from './protocol.ts';
+import { leaseExpiredLoss, stepUpPendingState } from './protocol.ts';
 
 /** Why the broker is not serving the full catalogue (MONDAY.md §4.3.9 restricted mode). */
 export type RestrictedReason = 'killed' | 'quarantined' | 'recovery-required' | 'superseded';
@@ -56,6 +57,16 @@ export interface RemoteBrokerOptions {
   readonly onAuditUnavailable?: () => void;
   /** MONDAY.md §4.3.9: `false` while the broker generation is unconfirmed. */
   readonly isGenerationConfirmed?: () => boolean;
+  /** r4 §4.3.9: `false` until the predecessor barrier completed and the watermark committed. */
+  readonly barrierComplete?: () => boolean;
+  /** r4 §4.3.9: `false` while the request-anchored generation-authority window is expired. */
+  readonly authorityValid?: () => boolean;
+  /** r4 §4.3.9: absolute end of the current request-anchored authority window, if any. */
+  readonly authorityExpiresAtMs?: () => number | null;
+  /** r4 §4.3.2: `false` while no qualified suspend-aware clock sample is available. */
+  readonly clockQualified?: () => boolean;
+  /** r4: the current (brokerGeneration, bootId) pair, captured into grants and challenges. */
+  readonly brokerIdentity?: () => { readonly brokerGeneration: number; readonly bootId: string } | undefined;
   /** Emitted when a recovery challenge is minted, so the HTTP route can mount it. */
   readonly onRecoveryChallenge?: (challenge: RecoveryChallenge) => void;
   /** Open ceremonies, so `POST /auth/step-up/start` can redeem a ticket. */
@@ -70,10 +81,15 @@ export interface RemoteBrokerOptions {
 }
 
 /**
- * The single-use recovery challenge minted over the live socket (§2.4 phase 1).
+ * The recovery challenge minted over the live socket (§2.4 phase 1).
  * `targetId` is server-derived and carries `stateGeneration`, so a recovery
  * whose challenge predates a later kill can never match.
+ *
+ * r4 M2: the challenge is RESERVED (`checking`) during one consumption attempt
+ * and only spent (`consumed`) on a definitive matching JTI consumption. It is
+ * never removed by a pending attempt.
  */
+export type CeremonyState = 'issued' | 'started' | 'checking' | 'consumed' | 'cancelled';
 export interface RecoveryChallenge {
   readonly op: RecoveryOp;
   readonly connectionId: string;
@@ -85,7 +101,12 @@ export interface RecoveryChallenge {
   readonly startTicket: string;
   readonly ticketExpiresAtMs: number;
   readonly challengeExpiresAtMs: number;
-  readonly consumed: boolean;
+  /** r4: captured fences at issuance. */
+  readonly brokerGeneration: number;
+  readonly bootId: string;
+  readonly authorizationFence: number;
+  /** M2 reservation state; mutated only by the synchronous transitions. */
+  state: Exclude<CeremonyState, 'issued'> | 'issued';
 }
 
 /** The wire name of a recovery op inside `targetId` (§2.4). */
@@ -117,12 +138,25 @@ interface Cursor {
   bytes: number;
 }
 
-interface PendingAcquireChallenge {
+/**
+ * r4 M2 acquire ceremony record: one active record per connection, with the
+ * `issued → started → checking → consumed / cancelled` state machine of §2.4.
+ * `checking` is a temporary exclusive reservation, NOT consumption.
+ */
+interface CeremonyRecord {
   readonly id: string;
   readonly targetId: string;
   readonly expiresAtMs: number;
   readonly startTicket: string;
   readonly ticketExpiresAtMs: number;
+  readonly sid: string;
+  readonly generation: number | string;
+  readonly incarnation: string;
+  /** Captured fences at issuance; validated again before any async success applies. */
+  readonly brokerGeneration: number;
+  readonly bootId: string;
+  readonly authorizationFence: number;
+  state: CeremonyState;
 }
 
 interface Browser {
@@ -134,9 +168,8 @@ interface Browser {
   catalogue: BrowserCatalogue;
   /** S1: strictly connection-bound step-up grant, never shared across sockets. */
   controlGrant?: ConnectionControlGrant;
-  pendingAcquireChallenge?: PendingAcquireChallenge;
-  consumedChallenges: Set<string>;
-  stepUpInFlight: boolean;
+  /** r4 M2: at most one live ceremony record per connection. */
+  ceremony?: CeremonyRecord;
 }
 
 interface Node {
@@ -258,11 +291,23 @@ export class RemoteBroker {
   readonly #v1ExpiresAtMs?: number;
   readonly #controlStateStore?: ControlStateStore;
   readonly #isGenerationConfirmed?: () => boolean;
+  readonly #barrierComplete?: () => boolean;
+  readonly #authorityValid?: () => boolean;
+  readonly #authorityExpiresAtMs?: () => number | null;
+  readonly #clockQualified?: () => boolean;
+  readonly #brokerIdentity?: () => { readonly brokerGeneration: number; readonly bootId: string } | undefined;
   readonly #onRecoveryChallenge?: (challenge: RecoveryChallenge) => void;
   readonly #revokeStepUp?: (siteSessionId: string) => void;
   readonly #tickets: ReturnType<typeof createStartTicketRegistry>;
   /** Recovery challenges minted over `/ws/v1`, redeemed by the HTTP routes (§2.4). */
   readonly #recoveryChallenges = new Map<string, RecoveryChallenge>();
+  /**
+   * r4 §4.3.8 M8 — monotonic process-local authorization fence. Every
+   * restrictive transition, authority loss, trunk loss, clock uncertainty or
+   * audit-unavailable transition advances it and invalidates every grant,
+   * ceremony, ticket and queued forward captured under the old fence.
+   */
+  #authorizationFence = 0;
   #accepting = true;
   #catalogueRevision = 0;
   #cancelTimer?: () => void;
@@ -277,6 +322,11 @@ export class RemoteBroker {
     this.#v1ExpiresAtMs = options?.v1ExpiresAtMs;
     this.#controlStateStore = options?.controlState;
     this.#isGenerationConfirmed = options?.isGenerationConfirmed;
+    this.#barrierComplete = options?.barrierComplete;
+    this.#authorityValid = options?.authorityValid;
+    this.#authorityExpiresAtMs = options?.authorityExpiresAtMs;
+    this.#clockQualified = options?.clockQualified;
+    this.#brokerIdentity = options?.brokerIdentity;
     this.#onRecoveryChallenge = options?.onRecoveryChallenge;
     this.#revokeStepUp = options?.revokeStepUpAuthorizations;
     this.#tickets = options?.stepUpTickets ?? createStartTicketRegistry({ clock });
@@ -339,7 +389,8 @@ export class RemoteBroker {
       browser.sent = 0;
       // S1: a reconnected WebSocket fails closed to observe mode and must re-run step-up.
       browser.controlGrant = undefined;
-      browser.pendingAcquireChallenge = undefined;
+      if (browser.ceremony) browser.ceremony.state = 'cancelled';
+      browser.ceremony = undefined;
     } else {
       if (this.#browsers.size >= maxBrowsers) return undefined;
       browser = {
@@ -348,8 +399,6 @@ export class RemoteBroker {
         sent: 0,
         channels: new Map(),
         catalogue: new BrowserCatalogue(),
-        consumedChallenges: new Set(),
-        stepUpInFlight: false,
       };
       this.#browsers.set(browser.id, browser);
     }
@@ -437,10 +486,38 @@ export class RemoteBroker {
     this.#schedule();
   }
 
+  /**
+   * r4 §4.3.8 M8 — advance the authorization fence and invalidate every grant,
+   * pending ceremony, start ticket, queued forward and lease captured under the
+   * previous fence. Called on every global restrictive transition (kill,
+   * quarantine, key revocation, broker-known opt-out), authority loss, trunk
+   * loss, clock uncertainty and transition into audit-unavailable.
+   */
+  invalidateAuthorizations(reason: string): void {
+    this.#authorizationFence += 1;
+    for (const browser of this.#browsers.values()) {
+      browser.controlGrant = undefined;
+      if (browser.ceremony) {
+        browser.ceremony.state = 'cancelled';
+        browser.ceremony = undefined;
+      }
+      this.#tickets.revokeConnection(browser.id);
+      for (const channel of browser.channels.values()) {
+        channel.acquireChecking = undefined;
+        channel.acquireGrantSource = undefined;
+      }
+    }
+    this.releaseAllLeases('released');
+    this.#audit.record('authorizations-invalidated', 1, { reason });
+    this.#publishAllConnStates();
+    this.#schedule();
+  }
+
   /** Unconditional emergency kill: releases leases, clears grants, and ends browser connections (S3). */
   killAll(): void {
+    // M8: a kill invalidates every grant, pending ceremony and ticket first.
+    this.invalidateAuthorizations('killed');
     for (const browser of [...this.#browsers.values()]) {
-      // M8: a kill invalidates every grant and pending ceremony of the session.
       try { this.#revokeStepUp?.(browser.session.siteSessionId); } catch { /* best-effort */ }
       this.#endBrowser(browser);
     }
@@ -454,9 +531,8 @@ export class RemoteBroker {
    * revoke the lease at once, not after the next catalogue poll.
    */
   revokeShare(sid: string): void {
+    let touched = false;
     for (const browser of this.#browsers.values()) {
-      // M8: `h2a remote off` revokes the session's step-up authorizations too.
-      let touched = false;
       for (const channel of [...browser.channels.values()]) {
         if (channel.sid !== sid) continue;
         touched = true;
@@ -464,7 +540,13 @@ export class RemoteBroker {
         this.#sendChannel(channel, { t: 'term.exit', ch: channel.ch, sid: channel.sid });
         this.#remove(channel);
       }
-      if (touched) {
+    }
+    if (touched) {
+      // r4 M7/M8: a broker-known opt-out invalidates ALL browser control grants
+      // and pending ceremonies on this broker (the v1 conservative global rule),
+      // plus the session's library step-up authorizations.
+      this.invalidateAuthorizations('share-revoked');
+      for (const browser of this.#browsers.values()) {
         try { this.#revokeStepUp?.(browser.session.siteSessionId); } catch { /* best-effort */ }
       }
     }
@@ -583,24 +665,52 @@ export class RemoteBroker {
     return undefined;
   }
 
+  /**
+   * r4 §4.3.9: `true` while the predecessor barrier has not completed (or the
+   * generation is unconfirmed). The data plane is restricted then even when no
+   * durable latch is set; `brokerFencePending` is published on `conn.state`.
+   */
+  brokerFencePending(): boolean {
+    if (this.#isGenerationConfirmed !== undefined && !this.#isGenerationConfirmed()) return true;
+    if (this.#barrierComplete !== undefined && !this.#barrierComplete()) return true;
+    return false;
+  }
+
   #connState(browser: Browser): ConnState {
     const restricted = this.restrictedReason();
-    const grant = this.#hasValidControlGrant(browser) ? browser.controlGrant : undefined;
+    const fencePending = this.brokerFencePending();
+    const grant = !fencePending && this.#hasValidControlGrant(browser) ? browser.controlGrant : undefined;
     const snap = this.#controlStateStore?.snapshot();
+    const latches: ConnLatch[] = [
+      ...(snap?.killed ? ['killed'] as const : []),
+      ...(snap?.quarantined ? ['quarantined'] as const : []),
+      ...(snap?.recoveryRequired ? ['recovery-required'] as const : []),
+    ];
+    // Compatibility summary, priority killed > quarantined > recovery-required > active.
+    const control: ConnState['control'] = snap?.killed
+      ? 'killed'
+      : snap?.quarantined
+        ? 'quarantined'
+        : snap?.recoveryRequired
+          ? 'recovery-required'
+          : 'active';
+    // UI hint only: recovery is plausibly available when a latch is durably set,
+    // nothing is unpersisted, and the broker holds authority past the barrier.
+    const recoveryAvailable = latches.length > 0 && (snap?.persisted ?? false) &&
+      !fencePending && (this.#authorityValid === undefined || this.#authorityValid());
     return {
       t: 'conn.state',
       ch: 0,
-      mode: restricted === undefined ? 'full' : 'restricted',
+      mode: restricted === undefined && !fencePending ? 'full' : 'restricted',
       controlGrant: grant !== undefined,
       ...(grant ? { grantExpiresAtMs: grant.expiresAtMs } : {}),
-      control: restricted === 'quarantined'
-        ? 'quarantined'
-        : restricted === 'killed' || restricted === 'superseded'
-          ? 'killed'
-          : restricted === 'recovery-required'
-            ? 'recovery-required'
-            : 'active',
+      control,
+      latches,
       persisted: snap?.persisted ?? true,
+      // Decimal string, never a JSON number or bigint (§2.4 wire constants).
+      stateGeneration: snap ? String(snap.stateGeneration) : null,
+      brokerFencePending: fencePending,
+      recoveryAvailable,
     };
   }
 
@@ -614,7 +724,7 @@ export class RemoteBroker {
     for (const browser of this.#browsers.values()) this.#publishConnState(browser);
   }
 
-  /** `BASE` of §4.3.7, evaluated synchronously from in-memory state. */
+  /** `BASE` of §4.3.7 (r4: OWNER + AUTHORITY + timebox + latches + key), in-memory. */
   #base(browser: Browser, nowMs = this.#clock.now()): PredicateDecision {
     const snap = this.#controlStateStore?.snapshot();
     const latch = this.#controlStateStore === undefined
@@ -627,6 +737,10 @@ export class RemoteBroker {
             ? 'recovery_required' as const
             : undefined;
     const generationConfirmed = this.#isGenerationConfirmed === undefined || this.#isGenerationConfirmed();
+    const authorityValid = this.#authorityValid === undefined || this.#authorityValid();
+    const barrierComplete = this.#barrierComplete === undefined || this.#barrierComplete();
+    const clockQualified = this.#clockQualified === undefined || this.#clockQualified();
+    const authorityExpiresAtMs = this.#authorityExpiresAtMs?.() ?? undefined;
     return evaluateBase({
       nowMs,
       sessionExpiresAtMs: browser.session.expiresAt,
@@ -634,7 +748,11 @@ export class RemoteBroker {
       controlActive: latch === undefined,
       latch,
       keyRevoked: false,
-      brokerGenerationConfirmed: generationConfirmed,
+      brokerGenerationConfirmed: generationConfirmed && authorityValid,
+      clockQualified,
+      ...(authorityExpiresAtMs !== undefined && authorityExpiresAtMs !== null ? { authorityExpiresAtMs } : {}),
+      barrierComplete,
+      unpersistedRestrictive: snap !== undefined && !snap.persisted,
     });
   }
 
@@ -786,26 +904,36 @@ export class RemoteBroker {
       });
     };
     if (!snap) return refuse('recovery-unavailable');
-    const unavailable = evaluateRecover(this.#base(browser, now), {
-      // Phase 1 holds no proof: the predicate's job here is the environment —
-      // database reachable, generation confirmed, no unpersisted transition.
-      hasRecoveryProof: true,
-      expectedStateGeneration: snap.stateGeneration,
-      currentStateGeneration: snap.stateGeneration,
-      databaseReachable: snap.persisted,
-      brokerGenerationConfirmed: generationConfirmed,
-      pendingRestrictive: !snap.persisted,
-    });
-    if (!unavailable.ok) return refuse(this.#refusalReason(unavailable));
-    // The op is meaningful only against a set latch: nothing to recover otherwise.
+    // r4 M1: phase 1 evaluates `recover-init` — never the proof it creates, and
+    // never `BASE` (a latch is set by definition). Before the predecessor
+    // barrier completes, no challenge is issued at all.
     const latchSet = op === 'unquarantine'
       ? snap.quarantined
       : op === 'resume-after-unclean'
         ? snap.recoveryRequired
         : snap.killed;
-    if (!latchSet) return refuse('refused-state-changed');
+    const init = evaluateRecoverInit({
+      nowMs: now,
+      sessionExpiresAtMs: browser.session.expiresAt,
+      ...(this.#v1ExpiresAtMs !== undefined ? { v1ExpiresAtMs: this.#v1ExpiresAtMs } : {}),
+      ownerOk: true,
+      brokerGenerationConfirmed: generationConfirmed,
+      clockQualified: this.#clockQualified === undefined || this.#clockQualified(),
+      authorityExpiresAtMs: this.#authorityExpiresAtMs?.() ?? undefined,
+      barrierComplete: this.#barrierComplete === undefined || this.#barrierComplete(),
+      targetedLatchSet: latchSet,
+      databaseReachable: snap.persisted,
+      auditHealthy: this.#auditGate?.isHealthy() ?? true,
+      pendingRestrictive: !snap.persisted,
+      // The pinned-key eligibility is enforced again at the CAS with the real
+      // fingerprint; phase 1 has none to check.
+      keyEligible: true,
+      supersededOrDraining: !this.#accepting || (this.#isGenerationConfirmed !== undefined && !this.#isGenerationConfirmed()),
+    });
+    if (!init.ok) return refuse(this.#refusalReason(init));
 
     const recoveryChallengeId = randomBytes(16).toString('base64url');
+    const identity = this.#brokerIdentity?.();
     const intent = recoveryIntent({
       meshId: browser.session.meshId,
       op,
@@ -816,7 +944,7 @@ export class RemoteBroker {
       stateGeneration: snap.stateGeneration,
     });
     const ticket = this.#tickets.issue(intent, { nowMs: now });
-    const challenge: RecoveryChallenge = Object.freeze({
+    const challenge: RecoveryChallenge = {
       op,
       connectionId: browser.id,
       siteSessionId: browser.session.siteSessionId,
@@ -827,8 +955,11 @@ export class RemoteBroker {
       startTicket: ticket.startTicket,
       ticketExpiresAtMs: ticket.ticketExpiresAtMs,
       challengeExpiresAtMs: now + challengeTtlMs,
-      consumed: false,
-    });
+      brokerGeneration: identity?.brokerGeneration ?? 0,
+      bootId: identity?.bootId ?? '',
+      authorizationFence: this.#authorizationFence,
+      state: 'issued',
+    };
     this.#recoveryChallenges.set(recoveryChallengeId, challenge);
     this.#pruneRecoveryChallenges(now);
     this.#audit.record('control-recover-challenged', 1, { connectionId: browser.id, reason: op });
@@ -840,7 +971,8 @@ export class RemoteBroker {
       state: 'step-up-required',
       recoveryChallengeId,
       startTicket: ticket.startTicket,
-      stateGeneration: snap.stateGeneration,
+      // r4: decimal string on the wire.
+      stateGeneration: String(snap.stateGeneration),
       ticketExpiresAtMs: ticket.ticketExpiresAtMs,
       expiresAtMs: challenge.challengeExpiresAtMs,
     });
@@ -848,7 +980,9 @@ export class RemoteBroker {
 
   #pruneRecoveryChallenges(nowMs: number): void {
     for (const [id, challenge] of this.#recoveryChallenges) {
-      if (nowMs >= challenge.challengeExpiresAtMs) this.#recoveryChallenges.delete(id);
+      if (nowMs >= challenge.challengeExpiresAtMs || challenge.state === 'consumed' || challenge.state === 'cancelled') {
+        this.#recoveryChallenges.delete(id);
+      }
     }
     while (this.#recoveryChallenges.size > 64) {
       this.#recoveryChallenges.delete(this.#recoveryChallenges.keys().next().value!);
@@ -856,17 +990,40 @@ export class RemoteBroker {
   }
 
   /**
-   * Pops a single-use recovery challenge. The op always comes from the stored
-   * challenge, never from a request body (§2.4 phase 3).
+   * r4 M2 — reserves a recovery challenge for ONE consumption attempt without
+   * removing it (`checking`). A pending attempt returns `undefined` here; only
+   * a definitive outcome completes or cancels the challenge.
    */
-  takeRecoveryChallenge(id: string): RecoveryChallenge | undefined {
+  reserveRecoveryChallenge(id: string): RecoveryChallenge | undefined {
     const challenge = this.#recoveryChallenges.get(id);
     if (!challenge) return undefined;
-    // Pop before any await so two concurrent executes cannot share one challenge.
+    if (this.#clock.now() >= challenge.challengeExpiresAtMs) return undefined;
+    if (challenge.state === 'checking' || challenge.state === 'consumed' || challenge.state === 'cancelled') {
+      return undefined;
+    }
+    if (challenge.authorizationFence !== this.#authorizationFence) return undefined;
+    challenge.state = 'checking';
+    return challenge;
+  }
+
+  /** Definitive outcome: the challenge is spent and leaves the registry. */
+  completeRecoveryChallenge(id: string, outcome: 'consumed' | 'cancelled'): void {
+    const challenge = this.#recoveryChallenges.get(id);
+    if (!challenge) return;
+    challenge.state = outcome;
     this.#recoveryChallenges.delete(id);
     this.#tickets.revokeConnection(challenge.connectionId);
-    if (this.#clock.now() >= challenge.challengeExpiresAtMs) return undefined;
-    return challenge;
+  }
+
+  /** The attempt is abandoned without consuming anything: back to `started`. */
+  releaseRecoveryChallenge(id: string): void {
+    const challenge = this.#recoveryChallenges.get(id);
+    if (challenge && challenge.state === 'checking') challenge.state = 'started';
+  }
+
+  /** Backwards-compatible pop used by older route wiring; reserves instead. */
+  takeRecoveryChallenge(id: string): RecoveryChallenge | undefined {
+    return this.reserveRecoveryChallenge(id);
   }
 
   /** `true` while the connection that requested a challenge is still open and bound. */
@@ -1095,11 +1252,13 @@ export class RemoteBroker {
   }
 
   /**
-   * §2.4 step 1: mint the challenge and the single-use `startTicket` on the
-   * live socket. One pending ceremony per connection: a new request replaces
-   * and invalidates the previous one.
+   * §2.4 step 1 / r4 M2: mint the ceremony record and its single-use
+   * `startTicket` on the live socket. One live ceremony per connection: a new
+   * request replaces and cancels the previous one. The record captures the
+   * broker generation, boot identity and authorization fence at issuance.
    */
-  #issueAcquireChallenge(browser: Browser, terminal: TerminalTarget): PendingAcquireChallenge {
+  #issueAcquireCeremony(browser: Browser, terminal: TerminalTarget): CeremonyRecord {
+    if (browser.ceremony) browser.ceremony.state = 'cancelled';
     const id = mintChallengeId();
     const intent = acquireIntent({
       meshId: browser.session.meshId,
@@ -1112,15 +1271,23 @@ export class RemoteBroker {
       incarnation: terminal.incarnation,
     });
     const ticket = this.#tickets.issue(intent);
-    const challenge: PendingAcquireChallenge = {
+    const identity = this.#brokerIdentity?.();
+    const ceremony: CeremonyRecord = {
       id,
       targetId: intent.targetId,
       expiresAtMs: this.#clock.now() + challengeTtlMs,
       startTicket: ticket.startTicket,
       ticketExpiresAtMs: ticket.ticketExpiresAtMs,
+      sid: terminal.sid,
+      generation: terminal.generation,
+      incarnation: terminal.incarnation,
+      brokerGeneration: identity?.brokerGeneration ?? 0,
+      bootId: identity?.bootId ?? '',
+      authorizationFence: this.#authorizationFence,
+      state: 'issued',
     };
-    browser.pendingAcquireChallenge = challenge;
-    return challenge;
+    browser.ceremony = ceremony;
+    return ceremony;
   }
 
   #control(channel: Channel, record: Control): void {
@@ -1172,57 +1339,93 @@ export class RemoteBroker {
 
     const grant = this.#hasValidControlGrant(browser) ? browser.controlGrant : undefined;
     const leaseExpiresAtMs = this.#leaseDeadlineFor(browser, grant);
-    // §4.3.7 acquire explicitly requires NO existing lease, and refuses a
-    // deadline shorter than MIN_LEASE_MS.
+    // r4 M1: initiation eligibility is separate from execution authorization.
+    // `acquire-init` needs no grant, no lease and no proof; the lease bound it
+    // computes uses the session when no grant exists yet.
+    const possibleLease = computeLeaseExpiresAtMs({
+      sessionExpiresAtMs: browser.session.expiresAt,
+      grantExpiresAtMs: grant?.expiresAtMs ?? browser.session.expiresAt,
+      epochGrantedAtMs: this.#clock.now(),
+      ...(this.#v1ExpiresAtMs !== undefined ? { v1ExpiresAtMs: this.#v1ExpiresAtMs } : {}),
+    });
+    const auditHealthy = this.#auditGate?.isHealthy() ?? true;
+    const healthyControlDeps = (this.#controlStateStore?.isOperational() ?? true) &&
+      auditHealthy && !this.brokerFencePending();
+    const init = evaluateAcquireInit(base, {
+      optedIn: optIn,
+      healthyControlDeps,
+      heldByOther: false,
+      ...(possibleLease !== undefined ? { possibleLeaseExpiresAtMs: possibleLease } : {}),
+    });
+    if (!init.ok) {
+      // An unhealthy audit dependency reports `audit-unavailable`; the other
+      // initiation refusals keep their own wire spelling.
+      const reason = init.reason === 'recovery-unavailable' && !auditHealthy
+        ? 'audit-unavailable'
+        : this.#refusalReason(init);
+      this.#refuseControl(channel, 'refused-step-up-required', reason);
+      return;
+    }
     const needsStepUp = this.#stepUpGate !== undefined && grant === undefined;
     if (!needsStepUp) {
-      const acquire = evaluateAcquire(base, { hasGrant: true, ...(leaseExpiresAtMs !== undefined ? { leaseExpiresAtMs } : {}), heldByOther: false });
-      if (!acquire.ok) {
-        this.#refuseControl(channel, 'refused-step-up-required', this.#refusalReason(acquire));
+      // `acquire-execute`: init + a valid grant on this exact connection + a
+      // computed valid per-lease deadline. Still no existing lease required.
+      const exec = evaluateAcquireExecute(init, {
+        hasGrant: true,
+        ...(leaseExpiresAtMs !== undefined ? { leaseExpiresAtMs } : {}),
+      });
+      if (!exec.ok) {
+        this.#refuseControl(channel, 'refused-step-up-required', this.#refusalReason(exec));
         return;
       }
     }
 
-    let poppedChallenge: PendingAcquireChallenge | undefined;
+    let ceremony: CeremonyRecord | undefined;
     if (needsStepUp) {
       const suppliedId = typeof record.acquireChallengeId === 'string' && record.acquireChallengeId.length > 0
         ? record.acquireChallengeId
         : undefined;
       if (!suppliedId) {
-        const challenge = this.#issueAcquireChallenge(browser, terminal);
-        this.#refuseControl(channel, 'refused-step-up-required', 'step-up-required', challenge);
+        const fresh = this.#issueAcquireCeremony(browser, terminal);
+        this.#refuseControl(channel, 'refused-step-up-required', 'step-up-required', fresh);
         return;
       }
-      if (browser.consumedChallenges.has(suppliedId)) {
-        const fresh = this.#issueAcquireChallenge(browser, terminal);
-        this.#refuseControl(channel, 'refused-step-up-required', 'step-up-already-consumed', fresh);
+      const live = browser.ceremony;
+      if (!live || live.id !== suppliedId || live.state === 'consumed' || live.state === 'cancelled') {
+        const fresh = this.#issueAcquireCeremony(browser, terminal);
+        this.#refuseControl(
+          channel, 'refused-step-up-required',
+          live && live.id === suppliedId && live.state === 'consumed' ? 'step-up-already-consumed' : 'step-up-target-mismatch',
+          fresh,
+        );
         return;
       }
-      const pending = browser.pendingAcquireChallenge;
-      if (!pending || pending.id !== suppliedId) {
-        const fresh = this.#issueAcquireChallenge(browser, terminal);
-        this.#refuseControl(channel, 'refused-step-up-required', 'step-up-target-mismatch', fresh);
+      if (live.state === 'checking') {
+        // r4 M2: another attempt holds the exclusive reservation — reply
+        // pending WITHOUT consuming anything and retain the same challenge.
+        this.#sendChannel(channel, {
+          t: 'term.ctl.state', ch: channel.ch, sid: channel.sid, ...channel.identity!,
+          state: stepUpPendingState, acquireChallengeId: live.id, expiresAtMs: live.expiresAtMs,
+        } as ControlState);
         return;
       }
-      // Single-use pop BEFORE any await so concurrent calls cannot race the same challenge.
-      browser.pendingAcquireChallenge = undefined;
-      browser.consumedChallenges.add(pending.id);
-      if (browser.consumedChallenges.size > 64) {
-        browser.consumedChallenges.delete(browser.consumedChallenges.values().next().value!);
-      }
-      if (this.#clock.now() >= pending.expiresAtMs) {
-        const fresh = this.#issueAcquireChallenge(browser, terminal);
+      if (this.#clock.now() >= live.expiresAtMs) {
+        live.state = 'cancelled';
+        const fresh = this.#issueAcquireCeremony(browser, terminal);
         this.#refuseControl(channel, 'refused-step-up-required', 'step-up-expired', fresh);
         return;
       }
-      poppedChallenge = pending;
+      // Synchronous exclusive reservation (`issued`/`started` → `checking`),
+      // before any await, so concurrent retries cannot share one challenge.
+      live.state = 'checking';
+      ceremony = live;
     }
 
     // Resolve the grant source once, before the audit wait, so the recheck is
     // a pure synchronous read (§4.3.2: no await between recheck and forward).
     // The recheck after the audit wait compares grant identity: the object that
     // was valid at receipt must still be the live grant, so a revocation during
-    // the wait fails the recheck. A challenge-path grant is attached below,
+    // the wait fails the recheck. A ceremony-path grant is attached below,
     // right after the proof is consumed.
     channel.acquireGrantSource = grant;
 
@@ -1240,7 +1443,7 @@ export class RemoteBroker {
     // Review #10: use `acquireChecking` during async gates; set `acquireUntil` only on trunk send.
     channel.acquireChecking = true;
     this.#schedule();
-    void this.#authorizeAcquire(channel, mapping, record, poppedChallenge);
+    void this.#authorizeAcquire(channel, mapping, record, ceremony);
   }
 
   /** §4.3.2 per-lease deadline for a grant, in server time; `undefined` when too short. */
@@ -1300,21 +1503,50 @@ export class RemoteBroker {
     channel: Channel,
     mapping: Mapping,
     record: Extract<Control, { action: 'acquire' }>,
-    challenge?: PendingAcquireChallenge,
+    ceremony?: CeremonyRecord,
   ): Promise<void> {
     const browser = channel.browser;
     const socket = browser.socket;
     const { siteSessionId, userId, meshId, tenantId, loginJti } = browser.session;
+    // r4 M3: stale-completion protection — the ceremony's captured fence and
+    // identity must still be current after every await, or nothing applies.
+    const fenceValid = () =>
+      ceremony === undefined ||
+      (browser.ceremony === ceremony && this.#authorizationFence === ceremony.authorizationFence &&
+        (this.#brokerIdentity?.()?.brokerGeneration ?? ceremony.brokerGeneration) === ceremony.brokerGeneration &&
+        (this.#brokerIdentity?.()?.bootId ?? ceremony.bootId) === ceremony.bootId);
+    const reservationValid = () =>
+      ceremony === undefined ||
+      (browser.ceremony === ceremony && (ceremony.state === 'checking' || ceremony.state === 'consumed'));
     const isStillLive = () =>
       this.#accepting && channel.mapping === mapping && mapping.opened && channel.browserReady &&
       browser.socket === socket && !channel.sync && channel.acquireChecking === true &&
-      browser.channels.get(channel.ch) === channel;
+      browser.channels.get(channel.ch) === channel && fenceValid() && reservationValid();
+
+    const pending = () => {
+      // r4 M2: proof not yet available — restore `started`, retain the SAME
+      // challenge, reply `step-up-pending`; nothing was consumed.
+      if (ceremony && browser.ceremony === ceremony && ceremony.state === 'checking') ceremony.state = 'started';
+      channel.acquireChecking = undefined;
+      if (isStillLive() && ceremony) {
+        this.#sendChannel(channel, {
+          t: 'term.ctl.state', ch: channel.ch, sid: channel.sid, ...channel.identity!,
+          state: stepUpPendingState, acquireChallengeId: ceremony.id, expiresAtMs: ceremony.expiresAtMs,
+        } as ControlState);
+        this.#audit.record('control-refused', 1, {
+          nodeId: channel.node.attachment.nodeId, sid: channel.sid,
+          reason: 'step-up-pending', connectionId: browser.id,
+        });
+        this.#schedule();
+      }
+    };
 
     const fail = (reason: ControlRefusalReason, includeFreshChallenge = false) => {
+      if (ceremony && browser.ceremony === ceremony && ceremony.state === 'checking') ceremony.state = 'cancelled';
       channel.acquireChecking = undefined;
       if (isStillLive()) {
         const fresh = includeFreshChallenge
-          ? this.#issueAcquireChallenge(browser, {
+          ? this.#issueAcquireCeremony(browser, {
             sid: channel.sid, generation: record.generation, incarnation: record.incarnation,
           })
           : undefined;
@@ -1328,6 +1560,7 @@ export class RemoteBroker {
       try { healthy = await this.#canMutate(); } catch { healthy = false; }
       if (!healthy) {
         channel.acquireChecking = undefined;
+        if (ceremony && browser.ceremony === ceremony && ceremony.state === 'checking') ceremony.state = 'cancelled';
         if (this.#accepting && browser.socket === socket && channel.browserReady) {
           this.#refuseControl(channel, 'refused-step-up-required', 'audit-unavailable');
           this.#schedule();
@@ -1336,18 +1569,30 @@ export class RemoteBroker {
       }
     }
 
-    if (challenge && this.#stepUpGate && !this.#hasValidControlGrant(browser)) {
-      if (browser.stepUpInFlight) {
-        return fail('step-up-required', true);
+    if (ceremony && this.#stepUpGate && !this.#hasValidControlGrant(browser)) {
+      // r4 M2 step 3: the write-ahead `step_up.consume` intent is committed
+      // BEFORE the durable JTI consumption; a pending check records only its
+      // own metadata.
+      let consumeOpId: string | undefined;
+      if (this.#auditGate) {
+        consumeOpId = this.#auditGate.newOpId();
+        const committed = await this.#auditGate.commitIntent('step-up-consume-intent', {
+          opId: consumeOpId,
+          connectionId: browser.id,
+          nodeId: channel.node.attachment.nodeId,
+          sid: channel.sid,
+          phase: 'intent',
+        });
+        if (!committed) return fail('audit-unavailable');
+        if (!isStillLive()) return;
       }
-      browser.stepUpInFlight = true;
       let result: StepUpConsumeResult;
       try {
         result = await this.#stepUpGate.consumeStepUpProof({
           siteSessionId,
           userId,
           purpose: 'operate-acquire',
-          targetId: challenge.targetId,
+          targetId: ceremony.targetId,
           binding: { kind: 'connection', value: browser.id },
           ...(meshId === 'remote-preprod' || meshId === 'remote-prod' ? { meshId } : {}),
           ...(tenantId === 'sentropic' ? { tenantId } : {}),
@@ -1355,12 +1600,27 @@ export class RemoteBroker {
         });
       } catch {
         result = { ok: false, reason: 'step-up-store-unavailable' };
-      } finally {
-        browser.stepUpInFlight = false;
       }
       if (!result.ok) {
+        if (consumeOpId && this.#auditGate) {
+          this.#auditGate.recordOutcome('step-up-consume-outcome', {
+            opId: consumeOpId,
+            outcome: result.reason === 'step-up-required' ? 'refused' : 'refused',
+            reason: result.reason === 'step-up-required' ? 'step-up-pending' : result.reason,
+            connectionId: browser.id,
+          });
+        }
+        if (result.reason === 'step-up-required') {
+          // No matching proof yet: pending, NOT consumed — the same challenge
+          // survives polling.
+          return pending();
+        }
+        // Terminal refusal (mismatch, already consumed, expired) or an ambiguous
+        // store commit: fail closed, cancel the ceremony, require a fresh one.
         return fail(result.reason, true);
       }
+      // Definitive outcome: the challenge is spent exactly once.
+      if (browser.ceremony === ceremony && ceremony.state === 'checking') ceremony.state = 'consumed';
       // S5: durable audit of step-up consumption before activating grant.
       if (this.#auditGate) {
         const stepUpOpId = this.#auditGate.newOpId();
@@ -1372,14 +1632,22 @@ export class RemoteBroker {
           sid: channel.sid,
         });
         if (!committed) return fail('audit-unavailable');
+        this.#auditGate.recordOutcome('step-up-consumed', {
+          opId: stepUpOpId, outcome: 'applied', jti: result.jti, connectionId: browser.id,
+        });
       } else {
         this.#audit.record('step-up-consumed', 1, { jti: result.jti, connectionId: browser.id });
+      }
+      if (!isStillLive()) {
+        channel.acquireChecking = undefined;
+        return;
       }
       const grantExpiresAt = Math.min(
         result.expiresAtMs,
         browser.session.expiresAt,
         this.#v1ExpiresAtMs ?? Infinity,
       );
+      const identity = this.#brokerIdentity?.();
       browser.controlGrant = {
         jti: result.jti,
         connectionId: browser.id,
@@ -1389,6 +1657,9 @@ export class RemoteBroker {
         tenantId,
         grantedAtMs: this.#clock.now(),
         expiresAtMs: grantExpiresAt,
+        brokerGeneration: identity?.brokerGeneration ?? ceremony.brokerGeneration,
+        bootId: identity?.bootId ?? ceremony.bootId,
+        authorizationFence: this.#authorizationFence,
       };
       // The challenge path now holds a grant: the recheck compares identity.
       channel.acquireGrantSource = browser.controlGrant;
@@ -2022,7 +2293,7 @@ export class RemoteBroker {
     channel: Channel,
     state: 'refused-held' | 'refused-step-up-required',
     reason?: ControlRefusalReason,
-    challenge?: PendingAcquireChallenge,
+    challenge?: CeremonyRecord,
   ): void {
     this.#audit.record('control-refused', 1, {
       nodeId: channel.node.attachment.nodeId,
@@ -2159,7 +2430,8 @@ export class RemoteBroker {
     const socket = browser.socket;
     browser.socket = undefined;
     browser.controlGrant = undefined;
-    browser.pendingAcquireChallenge = undefined;
+    if (browser.ceremony) browser.ceremony.state = 'cancelled';
+    browser.ceremony = undefined;
     browser.catalogue = new BrowserCatalogue();
     socket?.close(reason);
     this.#audit.record(reason === 'protocol-error' ? reason : 'link-disconnected', 1, { connectionId: browser.id });
@@ -2176,7 +2448,8 @@ export class RemoteBroker {
     const socket = browser.socket;
     browser.socket = undefined;
     browser.controlGrant = undefined;
-    browser.pendingAcquireChallenge = undefined;
+    if (browser.ceremony) browser.ceremony.state = 'cancelled';
+    browser.ceremony = undefined;
     for (const channel of [...browser.channels.values()]) this.#remove(channel);
     this.#browsers.delete(browser.id);
     socket?.close('session-ended');

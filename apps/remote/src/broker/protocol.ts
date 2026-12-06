@@ -155,9 +155,19 @@ export type ControlRefusalReason =
   | 'broker-generation-unconfirmed';
 
 /**
- * MONDAY.md r3 §2.4 step 0 / §7 item 3 — connection state hint. Zero trust: the
- * UI only uses it to decide whether to open the popup; the server decides.
+ * MONDAY.md r4 §2.4 step 0 — connection state hint. Zero trust: the UI only uses
+ * it to decide whether to open the popup; the server decides.
+ *
+ * `latches` is the complete effective independent latch set, in the order shown;
+ * `control` is a compatibility summary using priority `killed`, `quarantined`,
+ * `recovery-required`, `active`. `stateGeneration` is a canonical decimal string
+ * or `null` — never a JSON number or a native `bigint`. `mode` is `restricted`
+ * whenever the broker cannot safely serve the data plane, including during
+ * predecessor fencing even when no durable latch is set (`brokerFencePending`).
+ * `recoveryAvailable` is a UI hint only; every request is independently
+ * authorized.
  */
+export type ConnLatch = 'killed' | 'quarantined' | 'recovery-required';
 export interface ConnState {
   t: 'conn.state';
   /** Connection level, like `hello` and `kill`: the envelope always carries `ch`. */
@@ -166,7 +176,11 @@ export interface ConnState {
   controlGrant: boolean;
   grantExpiresAtMs?: number;
   control: 'active' | 'killed' | 'quarantined' | 'recovery-required';
+  latches: readonly ConnLatch[];
   persisted: boolean;
+  stateGeneration: string | null;
+  brokerFencePending: boolean;
+  recoveryAvailable: boolean;
 }
 
 /**
@@ -190,7 +204,8 @@ export interface RecoverState {
   state: 'step-up-required' | 'refused';
   recoveryChallengeId?: string;
   startTicket?: string;
-  stateGeneration?: number;
+  /** r4: decimal string, never a JSON number. */
+  stateGeneration?: string;
   ticketExpiresAtMs?: number;
   expiresAtMs?: number;
   reason?: ControlRefusalReason;
@@ -210,6 +225,25 @@ export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
     epoch?: never;
   }
 );
+
+/**
+ * r4 M2 wire-only pending state, exactly like `leaseExpiredLoss`: the pending
+ * response is `{ t: 'term.ctl.state', state: 'step-up-pending', ... }` on the
+ * wire; `src/ui` (owned by the UI lane, M-STP-2) keys its copy map by
+ * `ControlState['state']`, so the broker emits this value through the
+ * `stepUpPending` helper below and the UI lane adds its own string.
+ */
+export const stepUpPendingState = 'step-up-pending' as unknown as ControlState['state'];
+export interface StepUpPendingFrame {
+  t: 'term.ctl.state';
+  ch: number;
+  sid: string;
+  generation: number;
+  incarnation: string;
+  state: ControlState['state'];
+  acquireChallengeId: string;
+  expiresAtMs: number;
+}
 interface Close extends ChannelAddress {
   t: 'term.close';
 }

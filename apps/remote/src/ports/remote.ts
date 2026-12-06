@@ -100,6 +100,10 @@ export interface ConnectionControlGrant {
   readonly tenantId: string;
   readonly grantedAtMs: number;
   readonly expiresAtMs: number;
+  /** r4 §2.4: the grant is captured with the broker identity and fence at issuance. */
+  readonly brokerGeneration: number;
+  readonly bootId: string;
+  readonly authorizationFence: number;
 }
 
 /** Canonical targetId builder for connection-bound `operate-acquire` step-up. */
@@ -117,17 +121,18 @@ export function buildOperateAcquireTargetId(
 export type RecoveryOp = 'reactivate' | 'resume-after-unclean' | 'unquarantine';
 
 /**
- * Frozen recovery targetId. r3 embeds `stateGeneration`, so a recovery whose
- * challenge predates a later kill can never match.
+ * Frozen recovery targetId. r3/r4 embed `stateGeneration`, so a recovery whose
+ * challenge predates a later kill can never match. The generation is rendered
+ * with `toString(10)` — a canonical decimal string, never a JSON number.
  */
 export function buildRecoveryTargetId(
   meshId: string,
   op: RecoveryOp,
   connectionId: string,
   recoveryChallengeId: string,
-  stateGeneration: number,
+  stateGeneration: number | bigint,
 ): string {
-  return `${meshId}:${op}:${connectionId}:${recoveryChallengeId}:${stateGeneration}`;
+  return `${meshId}:${op}:${connectionId}:${recoveryChallengeId}:${stateGeneration.toString(10)}`;
 }
 
 /** The exact `acr` accepted at login and at step-up (§2.4). No other value. */
