@@ -1,5 +1,5 @@
 import { action } from '../session-controls/view.ts';
-import { STEP_UP_CANCEL_LABEL, STEP_UP_CONFIRM_LABEL } from './port.ts';
+import { STEP_UP_CANCEL_LABEL, STEP_UP_CONTINUE_LABEL } from './port.ts';
 
 export interface StepUpPromptPanel {
   show(message: string): void;
@@ -30,7 +30,9 @@ export function createStepUpPrompt(
 
   panel.append(prompt, detail);
 
-  const confirm = action(panel, STEP_UP_CONFIRM_LABEL, () => {
+  // r3: the popup normally opens synchronously on the first click; this button is the
+  // second explicit gesture, used when the browser blocked the popup or the hint was stale.
+  const confirm = action(panel, STEP_UP_CONTINUE_LABEL, () => {
     if (panel.hidden || confirm.disabled) return;
     onConfirm();
   });

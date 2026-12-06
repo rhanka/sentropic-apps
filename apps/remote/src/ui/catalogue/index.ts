@@ -2,10 +2,13 @@ import type { CatalogueRow } from '../../catalogue/read-model.ts';
 import type { ConnStateHint } from '../../broker/protocol.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
 import { action } from '../session-controls/view.ts';
-import type { StepUpClientPort } from '../step-up/port.ts';
+import type { RecoveryChallenge, StepUpClientPort } from '../step-up/port.ts';
+import { readRecoveryChallenge } from '../step-up/port.ts';
 import { openTerminal } from '../terminal/view.ts';
 import { createXterm } from '../terminal/xterm.ts';
 import type { MountTerminal } from '../terminal/xterm.ts';
+import { hasRestrictiveLatch, isRecoveryOp, readConnStateHint } from './conn-state.ts';
+import type { RecoveryOp } from './conn-state.ts';
 import { AUTH_CLOSE_CODES, connectBrowser, receiveWindow } from './transport.ts';
 import type { BrowserTransport, ConnectBrowser } from './transport.ts';
 import { catalogueView } from './view.ts';
@@ -31,8 +34,10 @@ export interface RemoteOptions {
   autoReconnect?: boolean;
   schedule?: (delayMs: number, callback: () => void) => () => void;
   onConnectionState?: (state: ConnectionState, detail?: ConnectionStateDetail) => void;
-  /** r3: the startTicket of this connection's acquire, handed to the opener tab only. */
-  onStepUpTicket?: (ticket: { readonly startTicket?: string; readonly expiresAtMs?: number }) => void;
+  /** r3: a recovery challenge arrived on this connection (`ctl.recover.state`). */
+  onRecoverChallenge?: (challenge: RecoveryChallenge) => void;
+  /** r3: a restrictive latch was set on this connection; pending ceremonies are cleared. */
+  onRestrictiveTransition?: (hint: ConnState) => void;
 }
 
 const defaultSchedule = (delayMs: number, callback: () => void) => {
@@ -68,6 +73,8 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
   let connection: BrowserTransport | undefined;
   let active: ReturnType<typeof openTerminal> | undefined;
   let activeRow: { ch: number; nodeId: string; sid: string; opener: HTMLElement | null } | undefined;
+  // Latest validated `conn.state` hint of the live connection (display hint only).
+  let lastConnState: ConnState | undefined;
   let nextChannel = 2;
   let scope = 0;
   let ready = false;
@@ -104,7 +111,7 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
       ch, nodeId, sid: row.sid, title: row.name || 'Unnamed session', send,
       terminal: options.terminal ?? createXterm, stopIfIncarnation: options.stopIfIncarnation,
       stepUp: options.stepUp, close: closeTerminal,
-      onStepUpTicket: options.onStepUpTicket,
+      getConnState: () => lastConnState,
     });
     syncPane();
     detail.querySelector('button')?.focus();
@@ -162,6 +169,8 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     const row = ready ? activeRow : undefined;
     ready = false;
     connection = undefined;
+    // The hint belongs to the old connection; a fresh one arrives on the new socket.
+    lastConnState = undefined;
     if (!preserveTerminal) {
       closeTerminal();
       catalogue.clear(false);
@@ -200,7 +209,21 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
         frame(frame, bytes) {
           if (current !== scope || !ready) return;
           if (frame.t === 'conn.state') {
-            options.onConnectionState?.('live', { connState: frame });
+            // r3b: the browser reads the latch set (never a scalar state); the hint is display-only.
+            const hint = readConnStateHint(frame);
+            if (!hint) return;
+            lastConnState = hint;
+            options.onConnectionState?.('live', { connState: hint });
+            if (hasRestrictiveLatch(hint.latches)) {
+              // A restrictive transition clears any pending step-up ceremony and acquire challenge.
+              active?.restrict();
+              options.onRestrictiveTransition?.(hint);
+            }
+            return;
+          }
+          if (frame.t === 'ctl.recover.state') {
+            const challenge = readRecoveryChallenge(frame);
+            if (challenge) options.onRecoverChallenge?.(challenge);
             return;
           }
           if (frame.ch !== 1) {
@@ -228,6 +251,11 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     switchTenant,
     resumeReconnect() {
       if (!disposed && !ready && !connection) scheduleReconnect();
+    },
+    // §2.4 frozen recovery contract, phase 1: ask for a recovery challenge on the live socket.
+    requestRecovery(op: RecoveryOp): boolean {
+      if (!isRecoveryOp(op)) return false;
+      return send({ t: 'ctl.recover', ch: 0, op });
     },
     dispose() {
       disposed = true;

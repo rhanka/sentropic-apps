@@ -1,21 +1,14 @@
-import type { BrowserFrame, ControlState, Opened } from '../../broker/protocol.ts';
+import type { BrowserFrame, ConnStateHint, ControlState, Opened } from '../../broker/protocol.ts';
 import { inputBytes, inputRecords, recordBytes } from '../../broker/flow.ts';
 import { receiveWindow } from '../catalogue/transport.ts';
 import type { BrowserTransport } from '../catalogue/transport.ts';
 import { action, confirmation, controlMessages } from '../session-controls/view.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
-import { beginStepUp } from '../step-up/client.ts';
 import { classifyStepUpRefusal, readStepUpChallenge, stepUpMessages } from '../step-up/port.ts';
-import type { StepUpChallenge, StepUpClientPort, StepUpErrorCode, StepUpFlowOutcome } from '../step-up/port.ts';
+import type { StepUpCeremony, StepUpChallenge, StepUpClientPort, StepUpErrorCode, StepUpFlowOutcome } from '../step-up/port.ts';
 import { createStepUpPrompt } from '../step-up/prompt.ts';
 import { mountPromptBar } from './prompt-bar.ts';
 import type { MountTerminal } from './xterm.ts';
-
-// The broker-side challenge of an r3 ceremony stays on the server; the browser only holds the ticket.
-interface TicketCandidate {
-  readonly startTicket: string;
-  readonly ticketExpiresAtMs?: number;
-}
 
 interface Options {
   ch: number;
@@ -26,8 +19,8 @@ interface Options {
   terminal: MountTerminal;
   stopIfIncarnation?: StopIfIncarnation;
   stepUp?: StepUpClientPort;
-  /** r3: the opener tab needs the ticket of this connection; it is handed over, never stored. */
-  onStepUpTicket?: (ticket: { readonly startTicket?: string; readonly expiresAtMs?: number }) => void;
+  /** r3 hint (`conn.state`): decides whether the click must open the popup. Display hint only. */
+  getConnState?: () => ConnStateHint | undefined;
   close(): void;
 }
 
@@ -78,10 +71,8 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   let stepUpRequest: AbortController | undefined;
   // Single-use challenge answered by the first acquire on THIS browser connection; cleared on every drop.
   let challenge: StepUpChallenge | undefined;
-  // r3: the startTicket of the last acquire on this connection. Only the popup ever sees it.
-  let candidate: TicketCandidate | undefined;
-  // The flow this click replaced: its abort is not a user cancel.
-  let superseded: AbortController | undefined;
+  // The ceremony opened synchronously by the current click; only the popup ever sees the ticket.
+  let ceremony: StepUpCeremony | undefined;
   let afterSeq: number | null = null;
   let receivedSegBytes = 0;
   let inSeq = 0;
@@ -116,8 +107,55 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   function cancelStepUp() {
     const activeStepUp = stepUpRequest;
     stepUpRequest = undefined;
+    ceremony = undefined;
     activeStepUp?.abort();
     stepUpPrompt.hide();
+  }
+
+  // §8.3 retry: a plain acquire — the server holds the challenge the ticket belongs to.
+  function retryAcquire() {
+    const target = address();
+    if (!target || !mapped || epoch !== undefined || ended || disposed) return;
+    waiting = true;
+    status.textContent = stepUpMessages.retrying;
+    refresh();
+    send({ ...target, t: 'term.ctl', action: 'acquire' });
+  }
+
+  // Opens the blank popup synchronously inside the caller's click, before any await.
+  function startCeremony(): StepUpCeremony | undefined {
+    if (!stepUp) return undefined;
+    const request = new AbortController();
+    stepUpRequest = request;
+    const active = stepUp.openCeremony(request.signal, { onRetry: retryAcquire });
+    ceremony = active;
+    void active.done().then((outcome) => onCeremonyDone(request, outcome));
+    return active;
+  }
+
+  function onCeremonyDone(request: AbortController, outcome: StepUpFlowOutcome) {
+    if (stepUpRequest === request) stepUpRequest = undefined;
+    if (disposed || ended || request.signal.aborted) return;
+    if (outcome.status === 'completed') {
+      // The wake-up already re-sent the acquire via onRetry; nothing else to do here.
+      stepUpPrompt.hide();
+      refresh();
+      return;
+    }
+    if (outcome.status === 'cancelled') {
+      challenge = undefined;
+      stepUpPrompt.hide();
+      if (!ended && epoch === undefined) status.textContent = controlMessages.released;
+      refresh();
+      return;
+    }
+    // failed / timeout / popup-closed: the single-use ticket may be spent, but a fresh
+    // « Take control » mints a new one, and the fallback gesture can re-open this one.
+    const message = stepUpOutcomeMessage(outcome);
+    status.dataset.stepUpError = outcome.status === 'failed' ? outcome.reason : outcome.status;
+    status.textContent = message;
+    stepUpPrompt.show(message);
+    refresh();
   }
 
   function clearConfirmations() {
@@ -167,6 +205,10 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     clearStepUpError();
     waiting = true;
     status.textContent = 'Requesting control…';
+    // r3: the blank popup opens synchronously inside this gesture, before any await and
+    // before the acquire leaves the tab — the ticket arrives afterwards on the live socket.
+    // A stale hint that says the grant is held is the only reason not to open it.
+    if (stepUp && options.getConnState?.()?.controlGrant !== true) startCeremony();
     refresh();
     send({ ...target, t: 'term.ctl', action: 'acquire' });
   });
@@ -214,7 +256,6 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       cancelStepUp();
       clearStepUpError();
       challenge = undefined;
-      candidate = undefined;
       if (!ended && epoch === undefined) status.textContent = controlMessages.released;
       refresh();
       take.focus();
@@ -234,121 +275,61 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           case 'ticket-expired': return stepUpMessages.ticketExpired;
           case 'channel-error': return stepUpMessages.channelError;
           case 'unavailable': return stepUpMessages.unavailable;
-          case 'missing-challenge':
-          case 'request-failed':
-          case 'invalid-redirect':
-            return stepUpMessages.requestFailed;
+          case 'missing-challenge': return stepUpMessages.noChallenge;
         }
     }
+  }
+
+  // True while a ceremony of ours has already handed its ticket to an open popup.
+  function ceremonyStarted(): boolean {
+    return stepUpRequest !== undefined && ceremony !== undefined && ceremony.started;
   }
 
   function handleStepUpRefusal(code: StepUpErrorCode) {
     status.dataset.stepUpError = code;
     status.textContent = stepUpMessages[code];
     if (code === 'step-up-required' || code === 'step-up-expired') {
-      // A flow still holding the old challenge is stale: the server has already answered it.
-      stepUpRequest?.abort();
-      stepUpRequest = undefined;
-      stepUpPrompt.show(stepUpMessages[code]);
-      // Without a live challenge there is nothing to confirm; only a fresh acquire can mint one.
-      // r3: a ticket is single-use, so a held r2 challenge cannot stand in for a fresh one either.
-      stepUpPrompt.setBusy(!candidate && !(challenge && !challenge.startTicket));
+      if (ceremonyStarted()) {
+        // The popup already holds this connection's ticket; nothing to offer again.
+        stepUpPrompt.hide();
+      } else {
+        // No ticket is on any popup: drop the blank ceremony and offer the second gesture
+        // (« Continuer la vérification »). Disabled until a fresh acquire mints a ticket.
+        cancelStepUp();
+        stepUpPrompt.show(stepUpMessages[code]);
+        stepUpPrompt.setBusy(!challenge?.startTicket);
+      }
     } else {
+      if (!ceremonyStarted()) cancelStepUp();
       stepUpPrompt.hide();
     }
     refresh();
   }
 
-  async function confirmStepUp() {
+  // The second explicit gesture: opens the blank popup synchronously inside this click and
+  // hands it the held ticket. Never called without a live challenge.
+  function confirmStepUp() {
     if (disposed || ended || !mapped || epoch !== undefined || waiting) return;
-    // The latest acquire on this connection wins: a ticket, or the r2 challenge as a fallback.
-    const current = candidate ?? challenge;
+    const current = challenge;
     if (!stepUp) {
       status.dataset.stepUpError = 'unavailable';
       status.textContent = stepUpMessages.unavailable;
       stepUpPrompt.setError(stepUpMessages.unavailable);
       return;
     }
-    if (!current) {
+    if (!current?.startTicket) {
       status.dataset.stepUpError = 'no-challenge';
       status.textContent = stepUpMessages.noChallenge;
       stepUpPrompt.setError(stepUpMessages.noChallenge);
       return;
     }
-    const existing = stepUpRequest;
-    // A flow superseded by this click must not clear the state the new one is about to use.
-    superseded = existing;
-    const request = new AbortController();
-    // Retire the old flow before adopting this one: its continuation must not clear the new request.
-    existing?.abort();
+    cancelStepUp();
     clearStepUpError();
-    stepUpRequest = request;
     status.textContent = stepUpMessages.inProgress;
     stepUpPrompt.setBusy(true);
+    const active = startCeremony();
     refresh();
-    let outcome: StepUpFlowOutcome;
-    try {
-      // Runs inside the click: the client opens the blank popup before it yields, then hands over the ticket.
-      outcome = await beginStepUp(
-        stepUp,
-        { acquireChallengeId: 'acquireChallengeId' in current ? current.acquireChallengeId : '', ...current },
-        request.signal,
-      );
-    } catch {
-      outcome = { status: 'failed', reason: 'request-failed' };
-    }
-    if (stepUpRequest === request) stepUpRequest = undefined;
-    // An aborted flow leaves everything to whoever superseded it.
-    if (disposed || ended || request.signal.aborted) return;
-
-    if (outcome.status === 'completed') {
-      // A flow superseded by a newer one must not touch the prompt the newer flow is using.
-      if (request !== superseded) stepUpPrompt.hide();
-      const target = address();
-      if (!target || !mapped || epoch !== undefined) {
-        refresh();
-        return;
-      }
-      // r3: the ticket started the ceremony and the server holds the challenge it belongs to.
-      if ('startTicket' in current && current.startTicket) {
-        if (candidate !== current) {
-          refresh();
-          return;
-        }
-        waiting = true;
-        status.textContent = stepUpMessages.retrying;
-        refresh();
-        send({ ...target, t: 'term.ctl', action: 'acquire' });
-        return;
-      }
-      // r2 fallback: the challenge is single-use, so retry exactly once with this exact id.
-      const legacyId = 'acquireChallengeId' in current ? current.acquireChallengeId : undefined;
-      if (!legacyId || challenge?.acquireChallengeId !== legacyId) {
-        refresh();
-        return;
-      }
-      waiting = true;
-      status.textContent = stepUpMessages.retrying;
-      refresh();
-      send({ ...target, t: 'term.ctl', action: 'acquire', acquireChallengeId: legacyId });
-      return;
-    }
-
-    if (outcome.status === 'cancelled') {
-      if (request === superseded) return;
-      stepUpPrompt.hide();
-      challenge = undefined;
-      candidate = undefined;
-      status.textContent = controlMessages.released;
-      refresh();
-      return;
-    }
-
-    const message = stepUpOutcomeMessage(outcome);
-    status.dataset.stepUpError = outcome.status === 'failed' ? outcome.reason : outcome.status;
-    status.textContent = message;
-    stepUpPrompt.setError(message);
-    refresh();
+    if (active?.popup) active.start(current.startTicket, current.ticketExpiresAtMs);
   }
 
   async function confirmStop() {
@@ -397,7 +378,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       inSeq = ackThrough = 0;
       epoch = frame.epoch;
       challenge = undefined;
-      candidate = undefined;
+      // The grant may have arrived on a stale hint: the popup opened by the click is not needed.
       cancelStepUp();
       clearStepUpError();
     } else if (frame.epoch !== undefined) {
@@ -412,22 +393,17 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       const stepUpCode = classifyStepUpRefusal(frame);
       if (stepUpCode) {
         waiting = false;
-        // The refusal answers an acquire, so no flow of ours is still in flight: release the click.
-        stepUpRequest = undefined;
         const issued = frame.state === 'refused-step-up-required' ? readStepUpChallenge(frame) : null;
-        // A ticket is single-use: whatever a previous ceremony held is spent, whatever this frame says.
-        candidate = undefined;
-        // A refusal that does not mint a challenge (for example a protocol hiccup) leaves the held one intact.
         if (issued) {
           challenge = issued;
-          // The ticket is single-use: it replaces any earlier one on this connection.
-          candidate = issued.startTicket
-            ? { startTicket: issued.startTicket, ticketExpiresAtMs: issued.ticketExpiresAtMs }
-            : undefined;
-          // r3: the ticket goes up to the opener, which is the only place a popup may be opened.
-          if (issued.startTicket) {
-            options.onStepUpTicket?.({ startTicket: issued.startTicket, expiresAtMs: issued.ticketExpiresAtMs });
+          if (ceremony && ceremony.popup && !ceremony.started) {
+            // The popup opened synchronously on the take-control click; the ticket arrives now:
+            // hand it over once. A polling refusal while it is already started must not re-hand it.
+            ceremony.start(issued.startTicket, issued.ticketExpiresAtMs);
           }
+        } else {
+          // A refusal that mints no ticket consumes the held challenge: only a fresh acquire re-arms.
+          challenge = undefined;
         }
         handleStepUpRefusal(stepUpCode);
         return;
@@ -445,7 +421,6 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     ended = true;
     clearPending();
     challenge = undefined;
-    candidate = undefined;
     cancelStepUp();
     status.textContent = message;
     stopRequest?.abort();
@@ -545,6 +520,17 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           finish('Terminal unavailable');
       }
     },
+    // A restrictive transition on this connection (kill, quarantine, revocation) clears any
+    // pending ceremony and acquire challenge: recovery never restores the previous grant.
+    restrict() {
+      if (disposed || ended) return;
+      waiting = false;
+      challenge = undefined;
+      cancelStepUp();
+      clearStepUpError();
+      status.textContent = stepUpMessages.restricted;
+      refresh();
+    },
     suspend() {
       if (disposed || ended) return;
       mapped = false;
@@ -552,7 +538,6 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       syncing = false;
       // A dropped socket is a new connection: its challenge died with the old one.
       challenge = undefined;
-      candidate = undefined;
       cancelStepUp();
       clearStepUpError();
       stopRequest?.abort();
@@ -568,7 +553,6 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       waiting = false;
       syncing = false;
       challenge = undefined;
-      candidate = undefined;
       cancelStepUp();
       clearStepUpError();
       if (opened) {

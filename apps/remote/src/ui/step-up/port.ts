@@ -1,6 +1,5 @@
-export const STEP_UP_PURPOSE = 'operate-acquire' as const;
-export const STEP_UP_ENDPOINT = '/auth/step-up' as const;
-export const STEP_UP_RETURN_PATH = '/step-up-return.html' as const;
+import { isDecimalStateGeneration, isRecoveryOp } from '../catalogue/conn-state.ts';
+
 export const STEP_UP_CHANNEL_NAME = 'sentropic-remote-step-up' as const;
 export const STEP_UP_CHANNEL_NAME_R3 = 'remote-step-up' as const;
 export const STEP_UP_DONE_MESSAGE = 'remote-step-up-done' as const;
@@ -13,12 +12,10 @@ export const STEP_UP_POPUP_FEATURES = 'popup=yes,width=480,height=640' as const;
 export const STEP_UP_TIMEOUT_MS = 60_000;
 export const STEP_UP_POLL_MS = 250;
 export const STEP_UP_CLOSED_GRACE_MS = 250;
+// §8.3: while a challenge is pending the opener also retries the acquire on a 2 s timer,
+// in case BroadcastChannel is unavailable.
 export const STEP_UP_RETRY_MS = 2_000;
 export const STEP_UP_TICKET_TTL_MS = 60_000;
-// Null window.open is not always a popup blocker: render the second-gesture retry and let it open.
-export const STEP_UP_BLOCKED_AFTER_OPENS = 2;
-
-export type StepUpPurpose = typeof STEP_UP_PURPOSE;
 
 export type StepUpErrorCode =
   | 'step-up-required'
@@ -28,29 +25,25 @@ export type StepUpErrorCode =
   | 'acquire-challenge-expired';
 
 // Minted server-side per browser connection on the first acquire of that connection.
-// The startTicket is r3: single-use, 60 s, and the only thing the popup ever receives.
+// r3b: the startTicket is the only value the popup ever receives; purpose and targetId
+// are derived by the server and never cross the wire to any client.
 export interface StepUpChallenge {
   readonly acquireChallengeId: string;
-  readonly stepUpTargetId?: string;
-  readonly startTicket?: string;
+  readonly startTicket: string;
   readonly ticketExpiresAtMs?: number;
   readonly expiresAtMs?: number;
 }
 
 const ACQUIRE_CHALLENGE_ID = /^[A-Za-z0-9_-]{22}$/;
 const START_TICKET = /^[A-Za-z0-9_-]{22}$/;
-// `${meshId}:${connectionId}:${acquireChallengeId}`: one targetId per connection and challenge.
-const STEP_UP_TARGET_ID = /^[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{22}$/;
 
 /**
- * Reads the broker's acquire refusal. r3 carries a startTicket; the r2 `stepUpTargetId` is still
- * read, and kept on the record, so that a server still on the r2 wire degrades to the launcher
- * fallback instead of leaving the owner with a dead prompt.
+ * Reads the broker's acquire refusal. r3 carries the single-use startTicket; a refusal
+ * without a valid ticket is dropped — there is no launcher fallback and no target on the wire.
  */
 export function readStepUpChallenge(
   frame: {
     readonly acquireChallengeId?: unknown;
-    readonly stepUpTargetId?: unknown;
     readonly startTicket?: unknown;
     readonly ticketExpiresAtMs?: unknown;
     readonly expiresAtMs?: unknown;
@@ -58,22 +51,15 @@ export function readStepUpChallenge(
 ): StepUpChallenge | null {
   const acquireChallengeId = frame.acquireChallengeId;
   if (typeof acquireChallengeId !== 'string' || !ACQUIRE_CHALLENGE_ID.test(acquireChallengeId)) return null;
+  const startTicket = frame.startTicket;
+  if (typeof startTicket !== 'string' || !START_TICKET.test(startTicket)) return null;
   const expiresAtMs = readMs(frame.expiresAtMs);
   if (expiresAtMs === null) return null;
   const ticketExpiresAtMs = readMs(frame.ticketExpiresAtMs);
   if (ticketExpiresAtMs === null) return null;
-  const startTicket = typeof frame.startTicket === 'string' && START_TICKET.test(frame.startTicket)
-    ? frame.startTicket
-    : undefined;
-  const stepUpTargetId = typeof frame.stepUpTargetId === 'string' && STEP_UP_TARGET_ID.test(frame.stepUpTargetId) &&
-    frame.stepUpTargetId.endsWith(':' + acquireChallengeId)
-    ? frame.stepUpTargetId
-    : undefined;
-  if (!startTicket && !stepUpTargetId) return null;
   return {
     acquireChallengeId,
-    ...(startTicket === undefined ? {} : { startTicket }),
-    ...(stepUpTargetId === undefined ? {} : { stepUpTargetId }),
+    startTicket,
     ...(ticketExpiresAtMs === undefined ? {} : { ticketExpiresAtMs }),
     ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
   };
@@ -85,20 +71,17 @@ function readMs(value: unknown): number | undefined | null {
   return value;
 }
 
-export type RecoveryOp = 'reactivate' | 'resume-after-unclean' | 'unquarantine';
-
-export const recoveryOps: ReadonlySet<string> = new Set<RecoveryOp>(['reactivate', 'resume-after-unclean', 'unquarantine']);
-
 export interface RecoveryChallenge {
-  readonly op: RecoveryOp;
+  readonly op: string;
   readonly recoveryChallengeId: string;
-  readonly startTicket?: string;
+  readonly startTicket: string;
   readonly stateGeneration?: string;
   readonly ticketExpiresAtMs?: number;
   readonly expiresAtMs?: number;
 }
 
 // `ctl.recover.state`: the recovery challenge of §2.4, carrying the same single-use startTicket.
+// `stateGeneration` stays a decimal string — never a JS number.
 export function readRecoveryChallenge(frame: {
   readonly op?: unknown;
   readonly recoveryChallengeId?: unknown;
@@ -107,43 +90,24 @@ export function readRecoveryChallenge(frame: {
   readonly ticketExpiresAtMs?: unknown;
   readonly expiresAtMs?: unknown;
 }): RecoveryChallenge | null {
-  const op = frame.op;
-  if (typeof op !== 'string' || !recoveryOps.has(op)) return null;
+  if (!isRecoveryOp(frame.op)) return null;
   const recoveryChallengeId = frame.recoveryChallengeId;
   if (typeof recoveryChallengeId !== 'string' || !ACQUIRE_CHALLENGE_ID.test(recoveryChallengeId)) return null;
-  const startTicket = typeof frame.startTicket === 'string' && START_TICKET.test(frame.startTicket)
-    ? frame.startTicket
-    : undefined;
-  if (!startTicket) return null;
+  const startTicket = frame.startTicket;
+  if (typeof startTicket !== 'string' || !START_TICKET.test(startTicket)) return null;
   const expiresAtMs = readMs(frame.expiresAtMs);
   if (expiresAtMs === null) return null;
   const ticketExpiresAtMs = readMs(frame.ticketExpiresAtMs);
   if (ticketExpiresAtMs === null) return null;
-  const stateGeneration = typeof frame.stateGeneration === 'string' && /^[0-9]{1,20}$/.test(frame.stateGeneration)
-    ? frame.stateGeneration
-    : undefined;
+  if (frame.stateGeneration !== undefined && !isDecimalStateGeneration(frame.stateGeneration)) return null;
   return {
-    op: op as RecoveryOp,
+    op: frame.op,
     recoveryChallengeId,
     startTicket,
-    ...(stateGeneration === undefined ? {} : { stateGeneration }),
+    ...(frame.stateGeneration === undefined ? {} : { stateGeneration: frame.stateGeneration as string }),
     ...(ticketExpiresAtMs === undefined ? {} : { ticketExpiresAtMs }),
     ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
   };
-}
-
-export interface StepUpStartRequest {
-  readonly purpose: StepUpPurpose;
-  readonly targetId: string;
-  readonly returnTo: string;
-}
-
-export type StepUpEndpointResult =
-  | { readonly ok: true; readonly authorizeUrl: string }
-  | { readonly ok: false; readonly reason: 'request-failed' | 'invalid-redirect' };
-
-export interface StepUpEndpointPort {
-  requestAuthorizeUrl(request: StepUpStartRequest, signal: AbortSignal): Promise<StepUpEndpointResult>;
 }
 
 export interface StepUpPopupHandle {
@@ -175,8 +139,6 @@ export interface StepUpBroadcastChannel {
 export type StepUpFailureReason =
   | 'missing-challenge'
   | 'popup-blocked'
-  | 'request-failed'
-  | 'invalid-redirect'
   | 'handoff-failed'
   | 'ticket-expired'
   | 'channel-error'
@@ -189,32 +151,41 @@ export type StepUpFlowOutcome =
   | { readonly status: 'timeout' }
   | { readonly status: 'failed'; readonly reason: StepUpFailureReason };
 
-/**
- * The opener side of the ceremony. `begin` opens the blank popup synchronously, inside the caller's
- * click handler, before it yields: everything else (ticket, handoff, retries) happens afterwards.
- */
-export interface StepUpClientPort {
-  begin(challenge: StepUpChallenge, signal: AbortSignal): Promise<StepUpFlowOutcome>;
+export interface StepUpCeremonyHandlers {
+  /**
+   * §8.3: called on the BroadcastChannel wake-up and on every 2 s tick while the challenge
+   * is pending, so the caller re-sends the plain acquire. A recovery ceremony passes none:
+   * recovery never retries an acquire and never restores a control grant.
+   */
+  readonly onRetry?: () => void;
 }
 
-export interface RecoveryStepUpClientPort {
-  beginRecovery(challenge: RecoveryChallenge, signal: AbortSignal): Promise<StepUpFlowOutcome>;
+export interface StepUpCeremony {
+  /** The blank popup opened synchronously in the click; null when the browser blocked it. */
+  readonly popup: StepUpPopupWindow | null;
+  /** True once the single-use ticket has been handed to the popup. */
+  readonly started: boolean;
+  /** Hands the ticket over exactly once, then erases the opener's copy. */
+  start(ticket: string, ticketExpiresAtMs?: number): void;
+  /** Resolves when the ceremony completes, fails, times out, or is cancelled. */
+  done(): Promise<StepUpFlowOutcome>;
+  cancel(): void;
+}
+
+/**
+ * The opener side of the ceremony. `openCeremony` must be called from the user's click
+ * handler: it opens the blank popup synchronously, before it returns and before any await.
+ */
+export interface StepUpClientPort {
+  openCeremony(signal: AbortSignal, handlers?: StepUpCeremonyHandlers): StepUpCeremony;
 }
 
 export const STEP_UP_PROMPT_COPY = 'Confirme avec ta passkey pour prendre le contrôle';
 export const STEP_UP_EXPIRED_PROMPT_COPY = 'Ta confirmation passkey a expiré. Confirme avec ta passkey pour prendre le contrôle';
-export const STEP_UP_CONFIRM_LABEL = 'Confirmer avec ma passkey';
-export const STEP_UP_CANCEL_LABEL = 'Annuler';
 export const STEP_UP_CONTINUE_LABEL = 'Continuer la vérification';
+export const STEP_UP_CANCEL_LABEL = 'Annuler';
 
 export const STEP_UP_BLANK_PENDING_COPY = 'Préparation de la confirmation passkey…';
-export const STEP_UP_RECOVERY_COPY = {
-  reactivate: 'Réactiver l’accès distant (2FA)',
-  'resume-after-unclean': 'Reprendre après un arrêt brutal (2FA)',
-  unquarantine: 'Sortir de quarantaine (2FA)',
-} as const;
-export const STEP_UP_RECOVERY_PROMPT_COPY =
-  'Confirme avec ta passkey pour lever ce verrou. Un seul verrou est levé par confirmation.';
 
 export const stepUpMessages = {
   'step-up-required': STEP_UP_PROMPT_COPY,
@@ -228,12 +199,12 @@ export const stepUpMessages = {
   popupClosed: 'La fenêtre de confirmation a été fermée avant la fin. Réessaie.',
   popupBlocked: 'La fenêtre de confirmation a été bloquée par le navigateur. Autorise les popups puis clique sur « Continuer la vérification ».',
   timeout: 'La confirmation passkey a expiré après 60 secondes. Réessaie.',
-  requestFailed: 'Impossible de démarrer la confirmation passkey. Réessaie.',
   handoffFailed: 'La fenêtre de confirmation n’a pas répondu. Ferme-la et clique sur « Continuer la vérification ».',
   ticketExpired: 'Le laissez-passer de confirmation a expiré. Clique de nouveau sur « Take control ».',
   channelError: 'La confirmation passkey a échoué ou a été annulée. Réessaie.',
   unavailable: 'Confirmation passkey indisponible dans ce navigateur.',
   noChallenge: 'Aucun défi de confirmation pour cette connexion. Relance la prise de contrôle.',
+  restricted: 'Connexion restreinte : seules les confirmations 2FA sont servies.',
 } as const;
 
 const stepUpErrorCodes = new Set<string>([
@@ -279,20 +250,8 @@ export function isStepUpDoneMessage(value: unknown): value is StepUpDoneMessage 
     Object.keys(value as Record<string, unknown>).length === 1;
 }
 
-export function isSafeAuthorizeUrl(rawUrl: string, baseHref: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  try {
-    const resolved = new URL(trimmed, baseHref);
-    if (resolved.protocol !== 'https:') return null;
-    return resolved.href;
-  } catch {
-    return null;
-  }
-}
-
 // Nothing the UI navigates to may carry a ticket, a challenge or a target: only these pages.
 export function isStepUpPagePath(pathname: string): boolean {
   return pathname === STEP_UP_BLANK_PATH || pathname === STEP_UP_START_PATH ||
-    pathname === STEP_UP_RETURN_PATH || pathname === '/auth/step-up/done';
+    pathname === '/step-up-return.html' || pathname === '/auth/step-up/done';
 }
