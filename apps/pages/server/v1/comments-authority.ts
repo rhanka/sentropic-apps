@@ -39,7 +39,9 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
       async check(principal, capability, targets) {
         const result = await fresh(principal);
         return !!result && targets.length > 0 && targets.every((target) => isDeepStrictEqual(target, result.page.resource)) &&
-          (capability === 'read' || (result.verdict.canComment && (capability === 'comment' || capability === 'revise')));
+          (capability === 'read' || (result.verdict.canComment && (capability === 'comment' || capability === 'revise' ||
+            // Issue #1141: thread close/reopen for page participants (owner, commenters).
+            capability === 'shared-archive' || capability === 'shared-restore' || capability === 'personal-archive')));
       },
     } satisfies CommentsPorts['capabilities'],
     resolver: {
