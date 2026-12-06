@@ -150,9 +150,13 @@ for (const [tier, { site, raw }] of Object.entries(tiers)) {
     assert.deepEqual(shell.securityContext, {
       readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] },
     });
-    assert.deepEqual(shell.env, ['PAGES_SITE_ORIGIN', 'PAGES_RAW_BASE'].map((name) => ({
-      name, valueFrom: { configMapKeyRef: { name: 'pages-hosts', key: name } },
-    })));
+    assert.deepEqual(shell.env, [
+      { name: 'PAGES_COMMENTS', value: 'on' },
+      { name: 'COMMENTS_CURSOR_KEY', valueFrom: { secretKeyRef: { name: 'pages-comments', key: 'COMMENTS_CURSOR_KEY' } } },
+      ...['PAGES_SITE_ORIGIN', 'PAGES_RAW_BASE'].map((name) => ({
+        name, valueFrom: { configMapKeyRef: { name: 'pages-hosts', key: name } },
+      })),
+    ]);
     const config = resource<Document & { data: Record<string, string> }>(docs, 'ConfigMap', 'pages-hosts');
     assert.equal(config.data.PAGES_SITE_ORIGIN, 'https://' + site);
     assert.equal(config.data.PAGES_RAW_BASE, raw);
