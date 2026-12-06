@@ -4,8 +4,8 @@ import { receiveWindow } from '../catalogue/transport.ts';
 import type { BrowserTransport } from '../catalogue/transport.ts';
 import { action, confirmation, controlMessages } from '../session-controls/view.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
-import { classifyStepUpRefusal, stepUpMessages } from '../step-up/port.ts';
-import type { StepUpClientPort, StepUpErrorCode, StepUpFlowOutcome } from '../step-up/port.ts';
+import { classifyStepUpRefusal, readStepUpChallenge, stepUpMessages } from '../step-up/port.ts';
+import type { StepUpChallenge, StepUpClientPort, StepUpErrorCode, StepUpFlowOutcome } from '../step-up/port.ts';
 import { createStepUpPrompt } from '../step-up/prompt.ts';
 import { mountPromptBar } from './prompt-bar.ts';
 import type { MountTerminal } from './xterm.ts';
@@ -67,6 +67,8 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   let paste: Uint8Array | undefined;
   let stopRequest: AbortController | undefined;
   let stepUpRequest: AbortController | undefined;
+  // Single-use challenge answered by the first acquire on THIS browser connection; cleared on every drop.
+  let challenge: StepUpChallenge | undefined;
   let afterSeq: number | null = null;
   let receivedSegBytes = 0;
   let inSeq = 0;
@@ -197,6 +199,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     () => {
       cancelStepUp();
       clearStepUpError();
+      challenge = undefined;
       if (!ended && epoch === undefined) status.textContent = controlMessages.released;
       refresh();
       take.focus();
@@ -227,6 +230,8 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     status.textContent = stepUpMessages[code];
     if (code === 'step-up-required' || code === 'step-up-expired') {
       stepUpPrompt.show(stepUpMessages[code]);
+      // Without a live challenge there is nothing to confirm; only a fresh acquire can mint one.
+      if (!challenge) stepUpPrompt.setBusy(true);
     } else {
       stepUpPrompt.hide();
     }
@@ -235,10 +240,17 @@ export function openTerminal(parent: HTMLElement, options: Options) {
 
   async function confirmStepUp() {
     if (disposed || ended || !mapped || epoch !== undefined || waiting || stepUpRequest) return;
+    const current = challenge;
     if (!stepUp) {
       status.dataset.stepUpError = 'unavailable';
       status.textContent = stepUpMessages.unavailable;
       stepUpPrompt.setError(stepUpMessages.unavailable);
+      return;
+    }
+    if (!current) {
+      status.dataset.stepUpError = 'no-challenge';
+      status.textContent = stepUpMessages.noChallenge;
+      stepUpPrompt.setError(stepUpMessages.noChallenge);
       return;
     }
     const request = new AbortController();
@@ -249,7 +261,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     refresh();
     let outcome: StepUpFlowOutcome;
     try {
-      outcome = await stepUp.begin(request.signal);
+      outcome = await stepUp.begin(current.stepUpTargetId, request.signal);
     } catch {
       outcome = { status: 'failed', reason: 'request-failed' };
     }
@@ -259,19 +271,21 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     if (outcome.status === 'completed') {
       stepUpPrompt.hide();
       const target = address();
-      if (!target || !mapped || epoch !== undefined) {
+      // The challenge is single-use on this connection: retry exactly once, and only for this exact id.
+      if (!target || !mapped || epoch !== undefined || challenge?.acquireChallengeId !== current.acquireChallengeId) {
         refresh();
         return;
       }
       waiting = true;
       status.textContent = stepUpMessages.retrying;
       refresh();
-      send({ ...target, t: 'term.ctl', action: 'acquire' });
+      send({ ...target, t: 'term.ctl', action: 'acquire', acquireChallengeId: current.acquireChallengeId });
       return;
     }
 
     if (outcome.status === 'cancelled') {
       stepUpPrompt.hide();
+      challenge = undefined;
       status.textContent = controlMessages.released;
       refresh();
       return;
@@ -329,6 +343,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       delivery.textContent = '';
       inSeq = ackThrough = 0;
       epoch = frame.epoch;
+      challenge = undefined;
       cancelStepUp();
       clearStepUpError();
     } else if (frame.epoch !== undefined) {
@@ -343,6 +358,9 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       const stepUpCode = classifyStepUpRefusal(frame);
       if (stepUpCode) {
         waiting = false;
+        const issued = frame.state === 'refused-step-up-required' ? readStepUpChallenge(frame) : null;
+        // A refusal that does not mint a challenge (for example a protocol hiccup) leaves the held one intact.
+        if (issued) challenge = issued;
         handleStepUpRefusal(stepUpCode);
         return;
       }
@@ -358,6 +376,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   function finish(message: string) {
     ended = true;
     clearPending();
+    challenge = undefined;
     cancelStepUp();
     status.textContent = message;
     stopRequest?.abort();
@@ -462,6 +481,10 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       mapped = false;
       waiting = false;
       syncing = false;
+      // A dropped socket is a new connection: its challenge died with the old one.
+      challenge = undefined;
+      cancelStepUp();
+      clearStepUpError();
       stopRequest?.abort();
       if (!stepUpRequest && !stepUpPrompt.isVisible()) {
         status.textContent = 'Reconnexion en cours…';
@@ -474,6 +497,9 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       mapped = false;
       waiting = false;
       syncing = false;
+      challenge = undefined;
+      cancelStepUp();
+      clearStepUpError();
       if (opened) {
         resuming = true;
         if (!stepUpRequest && !stepUpPrompt.isVisible()) {
@@ -504,6 +530,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     disconnected() { finish('Connection closed'); },
     dispose() {
       disposed = true;
+      challenge = undefined;
       clearConfirmations();
       cancelStepUp();
       stopRequest?.abort();
