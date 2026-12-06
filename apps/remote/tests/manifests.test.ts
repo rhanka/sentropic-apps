@@ -82,6 +82,10 @@ function assertIngress(docs: Manifest[], tier: keyof typeof tiers) {
     assert.equal(hostOf(rule.match), host);
     assert.deepEqual(rule.services, [{ name: 'remote', port: 8080, passHostHeader: true }]);
     assert.ok(!rule.match.includes('9090'), 'the admin port never reaches the edge');
+    // The private control-health plane (`/healthz/control`, MONDAY r4 §3.5 D6:
+    // pg, audit, clockQualified, brokerGeneration, fences, latches, runState)
+    // is never routed: it stays kubelet/pod-local on 9090.
+    assert.ok(!rule.match.includes('/healthz'), 'the control-health path never reaches the edge');
     // Only the two WebSocket/stream mounts disable compression: negotiation
     // headers travel on `/trunk/v1` and `/ws/v1` only.
     const websocket = /Path\(`(?:\^)?\/(?:trunk|ws)\/v1/u.test(rule.match);
@@ -106,8 +110,22 @@ function assertWorkload(docs: Manifest[], tier: keyof typeof tiers, namespace: s
   const deployment = find(docs, 'Deployment');
   assert.equal(deployment.spec?.replicas, 1);
   assert.deepEqual(deployment.spec?.strategy, { type: 'Recreate' });
+  // r4 §3.5 D6: one replica, Recreate and no HPA reduce ordinary rollout
+  // overlap; they are not the singleton proof — broker-generation fencing is.
+  assert.equal(deployment.spec?.template.spec.terminationGracePeriodSeconds, 30, 'thirty-second termination grace');
+  assert.ok(!docs.some((doc) => doc.kind === 'HorizontalPodAutoscaler'), 'zero HPA');
   const pod = deployment.spec?.template.spec;
   const [container] = pod.containers;
+  // R3-X1 / r4 D6: serving readiness stays separate from control health. The
+  // only probe paths are the three private serving probes on :9090; no probe
+  // ever targets a control-plane health path such as /healthz/control, so a
+  // database, audit, clock or latch fault never removes the emergency plane
+  // from readiness by itself.
+  const probes = { startupProbe: '/startupz', readinessProbe: '/readyz', livenessProbe: '/livez' } as const;
+  for (const [probe, path] of Object.entries(probes)) {
+    assert.deepEqual(container[probe]?.httpGet, { path, port: 'health' }, probe + ' targets ' + path + ' on the private port');
+    assert.ok(!path.includes('/healthz') && !path.includes('/control'), 'no control-plane probe');
+  }
   assert.equal(pod.securityContext.runAsNonRoot, true);
   assert.equal(container.securityContext.readOnlyRootFilesystem, true);
   assert.deepEqual(container.ports, [{ name: 'http', containerPort: 8080 }, { name: 'health', containerPort: 9090 }]);
