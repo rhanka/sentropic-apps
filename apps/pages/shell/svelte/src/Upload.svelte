@@ -107,7 +107,7 @@
       {#if error}<Alert tone="error" title={error} />{/if}
       {#if loaded}
         <Link class="signin-link" href={loginUrl()}>{$translate('Se connecter', 'Sign in')}</Link>
-        <p class="field-hint">{$translate("Avec ton compte Sentropic : la même connexion qu'immo.", 'Use your Sentropic account, just as you do for immo.')}</p>
+        <p class="field-hint">{$translate('Connexion avec ton compte Sentropic.', 'Sign in with your Sentropic account.')}</p>
       {/if}
     </Card>
   </main>
