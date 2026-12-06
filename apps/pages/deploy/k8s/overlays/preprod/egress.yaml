@@ -62,13 +62,13 @@ spec:
         - protocol: TCP
           port: 443
     # 4. OVH object storage, s3.bhs.io.cloud.ovh.net:443.
-    # TODO(owner): verify live A records before cutover and replace the two
-    # placeholder blocks with the measured /32 addresses.
+    # Measured on 05/12 from inside the prod and preprod Pages pods: a single A
+    # record (TTL 2619 s) and a single AAAA record. Re-measure before any change.
     - to:
         - ipBlock:
-            cidr: 192.0.2.10/32
+            cidr: 54.39.60.208/32
         - ipBlock:
-            cidr: 192.0.2.11/32
+            cidr: 2607:5300:205:700::1/128
       ports:
         - protocol: TCP
           port: 443

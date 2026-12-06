@@ -254,6 +254,8 @@ for (const [tier, expected] of Object.entries(tiers)) {
 // storage addresses and the ipMode Proxy fallback are still placeholders from
 // the documentation range; the strict gate below refuses them at cutover.
 const s3Placeholders = ['192.0.2.10/32', '192.0.2.11/32'];
+// s3.bhs.io.cloud.ovh.net, measured on 05/12 from inside the Pages pods.
+const s3Addresses = ['54.39.60.208/32', '2607:5300:205:700::1/128'];
 const traefikLoadBalancer = '51.79.100.177/32';
 
 type EgressRule = {
@@ -283,13 +285,12 @@ function pendingPlaceholders(tier: string): string[] {
 
 test('the Pages egress policy ships no placeholder address under the strict gate', { skip: !renderDir && egressPolicySkip }, () => {
   const pending = Object.fromEntries(Object.keys(tiers).map((tier) => [tier, pendingPlaceholders(tier)]));
-  if (process.env.PAGES_EGRESS_STRICT === '1') {
-    // Cutover gate: every placeholder must be replaced by the measured S3 addresses.
-    assert.deepEqual(pending, { preprod: [], prod: [] });
-    return;
+  // Cutover gate: every placeholder is replaced by the measured S3 addresses.
+  assert.deepEqual(pending, { preprod: [], prod: [] });
+  for (const tier of Object.keys(tiers)) {
+    const shipped = egressPolicy(readRender(tier)).spec.egress.flatMap(blockCidrs);
+    for (const cidr of s3Addresses) assert.ok(shipped.includes(cidr), tier + ' egress allows S3 at ' + cidr);
   }
-  // Before cutover the S3 placeholders are expected, and nothing else is pending.
-  assert.deepEqual(pending, { preprod: [...s3Placeholders], prod: [...s3Placeholders] });
 });
 
 for (const [tier, { namespace, workload }] of Object.entries(tiers)) {
@@ -321,7 +322,7 @@ for (const [tier, { namespace, workload }] of Object.entries(tiers)) {
       { to: [{ namespaceSelector: traefik, podSelector: traefikPod }], ports: [{ protocol: 'TCP', port: 8443 }] },
       // Fallback for ipMode Proxy only: the Traefik LoadBalancer on 443.
       { to: [{ ipBlock: { cidr: traefikLoadBalancer } }], ports: [{ protocol: 'TCP', port: 443 }] },
-      { to: s3Placeholders.map((cidr) => ({ ipBlock: { cidr } })), ports: [{ protocol: 'TCP', port: 443 }] },
+      { to: s3Addresses.map((cidr) => ({ ipBlock: { cidr } })), ports: [{ protocol: 'TCP', port: 443 }] },
     ]);
 
     const ports = spec.egress.flatMap(({ ports: rule }) => rule ?? [])
