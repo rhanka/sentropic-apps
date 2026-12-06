@@ -10,7 +10,13 @@ export type BrokerEvent =
   | 'term-ctl-intent' | 'term-ctl-outcome'
   | 'term-in-intent' | 'term-in-outcome'
   | 'term-resize-intent' | 'term-resize-outcome'
-  | 'term-stop-intent' | 'term-stop-outcome';
+  | 'term-stop-intent' | 'term-stop-outcome'
+  // r3 durable lifecycle and reconciliation events (MONDAY.md §4.3.5, §4.3.9).
+  | 'reconciled-no-outcome' | 'share-revoked' | 'broker-superseded'
+  | 'broker-generation-unconfirmed' | 'clean-stop' | 'recovery-required'
+  | 'control-state-persist-failed' | 'control-recover-challenged'
+  // §4.3.2: the per-lease deadline fired, which is its own loss, not a release.
+  | 'lease-expired';
 
 /**
  * Strictly allowlisted metadata carried on durable audit receipts (S5).
@@ -29,7 +35,16 @@ export interface BrokerReceiptMeta {
   readonly byteCount?: number;
   readonly connectionId?: string;
   readonly jti?: string;
-  readonly simultaneousCustodyConfirmed?: boolean;
+  /**
+   * S6 wording (r3): a responsive prior link proves two authenticated
+   * connections **overlapped**. It is not a proof that two parties hold the
+   * key, so the field no longer claims "simultaneous custody".
+   */
+  readonly priorLinkResponsive?: boolean;
+  /** Durable broker generation that emitted the intent (MONDAY.md §4.3.9). */
+  readonly brokerGeneration?: number;
+  /** Opaque per-boot identifier of the emitting broker process. */
+  readonly bootId?: string;
 }
 
 export interface BrokerReceipt extends BrokerReceiptMeta {
@@ -44,6 +59,14 @@ interface Sinks {
 }
 
 const defaultDurableTimeoutMs = 500;
+
+/**
+ * Allowed shape of a boot identifier: 1–64 characters of `[A-Za-z0-9._:-]`.
+ * A `crypto.randomUUID()` passes; a bearer token, a URL, a DSN or any string
+ * carrying whitespace, quotes or `=` does not, so the field cannot smuggle a
+ * secret into the audit trail.
+ */
+const bootIdPattern = /^[A-Za-z0-9._:-]{1,64}$/u;
 
 /**
  * Copies ONLY explicitly allowlisted metadata fields so no terminal bytes,
@@ -72,8 +95,19 @@ export function sanitizeReceipt(
     }
     if (typeof meta.connectionId === 'string') clean.connectionId = meta.connectionId;
     if (typeof meta.jti === 'string') clean.jti = meta.jti;
-    if (typeof meta.simultaneousCustodyConfirmed === 'boolean') {
-      clean.simultaneousCustodyConfirmed = meta.simultaneousCustodyConfirmed;
+    if (typeof meta.priorLinkResponsive === 'boolean') {
+      clean.priorLinkResponsive = meta.priorLinkResponsive;
+    }
+    // The generation is a monotonically increasing counter: a non-negative safe
+    // integer only, so a fractional or negative value is dropped, never rounded.
+    if (typeof meta.brokerGeneration === 'number' &&
+        Number.isSafeInteger(meta.brokerGeneration) && meta.brokerGeneration >= 0) {
+      clean.brokerGeneration = meta.brokerGeneration;
+    }
+    // Opaque per-boot identifier: bounded, printable ASCII without spaces, so a
+    // pasted secret (a token, a DSN, terminal bytes) has no shape to hide in.
+    if (typeof meta.bootId === 'string' && bootIdPattern.test(meta.bootId)) {
+      clean.bootId = meta.bootId;
     }
   }
   return Object.freeze(clean as unknown as BrokerReceipt);

@@ -1,0 +1,167 @@
+import pg from 'pg';
+
+/**
+ * Writes the missing outcome rows of a crashed or superseded broker
+ * (MONDAY.md §4.3.5 / SAT-18).
+ *
+ * The restricted `SECURITY DEFINER` function inserts one `outcome = 'uncertain'`
+ * row with `reason = 'reconciled-no-outcome'` for every intent that has no
+ * outcome row and either belongs to an earlier broker generation or is older
+ * than the function's staleness window. It inserts nothing else and updates or
+ * deletes nothing, so a second run over the same intents inserts nothing: the
+ * `unique (op_id, phase)` index makes reconciliation idempotent.
+ *
+ * This module is audit-only by design: it never forwards, replays or re-sends a
+ * mutating frame. A crashed operation stays unknown to the browser, and any new
+ * attempt is a new user action under a new `opId`.
+ */
+export const reconcileSql = 'select audit.reconcile_unmatched_intents($1)';
+
+/** How often the boot claim is followed by a reconciliation pass. */
+const defaultIntervalMs = 30_000;
+
+const queryTimeoutMs = 5_000;
+
+export type ReconcilerPool = Pick<pg.Pool, 'query'> & {
+  end?(): Promise<void>;
+  on?(event: 'error', listener: (error: Error) => void): unknown;
+};
+
+export interface AuditReconcilerOptions {
+  /**
+   * DSN of the application role (`remote_app`): it holds EXECUTE on the
+   * restricted function and nothing on `audit.events`. The reconciler never
+   * puts it in an error message.
+   */
+  readonly connectionString?: string;
+  readonly pool?: ReconcilerPool;
+  /** Millisecond clock, for a caller that records when a pass ran. */
+  readonly clock?: () => number;
+  /** Never receives the error: only a fixed label, which carries no DSN. */
+  readonly log?: (message: string) => void;
+  /** Period of the reconciliation timer (default 30 000 ms). */
+  readonly intervalMs?: number;
+}
+
+export interface AuditReconciler {
+  /**
+   * Runs one reconciliation pass for `brokerGeneration` and returns the number
+   * of outcome rows the restricted function inserted. Never throws: an
+   * unreachable database, a missing function or a bad generation returns `0`,
+   * and the caller's fail-closed decisions stay its own.
+   */
+  runOnce(brokerGeneration: number): Promise<number>;
+  /**
+   * Arms the reconciliation timer. The timer is `unref`'d, so it never keeps the
+   * process alive on its own. A pass is skipped while the broker cannot name its
+   * generation: reconciliation for an unknown generation would be meaningless.
+   */
+  start(getBrokerGeneration: () => number | undefined): void;
+  /** Clears the timer. Idempotent. */
+  stop(): void;
+  /** Stops the timer and releases the pool. Idempotent. */
+  close(): Promise<void>;
+}
+
+/**
+ * The count of a `select` and nothing else.
+ *
+ * The function returns `integer` through a `RETURNS integer` scalar, so the
+ * count may arrive as the first column of the first row under any column name
+ * (the name of a scalar `select` is not stable in PostgreSQL). An empty result
+ * means `0` rows inserted, never an error.
+ */
+function insertedCount(result: { readonly rows?: readonly unknown[] }): number {
+  const row = result.rows?.[0];
+  let value: unknown = row;
+  if (row !== null && typeof row === 'object') {
+    const columns = Object.values(row as Record<string, unknown>);
+    value = columns.length > 0 ? columns[0] : undefined;
+  }
+  const count = typeof value === 'number' ? value : Number(value);
+  if (!Number.isSafeInteger(count) || count < 0) return 0;
+  return count;
+}
+
+export function createAuditReconciler(options: AuditReconcilerOptions = {}): AuditReconciler {
+  const log = options.log ?? (() => {});  const intervalMs = options.intervalMs ?? defaultIntervalMs;
+  const pool: ReconcilerPool = options.pool ?? new pg.Pool({
+    ...(options.connectionString === undefined ? {} : { connectionString: options.connectionString }),
+    max: 1,
+    connectionTimeoutMillis: 2_000,
+    // An idle backend disconnect emits 'error' on the pool; without a listener
+    // Node treats it as an uncaught exception and exits.
+    query_timeout: queryTimeoutMs,
+    statement_timeout: queryTimeoutMs,
+  });
+  // The pool error object is discarded: it can carry the DSN.
+  pool.on?.('error', () => log('Remote audit reconciler pool error'));
+
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  // One pass at a time: a slow pass must not overlap the next tick and double
+  // the load on a database that is already struggling.
+  let running: Promise<number> | undefined;
+
+  async function reconcile(brokerGeneration: number): Promise<number> {
+    if (!Number.isSafeInteger(brokerGeneration) || brokerGeneration < 0) return 0;
+    try {
+      const result = await pool.query(reconcileSql, [brokerGeneration]);
+      return insertedCount(result ?? { rows: [] });
+    } catch {
+      // Audit-only and best-effort: a failed pass is retried by the next tick,
+      // and nothing is forwarded, replayed or un-fenced by this failure.
+      return 0;
+    }
+  }
+
+  function currentGeneration(getBrokerGeneration: () => number | undefined): number | undefined {
+    try {
+      const value = getBrokerGeneration();
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  return {
+    runOnce(brokerGeneration: number): Promise<number> {
+      const pass = reconcile(brokerGeneration);
+      running = pass;
+      return pass.finally(() => {
+        if (running === pass) running = undefined;
+      });
+    },
+
+    start(getBrokerGeneration: () => number | undefined): void {
+      if (timer || closed) return;
+      timer = setInterval(() => {
+        // Never a mutating frame: the pass only executes the restricted,
+        // insert-only reconciliation function.
+        const generation = currentGeneration(getBrokerGeneration);
+        if (generation === undefined) return;
+        void reconcile(generation);
+      }, intervalMs);
+      // Reconciliation must not keep the process alive on its own.
+      timer.unref();
+    },
+
+    stop(): void {
+      if (!timer) return;
+      clearInterval(timer);
+      timer = undefined;
+    },
+
+    async close(): Promise<void> {
+      closed = true;
+      this.stop();
+      await running?.catch(() => 0);
+      try {
+        await pool.end?.();
+      } catch {
+        // A pool that already failed to build or connect has nothing to end.
+      }
+    },
+  };
+}

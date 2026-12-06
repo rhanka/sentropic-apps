@@ -111,11 +111,29 @@ export function buildOperateAcquireTargetId(
   return `${meshId}:${connectionId}:${acquireChallengeId}`;
 }
 
-/** Canonical targetId builder for 2FA-gated kill reactivation and quarantine recovery. */
+/**
+ * MONDAY.md r3 §2.4 recovery operations. Each clears **one** latch (§4.3.8).
+ */
+export type RecoveryOp = 'reactivate' | 'resume-after-unclean' | 'unquarantine';
+
+/**
+ * Frozen recovery targetId. r3 embeds `stateGeneration`, so a recovery whose
+ * challenge predates a later kill can never match.
+ */
 export function buildRecoveryTargetId(
   meshId: string,
-  kind: 'reactivate' | 'unquarantine',
-  challengeId: string,
+  op: RecoveryOp,
+  connectionId: string,
+  recoveryChallengeId: string,
+  stateGeneration: number,
 ): string {
-  return `${meshId}:${kind}:${challengeId}`;
+  return `${meshId}:${op}:${connectionId}:${recoveryChallengeId}:${stateGeneration}`;
+}
+
+/** The exact `acr` accepted at login and at step-up (§2.4). No other value. */
+export const passkeyFreshAcr = 'urn:sentropic:loa:passkey-fresh';
+
+/** The exact `Origin`-free ACR comparison: strict string equality. */
+export function isPasskeyFreshAcr(acr: string | undefined): boolean {
+  return acr === passkeyFreshAcr;
 }

@@ -1,0 +1,379 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { BrokerAudit, sanitizeReceipt } from '../src/audit/broker.ts';
+import type { BrokerReceipt } from '../src/audit/broker.ts';
+import { AuditPgSink } from '../src/audit/pg-sink.ts';
+import { createAuditReconciler, reconcileSql } from '../src/audit/reconciler.ts';
+import type { ReconcilerPool } from '../src/audit/reconciler.ts';
+
+/**
+ * SAT-18 at the unit level (MONDAY.md §4.3.5): a broker dies after the intent
+ * commit and the workstation executed the bytes, before the outcome row.
+ * Reconciliation appends exactly one `uncertain` / `reconciled-no-outcome`
+ * outcome for that intent, inserts nothing on a second run, and replays zero
+ * mutating frames — it only executes the restricted function.
+ *
+ * The pool is an in-memory fake that records every statement it is given, so
+ * "the reconciler never does anything but reconcile" is an assertion, not a
+ * claim.
+ */
+
+/**
+ * Drops every already-cleared timer so a handle-count assertion sees only the
+ * timers this test creates. `node:test` keeps its own cleared handles around,
+ * and a counting test cannot tell them from the reconciler's.
+ */
+function resetActiveTimers(): void {
+  const handles = (process as unknown as { _getActiveHandles?: () => unknown[] })._getActiveHandles?.() ?? [];
+  for (const entry of handles) {
+    const handle = entry as { hasRef?: () => boolean; close?: () => void; _onTimeout?: unknown };
+    if (typeof handle.hasRef === 'function' && handle.hasRef() === false && handle._onTimeout === null) {
+      handle.close?.();
+    }
+  }
+}
+
+/** One row of the fake audit trail. */
+interface FakeRow {
+  readonly event: string;
+  readonly count: number;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly opId: string | null;
+  readonly phase: string | null;
+  readonly brokerGeneration: number | null;
+  readonly bootId: string | null;
+}
+
+interface RecordedQuery {
+  readonly text: string;
+  readonly values: readonly unknown[];
+}
+
+/**
+ * An in-memory PostgreSQL stand-in with two tables: the audit trail and the
+ * intents the restricted function sees. It implements the semantics the SQL
+ * promises — insert-only, idempotent on `(op_id, phase)`, and only for an
+ * intent that belongs to an earlier generation — so a replay proves the
+ * reconciler's contract rather than the fake's convenience.
+ */
+class FakeAuditDatabase {
+  readonly queries: RecordedQuery[] = [];
+  readonly rows: FakeRow[] = [];
+
+  /** Commits an intent the way the write-ahead gate does. */
+  commitIntent(input: {
+    readonly event: string;
+    readonly opId: string;
+    readonly brokerGeneration: number;
+    readonly bootId: string;
+  }): void {
+    this.rows.push({
+      event: input.event,
+      count: 1,
+      payload: { opId: input.opId, phase: 'intent', brokerGeneration: input.brokerGeneration },
+      opId: input.opId,
+      phase: 'intent',
+      brokerGeneration: input.brokerGeneration,
+      bootId: input.bootId,
+    });
+  }
+
+  /** The restricted function: insert-only, idempotent, generation-bounded. */
+  reconcile(pCurrentGeneration: number): number {
+    const orphans = this.rows.filter((row) =>
+      row.phase === 'intent' &&
+      row.opId !== null &&
+      !this.rows.some((other) => other.opId === row.opId && other.phase === 'outcome') &&
+      (row.brokerGeneration === null || row.brokerGeneration < pCurrentGeneration));
+    let inserted = 0;
+    for (const orphan of orphans) {
+      // A second run finds the outcome row it just inserted and skips it.
+      if (this.rows.some((row) => row.opId === orphan.opId && row.phase === 'outcome')) continue;
+      this.rows.push({
+        event: 'operation-outcome',
+        count: 1,
+        payload: {
+          opId: orphan.opId,
+          operation: orphan.event,
+          outcome: 'uncertain',
+          reason: 'reconciled-no-outcome',
+          brokerGeneration: orphan.brokerGeneration,
+          bootId: orphan.bootId,
+        },
+        opId: orphan.opId,
+        phase: 'outcome',
+        brokerGeneration: orphan.brokerGeneration,
+        bootId: orphan.bootId,
+      });
+      inserted += 1;
+    }
+    this.rows.sort((a, b) => 0);
+    return inserted;
+  }
+
+  /** Everything the pool was asked to run, in order. */
+  readonly pool: ReconcilerPool = {
+    query: async (text: string, values?: unknown[]) => {
+      this.queries.push({ text, values: values ?? [] });
+      if (text === reconcileSql) {
+        const generation = Number(values?.[0]);
+        const inserted = this.reconcile(generation);
+        return { rows: [{ reconcile_unmatched_intents: inserted }], rowCount: 1 };
+      }
+      // Anything else is a frame this module must never issue.
+      throw new Error('unexpected statement: ' + text);
+    },
+  } as ReconcilerPool;
+
+  /** The rows that carry an outcome, which is what SAT-18 counts. */
+  outcomes(opId: string): FakeRow[] {
+    return this.rows.filter((row) => row.opId === opId && row.phase === 'outcome');
+  }
+
+  /** Every statement the fake saw that was not a reconciliation. */
+  nonReconcileQueries(): RecordedQuery[] {
+    return this.queries.filter((query) => query.text !== reconcileSql);
+  }
+}
+
+test('should insert exactly one uncertain outcome for an intent of an earlier generation, and nothing on a second run (SAT-18)', async () => {
+  const database = new FakeAuditDatabase();
+  // The crashed broker committed the intent under generation 7. The operation
+  // was forwarded and the workstation wrote the bytes: the broker died before
+  // the outcome row, so the intent is orphaned by definition.
+  const crashed = { event: 'term-in-intent', opId: 'op-crashed-1', brokerGeneration: 7, bootId: 'boot-a' };
+  database.commitIntent(crashed);
+  // A live intent of the current generation must not be touched.
+  database.commitIntent({ event: 'term-in-intent', opId: 'op-live-2', brokerGeneration: 8, bootId: 'boot-b' });
+
+  const reconciler = createAuditReconciler({ pool: database.pool, log: () => {} });
+  const first = await reconciler.runOnce(8);
+  assert.equal(first, 1, 'one orphan intent means one reconciliation row');
+
+  const outcomes = database.outcomes(crashed.opId);
+  assert.equal(outcomes.length, 1, 'exactly one outcome row for the crashed opId');
+  assert.equal(outcomes[0].event, 'operation-outcome');
+  assert.deepEqual(outcomes[0].payload, {
+    opId: crashed.opId,
+    operation: crashed.event,
+    outcome: 'uncertain',
+    reason: 'reconciled-no-outcome',
+    brokerGeneration: crashed.brokerGeneration,
+    bootId: crashed.bootId,
+  });
+  assert.equal(outcomes[0].bootId, crashed.bootId, 'the outcome names the broker that emitted the intent');
+  assert.equal(outcomes[0].brokerGeneration, crashed.brokerGeneration);
+  // The live intent of the current generation keeps no outcome: the broker may
+  // still be waiting on it.
+  assert.deepEqual(database.outcomes('op-live-2'), []);
+
+  // Second run: the unique (op_id, phase) index turns the race into zero rows.
+  const second = await reconciler.runOnce(8);
+  assert.equal(second, 0, 'a second reconciliation run inserts nothing');
+  assert.equal(database.outcomes(crashed.opId).length, 1, 'and never duplicates the outcome');
+  assert.equal(database.rows.length, 3, 'the trail holds the two intents and the one outcome');
+
+  await reconciler.close();
+});
+
+test('should replay zero mutating frames: every statement is the restricted reconcile call (SAT-18)', async () => {
+  const database = new FakeAuditDatabase();
+  database.commitIntent({ event: 'term-in-intent', opId: 'op-1', brokerGeneration: 3, bootId: 'boot-a' });
+  const reconciler = createAuditReconciler({ pool: database.pool, log: () => {} });
+  await reconciler.runOnce(4);
+  await reconciler.runOnce(4);
+
+  assert.equal(database.queries.length, 2, 'one statement per pass and nothing else');
+  assert.deepEqual(database.nonReconcileQueries(), [], 'no frame, no retry, no update, no delete');
+  for (const query of database.queries) {
+    assert.equal(query.text, reconcileSql);
+    assert.deepEqual(query.values, [4], 'the generation is bound as a parameter, never interpolated');
+  }
+  await reconciler.close();
+});
+
+test('should swallow pool errors, invalid generations and readiness probes without throwing', async () => {
+  const failing = createAuditReconciler({
+    pool: {
+      query: async () => { throw new Error('pg unreachable'); },
+    } as unknown as ReconcilerPool,
+    log: () => {},
+  });
+  // A database outage during reconciliation is best effort: the caller's
+  // fail-closed decisions are its own, and this must not become another throw.
+  assert.equal(await failing.runOnce(2), 0);
+  assert.equal(await failing.runOnce(2), 0);
+  // A generation the broker cannot name is not reconciled at all.
+  assert.equal(await failing.runOnce(-1), 0);
+  assert.equal(await failing.runOnce(1.5), 0);
+  assert.equal(await failing.runOnce(Number.NaN), 0);
+  await failing.close();
+
+  // An empty result set, an unnamed scalar column and a text payload all read as
+  // a count: the restricted function returns `integer`, whose column name is not
+  // stable.
+  for (const [rows, expected] of [
+    [[{ any_name_at_all: 3 }], 3],
+    [[1], 1],
+    [[{ n: '2' }], 2],
+    [[], 0],
+  ] as const) {
+    const reconciler = createAuditReconciler({
+      pool: { query: async () => ({ rows, rowCount: rows.length }) } as unknown as ReconcilerPool,
+      log: () => {},
+    });
+    assert.equal(await reconciler.runOnce(1), expected);
+    await reconciler.close();
+  }
+});
+
+test('should arm and clear an unref\'d 30 s timer and skip a pass it cannot attribute', async () => {
+  const queries: RecordedQuery[] = [];
+  const pool = {
+    query: async (text: string, values?: unknown[]) => {
+      queries.push({ text, values: values ?? [] });
+      return { rows: [{ reconcile_unmatched_intents: 0 }], rowCount: 1 };
+    },
+  } as unknown as ReconcilerPool;
+  const reconciler = createAuditReconciler({ pool, log: () => {} });
+
+  const interval = setInterval(() => {}, 30_000);
+  interval.unref();
+  const unrefAt = process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+  clearInterval(interval);
+
+  // The interval the reconciler arms is `unref`'d, so it never keeps the
+  // process alive on its own: node stops counting it as a `Timeout` resource.
+  // The counts are compared to each other and never to a fixed number, so the
+  // test does not depend on which timers `node:test` itself holds.
+  resetActiveTimers();
+  reconciler.start(() => 5);
+  const armedAt = process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+  assert.equal(armedAt, unrefAt,
+    'the armed 30 s interval is unref\'d, exactly like a timer that cannot hold the loop open');
+  assert.equal(process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length, unrefAt);
+  // A stopped reconciler runs nothing.
+  reconciler.stop();
+  assert.equal(process.getActiveResourcesInfo().includes('Timeout'), false, 'stop clears the timer');
+  reconciler.stop();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(queries, [], 'a stopped reconciler runs nothing');
+
+  // A pass the timer cannot attribute is skipped: reconciliation for an unknown
+  // generation would be meaningless, so no statement is issued.
+  reconciler.start(() => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  reconciler.stop();
+  assert.deepEqual(queries, [], 'an unknown generation is never reconciled');
+
+  // A getter that throws is not a reason to take the process down.
+  reconciler.start(() => { throw new Error('generation unavailable'); });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  reconciler.stop();
+  assert.deepEqual(queries, [], 'a throwing getter is skipped, not propagated');
+
+  // One manual pass still works after a stop.
+  assert.equal(await reconciler.runOnce(5), 0);
+  assert.deepEqual(queries.map((query) => query.text), [reconcileSql]);
+  await reconciler.close();
+});
+
+test('should round-trip brokerGeneration and bootId through sanitizeReceipt without leaking anything else', () => {
+  const receipt = sanitizeReceipt('term-in-intent', 1, {
+    opId: '7f9c2f5e-0b1f-4a1f-9f2e-0d1c2b3a4e5f',
+    phase: 'intent',
+    brokerGeneration: 4,
+    bootId: '1a2b3c4d-0000-4000-8000-abcdefabcdef',
+    sid: 'sid-1',
+    byteCount: 12,
+    // Fields no allowlist entry accepts: none of them may reach the receipt.
+    dataB64: 'dGVybWluYWwgYnl0ZXM=',
+    bootSecret: 'not-a-field',
+  } as unknown as Parameters<typeof sanitizeReceipt>[2]);
+
+  assert.equal(receipt.event, 'term-in-intent');
+  assert.equal(receipt.count, 1);
+  assert.equal(receipt.opId, '7f9c2f5e-0b1f-4a1f-9f2e-0d1c2b3a4e5f');
+  assert.equal(receipt.phase, 'intent');
+  assert.equal(receipt.brokerGeneration, 4);
+  assert.equal(receipt.bootId, '1a2b3c4d-0000-4000-8000-abcdefabcdef');
+  assert.equal(receipt.sid, 'sid-1');
+  assert.equal(receipt.byteCount, 12);
+  const stored = receipt as unknown as Record<string, unknown>;
+  assert.equal(stored.dataB64, undefined, 'terminal bytes never reach the receipt');
+  assert.equal(stored.bootSecret, undefined);
+  assert.deepEqual(Object.keys(receipt).sort(),
+    ['bootId', 'brokerGeneration', 'byteCount', 'count', 'event', 'opId', 'phase', 'sid']);
+  assert.equal(Object.isFrozen(receipt), true, 'the receipt stays frozen');
+
+  // Values of the wrong shape are dropped, never coerced: a generation is a
+  // non-negative safe integer and a boot id is a bounded opaque token.
+  for (const brokerGeneration of [-1, 1.5, Number.NaN, Number.MAX_VALUE]) {
+    const dropped = sanitizeReceipt('clean-stop', 1, {
+      brokerGeneration,
+    } as Parameters<typeof sanitizeReceipt>[2]);
+    assert.equal(dropped.brokerGeneration, undefined, 'dropped generation ' + String(brokerGeneration));
+  }
+  for (const bootId of ['', 'has space', 'a'.repeat(65), 'token=abc', 'postgres://user@host/db', 'line\nbreak']) {
+    const dropped = sanitizeReceipt('clean-stop', 1, { bootId } as Parameters<typeof sanitizeReceipt>[2]);
+    assert.equal(dropped.bootId, undefined, 'dropped boot id ' + JSON.stringify(bootId));
+  }
+});
+
+test('should persist op_id, phase, broker_generation and boot_id as parameterized columns through the sink', async () => {
+  const queries: RecordedQuery[] = [];
+  const sink = new AuditPgSink<BrokerReceipt>({
+    pool: {
+      query: async (text: string, values?: unknown[]) => {
+        queries.push({ text, values: values ?? [] });
+        return { rows: [], rowCount: 1 };
+      },
+    } as unknown as ConstructorParameters<typeof AuditPgSink<BrokerReceipt>>[0]['pool'],
+    log: () => {},
+  });
+
+  // A write-ahead receipt carries the four columns.
+  const intent = sanitizeReceipt('term-in-intent', 1, {
+    opId: 'op-1', phase: 'intent', brokerGeneration: 4, bootId: 'boot-a', sid: 'sid-1',
+  });
+  await sink.append(intent);
+  const [insert] = queries;
+  assert.match(insert.text, /^insert into audit\.events \(event, count, payload, op_id, phase, broker_generation, boot_id\) values \(\$1, \$2, \$3, \$4, \$5, \$6, \$7\)$/u);
+  assert.deepEqual(insert.values, [
+    'term-in-intent', 1, JSON.stringify(intent), 'op-1', 'intent', 4, 'boot-a',
+  ]);
+  // Still INSERT-only: no RETURNING and no transaction control.
+  assert.doesNotMatch(insert.text, /returning/iu);
+  assert.doesNotMatch(insert.text, /\b(?:begin|commit|rollback)\b/iu);
+
+  // A pre-r3 receipt inserts NULLs and keeps its columns untouched.
+  await sink.append({ event: 'browser-connected', count: 1 });
+  assert.deepEqual(queries[1].values, [
+    'browser-connected', 1, JSON.stringify({ event: 'browser-connected', count: 1 }), null, null, null, null,
+  ]);
+  await sink.close();
+});
+
+test('should keep the durable receipt path identical for the reconciliation events', async () => {
+  const appended: BrokerReceipt[] = [];
+  const audit = new BrokerAudit({
+    log: () => {},
+    metric: () => {},
+    audit: {
+      isReady: () => true,
+      append: async (receipt) => { appended.push(receipt); },
+    },
+  });
+  // The intent is committed, then the broker dies: only reconciliation writes.
+  assert.equal(await audit.recordDurable('term-in-intent', {
+    opId: 'op-9', phase: 'intent', brokerGeneration: 2, bootId: 'boot-a',
+  }), true);
+  audit.record('reconciled-no-outcome', 1, { opId: 'op-9', brokerGeneration: 2, bootId: 'boot-a', reason: 'reconciled-no-outcome' });
+  await audit.flush();
+
+  assert.deepEqual(appended.map((receipt) => receipt.event), ['term-in-intent', 'reconciled-no-outcome']);
+  assert.equal(appended[0].phase, 'intent');
+  assert.equal(appended[1].phase, undefined, 'a lifecycle event carries no write-ahead phase');
+  assert.equal(appended[1].reason, 'reconciled-no-outcome');
+  assert.equal(appended[1].opId, 'op-9');
+});

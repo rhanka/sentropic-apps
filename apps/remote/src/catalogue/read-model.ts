@@ -28,6 +28,13 @@ export interface CatalogueRow {
   readonly terminalHost?: string;
   readonly instanceId?: string;
   readonly instanceStatus?: 'live' | 'revoked';
+  /**
+   * MONDAY.md r3 §4.3.4 — the instance identity an opt-in is bound to. A `sid`
+   * alone is not enough: `(sid, generation, incarnation)` names one process, so
+   * a restarted CLI behind the same `sid` is `stale`, never the opted-in one.
+   */
+  readonly generation?: number | string;
+  readonly incarnation?: string;
 }
 
 interface CatalogueEnvelope {
@@ -112,6 +119,8 @@ function copyRow(row: CatalogueRow): CatalogueRow {
     terminalHost: row.terminalHost,
     instanceId: row.instanceId,
     instanceStatus: row.instanceStatus,
+    generation: row.generation,
+    incarnation: row.incarnation,
   });
 }
 

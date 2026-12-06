@@ -111,7 +111,13 @@ interface InputSynced extends ChannelAddress {
   evicted: boolean;
 }
 export type Control = TerminalAddress & { t: 'term.ctl' } & (
-  { action: 'acquire'; acquireChallengeId?: string } | { action: 'release'; epoch: number }
+  | {
+      action: 'acquire';
+      acquireChallengeId?: string;
+      /** Forwarded per-lease deadline in server time (MONDAY.md §4.3.2). */
+      leaseExpiresAtMs?: number;
+    }
+  | { action: 'release'; epoch: number }
 );
 export interface Resize extends ChannelAddress {
   t: 'term.resize';
@@ -120,24 +126,86 @@ export interface Resize extends ChannelAddress {
 }
 export interface Stop extends TerminalAddress {
   t: 'term.stop';
+  /** §4.3.7: `term.stop` also needs the explicit confirmation. */
+  confirm?: 'terminate-cli';
 }
 export type Loss = 'taken-back' | 'lost-link' | 'idle-released' | 'released';
+/**
+ * §4.3.2 wire-only loss: the per-lease deadline fired. Deliberately NOT part of
+ * `Loss`: `src/ui` (owned by the UI lane, M-STP-2) keys its copy map by `Loss`,
+ * so the broker emits this value through `leaseExpiredLoss` below and the UI
+ * lane adds its own copy. The wire string is exactly `lease-expired`.
+ */
+export const leaseExpiredLoss = 'lease-expired' as unknown as Loss;
+export type LossOrLeaseExpired = Loss | 'lease-expired';
 export type ControlRefusalReason =
   | StepUpRefusalReason
   | 'v1-timebox-expired'
   | 'timebox-expired'
   | 'audit-unavailable'
   | 'killed'
-  | 'node-quarantined';
+  | 'node-quarantined'
+  | 'recovery-required'
+  | 'refused-state-changed'
+  | 'recovery-unavailable'
+  | 'refused-held'
+  | 'lease-too-short'
+  | 'stale-incarnation'
+  | 'excluded'
+  | 'broker-generation-unconfirmed';
+
+/**
+ * MONDAY.md r3 §2.4 step 0 / §7 item 3 — connection state hint. Zero trust: the
+ * UI only uses it to decide whether to open the popup; the server decides.
+ */
+export interface ConnState {
+  t: 'conn.state';
+  /** Connection level, like `hello` and `kill`: the envelope always carries `ch`. */
+  ch: 0;
+  mode: 'full' | 'restricted';
+  controlGrant: boolean;
+  grantExpiresAtMs?: number;
+  control: 'active' | 'killed' | 'quarantined' | 'recovery-required';
+  persisted: boolean;
+}
+
+/**
+ * §2.4 phase 1: the recovery challenge travels over the live socket only.
+ *
+ * The wire envelope always carries `ch` (`LinkSequence` rejects a record
+ * without it), and a recovery request names no terminal — it is bound to the
+ * connection, not to a channel — so it travels on the connection-level `ch: 0`
+ * that already carries `hello` and `kill`.
+ */
+export type RecoveryOpWire = 'reactivate' | 'resume-after-unclean' | 'unquarantine';
+export interface RecoverRequest {
+  t: 'ctl.recover';
+  ch: 0;
+  op: RecoveryOpWire;
+}
+export interface RecoverState {
+  t: 'ctl.recover.state';
+  ch: 0;
+  op: RecoveryOpWire;
+  state: 'step-up-required' | 'refused';
+  recoveryChallengeId?: string;
+  startTicket?: string;
+  stateGeneration?: number;
+  ticketExpiresAtMs?: number;
+  expiresAtMs?: number;
+  reason?: ControlRefusalReason;
+}
 export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
   { state: 'granted'; epoch: number } |
   { state: Loss; epoch: number } |
-  { state: 'refused-recent-human' | 'refused-held'; epoch?: never } |
+  { state: 'refused-recent-human' | 'refused-held'; reason?: ControlRefusalReason; epoch?: never } |
   {
     state: 'refused-step-up-required';
     reason?: ControlRefusalReason;
     acquireChallengeId?: string;
-    stepUpTargetId?: string;
+    /** r3 §2.4: the single-use ticket that starts the ceremony; never a targetId. */
+    startTicket?: string;
+    ticketExpiresAtMs?: number;
     expiresAtMs?: number;
     epoch?: never;
   }
@@ -149,6 +217,16 @@ interface Exit extends ChannelAddress {
   t: 'term.exit';
   code?: number;
   signal?: string;
+}
+/**
+ * §4.3.4: the workstation emits `term.closed { reason: 'opt-out' }` when
+ * `h2a remote off <sid>` removes the opt-in — the broker closes the browser
+ * subscriptions and revokes the lease at once, never after the next poll.
+ */
+export interface Closed extends ChannelAddress {
+  t: 'term.closed';
+  sid: string;
+  reason?: 'opt-out';
 }
 interface Gap {
   t: 'term.gap';
@@ -166,7 +244,11 @@ export type BrowserErrorCode =
   | 'step-up-required'
   | 'not-controller'
   | 'killed'
-  | 'node-quarantined';
+  | 'node-quarantined'
+  | 'recovery-required'
+  | 'excluded'
+  | 'stale-incarnation'
+  | 'broker-generation-unconfirmed';
 
 export type BrowserRecord =
   | (Open & { nodeId: string })
@@ -176,9 +258,12 @@ export type BrowserRecord =
   | Resize
   | Stop
   | Close
-  | Credit;
+  | Credit
+  | RecoverRequest;
 export type BrowserMessage =
   | CatalogueRecord
+  | ConnState
+  | RecoverState
   | Opened
   | Output
   | InputAck
@@ -188,7 +273,7 @@ export type BrowserMessage =
   | Exit
   | { t: 'err'; ch: number; code: BrowserErrorCode; retryable: boolean };
 export type BrowserFrame = BrowserMessage & { v: 1; s: number };
-export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit;
+export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit | Closed;
 export type TrunkFrame =
   | Open
   | Input
