@@ -1,0 +1,42 @@
+# Overlays replace the host in every rule and the TLS domain. The base stays
+# host-neutral so no tier inherits another tier's name by accident.
+#
+# The admin listener on 9090 is deliberately absent: probes are scraped by the
+# kubelet on the pod's own network, and nothing on the edge may reach /readyz,
+# /livez or /startupz.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: remote
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: 'Host(`remote.invalid`) && Path(`/trunk/v1`)'
+      # The workstation trunk: no compression, and the only route that admits
+      # the large binary frames the mesh carries.
+      middlewares:
+        - name: remote-trunk-no-compression
+      services: &remote-api
+        - name: remote
+          port: 8080
+          passHostHeader: true
+    - kind: Rule
+      match: 'Host(`remote.invalid`) && Path(`/ws/v1`)'
+      # The browser socket carries the same negotiation headers.
+      middlewares:
+        - name: remote-trunk-no-compression
+      services: *remote-api
+    - kind: Rule
+      match: 'Host(`remote.invalid`) && PathPrefix(`/auth/`)'
+      services: *remote-api
+    - kind: Rule
+      match: 'Host(`remote.invalid`) && Path(`/api/v1/kill`)'
+      services: *remote-api
+    - kind: Rule
+      match: 'Host(`remote.invalid`) && PathPrefix(`/enrolment/v1/`)'
+      services: *remote-api
+  tls:
+    secretName: remote-tls
+    domains:
+      - main: remote.invalid

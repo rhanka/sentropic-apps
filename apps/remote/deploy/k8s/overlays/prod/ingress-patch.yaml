@@ -1,0 +1,47 @@
+# Prod tier. The base IngressRoute stays host-neutral, so this patch owns
+# every host occurrence: the routes and the TLS domain must move together or
+# the certificate would be requested for a name no rule serves.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: remote
+spec:
+  routes:
+    - kind: Rule
+      match: 'Host(`remote.sent-tech.ca`) && Path(`/trunk/v1`)'
+      middlewares:
+        - name: remote-trunk-no-compression
+      services:
+        - name: remote
+          port: 8080
+          passHostHeader: true
+    - kind: Rule
+      match: 'Host(`remote.sent-tech.ca`) && Path(`/ws/v1`)'
+      middlewares:
+        - name: remote-trunk-no-compression
+      services:
+        - name: remote
+          port: 8080
+          passHostHeader: true
+    - kind: Rule
+      match: 'Host(`remote.sent-tech.ca`) && PathPrefix(`/auth/`)'
+      services:
+        - name: remote
+          port: 8080
+          passHostHeader: true
+    - kind: Rule
+      match: 'Host(`remote.sent-tech.ca`) && Path(`/api/v1/kill`)'
+      services:
+        - name: remote
+          port: 8080
+          passHostHeader: true
+    - kind: Rule
+      match: 'Host(`remote.sent-tech.ca`) && PathPrefix(`/enrolment/v1/`)'
+      services:
+        - name: remote
+          port: 8080
+          passHostHeader: true
+  tls:
+    secretName: remote-prod-tls
+    domains:
+      - main: remote.sent-tech.ca

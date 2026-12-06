@@ -1,0 +1,133 @@
+# Pre-deploy migration. Runs before the Deployment rolls and exits non-zero if
+# any grant does not hold, so a mis-provisioned database stops the rollout
+# instead of failing later in the app.
+#
+# The SQL is not inlined here: the overlay generates a ConfigMap from
+# `deploy/sql/*.sql`, so the reviewed files are the only source of truth and the
+# Job cannot drift from them.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: remote-migration
+  annotations:
+    # Deleted by the operator before a fresh run; the manifests are not applied
+    # by this lot, so no ArgoCD self-heal is configured yet.
+    helm.sh/hook: pre-install,pre-upgrade
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: remote-migration
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          # Overlays pin the reviewed postgres digest; this placeholder fails
+          # closed until they do.
+          image: postgres:17-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            # The migration DSN names remote_migration: the owning role, never
+            # the application role.
+            - name: MIGRATION_URL_FILE
+              value: /run/remote/credentials/REMOTE_DB_MIGRATION_URL
+            - name: AUDIT_WRITER_URL_FILE
+              value: /run/remote/credentials/REMOTE_AUDIT_APPEND_URL
+            # remote_app is the only role that may move the control-state latch,
+            # so the Job proves its refusals with that DSN.
+            - name: APP_URL_FILE
+              value: /run/remote/credentials/REMOTE_DB_URL
+          command: [sh, -ec]
+          args:
+            - |
+              migration_url="$$(cat "$$MIGRATION_URL_FILE")"
+              for script in /sql/audit-schema.sql /sql/step-up-schema.sql; do
+                printf 'applying %s\n' "$$script"
+                psql "$$migration_url" -v ON_ERROR_STOP=1 -q -f "$$script"
+              done
+
+              # remote_audit_writer is INSERT-only. Probe the three forbidden
+              # statements; each must be refused with `permission denied`.
+              writer_url="$$(cat "$$AUDIT_WRITER_URL_FILE")"
+              for statement in 'UPDATE audit.events SET count = count' \
+                               'DELETE FROM audit.events' \
+                               'TRUNCATE audit.events'; do
+                if out="$$(psql "$$writer_url" -v ON_ERROR_STOP=1 -tA -c "$$statement" 2>&1)"; then
+                  printf 'remote_audit_writer executed: %s\n' "$$statement" >&2
+                  exit 1
+                fi
+                case "$$out" in
+                  *'permission denied'*) ;;
+                  *) printf 'unexpected failure for %s: %s\n' "$$statement" "$$out" >&2; exit 1 ;;
+                esac
+              done
+              printf 'grants verified\n'
+
+              # The control-state latch is rewritten in place by remote_app and
+              # must never be deleted: a role that could empty it would erase the
+              # kill and quarantine record. Probe the two refusals.
+              app_url="$$(cat "$$APP_URL_FILE")"
+              for statement in 'DELETE FROM remote.control_state' \
+                               'TRUNCATE remote.control_state'; do
+                if out="$$(psql "$$app_url" -v ON_ERROR_STOP=1 -tA -c "$$statement" 2>&1)"; then
+                  printf 'remote_app executed: %s\n' "$$statement" >&2
+                  exit 1
+                fi
+                case "$$out" in
+                  *'permission denied'*) ;;
+                  *) printf 'unexpected failure for %s: %s\n' "$$statement" "$$out" >&2; exit 1 ;;
+                esac
+              done
+              printf 'control-state grants verified\n'
+          volumeMounts:
+            - name: remote-credentials
+              mountPath: /run/remote/credentials
+              readOnly: true
+            - name: sql
+              mountPath: /sql
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+      volumes:
+        - name: remote-credentials
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: remote-db-migration
+                  items:
+                    - key: REMOTE_DB_MIGRATION_URL
+                      path: REMOTE_DB_MIGRATION_URL
+              - secret:
+                  name: remote-audit
+                  items:
+                    - key: REMOTE_AUDIT_APPEND_URL
+                      path: REMOTE_AUDIT_APPEND_URL
+              # The application DSN, read only to prove its latch refusals.
+              - secret:
+                  name: remote-db-app
+                  items:
+                    - key: REMOTE_DB_URL
+                      path: REMOTE_DB_URL
+        - name: sql
+          configMap:
+            name: remote-sql

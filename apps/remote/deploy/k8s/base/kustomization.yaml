@@ -3,3 +3,9 @@ kind: Kustomization
 resources:
   - deployment.yaml
   - service.yaml
+  - ingress.yaml
+  - middleware.yaml
+  - networkpolicy.yaml
+  - migration-job.yaml
+  # The SQL ConfigMap is generated next to its sources; see ../../sql/.
+  - ../../sql
