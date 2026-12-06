@@ -4,13 +4,14 @@ import { BrokerAudit } from '../src/audit/broker.ts';
 import type { BrokerReceipt } from '../src/audit/broker.ts';
 import { RemoteBroker } from '../src/broker/broker.ts';
 import type { BrowserFrame, BrowserSession, BrokerSocket, TrunkFrame } from '../src/broker/protocol.ts';
-import { buildOperateAcquireTargetId } from '../src/ports/remote.ts';
+import { buildOperateAcquireTargetId, passkeyFreshAcr } from '../src/ports/remote.ts';
 import type { StepUpConsumeRequest } from '../src/ports/remote.ts';
 import {
   createStepUpGate,
   createUnavailableStepUpProofSource,
   PgStepUpJtiStore,
   stepUpJtiConsumeSql,
+  stepUpJtiPruneSql,
   stepUpJtiSchemaSql,
 } from '../src/server/step-up.ts';
 import type { StepUpPool, StepUpProof, StepUpProofSource } from '../src/server/step-up.ts';
@@ -24,7 +25,7 @@ const loginJti = '99999999-8888-4777-8666-555555555555';
  * In-memory pool emulating `remote.step_up_jti` PK uniqueness and
  * `INSERT ... ON CONFLICT (jti) DO NOTHING RETURNING jti`.
  */
-function createFakePgPool() {
+function createFakePgPool(clockNow: () => number = () => Date.now()) {
   const table = new Map<string, { consumedAt: string; expiresAt: string }>();
   const queries: { sql: string; values: unknown[] }[] = [];
   let failWrites = false;
@@ -44,8 +45,11 @@ function createFakePgPool() {
         table.set(jti, { consumedAt, expiresAt });
         return { rows: [{ jti }], rowCount: 1 };
       }
-      if (sql.startsWith('delete from remote.step_up_jti')) {
-        const [cutoff] = values as [string];
+      if (sql === stepUpJtiPruneSql) {
+        // The restricted SECURITY DEFINER purge function: the pool only ever
+        // sees the scalar call, never a table DELETE. Emulate its fixed
+        // predicate (expires_at < now() - 1 hour) with the store's clock.
+        const cutoff = new Date(clockNow() - 3_600_000).toISOString();
         let deleted = 0;
         for (const [jti, row] of table) {
           if (row.expiresAt <= cutoff) {
@@ -53,7 +57,8 @@ function createFakePgPool() {
             deleted += 1;
           }
         }
-        return { rows: [], rowCount: deleted };
+        // A scalar select arrives as the first column of the first row.
+        return { rows: [{ remote_purge_expired_stepup_jtis: deleted }], rowCount: 1 };
       }
       throw new Error('Unexpected SQL: ' + sql);
     }) as StepUpPool['query'],
@@ -89,7 +94,7 @@ test('should declare remote.step_up_jti schema and atomic INSERT ON CONFLICT DO 
 test('should consume a bound step-up proof once and refuse replays, mismatches, loginJti, expiry, and outages', async () => {
   const clock = new Clock();
   clock.advance(1_700_000_000_000);
-  const pg = createFakePgPool();
+  const pg = createFakePgPool(() => clock.now());
   const store = new PgStepUpJtiStore({ pool: pg.pool, now: () => clock.now() });
   const proofSource = new FakeProofSource();
   const gate = createStepUpGate({ proofSource, jtiStore: store, clock });
@@ -116,6 +121,7 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
     purpose: 'operate-acquire',
     targetId: targetA,
     binding: { kind: 'connection', value: 'conn_a' },
+    acr: passkeyFreshAcr,
     expiresAtMs: clock.now() + 60_000,
   });
   assert.deepEqual(await gate.consumeStepUpProof(req), { ok: false, reason: 'step-up-already-consumed' });
@@ -136,10 +142,28 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
       purpose: 'operate-acquire',
       targetId: targetA,
       binding: { kind: 'connection', value: 'conn_a' },
+      acr: passkeyFreshAcr,
       expiresAtMs: clock.now() + 60_000,
       ...bad,
     });
     assert.deepEqual(await gate.consumeStepUpProof(req), { ok: false, reason: 'step-up-target-mismatch' });
+  }
+  assert.equal(pg.table.size, 0);
+
+  // 3b. SAT-03: any acr other than the exact wire value is refused — including
+  // the bare prose nickname `passkey-fresh` — and nothing is consumed.
+  for (const badAcr of ['passkey-fresh', 'urn:sentropic:loa:passkey-Fresh', '']) {
+    proofSource.put('site-1', {
+      jti: jtiA,
+      siteSessionId: 'site-1',
+      userId: 'owner-1',
+      purpose: 'operate-acquire',
+      targetId: targetA,
+      binding: { kind: 'connection', value: 'conn_a' },
+      acr: badAcr,
+      expiresAtMs: clock.now() + 60_000,
+    });
+    assert.deepEqual(await gate.consumeStepUpProof(req), { ok: false, reason: 'step-up-required' });
   }
   assert.equal(pg.table.size, 0);
 
@@ -151,6 +175,7 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
     purpose: 'operate-acquire',
     targetId: targetA,
     binding: { kind: 'connection', value: 'conn_a' },
+    acr: passkeyFreshAcr,
     expiresAtMs: clock.now(),
   });
   assert.deepEqual(await gate.consumeStepUpProof(req), { ok: false, reason: 'step-up-expired' });
@@ -164,6 +189,7 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
     purpose: 'operate-acquire',
     targetId: targetA,
     binding: { kind: 'connection', value: 'conn_a' },
+    acr: passkeyFreshAcr,
     expiresAtMs: clock.now() + 120_000,
   });
   const ok = await gate.consumeStepUpProof(req);
@@ -185,6 +211,7 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
     purpose: 'operate-acquire',
     targetId: targetB,
     binding: { kind: 'connection', value: 'conn_b' },
+    acr: passkeyFreshAcr,
     expiresAtMs: clock.now() + 120_000,
   });
   const req2: StepUpConsumeRequest = {
@@ -208,8 +235,12 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
   pg.setFail(false);
   assert.equal(await store.isReady(), true);
 
-  // 8. Prune removes expired rows only.
+  // 8. Prune goes through the restricted function and removes only rows past
+  // its own 1-hour retention window; recently expired rows stay readable.
   clock.advance(120_001);
+  assert.equal(await store.pruneExpired(), 0);
+  assert.equal(pg.table.size, 2);
+  clock.advance(3_600_000);
   assert.equal(await store.pruneExpired(), 2);
   assert.equal(pg.table.size, 0);
 
@@ -224,7 +255,7 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
 test('should bind step-up strictly to connectionId and isolate concurrent sockets sharing the same cookie (S1 / SAT-02)', async () => {
   const clock = new Clock();
   clock.advance(1_700_000_000_000);
-  const pg = createFakePgPool();
+  const pg = createFakePgPool(() => clock.now());
   const store = new PgStepUpJtiStore({ pool: pg.pool, now: () => clock.now() });
   const proofSource = new FakeProofSource();
   const gate = createStepUpGate({ proofSource, jtiStore: store, clock });
@@ -288,7 +319,7 @@ test('should bind step-up strictly to connectionId and isolate concurrent socket
     v: 1, s: 1, t: 'cat.snapshot.part', ch: 1, catSeq: 1, nodeId: 'ws-1', snapId: 's1', part: 0,
     rows: [{
       sid: 'sess-1', name: 'main', workspaceLabel: 'repo', cliHost: 'claude',
-      workStatus: 'idle', terminalHost: 'h2a', updatedAt: '2026-12-05T19:00:00.000Z', operable: true,
+      workStatus: 'idle', terminalHost: 'h2a', updatedAt: '2026-12-05T19:00:00.000Z', operable: true, generation: 1, incarnation: 'inc-1',
     }],
   }, 260);
   trunk.receive({
@@ -329,10 +360,11 @@ test('should bind step-up strictly to connectionId and isolate concurrent socket
   assert.equal(chalFrame.state, 'refused-step-up-required');
   assert.equal(chalFrame.reason, 'step-up-required');
   assert.ok(chalFrame.acquireChallengeId);
-  assert.equal(
-    chalFrame.stepUpTargetId,
-    buildOperateAcquireTargetId('remote-preprod', browserA.connectionId, chalFrame.acquireChallengeId),
-  );
+  // r3 §2.4: no `stepUpTargetId` on the wire; the challenge carries the
+  // single-use `startTicket`, and the targetId is derived server-side only.
+  assert.equal(chalFrame.stepUpTargetId, undefined);
+  assert.match(String(chalFrame.startTicket), /^[A-Za-z0-9_-]{22}$/u);
+  const targetA2 = buildOperateAcquireTargetId('remote-preprod', browserA.connectionId, chalFrame.acquireChallengeId!);
   assert.equal(trunkFrames.filter((f) => f.t === 'term.ctl').length, 0);
 
   // 2. Owner completes step-up for connectionId_A and retries with acquireChallengeId.
@@ -341,8 +373,9 @@ test('should bind step-up strictly to connectionId and isolate concurrent socket
     siteSessionId: 'site-1',
     userId: 'owner-1',
     purpose: 'operate-acquire',
-    targetId: chalFrame.stepUpTargetId!,
+    targetId: targetA2,
     binding: { kind: 'connection', value: browserA.connectionId },
+    acr: passkeyFreshAcr,
     expiresAtMs: clock.now() + 300_000,
     authorizationExpiresAtMs: session.expiresAt,
   });
@@ -355,6 +388,8 @@ test('should bind step-up strictly to connectionId and isolate concurrent socket
   assert.ok(forwardedCtl);
   // acquireChallengeId must be stripped on the trunk hop!
   assert.equal('acquireChallengeId' in forwardedCtl, false);
+  // §4.3.2 / §7 item 8: the forwarded acquire carries the per-lease deadline.
+  assert.equal(typeof forwardedCtl.leaseExpiresAtMs, 'number');
   trunk.receive({
     t: 'term.ctl.state', ch: trunkChA, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
     state: 'granted', epoch: 1,

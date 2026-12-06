@@ -1,9 +1,11 @@
 import type { BrokerAudit } from '../audit/broker.ts';
 import { RemoteBroker } from '../broker/broker.ts';
+import type { RecoveryChallenge } from '../broker/broker.ts';
 import { systemClock } from '../broker/protocol.ts';
 import type {
   BrowserFrame, BrowserRecord, BrowserSession, BrokerClock, BrokerSocket, TrunkFrame, TrunkRecord,
 } from '../broker/protocol.ts';
+import type { RedeemResult } from '../auth/step-up-start.ts';
 import type { CatalogueAttachment } from '../catalogue/read-model.ts';
 import { remoteMounts } from '../ports/remote.ts';
 import type { SiteLoginPort, StepUpGatePort, TrunkUpgradePort } from '../ports/remote.ts';
@@ -52,6 +54,10 @@ interface Options<Router> {
   v1ExpiresAtMs?: number;
   controlState?: ControlStateStore;
   onAuditUnavailable?: () => void;
+  /** §4.3.9: `false` while the broker generation is unconfirmed. */
+  isGenerationConfirmed?: () => boolean;
+  /** M8: auth-hono 0.19.0 `revokeStepUpAuthorizations`, called on restrictive transitions. */
+  revokeStepUpAuthorizations?: (siteSessionId: string) => void;
 }
 
 function hasSessionCookie(request: Request, name: string): boolean {
@@ -74,6 +80,8 @@ export function createRemoteServer<Router>(options: Options<Router>) {
     v1ExpiresAtMs: options.v1ExpiresAtMs,
     controlState: options.controlState,
     onAuditUnavailable: options.onAuditUnavailable,
+    isGenerationConfirmed: options.isGenerationConfirmed,
+    revokeStepUpAuthorizations: options.revokeStepUpAuthorizations,
   });
   siteLogin.mount(root, remoteMounts.siteLogin);
   browser.install(browserPath, async (request, socket, previousConnectionId) => {
@@ -97,11 +105,23 @@ export function createRemoteServer<Router>(options: Options<Router>) {
     remoteMounts.trunk);
   return {
     isAccepting: () => broker.isAccepting(),
+    /** §4.3.2: the 1 s deadline sweep, driven by the composition root. */
+    sweep: () => broker.sweep(),
     isAuditHealthy: () => broker.isAuditHealthy(),
     resetAuditHealthy: () => broker.resetAuditHealthy(),
     releaseAllLeases: () => broker.releaseAllLeases(),
     killAll: () => broker.killAll(),
     logout: (id: string) => broker.logout(id),
     drain: () => broker.drain(),
+    /** §4.3.4 / SAT-19: `h2a remote off <sid>` — close subscriptions, revoke the lease. */
+    revokeShare: (sid: string) => broker.revokeShare(sid),
+    /** §4.3.9: re-read durable state and republish `conn.state`; closes the trunk on a latch. */
+    refreshConnState: () => broker.refreshConnState(),
+    closeTrunk: () => broker.closeTrunk(),
+    /** §2.4 phase 1/3: the recovery challenge exchange lives on the broker. */
+    takeRecoveryChallenge: (id: string): RecoveryChallenge | undefined => broker.takeRecoveryChallenge(id),
+    isConnectionLive: (connectionId: string, siteSessionId: string): boolean =>
+      broker.isConnectionLive(connectionId, siteSessionId),
+    redeemStartTicket: (ticket: unknown): RedeemResult => broker.redeemStartTicket(ticket),
   };
 }

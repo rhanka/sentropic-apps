@@ -6,8 +6,9 @@ import { BrokerAudit } from '../src/audit/broker.ts';
 import type { BrokerReceipt } from '../src/audit/broker.ts';
 import { RemoteBroker } from '../src/broker/broker.ts';
 import type { BrowserFrame, BrowserSession, BrokerSocket, TrunkFrame } from '../src/broker/protocol.ts';
-import { buildOperateAcquireTargetId } from '../src/ports/remote.ts';
+import { buildOperateAcquireTargetId, buildRecoveryTargetId, passkeyFreshAcr } from '../src/ports/remote.ts';
 import type { StepUpConsumeRequest } from '../src/ports/remote.ts';
+import { createStubStepUpCeremonyBackend } from '../src/auth/auth-hono-adapter.ts';
 import { mountControlRoutes } from '../src/server/control-routes.ts';
 import { computeKeyFingerprint, InMemoryControlStateStore } from '../src/server/control-state-store.ts';
 import { createSiteLoginAdapter } from '../src/server/site-login-adapter.ts';
@@ -64,7 +65,7 @@ class MemoryProofSource implements StepUpProofSource {
   }
 }
 
-function makeBrokerHarness(options: { readonly auditTimeoutMs?: number } = {}) {
+function makeBrokerHarness(options: { readonly auditTimeoutMs?: number; readonly sessionExpiresAtMs?: number } = {}) {
   const clock = new Clock();
   clock.advance(startMs);
   const jtiStore = createFakeJtiStore(clock);
@@ -116,7 +117,7 @@ function makeBrokerHarness(options: { readonly auditTimeoutMs?: number } = {}) {
       v: 1, s: 1, t: 'cat.snapshot.part', ch: 1, catSeq: 1, nodeId: 'ws-1', snapId: 's1', part: 0,
       rows: [{
         sid: 'sess-1', name: 'main', workspaceLabel: 'repo', cliHost: 'claude',
-        workStatus: 'idle', terminalHost: 'h2a', updatedAt: '2026-12-07T12:00:00.000Z', operable: true,
+        workStatus: 'idle', terminalHost: 'h2a', updatedAt: '2026-12-07T12:00:00.000Z', operable: true, generation: 1, incarnation: 'inc-1',
       }],
     }, 260);
     trunk.receive({
@@ -127,7 +128,7 @@ function makeBrokerHarness(options: { readonly auditTimeoutMs?: number } = {}) {
 
   const session: BrowserSession = {
     siteSessionId: 'site-1',
-    expiresAt: startMs + 8 * 3_600_000,
+    expiresAt: options.sessionExpiresAtMs ?? startMs + 8 * 3_600_000,
     meshId: 'remote-preprod',
     tenantId: 'sentropic',
     userId: 'owner-1',
@@ -178,11 +179,11 @@ function makeBrokerHarness(options: { readonly auditTimeoutMs?: number } = {}) {
       siteSessionId: session.siteSessionId,
       userId: session.userId,
       purpose: 'operate-acquire',
-      targetId: chal.stepUpTargetId!,
+      targetId: buildOperateAcquireTargetId('remote-preprod', client.conn.connectionId, chal.acquireChallengeId!),
       binding: { kind: 'connection', value: client.conn.connectionId },
       expiresAtMs: clock.now() + 300_000,
       authorizationExpiresAtMs: session.expiresAt,
-      acr: 'passkey-fresh',
+      acr: passkeyFreshAcr,
       amr: ['hwk', 'user', 'mfa'],
       authTime: Math.floor(clock.now() / 1000),
       issuedAtMs: clock.now(),
@@ -235,6 +236,7 @@ test('SAT-01 & SAT-03: single-use challenge & jti, loginJti reuse, auth_time/acr
   for (const [label, badProof, expectedReason] of [
     ['loginJti reuse', { jti: loginJti }, 'step-up-already-consumed'],
     ['wrong acr', { jti: jti1, acr: 'password' }, 'step-up-required'],
+    ['bare acr nickname is refused (SAT-03)', { jti: jti1, acr: 'passkey-fresh' }, 'step-up-required'],
     ['missing hwk in amr', { jti: jti1, amr: ['user', 'mfa'] }, 'step-up-required'],
     ['auth_time older than 5 min', { jti: jti1, authTime: nowSec - 301 }, 'step-up-expired'],
     ['auth_time before step-up issued', { jti: jti1, issuedAtMs: h.clock.now(), authTime: nowSec - 10 }, 'step-up-expired'],
@@ -248,7 +250,7 @@ test('SAT-01 & SAT-03: single-use challenge & jti, loginJti reuse, auth_time/acr
       targetId,
       binding: { kind: 'connection', value: a.conn.connectionId },
       expiresAtMs: h.clock.now() + 300_000,
-      acr: 'passkey-fresh',
+      acr: passkeyFreshAcr,
       amr: ['hwk', 'user', 'mfa'],
       authTime: nowSec,
       issuedAtMs: h.clock.now(),
@@ -268,7 +270,7 @@ test('SAT-01 & SAT-03: single-use challenge & jti, loginJti reuse, auth_time/acr
     targetId,
     binding: { kind: 'connection', value: a.conn.connectionId },
     expiresAtMs: h.clock.now() + 300_000,
-    acr: 'passkey-fresh',
+    acr: passkeyFreshAcr,
     amr: ['hwk', 'user', 'mfa'],
     authTime: nowSec,
     issuedAtMs: h.clock.now(),
@@ -322,7 +324,8 @@ test('SAT-02 & SAT-12: stolen-cookie connection isolation and release/kill vs te
     t: 'term.ctl.state', ch: trunkChA, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
     state: 'granted', epoch: 2,
   });
-  a.conn.receive({ t: 'term.stop', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1' });
+  // §4.3.7: term.stop also needs the explicit confirmation flag.
+  a.conn.receive({ t: 'term.stop', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', confirm: 'terminate-cli' });
   await new Promise((r) => setTimeout(r, 15));
   const stopFrame = h.trunkFrames.findLast((f) => f.t === 'term.stop');
   assert.ok(stopFrame && stopFrame.t === 'term.stop');
@@ -347,10 +350,10 @@ test('SAT-04: active-connection and input timebox expiry (REMOTE_V1_EXPIRES_AT a
   await h1.broker.drain();
 
   // Part 2: REMOTE_V1_EXPIRES_AT mid-lease refuses term.in, releases lease, and closes both hops.
-  const h2 = makeBrokerHarness();
+  // The session outlives the v1 timebox so the v1 deadline is the one that fires.
+  const h2 = makeBrokerHarness({ sessionExpiresAtMs: v1ExpiresAtMs + 60_000 });
   h2.clock.advance(v1ExpiresAtMs - startMs - 60_000);
-  const lateSession: BrowserSession = { ...h2.session, expiresAt: h2.clock.now() + 8 * 3_600_000 };
-  const a2 = h2.connectBrowser(lateSession);
+  const a2 = h2.connectBrowser();
   const ch2 = h2.openChannel(a2.conn)!;
   await h2.acquireWithStepUp(a2, ch2, jti2, 1);
   h2.clock.advance(60_000);
@@ -482,7 +485,7 @@ test('SAT-06: write-ahead audit outage fails mutating ops closed, releases lease
   await drained;
 });
 
-test('SAT-07, SAT-09 & SAT-11: 2FA-gated reactivate, revokeKey permanence, quarantine recovery, and CSWSH guards', async () => {
+test('SAT-07, SAT-09 & SAT-11: 2FA-gated recovery over the live socket, revokeKey permanence, quarantine recovery, CSWSH guards', async () => {
   const clock = new Clock();
   clock.advance(startMs);
   const jtiStore = createFakeJtiStore(clock);
@@ -494,6 +497,14 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated reactivate, revokeKey permanence, quara
     log: () => {},
     metric: () => {},
     audit: { isReady: () => true, append: async (r) => { auditRows.push(r); } },
+  });
+  const broker = new RemoteBroker(clock, audit, {
+    stepUpGate,
+    durableAudit: true,
+    termInBatchMs: 0,
+    v1ExpiresAtMs,
+    controlState,
+    isGenerationConfirmed: () => true,
   });
 
   const app = new Hono();
@@ -522,10 +533,18 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated reactivate, revokeKey permanence, quara
     ownerUserId: 'owner-1',
     audit,
     kill: async ({ revokeKey }) => {
-      await controlState.kill({
+      // §4.3.8: restrictive, in memory first (0 ms), persisted in background.
+      const restricted = await controlState.restrict('killed', {
         reason: 'owner-kill',
         ...(revokeKey ? { revokeKeyFingerprint: keyFingerprint } : {}),
       });
+      // §4.3.3: the answer reports fenced / persisted / workstationAcked separately.
+      return {
+        fenced: true,
+        persisted: restricted.persisted,
+        workstationAcked: false,
+        stateGeneration: String(restricted.stateGeneration),
+      };
     },
   });
   siteLogin.mount(app, { path: '/auth', stepUp: { method: 'POST', path: '/auth/step-up' } });
@@ -539,11 +558,75 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated reactivate, revokeKey permanence, quara
     audit,
     controlState,
     stepUpGate,
+    stepUpCeremony: createStubStepUpCeremonyBackend(),
+    recovery: {
+      takeRecoveryChallenge: (id) => broker.takeRecoveryChallenge(id),
+      isConnectionLive: (connectionId, siteSessionId) => broker.isConnectionLive(connectionId, siteSessionId),
+      redeemStartTicket: (ticket) => broker.redeemStartTicket(ticket),
+    },
+    isGenerationConfirmed: () => true,
     verifyOwnerSession: (req) => siteLogin.verifyOwnerSession(req),
     clock,
   });
 
+  function connectWs() {
+    const frames: BrowserFrame[] = [];
+    const socket: BrokerSocket<BrowserFrame> = {
+      write: (frame) => { frames.push(frame); return true; },
+      flush: () => Promise.resolve(),
+      close: () => {},
+    };
+    const conn = broker.connectBrowser({
+      siteSessionId: 'site-1',
+      expiresAt: startMs + 8 * 3_600_000,
+      meshId: 'remote-preprod',
+      tenantId: 'sentropic',
+      userId: 'owner-1',
+      loginJti,
+    }, socket)!;
+    return { conn, frames };
+  }
+
+  /** §2.4 frozen recovery contract: challenge over the live socket, execute over HTTP. */
+  async function requestRecoveryChallenge(op: 'reactivate' | 'resume-after-unclean' | 'unquarantine') {
+    const ws = connectWs();
+    ws.conn.receive({ t: 'ctl.recover', ch: 0, op });
+    const chal = ws.frames.findLast((f) => f.t === 'ctl.recover.state');
+    assert.ok(chal && chal.t === 'ctl.recover.state' && chal.state === 'step-up-required' && chal.recoveryChallengeId);
+    assert.match(String(chal.startTicket), /^[A-Za-z0-9_-]{22}$/u);
+    return { ws, chal };
+  }
+
+  async function executeRecovery(
+    op: 'reactivate' | 'unquarantine',
+    ws: ReturnType<typeof connectWs>,
+    chal: Extract<BrowserFrame, { t: 'ctl.recover.state' }>,
+    jti: string,
+    path: '/api/v1/reactivate' | '/api/v1/quarantine/recover',
+  ) {
+    proofSource.put({
+      jti,
+      siteSessionId: 'site-1',
+      userId: 'owner-1',
+      purpose: 'anomaly-step-up',
+      targetId: buildRecoveryTargetId('remote-preprod', op, ws.conn.connectionId, chal.recoveryChallengeId!, chal.stateGeneration!),
+      binding: { kind: 'connection', value: ws.conn.connectionId },
+      expiresAtMs: clock.now() + 300_000,
+      acr: passkeyFreshAcr,
+      amr: ['hwk', 'user', 'mfa'],
+      authTime: Math.floor(clock.now() / 1000),
+      issuedAtMs: clock.now(),
+    });
+    return app.fetch(new Request(origin + path, {
+      method: 'POST',
+      headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ recoveryChallengeId: chal.recoveryChallengeId }),
+    }));
+  }
+
   // SAT-11: CSWSH origin & duplicate cookie checks on every POST control route.
+  // `POST /auth/step-up/start` answers the single generic 400 for every failure
+  // (§2.4: the route is not an oracle), so its origin/cookie failures are 400.
   for (const path of ['/api/v1/kill', '/api/v1/reactivate', '/api/v1/quarantine/recover']) {
     const noOrigin = await app.fetch(new Request(origin + path, { method: 'POST', headers: { cookie: validCookie } }));
     assert.equal(noOrigin.status, 403, path + ' missing origin');
@@ -558,74 +641,54 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated reactivate, revokeKey permanence, quara
     }));
     assert.equal(dupCookie.status, 401, path + ' duplicate cookie');
   }
-
-  // SAT-07 part A: kill -> 2FA reactivate succeeds when key was NOT revoked.
-  assert.equal((await app.fetch(new Request(origin + '/api/v1/kill', {
-    method: 'POST', headers: { origin, cookie: validCookie },
-  }))).status, 200);
-  assert.equal(controlState.snapshot().state, 'killed');
-
-  const chalRes = await app.fetch(new Request(origin + '/api/v1/reactivate', {
-    method: 'POST', headers: { origin, cookie: validCookie },
-  }));
-  assert.equal(chalRes.status, 428);
-  const chalBody = await chalRes.json() as { challengeId: string; stepUpTargetId: string };
-  proofSource.put({
-    jti: jti1,
-    siteSessionId: 'site-1',
-    userId: 'owner-1',
-    purpose: 'anomaly-step-up',
-    targetId: chalBody.stepUpTargetId,
-    binding: { kind: 'connection', value: 'reactivate:' + chalBody.challengeId },
-    expiresAtMs: clock.now() + 300_000,
-  });
-  const reactivateOk = await app.fetch(new Request(origin + '/api/v1/reactivate', {
+  for (const headers of [
+    { cookie: validCookie },
+    { origin: 'https://remote.sent-tech.ca', cookie: validCookie },
+    { origin, cookie: `${validCookie}; ${cookieName}=evil` },
+  ]) {
+    const startRes = await app.fetch(new Request(origin + '/auth/step-up/start', { method: 'POST', headers }));
+    assert.equal(startRes.status, 400);
+    assert.equal((await startRes.json() as { code: string }).code, 'step-up-start-refused');
+  }
+  // ADDENDUM 12:05: the library route is disabled under `stepUpInitiation: 'programmatic'`.
+  const libRoute = await app.fetch(new Request(origin + '/auth/step-up', {
     method: 'POST',
     headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
-    body: JSON.stringify({ challengeId: chalBody.challengeId }),
+    body: JSON.stringify({ purpose: 'operate-acquire', targetId: 'mesh:conn:chal' }),
   }));
+  assert.equal(libRoute.status, 404);
+  assert.equal((await libRoute.json() as { code: string }).code, 'step_up_route_disabled');
+
+  // SAT-07 part A: kill answers fenced/persisted/workstationAcked separately, then 2FA reactivate succeeds.
+  const killRes = await app.fetch(new Request(origin + '/api/v1/kill', {
+    method: 'POST', headers: { origin, cookie: validCookie },
+  }));
+  assert.equal(killRes.status, 200);
+  const killBody = await killRes.json() as { fenced: boolean; persisted: boolean; workstationAcked: boolean; stateGeneration: string | null };
+  assert.equal(killBody.fenced, true);
+  assert.equal(typeof killBody.stateGeneration, 'string');
+  assert.equal(controlState.snapshot().mode, 'killed');
+
+  const react = await requestRecoveryChallenge('reactivate');
+  const reactivateOk = await executeRecovery('reactivate', react.ws, react.chal, jti1, '/api/v1/reactivate');
   assert.equal(reactivateOk.status, 200);
   assert.equal(controlState.isOperational(), true);
 
-  // SAT-09 part A: unconfirmed quarantine cannot be cleared via /api/v1/reactivate,
-  // and recovers cleanly via /api/v1/quarantine/recover after 2FA.
-  await controlState.quarantineDuplicate({
-    reason: 'duplicate-connection',
-    keyFingerprint,
-    simultaneousCustodyConfirmed: false,
-  });
-  const wrongEndpointChal = await (await app.fetch(new Request(origin + '/api/v1/reactivate', {
-    method: 'POST', headers: { origin, cookie: validCookie },
-  }))).json() as { challengeId: string };
+  // SAT-09 part A: an unquarantine challenge cannot be executed via /api/v1/reactivate...
+  await controlState.restrict('quarantined', { reason: 'duplicate-connection' });
+  const wrong = await requestRecoveryChallenge('unquarantine');
   const wrongEndpointRes = await app.fetch(new Request(origin + '/api/v1/reactivate', {
     method: 'POST',
     headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
-    body: JSON.stringify({ challengeId: wrongEndpointChal.challengeId }),
+    body: JSON.stringify({ recoveryChallengeId: wrong.chal.recoveryChallengeId }),
   }));
-  assert.equal(wrongEndpointRes.status, 409);
-  assert.equal((await wrongEndpointRes.json() as { code: string }).code, 'invalid-state');
-  assert.equal(controlState.snapshot().state, 'quarantined');
+  assert.equal(wrongEndpointRes.status, 403);
+  assert.equal((await wrongEndpointRes.json() as { code: string }).code, 'step-up-target-mismatch');
+  assert.equal(controlState.snapshot().mode, 'quarantined');
 
-  const qChalRes = await app.fetch(new Request(origin + '/api/v1/quarantine/recover', {
-    method: 'POST', headers: { origin, cookie: validCookie },
-  }));
-  assert.equal(qChalRes.status, 428);
-  const qChal = await qChalRes.json() as { challengeId: string; stepUpTargetId: string };
-  proofSource.clear();
-  proofSource.put({
-    jti: jti2,
-    siteSessionId: 'site-1',
-    userId: 'owner-1',
-    purpose: 'anomaly-step-up',
-    targetId: qChal.stepUpTargetId,
-    binding: { kind: 'connection', value: 'unquarantine:' + qChal.challengeId },
-    expiresAtMs: clock.now() + 300_000,
-  });
-  const qRecoverOk = await app.fetch(new Request(origin + '/api/v1/quarantine/recover', {
-    method: 'POST',
-    headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
-    body: JSON.stringify({ challengeId: qChal.challengeId }),
-  }));
+  // ...and recovers cleanly via /api/v1/quarantine/recover after 2FA.
+  const q = await requestRecoveryChallenge('unquarantine');
+  const qRecoverOk = await executeRecovery('unquarantine', q.ws, q.chal, jti2, '/api/v1/quarantine/recover');
   assert.equal(qRecoverOk.status, 200);
   assert.equal(controlState.isOperational(), true);
 
@@ -637,28 +700,15 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated reactivate, revokeKey permanence, quara
   }))).status, 200);
   assert.equal(controlState.isKeyRevoked(keyFingerprint), true);
 
-  const revChalRes = await app.fetch(new Request(origin + '/api/v1/reactivate', {
-    method: 'POST', headers: { origin, cookie: validCookie },
-  }));
-  const revChal = await revChalRes.json() as { challengeId: string; stepUpTargetId: string };
-  proofSource.clear();
-  proofSource.put({
-    jti: jti3,
-    siteSessionId: 'site-1',
-    userId: 'owner-1',
-    purpose: 'anomaly-step-up',
-    targetId: revChal.stepUpTargetId,
-    binding: { kind: 'connection', value: 'reactivate:' + revChal.challengeId },
-    expiresAtMs: clock.now() + 300_000,
-  });
-  const revBlocked = await app.fetch(new Request(origin + '/api/v1/reactivate', {
-    method: 'POST',
-    headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
-    body: JSON.stringify({ challengeId: revChal.challengeId }),
-  }));
+  const rev = await requestRecoveryChallenge('reactivate');
+  const revBlocked = await executeRecovery('reactivate', rev.ws, rev.chal, jti3, '/api/v1/reactivate');
   assert.equal(revBlocked.status, 409);
   assert.equal((await revBlocked.json() as { code: string }).code, 'public-key-revoked');
   assert.equal(controlState.isOperational(), false);
+  // No transition ever removes the fingerprint.
+  assert.equal(controlState.snapshot().revokedNodeFingerprints.includes(keyFingerprint), true);
+  await broker.drain();
+  clock.advance(5_000);
 });
 
 test('SAT-08 & SAT-10 (broker side): clean drain/restart drops grants to observe-only and taken-back fences stale epochs', async () => {

@@ -318,8 +318,8 @@ test('should close active trunk within 1 s when REMOTE_V1_EXPIRES_AT is reached 
   assert.equal(peer.closeCodes.length, 1);
 });
 
-test('should quarantine duplicate workstation key and burn keyId on proven simultaneous custody (Review #7 / S6)', async () => {
-  const { adapter, clock, controlState } = harness();
+test('should quarantine duplicate workstation key and burn keyId when the prior link answers the probe (Review #7 / S6)', async () => {
+  const { adapter, clock, controlState, events } = harness();
   const l1 = completeH2aHandshake(adapter).peer;
   assert.equal(adapter.activeLinkCount(), 1);
 
@@ -332,19 +332,20 @@ test('should quarantine duplicate workstation key and burn keyId on proven simul
   assert.equal(l2.records().some((f) => f.t === 'ready'), false);
   assert.equal(l2.last('err').code, 'node-quarantined');
   assert.equal(l2.closeCodes[0], 1008);
-  assert.equal(controlState.snapshot().state, 'quarantined');
+  assert.equal(controlState.snapshot().mode, 'quarantined');
 
   // L1 receives a 22-char probeId ping to test simultaneous custody.
   const probePing = l1.records().filter((f) => f.t === 'ping' && typeof f.probeId === 'string').at(-1);
   assert.ok(probePing, 'L1 must receive a probeId ping');
   assert.match(String(probePing.probeId), base64Url22Re);
 
-  // L1 echoes probeId -> simultaneous custody confirmed -> key permanently burned!
+  // L1 echoes probeId -> overlapping connections observed (priorLinkResponsive) -> key burned as a conservative availability choice.
   l1.send({ v: 1, t: 'pong', ch: 0, s: 3, at: probePing.at, probeId: probePing.probeId });
-  assert.equal(l1.last('revoked').reason, 'proven-custody');
+  assert.equal(l1.last('revoked').reason, 'duplicate-overlap');
   assert.equal(l1.closeCodes[0], 1008);
   assert.equal(adapter.activeLinkCount(), 0);
-  assert.equal(controlState.snapshot().simultaneousCustodyConfirmed, true);
+  assert.equal(controlState.snapshot().overlapObserved, true);
+  assert.equal(events.includes('duplicate-key-quarantined'), true);
   assert.equal(controlState.isKeyRevoked(keyFingerprint), true);
 
   // Reconnect with the burned key is rejected before ready.
@@ -369,8 +370,8 @@ test('should quarantine without burning key when L1 does not answer 2 s probeId 
   clock.advance(2_000);
   assert.equal(l1.closeCodes[0], 1008);
   assert.equal(adapter.activeLinkCount(), 0);
-  assert.equal(controlState.snapshot().state, 'quarantined');
-  assert.equal(controlState.snapshot().simultaneousCustodyConfirmed, false);
+  assert.equal(controlState.snapshot().mode, 'quarantined');
+  assert.equal(controlState.snapshot().overlapObserved, false);
   assert.equal(controlState.isKeyRevoked(keyFingerprint), false);
 
   // Subsequent reconnect is refused with node-quarantined until 2FA recovery.
@@ -388,7 +389,7 @@ test('should order kill -> bye (1.5 s cap) and reject reconnects before ready (S
   // kill frame sent immediately, TCP not closed yet while waiting for workstation bye.
   assert.equal(l1.last('kill').ch, 0);
   assert.equal(l1.closeCodes.length, 0);
-  assert.equal(controlState.snapshot().state, 'killed');
+  assert.equal(controlState.snapshot().mode, 'killed');
 
   // Workstation acknowledges with bye -> socket closes promptly before 1.5 s.
   l1.send({ v: 1, t: 'bye', ch: 0, s: 3 });

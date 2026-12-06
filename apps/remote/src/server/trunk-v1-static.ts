@@ -37,6 +37,10 @@ export interface StaticPinnedNodeConfig {
   readonly clock?: BrokerClock;
   readonly audit: BrokerAudit;
   readonly controlState?: ControlStateStore;
+  /** §4.3.9 pre-`ready` gate, last check: the broker generation is confirmed. */
+  readonly generationConfirmed?: () => boolean;
+  /** §4.3.9: called once when the broker generation can no longer be confirmed. */
+  readonly onGenerationLost?: (reason: 'superseded' | 'unconfirmed') => void;
 }
 
 export interface TrunkServer {
@@ -67,7 +71,10 @@ export interface UpgradeSocket {
 export interface StaticTrunkAdapter extends TrunkUpgradePort<TrunkServer> {
   readonly keyFingerprint: string;
   dial(request: Request, transport: UpgradeSocket): StaticTrunkConnection | undefined;
-  killAll(options?: { readonly reason?: string; readonly revokeKey?: boolean }): Promise<void>;
+  /** §4.3.3: `kill` → `bye` (1.5 s cap); reports whether the workstation acked. */
+  killAll(options?: { readonly reason?: string; readonly revokeKey?: boolean }): Promise<{ ackedByWorkstation: boolean }>;
+  /** §4.3.9: closes every `/trunk/v1` link, e.g. on an unconfirmed generation. */
+  closeTrunk(reason: string): void;
   activeLinkCount(): number;
   close(): void;
 }
@@ -228,6 +235,8 @@ interface Link {
   cancelProbe?: () => void;
   pendingProbeId?: string;
   awaitingKillBye?: () => void;
+  /** Set when the workstation's `bye { reason: 'killed' }` arrives during killAll. */
+  killAcked?: boolean;
   lastPongAt: number;
   connection?: TrunkConnection;
   live: boolean;
@@ -436,13 +445,27 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       return true;
     }
     const snap = controlState.snapshot();
-    if (snap.state === 'killed') {
+    // §4.3.8: three independent latches, restrictive first. The order is the
+    // one the workstation acts on: killed is terminal, quarantined needs a key
+    // rotation, recovery-required only needs an owner ceremony.
+    if (snap.killed) {
       emit(link, { t: 'err', ch: 0, code: 'killed', retryable: false });
       shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
       return true;
     }
-    if (snap.state === 'quarantined') {
+    if (snap.quarantined) {
       emit(link, { t: 'err', ch: 0, code: 'node-quarantined', retryable: false });
+      shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+      return true;
+    }
+    if (snap.recoveryRequired) {
+      emit(link, { t: 'err', ch: 0, code: 'recovery-required', retryable: true });
+      shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+      return true;
+    }
+    // §7 item 5, last pre-`ready` check: generation confirmed (§4.3.9).
+    if (config.generationConfirmed !== undefined && !config.generationConfirmed()) {
+      emit(link, { t: 'err', ch: 0, code: 'broker-generation-unconfirmed', retryable: true });
       shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
       return true;
     }
@@ -454,15 +477,16 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
    * - Never silently supersedes the live link.
    * - Immediately latches durable `quarantined` state, closes L2 without `ready`,
    *   detaches L1's broker connection (releasing all leases immediately), and
-   *   runs a 2 s `ping { probeId }` check on L1 to detect simultaneous custody.
+   *   runs a 2 s `ping { probeId }` check on L1. A pong is an *overlap*
+   *   observation, never a custody proof (§4.3.6): a responsive prior link only
+   *   means two authenticated links were live at once.
    */
   function quarantineDuplicate(newcomer: Link): void {
     const existingLinks = [...live];
-    // 0 ms in-memory latch + durable persist before closing L2.
-    void controlState.quarantineDuplicate({
+    // 0 ms in-memory latch, then persist: restrictive is unconditional.
+    void controlState.restrict('quarantined', {
       reason: 'duplicate-connection',
-      keyFingerprint,
-      simultaneousCustodyConfirmed: false,
+      overlapObserved: false,
     });
     emit(newcomer, { t: 'err', ch: 0, code: 'node-quarantined', retryable: false });
     shutdown(newcomer, 'protocol-error', WS_POLICY_VIOLATION);
@@ -490,7 +514,9 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
         prior.cancelProbe = undefined;
         prior.pendingProbeId = undefined;
         if (prior.closed) return;
-        audit.record('duplicate-key-quarantined');
+        // No pong within 2 s: overlapping connections observed, prior link not
+        // responsive. The key is NOT burned (§4.3.6); recovery still needs 2FA.
+        audit.record('duplicate-key-quarantined', 1, { priorLinkResponsive: false });
         shutdown(prior, 'protocol-error', WS_POLICY_VIOLATION);
       });
     }
@@ -528,13 +554,17 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
           link.pendingProbeId = undefined;
           link.cancelProbe?.();
           link.cancelProbe = undefined;
-          void controlState.quarantineDuplicate({
-            reason: 'proven-custody',
-            keyFingerprint,
-            simultaneousCustodyConfirmed: true,
+          // §4.3.6: a responsive prior link proves OVERLAPPING connections, not
+          // key custody. The burn stays as a conservative availability choice:
+          // priorLinkResponsive === true adds the keyId to
+          // revoked_node_fingerprints, and no operation ever removes it.
+          void controlState.restrict('quarantined', {
+            reason: 'duplicate-overlap',
+            overlapObserved: true,
+            revokeKeyFingerprint: keyFingerprint,
           });
-          audit.record('duplicate-key-quarantined');
-          emit(link, { t: 'revoked', ch: 0, reason: 'proven-custody' });
+          audit.record('duplicate-key-quarantined', 1, { priorLinkResponsive: true });
+          emit(link, { t: 'revoked', ch: 0, reason: 'duplicate-overlap' });
           shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
         }
         return true;
@@ -543,6 +573,8 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       return true;
     }
     if (t === 'bye') {
+      // EOF is never a kill acknowledgement; only this explicit `bye` counts.
+      if (link.awaitingKillBye) link.killAcked = true;
       shutdown(link, 'disconnected', 1000);
       return true;
     }
@@ -811,8 +843,9 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
     },
 
     async killAll(options = {}) {
-      // 0 ms synchronous in-memory latch + best-effort DB persist; never throws or blocks on DB/audit outage.
-      const persistPromise = controlState.kill({
+      // §4.3.8: restrictive is unconditional and 0 ms — the local latch is set
+      // before this returns, and persistence is retried in the background.
+      const persistPromise = controlState.restrict('killed', {
         reason: options.reason ?? 'killed',
         ...(options.revokeKey ? { revokeKeyFingerprint: keyFingerprint } : {}),
       });
@@ -828,6 +861,7 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       const byeWaits = liveLinks.map((link) => new Promise<void>((resolve) => {
         live.delete(link);
         link.live = false;
+        link.killAcked = false;
         clearLinkTimers(link);
         // Immediately detach broker connection so all leases release now,
         // without letting broker.#dropLink close the WS before `kill` -> `bye` completes.
@@ -856,6 +890,22 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
         cancelWait = clock.schedule(KILL_BYE_WAIT_MS, finish);
       }));
       await Promise.all([persistPromise, ...byeWaits]);
+      // §4.3.3: workstation acknowledgement reported separately from fencing
+      // and persistence — the HTTP kill route answers it as `workstationAcked`.
+      return { ackedByWorkstation: liveLinks.some((link) => link.killAcked === true) };
+    },
+
+    closeTrunk(reason: 'superseded' | 'unconfirmed') {
+      // §4.3.9: an unconfirmed or superseded generation closes every trunk link.
+      for (const link of [...live, ...preAuth, ...probing]) {
+        emit(link, {
+          t: 'err', ch: 0,
+          code: reason === 'superseded' ? 'broker-superseded' : 'broker-generation-unconfirmed',
+          retryable: false,
+        });
+        shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+      }
+      config.onGenerationLost?.(reason);
     },
 
     activeLinkCount: () => live.size,

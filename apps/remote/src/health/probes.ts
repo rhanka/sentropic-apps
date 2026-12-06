@@ -10,7 +10,21 @@ export interface RemoteHealthChecks {
   };
   database: { schemaCompatible: Check; isReady: Check };
   audit: Pick<AuditSinkPort<unknown>, 'isReady'>;
-  broker: { isAccepting: Check };
+  broker: { isAccepting: Check; /** §4.3.9: `true` once this broker was superseded. */ isSuperseded?: Check };
+}
+
+/**
+ * Control-plane health reported on `:9090` `/healthz/control` (§3.5 D6). Always
+ * `200`: it is a diagnostic, and a single replica must stay in the Service.
+ */
+export interface ControlPlaneStatus {
+  readonly pg: boolean;
+  readonly audit: boolean;
+  readonly brokerGenerationConfirmedAgeMs: number;
+  readonly latches: readonly string[];
+  readonly pendingRestrictive: boolean;
+  readonly runState: string;
+  readonly superseded: boolean;
 }
 
 export class RemoteMutationUnavailable extends Error {
@@ -29,7 +43,11 @@ async function allHealthy(...checks: Check[]): Promise<boolean> {
   }
 }
 
-export function createRemoteHealth(binding: RemoteAuthorityBinding, checks: RemoteHealthChecks) {
+export function createRemoteHealth(
+  binding: RemoteAuthorityBinding,
+  checks: RemoteHealthChecks,
+  controlStatus?: () => ControlPlaneStatus | Promise<ControlPlaneStatus>,
+) {
   function startupReady() {
     return allHealthy(
       () => checks.authority.bindingCompatible(binding),
@@ -39,15 +57,46 @@ export function createRemoteHealth(binding: RemoteAuthorityBinding, checks: Remo
     );
   }
 
-  function ready() {
+  /**
+   * Serving readiness (R3-X1): the HTTP listener is up, the configuration is
+   * valid (real auth/step-up backends, compatible authority binding) and the
+   * broker is accepting and not superseded. It never turns 503 on database
+   * failure, audit failure or a set latch — that would remove the only pod
+   * from the Service and make `POST /api/v1/kill` and the recovery endpoints
+   * unreachable exactly when they are needed; `/healthz/control` reports those.
+   */
+  function servingReady() {
+    return allHealthy(
+      () => checks.authority.bindingCompatible(binding),
+      () => checks.authority.isReady(),
+      () => checks.broker.isAccepting(),
+      () => (checks.broker.isSuperseded === undefined ? true : !checks.broker.isSuperseded()),
+    );
+  }
+
+  /** Control-plane health: what the §4.3.7 predicates actually enforce on. */
+  function controlHealthy() {
     return allHealthy(startupReady, () => checks.database.isReady(), () => checks.broker.isAccepting());
   }
 
   return {
     async probe(request: Request): Promise<Response | undefined> {
       if (request.method !== 'GET') return undefined;
+      const pathname = new URL(request.url).pathname;
+      if (pathname === '/healthz/control') {
+        // Diagnostic endpoint: always 200, reports the control plane as it is.
+        const status = controlStatus === undefined ? undefined : await controlStatus();
+        return new Response(JSON.stringify(status ?? {}), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      }
       let healthy: boolean;
-      switch (new URL(request.url).pathname) {
+      switch (pathname) {
         case '/livez':
           healthy = true;
           break;
@@ -55,7 +104,7 @@ export function createRemoteHealth(binding: RemoteAuthorityBinding, checks: Remo
           healthy = await startupReady();
           break;
         case '/readyz':
-          healthy = await ready();
+          healthy = await servingReady();
           break;
         default:
           return undefined;
@@ -64,7 +113,7 @@ export function createRemoteHealth(binding: RemoteAuthorityBinding, checks: Remo
     },
 
     async runMutation<T>(operation: () => T | Promise<T>): Promise<T> {
-      if (!(await ready())) throw new RemoteMutationUnavailable();
+      if (!(await controlHealthy())) throw new RemoteMutationUnavailable();
       return operation();
     },
   };

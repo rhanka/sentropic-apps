@@ -20,7 +20,9 @@ test('should guard upgrades, multiplex catalogue and terminals, and bind one con
   browser.credit(1);
   assert.deepEqual(browser.socket.all('cat.snapshot.part').map((record) => record.catSeq), [1]);
   assert.equal(browser.socket.last('cat.snapshot.end').catSeq, 2);
-  assert.deepEqual(browser.socket.frames.map((record) => record.s), [1, 2, 3, 4]);
+  // §2.4 step 0: `conn.state` travels first at connect, then the catalogue
+  // slice and the granted control state.
+  assert.deepEqual(browser.socket.frames.map((record) => record.s), [1, 2, 3, 4, 5]);
   const observers = [await s.browser(), await s.browser(), browser];
   const observerMappings: number[] = [];
   for (const [index, peer] of observers.entries()) {

@@ -124,7 +124,11 @@ export function scenario(t: TestContext, clock = new Clock()) {
       catalogue() {
         link.receive({
           v: 1, ch: 1, s: 1, catSeq: 1, t: 'cat.snapshot.part', nodeId: attachment.nodeId,
-          snapId: 'snapshot', part: 0, rows: [{ sid: terminal.sid, operable: true, workStatus: 'working' }],
+          snapId: 'snapshot', part: 0, rows: [{
+            sid: terminal.sid, operable: true, workStatus: 'working',
+            // §4.3.4: rows carry the instance identity the opt-in is bound to.
+            generation: terminal.generation, incarnation: terminal.incarnation,
+          }],
         }, 300);
         link.receive({
           v: 1, ch: 1, s: 2, catSeq: 2, t: 'cat.snapshot.end', nodeId: attachment.nodeId,
