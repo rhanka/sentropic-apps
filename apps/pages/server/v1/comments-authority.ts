@@ -16,7 +16,7 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
     const principal = principalOf(actor);
     const selection = await reader.select(releaseId ?? pageId, principal);
     if (selection?.artifactId !== pageId || (releaseId && selection.releaseId !== releaseId)) return;
-    const consented = (await reader.evaluateGate(pageId, selection.releaseId, principal)).allowed;
+    const consented = (await reader.evaluateGate(pageId, principal)).allowed;
     let canComment = selection.acl.ownerId === principal;
     if (!canComment && consented) {
       const role = await pool.query(
