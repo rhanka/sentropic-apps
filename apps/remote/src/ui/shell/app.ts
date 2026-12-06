@@ -143,7 +143,6 @@ export async function bootstrapRemoteShell(
 
   const stepUp = options.stepUp ?? createBrowserStepUpClient({
     fetchImpl: fetchFn,
-    targetId: session.siteSessionId,
     schedule: options.schedule,
     window: doc.defaultView ?? undefined,
   });

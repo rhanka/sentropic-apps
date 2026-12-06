@@ -28,7 +28,6 @@ export interface HttpStepUpEndpointOptions {
 }
 
 export interface BrowserStepUpClientOptions {
-  readonly targetId?: string | (() => string | undefined);
   readonly endpoint?: StepUpEndpointPort;
   readonly fetchImpl?: typeof fetch;
   readonly endpointPath?: string;
@@ -164,20 +163,15 @@ export function createBrowserStepUpClient(options: BrowserStepUpClientOptions = 
   const createChannel = options.createChannel ?? defaultCreateChannel(win);
   const schedule = options.schedule ?? defaultSchedule;
 
-  const resolveTargetId = (): string => {
-    const value = typeof options.targetId === 'function' ? options.targetId() : options.targetId;
-    return typeof value === 'string' ? value.trim() : '';
-  };
-
   return {
-    async begin(signal: AbortSignal): Promise<StepUpFlowOutcome> {
+    async begin(targetId: string, signal: AbortSignal): Promise<StepUpFlowOutcome> {
       if (signal.aborted) return { status: 'cancelled' };
 
-      const targetId = resolveTargetId();
-      if (!targetId) return { status: 'failed', reason: 'missing-target' };
+      const trimmed = targetId.trim();
+      if (!trimmed) return { status: 'failed', reason: 'missing-target' };
 
       const started = await endpoint.requestAuthorizeUrl(
-        { purpose: STEP_UP_PURPOSE, targetId, returnTo },
+        { purpose: STEP_UP_PURPOSE, targetId: trimmed, returnTo },
         signal,
       );
       if (signal.aborted) return { status: 'cancelled' };
