@@ -10,6 +10,7 @@ import { canonicalBytes, encodeRecord, FrameDecoder } from '../src/server/jcs-wi
 import { createRemoteListeners } from '../src/server/listeners.ts';
 import { createRemoteServer } from '../src/server/remote.ts';
 import { createSiteLoginAdapter } from '../src/server/site-login-adapter.ts';
+import { InMemoryControlStateStore } from '../src/server/control-state-store.ts';
 import { createStaticTrunkAdapter } from '../src/server/trunk-v1-static.ts';
 
 const origin = 'https://preprod.remote.sent-tech.ca';
@@ -58,6 +59,7 @@ function createHarness(): Harness {
     },
   );
 
+  const controlState = new InMemoryControlStateStore();
   const trunk = createStaticTrunkAdapter({
     meshId: 'remote-preprod',
     endpoint,
@@ -68,6 +70,7 @@ function createHarness(): Harness {
     publicKey: keys.publicKey,
     v1ExpiresAtMs: Date.now() + 7 * 86_400_000,
     audit,
+    controlState,
   });
 
   const listeners = createRemoteListeners({
@@ -84,6 +87,7 @@ function createHarness(): Harness {
     backend: {
       mount(root, routes) {
         root.get(routes.path + '/login', (context) => context.text('login'));
+        root.post(routes.path + '/logout', () => new Response(null, { status: 200 }));
       },
       authorizeWebSocket: async (request) =>
         request.headers.get('cookie') === validCookie
@@ -102,9 +106,10 @@ function createHarness(): Harness {
     tenantId: 'sentropic',
     ownerUserId,
     audit,
-    runMutation: (operation) => health.runMutation(operation),
-    kill: async () => {
-      await trunk.killAll();
+    onLogout: (id) => { server.logout(id); },
+    kill: async ({ revokeKey }) => {
+      server.killAll();
+      await trunk.killAll({ revokeKey });
       listeners.closeBrowsers(1000);
     },
   });
@@ -117,6 +122,7 @@ function createHarness(): Harness {
     browser: listeners.browserPort,
     trunk,
     audit,
+    controlState,
     canMutate: () => state.auditReady,
   });
 
@@ -394,7 +400,7 @@ test('should bridge live trunk catalogue and terminal I/O to browser and close b
   const inAck = await browser.waitFor((frame) => frame.t === 'term.in.ack');
   assert.equal(inAck.result, 'applied');
 
-  // 5. Unauthenticated, wrong-Origin, and audit-unavailable kill calls fail closed.
+  // 5. Unauthenticated and wrong-Origin kill calls fail closed.
   assert.equal(
     (await fetch('http://127.0.0.1:' + port + '/api/v1/kill', { method: 'POST', headers: { origin } })).status,
     401,
@@ -405,16 +411,10 @@ test('should bridge live trunk catalogue and terminal I/O to browser and close b
     })).status,
     403,
   );
-  state.auditReady = false;
-  assert.equal(
-    (await fetch('http://127.0.0.1:' + port + '/api/v1/kill', {
-      method: 'POST', headers: { origin, cookie: validCookie },
-    })).status,
-    503,
-  );
-  state.auditReady = true;
 
-  // 6. Owner-authenticated exact-Origin kill sends `kill` to trunk and closes both channels.
+  // 6. Owner-authenticated exact-Origin kill SUCCEEDS (200) EVEN DURING AUDIT OUTAGE (S3/S5/Review #5),
+  // sends `kill`, waits for `bye`, closes both hops, and rejects subsequent trunk reconnects.
+  state.auditReady = false;
   const killResponsePromise = fetch('http://127.0.0.1:' + port + '/api/v1/kill', {
     method: 'POST', headers: { origin, cookie: validCookie },
   });
@@ -424,6 +424,32 @@ test('should bridge live trunk catalogue and terminal I/O to browser and close b
   assert.equal(killResponse.status, 200);
   await Promise.all([browser.closed, trunk.closed]);
   assert.ok(events.includes('site-kill-all'));
+
+  // Reconnect after kill is rejected before ready with `killed` + 1008.
+  const reconnect = new TrunkClient('ws://127.0.0.1:' + port + '/trunk/v1');
+  t.after(() => reconnect.close());
+  await reconnect.opened;
+  const err = await reconnect.waitFor((frame) => frame.t === 'err');
+  assert.equal(err.code, 'killed');
+  assert.equal(await reconnect.closed, 1008);
+});
+
+test('should terminate live browser sockets on POST /auth/logout even during audit outage (Review #5)', async (t) => {
+  const { listeners, state } = createHarness();
+  const port = await listeners.listenPublic(0);
+  t.after(() => listeners.close());
+
+  const browser = new JsonClient('ws://127.0.0.1:' + port + '/ws/v1', { origin, cookie: validCookie });
+  t.after(() => browser.close());
+  await browser.opened;
+
+  state.auditReady = false;
+  const res = await fetch('http://127.0.0.1:' + port + '/auth/logout', {
+    method: 'POST',
+    headers: { origin, cookie: validCookie },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(await browser.closed, 1000);
 });
 
 test('should drain cleanly on shutdown and refuse subsequent requests', async (t) => {

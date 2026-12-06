@@ -45,6 +45,7 @@ export interface RemoteListeners {
   listenPublic(port?: number): Promise<number>;
   listenHealth(port?: number): Promise<number>;
   replaceTrunk(trunk: { readonly dial: TrunkDial }): void;
+  stopAccepting(): void;
   closeBrowsers(code?: number): void;
   close(): Promise<void>;
 }
@@ -331,6 +332,10 @@ export function createRemoteListeners(options: ListenersOptions): RemoteListener
     replaceTrunk(next) {
       if (typeof next?.dial !== 'function') throw new Error('Invalid Remote trunk adapter');
       trunk = next;
+    },
+
+    stopAccepting() {
+      accepting = false;
     },
 
     closeBrowsers(code = 1000) {

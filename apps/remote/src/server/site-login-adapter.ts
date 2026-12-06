@@ -1,7 +1,6 @@
 import type { Hono } from 'hono';
 import type { BrokerAudit } from '../audit/broker.ts';
 import type { BrowserSession } from '../broker/protocol.ts';
-import { RemoteMutationUnavailable } from '../health/probes.ts';
 import { remoteMounts } from '../ports/remote.ts';
 import type { SiteLoginPort } from '../ports/remote.ts';
 
@@ -13,6 +12,8 @@ export interface SiteLoginBackend {
   mount(root: Hono, routes: typeof remoteMounts.siteLogin): void;
   authorizeWebSocket(request: Request): Promise<BrowserSession | null>;
   authorizeRequest?(request: Request): Promise<BrowserSession | null>;
+  /** Returns `false` for fail-closed placeholder backends so `/readyz` fails 503. */
+  isAvailable?(): boolean | Promise<boolean>;
 }
 
 export interface SiteLoginAdapterOptions {
@@ -23,13 +24,20 @@ export interface SiteLoginAdapterOptions {
   readonly tenantId: 'sentropic';
   readonly ownerUserId: string;
   readonly audit: BrokerAudit;
-  readonly runMutation: <T>(operation: () => T | Promise<T>) => Promise<T>;
-  readonly kill: () => Promise<void> | void;
+  readonly kill?: (options: { readonly revokeKey: boolean }) => Promise<void> | void;
+  readonly onLogout?: (siteSessionId: string) => void;
+  /** Set true when control routes mount `/api/v1/kill` separately. */
+  readonly mountKillRoute?: boolean;
+}
+
+export interface SiteLoginAdapter extends SiteLoginPort<Hono, BrowserSession> {
+  verifyOwnerSession(request: Request): Promise<BrowserSession | null>;
+  isAvailable(): boolean | Promise<boolean>;
 }
 
 export const killPath = '/api/v1/kill';
 
-function singleCookie(request: Request, name: string): boolean {
+export function singleCookie(request: Request, name: string): boolean {
   const raw = request.headers.get('cookie');
   if (!raw) return false;
   const matches = raw.split(';').map((part) => part.trim())
@@ -39,10 +47,12 @@ function singleCookie(request: Request, name: string): boolean {
 
 /**
  * Fail-closed placeholder backend used until `@sentropic/auth-hono/site-login`
- * is injected at startup. Never authenticates any request or socket.
+ * is injected at startup. Never authenticates any request or socket and
+ * reports `isAvailable() === false` so `/readyz` and `/startupz` return 503.
  */
 export function createUnavailableSiteLoginBackend(): SiteLoginBackend {
   return {
+    isAvailable: () => false,
     mount(root, routes) {
       root.all(routes.path + '/*', () => new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } }));
     },
@@ -53,11 +63,12 @@ export function createUnavailableSiteLoginBackend(): SiteLoginBackend {
 
 /**
  * Adapts a `SiteLoginBackend` to `SiteLoginPort<Hono, BrowserSession>`,
- * enforces Monday single-owner tenant scoping, and mounts the owner-only
- * exact-Origin `POST /api/v1/kill` emergency stop behind `runMutation`.
+ * enforces Monday single-owner tenant scoping, wires `POST /auth/logout`
+ * unconditionally to `onLogout`, and optionally mounts fail-open `POST /api/v1/kill`.
  */
-export function createSiteLoginAdapter(options: SiteLoginAdapterOptions): SiteLoginPort<Hono, BrowserSession> {
+export function createSiteLoginAdapter(options: SiteLoginAdapterOptions): SiteLoginAdapter {
   const backend = options.backend ?? createUnavailableSiteLoginBackend();
+  const mountKillRoute = options.mountKillRoute ?? true;
 
   async function verifyOwnerSession(request: Request): Promise<BrowserSession | null> {
     if (!singleCookie(request, options.cookieName)) return null;
@@ -76,31 +87,57 @@ export function createSiteLoginAdapter(options: SiteLoginAdapterOptions): SiteLo
   }
 
   return {
+    verifyOwnerSession,
+    isAvailable: () => backend.isAvailable?.() ?? true,
+
     mount(root, routes) {
-      backend.mount(root, routes);
-      root.post(killPath, async (context) => {
-        const request = context.req.raw;
-        if (request.headers.get('origin') !== options.origin) {
-          options.audit.record('upgrade-refused');
-          return new Response(null, { status: 403, headers: { 'Cache-Control': 'no-store' } });
-        }
-        const session = await verifyOwnerSession(request);
-        if (!session) {
-          options.audit.record('upgrade-refused');
-          return new Response(null, { status: 401, headers: { 'Cache-Control': 'no-store' } });
-        }
-        try {
-          await options.runMutation(async () => {
-            await options.kill();
-          });
-        } catch (error) {
-          if (error instanceof RemoteMutationUnavailable) {
-            return new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+      // S3 / Review #5: unconditionally propagate `POST /auth/logout` to broker.logout()
+      // even when audit, step-up, or PostgreSQL are unavailable.
+      root.use(routes.path + '/logout', async (context, next) => {
+        if (context.req.method === 'POST') {
+          const request = context.req.raw;
+          if (request.headers.get('origin') !== options.origin) {
+            options.audit.record('upgrade-refused');
+            return new Response(null, { status: 403, headers: { 'Cache-Control': 'no-store' } });
           }
-          return new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+          const session = await verifyOwnerSession(request);
+          if (session) {
+            try { options.onLogout?.(session.siteSessionId); } catch { /* Best-effort teardown. */ }
+          }
         }
-        return new Response(null, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+        await next();
       });
+
+      backend.mount(root, routes);
+
+      if (mountKillRoute && options.kill) {
+        const kill = options.kill;
+        root.post(killPath, async (context) => {
+          const request = context.req.raw;
+          if (request.headers.get('origin') !== options.origin) {
+            options.audit.record('upgrade-refused');
+            return new Response(null, { status: 403, headers: { 'Cache-Control': 'no-store' } });
+          }
+          const session = await verifyOwnerSession(request);
+          if (!session) {
+            options.audit.record('upgrade-refused');
+            return new Response(null, { status: 401, headers: { 'Cache-Control': 'no-store' } });
+          }
+          let revokeKey = false;
+          try {
+            const text = await request.text();
+            if (text.trim().length > 0) {
+              const parsed = JSON.parse(text) as Record<string, unknown>;
+              revokeKey = parsed.revokeKey === true;
+            }
+          } catch {
+            // Malformed optional body never blocks emergency kill.
+          }
+          // S3 / Review #5: kill runs OUTSIDE health.runMutation so outages never block it.
+          await kill({ revokeKey });
+          return new Response(null, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+        });
+      }
     },
 
     async authorizeWebSocket(request) {

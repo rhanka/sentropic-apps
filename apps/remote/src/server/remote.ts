@@ -7,6 +7,7 @@ import type {
 import type { CatalogueAttachment } from '../catalogue/read-model.ts';
 import { remoteMounts } from '../ports/remote.ts';
 import type { SiteLoginPort, StepUpGatePort, TrunkUpgradePort } from '../ports/remote.ts';
+import type { ControlStateStore } from './control-state-store.ts';
 
 const browserPath = '/ws/v1';
 
@@ -45,6 +46,12 @@ interface Options<Router> {
   clock?: BrokerClock;
   stepUpGate?: StepUpGatePort;
   canMutate?: () => boolean | Promise<boolean>;
+  durableAudit?: boolean;
+  auditTimeoutMs?: number;
+  termInBatchMs?: number;
+  v1ExpiresAtMs?: number;
+  controlState?: ControlStateStore;
+  onAuditUnavailable?: () => void;
 }
 
 function hasSessionCookie(request: Request, name: string): boolean {
@@ -61,6 +68,12 @@ export function createRemoteServer<Router>(options: Options<Router>) {
   const broker = new RemoteBroker(options.clock ?? systemClock, audit, {
     stepUpGate: options.stepUpGate,
     canMutate: options.canMutate,
+    durableAudit: options.durableAudit,
+    auditTimeoutMs: options.auditTimeoutMs,
+    termInBatchMs: options.termInBatchMs,
+    v1ExpiresAtMs: options.v1ExpiresAtMs,
+    controlState: options.controlState,
+    onAuditUnavailable: options.onAuditUnavailable,
   });
   siteLogin.mount(root, remoteMounts.siteLogin);
   browser.install(browserPath, async (request, socket, previousConnectionId) => {
@@ -82,5 +95,13 @@ export function createRemoteServer<Router>(options: Options<Router>) {
   });
   trunk.install({ onAdmitted: (attachment, socket, mayOperate) => broker.connectTrunk(attachment, socket, mayOperate) },
     remoteMounts.trunk);
-  return { isAccepting: () => broker.isAccepting(), logout: (id: string) => broker.logout(id), drain: () => broker.drain() };
+  return {
+    isAccepting: () => broker.isAccepting(),
+    isAuditHealthy: () => broker.isAuditHealthy(),
+    resetAuditHealthy: () => broker.resetAuditHealthy(),
+    releaseAllLeases: () => broker.releaseAllLeases(),
+    killAll: () => broker.killAll(),
+    logout: (id: string) => broker.logout(id),
+    drain: () => broker.drain(),
+  };
 }
