@@ -387,3 +387,36 @@ test('should keep session mounted on failed Sign out and return to sign-in only 
   assert.ok(fixture.root.querySelector('a[href="/auth/login"]'));
   assert.equal(fixture.sockets[0].closed, true);
 });
+test('should drive split-pane visibility from matchMedia(min-width: 48rem) rather than innerWidth', async (t) => {
+  const fixture = browserFixture();
+  fixture.window.happyDOM.setInnerWidth(800);
+  fixture.window.happyDOM.setInnerHeight(800);
+  let wide = false;
+  const listeners = new Set<() => void>();
+  const origMatchMedia = fixture.window.matchMedia.bind(fixture.window);
+  fixture.window.matchMedia = ((query: string) => {
+    if (query !== '(min-width: 48rem)') return origMatchMedia(query);
+    return {
+      media: query,
+      get matches() { return wide; },
+      addEventListener(_type: string, fn: () => void) { listeners.add(fn); },
+      removeEventListener(_type: string, fn: () => void) { listeners.delete(fn); },
+    } as unknown as MediaQueryList;
+  }) as typeof fixture.window.matchMedia;
+
+  const app = mountRemote(fixture.root, fixture);
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+  fixture.sockets[0].ready();
+  fixture.sockets[0].emit(snapshotPart(1, 'desk', 'mm1', [work]));
+  fixture.sockets[0].emit(snapshotEnd(2, 'desk', 'mm1'));
+  button(fixture.root, work.name!).click();
+  fixture.sockets[0].emit(opened);
+
+  const list = fixture.root.querySelector<HTMLElement>('.remote-catalogue')!;
+  assert.equal(list.hidden, true);
+  wide = true;
+  for (const fn of listeners) fn();
+  assert.equal(list.hidden, false);
+  app.dispose();
+  assert.equal(listeners.size, 0);
+});

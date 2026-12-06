@@ -69,10 +69,13 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
   const win = doc.defaultView;
   const schedule = options.schedule ?? defaultSchedule;
   const catalogue = catalogueView(nodes, open);
+  const wideQuery = typeof win?.matchMedia === 'function' ? win.matchMedia('(min-width: 48rem)') : undefined;
+  const isWide = () => wideQuery ? wideQuery.matches : (win?.innerWidth ?? 0) >= 768;
   const syncPane = () => {
-    list.hidden = Boolean(active) && (win?.innerWidth ?? 0) < 768;
+    list.hidden = Boolean(active) && !isWide();
     shell.classList.toggle('remote-ui-split', Boolean(active));
   };
+  wideQuery?.addEventListener('change', syncPane);
   win?.addEventListener('resize', syncPane);
   const clearReconnect = () => { cancelReconnect?.(); cancelReconnect = undefined; };
 
@@ -217,6 +220,7 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
       disposed = true;
       scope++;
       clearReconnect();
+      wideQuery?.removeEventListener('change', syncPane);
       win?.removeEventListener('resize', syncPane);
       retireConnection();
       options.onConnectionState?.('closed');
