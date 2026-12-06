@@ -11,15 +11,21 @@ const secretReferenceKeys = [
   'REMOTE_AUDIT_APPEND_URL_REF',
   'REMOTE_AUDIT_APPEND_CREDENTIAL_REF',
   'REMOTE_AUDIT_DB_URL_REF',
+  'REMOTE_PINNED_NODE_PUBLIC_KEY_REF',
 ] as const;
 
 const configKeys = new Set([
   'REMOTE_PUBLIC_ORIGIN',
   'REMOTE_MESH_ID',
+  'REMOTE_TENANT_ID',
+  'REMOTE_OWNER_USER_ID',
+  'REMOTE_PINNED_NODE_ID',
+  'REMOTE_V1_EXPIRES_AT',
   'REMOTE_OIDC_ISSUER',
   'REMOTE_OIDC_CLIENT_ID',
   'REMOTE_OIDC_REDIRECT_URI',
   'REMOTE_MAX_ENROLMENT_AGE_DAYS',
+  'REMOTE_MAX_STEP_UP_PROOF_AGE',
   'REMOTE_EDGE_CLIENT_IP_MODE',
   'REMOTE_AUDIT_BACKEND',
   ...secretReferenceKeys,
@@ -68,11 +74,17 @@ export interface AuditHttpBinding extends AuditBindingBase {
 export type AuditBinding = AuditPostgresBinding | AuditHttpBinding;
 
 export interface RemoteConfig extends RemoteAuthorityBinding {
+  readonly tenantId: 'sentropic';
   readonly publicOrigin: string;
   readonly oidcIssuer: string;
   readonly oidcClientId: string;
   readonly oidcRedirectUri: string;
+  readonly ownerUserId: string;
+  readonly pinnedNodeId: string;
+  readonly v1ExpiresAt: string;
+  readonly v1ExpiresAtMs: number;
   readonly maxEnrolmentAgeDays: number;
+  readonly maxStepUpProofAge: number;
   readonly edgeClientIpMode: 'unavailable';
   readonly audit: AuditBinding;
   readonly secretRefs: SecretReferences;
@@ -149,7 +161,73 @@ function credentialPath(env: Environment, key: (typeof secretReferenceKeys)[numb
   return credentialDirectory + '/' + requiredName(env, key);
 }
 
-export function readRemoteConfig(env: Environment): RemoteConfig {
+/** The platform tenant. The app never reuses its own name or the owner's. */
+const tenantId = 'sentropic';
+
+/** Monday Option A compensation: the v1 deadline never exceeds 14 days. */
+const maxTimeboxMs = 14 * 86_400_000;
+
+const pinnedNodeId = /^[A-Za-z0-9._-]{1,36}$/u;
+const utcTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/u;
+const uuidSubject = /^[0-9A-Za-z][0-9A-Za-z._:@-]{0,63}$/u;
+
+/**
+ * Option B: a step-up proof is accepted for a bounded window. The table
+ * `remote.step_up_jti` records each consumed proof until it expires.
+ */
+function readMaxStepUpProofAge(env: Environment): number {
+  const age = env.REMOTE_MAX_STEP_UP_PROOF_AGE ?? '300';
+  const seconds = Number(age);
+  if (!/^[0-9]+$/u.test(age) || seconds < 60 || seconds > 600) {
+    invalid('REMOTE_MAX_STEP_UP_PROOF_AGE', 'must be a whole number of seconds from 60 to 600');
+  }
+  return seconds;
+}
+
+/**
+ * The single owner allowlist and the pinned node the lot is scoped to. Both are
+ * configuration, never credentials: the public key itself stays a secret file.
+ */
+function readMondayScope(env: Environment): { ownerUserId: string; pinnedNodeId: string } {
+  const tenant = env.REMOTE_TENANT_ID ?? tenantId;
+  if (tenant !== tenantId) {
+    invalid('REMOTE_TENANT_ID', 'must be ' + tenantId);
+  }
+  const owner = required(env, 'REMOTE_OWNER_USER_ID');
+  if (!uuidSubject.test(owner)) {
+    invalid('REMOTE_OWNER_USER_ID', 'must be a subject identifier');
+  }
+  const node = required(env, 'REMOTE_PINNED_NODE_ID');
+  if (!pinnedNodeId.test(node)) {
+    invalid('REMOTE_PINNED_NODE_ID', 'must be 1 to 36 ASCII letters, digits, dots, dashes or underscores');
+  }
+  return { ownerUserId: owner, pinnedNodeId: node };
+}
+
+/**
+ * The v1 deadline is read once, at startup, and fails closed: a missing,
+ * malformed, already-passed or too-distant deadline refuses to boot rather than
+ * extending the timebox at runtime.
+ */
+function readV1Timebox(env: Environment, now: number): { v1ExpiresAt: string; v1ExpiresAtMs: number } {
+  const value = required(env, 'REMOTE_V1_EXPIRES_AT');
+  const expiresAt = utcTimestamp.test(value) ? Date.parse(value) : Number.NaN;
+  if (!Number.isFinite(expiresAt)) {
+    invalid('REMOTE_V1_EXPIRES_AT', 'must be a UTC ISO-8601 timestamp');
+  }
+  const remaining = expiresAt - now;
+  if (remaining <= 0 || remaining > maxTimeboxMs) {
+    invalid('REMOTE_V1_EXPIRES_AT', 'must be in the future and at most 14 days ahead');
+  }
+  return { v1ExpiresAt: value, v1ExpiresAtMs: expiresAt };
+}
+
+export interface StartupOptions {
+  /** Injectable only for tests; production reads the system clock. */
+  readonly now?: number;
+}
+
+export function readRemoteConfig(env: Environment, options: StartupOptions = {}): RemoteConfig {
   for (const [key, value] of Object.entries(env)) {
     if (value !== undefined &&
         (key === 'TRUSTED_PROXY_CIDRS' || (key.startsWith('REMOTE_') && !configKeys.has(key)))) {
@@ -191,6 +269,12 @@ export function readRemoteConfig(env: Environment): RemoteConfig {
 
   const audit = readAuditBinding(env);
 
+  // Monday v1 scope: one tenant, one owner, one pinned node and a bounded
+  // deadline, all validated before any credential reference is resolved.
+  const { ownerUserId, pinnedNodeId: pinnedNode } = readMondayScope(env);
+  const { v1ExpiresAt, v1ExpiresAtMs } = readV1Timebox(env, options.now ?? Date.now());
+  const maxStepUpProofAge = readMaxStepUpProofAge(env);
+
   const ownKeys = audit.backend === 'postgres'
     ? new Set<string>(['REMOTE_AUDIT_DB_URL_REF'])
     : new Set<string>(['REMOTE_AUDIT_APPEND_URL_REF', 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF']);
@@ -211,11 +295,17 @@ export function readRemoteConfig(env: Environment): RemoteConfig {
     serviceId: 'remote',
     meshId,
     endpoint: 'wss://' + new URL(publicOrigin).host + remoteMounts.trunk,
+    tenantId,
     publicOrigin,
     oidcIssuer,
     oidcClientId: required(env, 'REMOTE_OIDC_CLIENT_ID'),
     oidcRedirectUri,
+    ownerUserId,
+    pinnedNodeId: pinnedNode,
+    v1ExpiresAt,
+    v1ExpiresAtMs,
     maxEnrolmentAgeDays,
+    maxStepUpProofAge,
     edgeClientIpMode,
     audit,
     secretRefs: Object.freeze(secretRefs),
