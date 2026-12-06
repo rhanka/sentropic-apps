@@ -170,8 +170,18 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     pastePrompt.hide();
     stopPrompt.show('Stop this running session? Any work still running in it will end.');
   });
+  function isTerminalPaneVisible(): boolean {
+    if (!host.isConnected || host.hidden || host.closest('[hidden]')) return false;
+    const win = doc.defaultView;
+    if (!win) return true;
+    if (typeof win.matchMedia === 'function' && !win.matchMedia('(min-width: 48rem)').matches) {
+      return false;
+    }
+    return win.getComputedStyle(host).display !== 'none';
+  }
+
   const promptBar = mountPromptBar(view, {
-    sendLine: key, sendKey: key, focusTerminal: () => surface.focus(),
+    sendLine: key, sendKey: key, focusTerminal: () => { if (isTerminalPaneVisible()) surface.focus(); },
   });
 
   const pastePrompt = confirmation(view, 'Send paste', 'Cancel paste', () => {

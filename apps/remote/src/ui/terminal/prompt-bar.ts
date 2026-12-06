@@ -2,7 +2,7 @@ import { action } from '../session-controls/view.ts';
 
 export interface PromptBarOptions {
   sendLine(data: string): boolean;
-  sendKey(data: string): void;
+  sendKey(data: string): boolean;
   focusTerminal(): void;
 }
 
@@ -34,13 +34,17 @@ export function mountPromptBar(parent: HTMLElement, options: PromptBarOptions) {
     if (enabled && input.value.length && options.sendLine(input.value + '\r')) input.value = '';
   });
   const chipButtons = quickChips.map(([label, data]) =>
-    action(chips, label, () => { options.sendKey(data); options.focusTerminal(); }),
+    action(chips, label, () => {
+      if (!enabled) return;
+      if (options.sendKey(data)) options.focusTerminal();
+    }),
   );
   bar.append(form, chips);
   parent.append(bar);
   function setEnabled(next: boolean) {
     enabled = next;
     input.disabled = sendButton.disabled = !next;
+    chips.setAttribute('aria-disabled', String(!next));
     for (const chip of chipButtons) chip.disabled = !next;
   }
   setEnabled(false);

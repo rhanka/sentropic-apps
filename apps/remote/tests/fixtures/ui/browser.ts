@@ -33,7 +33,7 @@ export function browserFixture() {
   const root = window.document.createElement('main');
   window.document.body.append(root);
   const sockets: SocketFixture[] = [];
-  const surfaces: (TerminalSurface & { chunks: Uint8Array[]; disposed: boolean; callbacks: TerminalCallbacks })[] = [];
+  const surfaces: (TerminalSurface & { chunks: Uint8Array[]; disposed: boolean; focusCount: number; callbacks: TerminalCallbacks })[] = [];
   return {
     window, root: root as unknown as HTMLElement,
     connect(handlers: BrowserHandlers) {
@@ -44,14 +44,14 @@ export function browserFixture() {
     sockets, surfaces,
     terminal(host: HTMLElement, callbacks: TerminalCallbacks) {
       const surface = {
-        callbacks, cols: 42, rows: 18, chunks: [] as Uint8Array[], disposed: false,
+        callbacks, cols: 42, rows: 18, chunks: [] as Uint8Array[], disposed: false, focusCount: 0,
         write(bytes: Uint8Array, _reply: ((data: string) => void) | undefined, done: () => void) {
           this.chunks.push(bytes);
           done();
         },
         reset() { this.chunks.length = 0; },
         setInputEnabled() {},
-        focus() {},
+        focus() { this.focusCount++; },
         dispose() { this.disposed = true; this.reset(); host.replaceChildren(); },
       };
       surfaces.push(surface);
