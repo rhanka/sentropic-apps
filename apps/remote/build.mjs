@@ -10,7 +10,10 @@ const require = createRequire(import.meta.url);
 await mkdir(distAssets, { recursive: true });
 await build({
   absWorkingDir: app,
-  entryPoints: { app: 'src/ui/shell/app.ts' },
+  entryPoints: {
+    app: 'src/ui/shell/app.ts',
+    'step-up-return': 'src/ui/step-up/return.ts',
+  },
   outdir: 'dist/ui/assets',
   bundle: true,
   format: 'esm',
@@ -19,6 +22,7 @@ await build({
 });
 await Promise.all([
   copyFile(new URL('./src/ui/shell/index.html', import.meta.url), new URL('./dist/ui/index.html', import.meta.url)),
+  copyFile(new URL('./src/ui/step-up/return.html', import.meta.url), new URL('./dist/ui/step-up-return.html', import.meta.url)),
   copyFile(new URL('./src/ui/catalogue/remote.css', import.meta.url), new URL('./dist/ui/assets/remote.css', import.meta.url)),
   copyFile(require.resolve('@xterm/xterm/css/xterm.css'), new URL('./dist/ui/assets/xterm.css', import.meta.url)),
 ]);
