@@ -5,5 +5,4 @@ USER node
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY apps/remote/src ./src
 EXPOSE 8080
-# RM-L5 stages the image before the HTTP bootstrap lands.
-CMD ["node", "-e", "throw new Error('Remote HTTP bootstrap is pending')"]
+CMD ["node", "--disable-warning=ExperimentalWarning", "src/main.ts"]
