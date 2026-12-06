@@ -65,7 +65,35 @@ spec:
           command: [sh, -ec]
           args:
             - |
+              # MONDAY r4 §3.5 D4: every session in this Job holds a five-second
+              # lock timeout, so a stuck lock stops the rollout instead of
+              # hanging the Job.
+              export PGOPTIONS='-c lock_timeout=5s'
               migration_url="$$(cat "$$MIGRATION_URL_FILE")"
+              # expect_denied <url> <statement>: the statement must fail with
+              # `permission denied` on that connection.
+              expect_denied() {
+                if out="$$(psql "$$1" -v ON_ERROR_STOP=1 -tA -c "$$2" 2>&1)"; then
+                  printf 'role executed: %s\n' "$$2" >&2
+                  exit 1
+                fi
+                case "$$out" in
+                  *'permission denied'*) ;;
+                  *) printf 'unexpected failure for %s: %s\n' "$$2" "$$out" >&2; exit 1 ;;
+                esac
+              }
+              # expect_refused <url> <statement>: the statement must fail for a
+              # reason other than a missing grant — the EXECUTE grant exists but
+              # the call itself is refused.
+              expect_refused() {
+                if out="$$(psql "$$1" -v ON_ERROR_STOP=1 -tA -c "$$2" 2>&1)"; then
+                  printf 'call unexpectedly succeeded: %s\n' "$$2" >&2
+                  exit 1
+                fi
+                case "$$out" in
+                  *'permission denied'*) printf 'grant missing for: %s\n' "$$2" >&2; exit 1 ;;
+                esac
+              }
               # Only the audit schema is mounted here; the step-up /
               # control-state migration is owned by feat/remote-monday-server
               # and must already have run (see the annotation above).
@@ -83,6 +111,29 @@ spec:
                 exit 1
               fi
 
+              # r4 D4: the corrected two-argument reconciliation function exists
+              # and the obsolete one-argument overload is gone.
+              two_arg="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents' and pg_get_function_identity_arguments(p.oid) = 'bigint, text'")"
+              [ "$$two_arg" = "1" ] || { printf 'audit.reconcile_unmatched_intents(bigint, text) missing\n' >&2; exit 1; }
+              one_arg="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents' and pg_get_function_identity_arguments(p.oid) = 'bigint'")"
+              [ "$$one_arg" = "0" ] || { printf 'obsolete one-argument reconciler still exists\n' >&2; exit 1; }
+
+              # r4 D4: no PUBLIC EXECUTE remains on either maintenance function
+              # (grantee 0 is PUBLIC in aclexplode). The unrelated-role denial
+              # is proven by this ACL check together with the writer probes
+              # below: real connections, no mocks.
+              leaks="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace cross join lateral aclexplode(p.proacl) a where n.nspname in ('audit', 'remote') and p.proname in ('reconcile_unmatched_intents', 'remote_purge_expired_stepup_jtis') and a.grantee = 0")"
+              [ "$$leaks" = "0" ] || { printf 'PUBLIC still holds EXECUTE on a maintenance function\n' >&2; exit 1; }
+
+              # r4 D4: the migration touches zero Pages objects — no table in
+              # `public` is owned by a Remote/audit role.
+              pages="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from pg_tables t join pg_roles r on r.rolname = t.tableowner where t.schemaname = 'public' and r.rolname in ('remote_owner', 'remote_migration', 'audit_owner')")"
+              [ "$$pages" = "0" ] || { printf 'a Remote/audit role owns a public-schema table\n' >&2; exit 1; }
+
               # remote_audit_writer is INSERT-only. Probe the forbidden
               # statements; each must be refused with `permission denied`.
               writer_url="$$(cat "$$AUDIT_WRITER_URL_FILE")"
@@ -90,15 +141,11 @@ spec:
                                'DELETE FROM audit.events' \
                                'TRUNCATE audit.events' \
                                'SELECT count(*) FROM audit.events'; do
-                if out="$$(psql "$$writer_url" -v ON_ERROR_STOP=1 -tA -c "$$statement" 2>&1)"; then
-                  printf 'remote_audit_writer executed: %s\n' "$$statement" >&2
-                  exit 1
-                fi
-                case "$$out" in
-                  *'permission denied'*) ;;
-                  *) printf 'unexpected failure for %s: %s\n' "$$statement" "$$out" >&2; exit 1 ;;
-                esac
+                expect_denied "$$writer_url" "$$statement"
               done
+              # The writer may not execute either maintenance function.
+              expect_denied "$$writer_url" 'SELECT remote.remote_purge_expired_stepup_jtis()'
+              expect_denied "$$writer_url" "SELECT audit.reconcile_unmatched_intents(0, 'migration-probe')"
               printf 'grants verified\n'
 
               # The control-state latch is rewritten in place by remote_app and
@@ -110,16 +157,30 @@ spec:
               for statement in 'DELETE FROM remote.v1_control_state' \
                                'TRUNCATE remote.v1_control_state' \
                                'DELETE FROM remote.step_up_jti'; do
-                if out="$$(psql "$$app_url" -v ON_ERROR_STOP=1 -tA -c "$$statement" 2>&1)"; then
-                  printf 'remote_app executed: %s\n' "$$statement" >&2
-                  exit 1
-                fi
-                case "$$out" in
-                  *'permission denied'*) ;;
-                  *) printf 'unexpected failure for %s: %s\n' "$$statement" "$$out" >&2; exit 1 ;;
-                esac
+                expect_denied "$$app_url" "$$statement"
               done
               printf 'control-state grants verified\n'
+
+              # r4 D4: remote_app holds EXECUTE on both maintenance functions.
+              if ! psql "$$app_url" -v ON_ERROR_STOP=1 -tA -c 'SELECT remote.remote_purge_expired_stepup_jtis()' >/dev/null 2>&1; then
+                printf 'remote_app cannot execute remote.remote_purge_expired_stepup_jtis()\n' >&2
+                exit 1
+              fi
+
+              # r4 item 18 / MONDAY §4.3.5: the reconciliation barrier guard
+              # inside the function — run_state = 'running' AND
+              # broker_generation = p_current_generation AND boot_id = p_boot_id
+              # AND fenced_through_generation >= p_current_generation - 1.
+              # Direct invocation against the seeded row (run_state 'clean',
+              # boot_id NULL) must be refused even though the EXECUTE grant
+              # exists, and a mismatched generation must be refused as well.
+              # Neither call may insert an outcome row.
+              expect_refused "$$app_url" "SELECT audit.reconcile_unmatched_intents(0, 'migration-probe')"
+              expect_refused "$$app_url" "SELECT audit.reconcile_unmatched_intents(99, 'migration-probe')"
+              reconciled="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from audit.events where phase = 'outcome' and reason = 'reconciled-no-outcome'")"
+              [ "$$reconciled" = "0" ] || { printf 'reconciler inserted outcomes despite the barrier guard\n' >&2; exit 1; }
+              printf 'r4 privilege matrix and reconciliation barrier verified\n'
           volumeMounts:
             - name: remote-credentials
               mountPath: /run/remote/credentials

@@ -218,3 +218,34 @@ test('the migration Job applies only the deploy-owned SQL and references the ser
     assert.ok(script.includes(statement), 'missing app probe: ' + statement);
   }
 });
+
+test('the migration Job proves the r4 D4 privilege matrix and the reconciliation barrier', () => {
+  const job = read('base/migration-job.yaml');
+  const script = (job.spec?.template.spec.containers[0].args[0] as string);
+  // Five-second lock timeout on every session of the Job.
+  assert.match(script, /lock_timeout=5s/u);
+  // The corrected two-argument reconciler exists, the obsolete one-argument
+  // overload is gone.
+  assert.match(script, /'bigint, text'/u);
+  assert.match(script, /'bigint'/u);
+  assert.match(script, /obsolete one-argument reconciler still exists/u);
+  // No PUBLIC EXECUTE remains on either maintenance function (grantee 0).
+  assert.match(script, /a\.grantee = 0/u);
+  assert.match(script, /reconcile_unmatched_intents/u);
+  assert.match(script, /remote_purge_expired_stepup_jtis/u);
+  // Zero Pages objects: no public-schema table owned by a Remote/audit role.
+  assert.match(script, /schemaname = 'public'/u);
+  // The audit writer is probed on a real connection: table mutations, reads and
+  // both maintenance functions are refused.
+  assert.match(script, /SELECT count\(\*\) FROM audit\.events/u);
+  assert.match(script, /expect_denied "\$\$writer_url" 'SELECT remote\.remote_purge_expired_stepup_jtis\(\)'/u);
+  assert.match(script, /expect_denied "\$\$writer_url" "SELECT audit\.reconcile_unmatched_intents/u);
+  // remote_app holds EXECUTE on the purge function.
+  assert.match(script, /remote_app cannot execute remote\.remote_purge_expired_stepup_jtis\(\)/u);
+  // r4 item 18: direct reconciler invocation is refused before the predecessor
+  // barrier completes (seeded row) and on a mismatched generation, and inserts
+  // no outcome rows.
+  assert.match(script, /expect_refused "\$\$app_url" "SELECT audit\.reconcile_unmatched_intents\(0, 'migration-probe'\)"/u);
+  assert.match(script, /expect_refused "\$\$app_url" "SELECT audit\.reconcile_unmatched_intents\(99, 'migration-probe'\)"/u);
+  assert.match(script, /reason = 'reconciled-no-outcome'/u);
+});
