@@ -1,10 +1,10 @@
-# Pages v0 — fast path, like immo
+# Pages v0 — fast path, like a third-party product
 
 **Owner decision (30/11):** « ok pour la v0 maintenant stp ... engage au plus vite . on fera la migration apres pour la v1 avec sentropic (qui reste la cible) ».
 
 **Goal:** Put `pages.sent-tech.ca` online in the fewest steps so the owner can read and comment on static self-contained HTML decision dossiers (~100–650 KB) outside Claude, then migrate to `sentropic` packages in v1 without rewriting the app shell or losing published pages.
 
-**Sign-in rule (identical to `immo`, preprod and prod):** Inherit `sentropic` accounts via OIDC against `auth.sent-tech.ca` / `preprod.auth.sent-tech.ca`; one `sentropic` session is valid across every `sent-tech.ca` site and the passkey is never re-asked (no `prompt=login`).
+**Sign-in rule (identical to a third-party product, preprod and prod):** Inherit `sentropic` accounts via OIDC against `auth.sent-tech.ca` / `preprod.auth.sent-tech.ca`; one `sentropic` session is valid across every `sent-tech.ca` site and the passkey is never re-asked (no `prompt=login`).
 
 ---
 
