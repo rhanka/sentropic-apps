@@ -21,7 +21,7 @@ const maxTimeboxMs = 14 * 86_400_000;
 
 type Manifest = {
   kind: string;
-  metadata: { name: string; namespace?: string };
+  metadata: { name: string; namespace?: string; annotations?: Record<string, string> };
   spec?: Record<string, any>;
   data?: Record<string, string>;
 };
@@ -32,7 +32,7 @@ function read(path: string): Manifest {
 
 function readRender(tier: string): Manifest[] {
   assert.ok(renderDir, 'REMOTE_RENDERED_MANIFESTS must point at the render directory');
-  return parseAllDocuments(readFileSync(join(renderDir, tier + '.yaml'), 'utf8')).map((document) => {
+  return parseAllDocuments(readFileSync(join(renderDir, tier + '.yaml'), 'utf8')).map((document: { errors: unknown[]; toJS(): Manifest }) => {
     assert.deepEqual(document.errors, []);
     return document.toJS();
   });
@@ -215,7 +215,7 @@ test('the migration Job applies only the deploy-owned SQL and references the ser
   // probes the refusals, so a mis-provisioned database stops the rollout
   // instead of failing in the app.
   const job = read('base/migration-job.yaml');
-  assert.equal(job.metadata.annotations['monday.sentropic/stepup-migration'],
+  assert.equal(job.metadata.annotations?.['monday.sentropic/stepup-migration'],
     'feat/remote-monday-server:apps/remote/deploy/sql/step-up-schema.sql');
   const script = (job.spec?.template.spec.containers[0].args[0] as string);
   assert.ok(script.includes('/sql/audit-schema.sql'), 'the Job applies the mounted audit schema');

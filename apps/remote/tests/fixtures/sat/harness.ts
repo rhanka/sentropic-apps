@@ -89,7 +89,12 @@ export class SuspendAwareClock {
 }
 
 export class FakeAudit {
-  constructor(readonly delayMs: number) {}
+  // Explicit field, not a constructor parameter property: the pinned node
+  // image runs tests in strip-only TypeScript mode.
+  readonly delayMs: number;
+  constructor(delayMs: number) {
+    this.delayMs = delayMs;
+  }
   append(events: string[], op: string) {
     events.push(op + (this.delayMs > 0 ? `:delayed-${this.delayMs}ms` : ''));
   }
