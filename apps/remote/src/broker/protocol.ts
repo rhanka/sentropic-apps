@@ -128,6 +128,9 @@ export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
   { state: 'granted'; epoch: number } |
   { state: Loss; epoch: number } |
   StepUpChallenge |
+  // r4 (M2): a retry while the matching proof is not yet consumed. Non-terminal: the same
+  // challenge is retained, nothing is consumed and no popup is reopened.
+  { state: 'step-up-pending'; epoch?: never } |
   { state: 'refused-recent-human' | 'refused-held'; epoch?: never }
 );
 interface Close extends ChannelAddress {

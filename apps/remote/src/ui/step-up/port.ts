@@ -195,6 +195,8 @@ export const stepUpMessages = {
   'acquire-challenge-expired': 'Le délai de confirmation est dépassé pour cette prise de contrôle. Clique de nouveau sur « Take control ».',
   inProgress: 'Confirmation passkey en cours…',
   retrying: 'Confirmation reçue, prise de contrôle en cours…',
+  // r4 (M2): non-terminal pending reply — the same challenge survives, nothing is consumed.
+  pending: 'Confirmation en cours de vérification…',
   popupPending: STEP_UP_BLANK_PENDING_COPY,
   popupClosed: 'La fenêtre de confirmation a été fermée avant la fin. Réessaie.',
   popupBlocked: 'La fenêtre de confirmation a été bloquée par le navigateur. Autorise les popups puis clique sur « Continuer la vérification ».',

@@ -367,6 +367,47 @@ test('should map each step-up refusal state to a distinct French message without
   assert.equal(calls.length, 0);
 });
 
+test('should preserve the same challenge across step-up-pending polls with one retry in flight', async (t) => {
+  const { fixture, scheduler, bus, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  challenge(socket, 'ch_PPPPPPPPPPPPPPPPPPP', ticketA);
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1);
+  assert.equal(acquireFrames(socket).length, 1);
+
+  // Multiple polls before the callback: each 2 s tick retries the plain acquire...
+  scheduler.advance(2_000);
+  assert.equal(acquireFrames(socket).length, 2, 'the 2 s poll retries before the callback');
+  // ...but only one retry stays in flight while the previous one is unanswered.
+  scheduler.advance(2_000);
+  assert.equal(acquireFrames(socket).length, 2, 'one in-flight retry per pending challenge');
+
+  // A pending reply is non-terminal: the same challenge survives, no popup reopens, no
+  // re-handoff, and the record is not discarded.
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'step-up-pending' } as unknown as ControlState);
+  assert.match(fixture.root.textContent!, /en cours de vérification/);
+  assert.equal(popups.length, 1, 'no popup is reopened by a pending reply');
+  assert.equal(popups[0].posted.length, 1, 'the ticket is never handed over twice');
+
+  // Polling continues while the challenge is pending...
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'step-up-pending' } as unknown as ControlState);
+  scheduler.advance(2_000);
+  assert.equal(acquireFrames(socket).length, 3, 'polling continues while the challenge is pending');
+  // ...and duplicate wake-ups add exactly one retry (one in-flight per pending challenge).
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'step-up-pending' } as unknown as ControlState);
+  bus.complete();
+  bus.complete();
+  await flushMicrotasks();
+  assert.equal(acquireFrames(socket).length, 4, 'duplicate wake-ups trigger a single retry');
+
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 7 });
+  assert.match(fixture.root.textContent!, /You have control/);
+  assert.equal(popups.length, 1, 'the pending polls never reopened a popup');
+});
+
 test('should clear the pending ceremony and acquire challenge when a restrictive latch is set', async (t) => {
   const { fixture, bus, popups, app } = harness();
   t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });

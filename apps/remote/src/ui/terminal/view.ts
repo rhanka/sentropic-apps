@@ -116,6 +116,9 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   function retryAcquire() {
     const target = address();
     if (!target || !mapped || epoch !== undefined || ended || disposed) return;
+    // r4 (M2): one in-flight retry per pending challenge — a tick or wake-up while a previous
+    // retry is still unanswered sends nothing.
+    if (waiting) return;
     waiting = true;
     status.textContent = stepUpMessages.retrying;
     refresh();
@@ -388,6 +391,15 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       syncing = false;
       stopRequest?.abort();
     } else if (!waiting || epoch !== undefined) {
+      return;
+    } else if (frame.state === 'step-up-pending') {
+      // r4 (M2): non-terminal. The same challenge and ceremony are preserved — no popup is
+      // reopened, no ticket is re-handed, nothing is consumed or discarded — and the 2 s poll
+      // keeps exactly one retry in flight until a terminal answer arrives.
+      waiting = false;
+      clearStepUpError();
+      status.textContent = stepUpMessages.pending;
+      refresh();
       return;
     } else {
       const stepUpCode = classifyStepUpRefusal(frame);
