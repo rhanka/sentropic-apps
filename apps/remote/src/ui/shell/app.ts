@@ -39,6 +39,15 @@ const stateLabels: Record<ConnectionState, string> = {
   connecting: 'Connecting…', live: '● live', reconnecting: 'Reconnecting…', closed: 'Disconnected',
 };
 
+const defaultSchedule = (delayMs: number, callback: () => void) => {
+  const timer = setTimeout(callback, delayMs);
+  (timer as { unref?: () => void }).unref?.();
+  return () => clearTimeout(timer);
+};
+
+// r4 §2.4 recovery contract: HTTP 202 { code: 'step-up-pending', retryAfterMs } is non-terminal.
+const RECOVERY_RETRY_DEFAULT_MS = 2_000;
+
 function isSessionInfo(value: unknown): value is RemoteShellSessionInfo {
   if (!value || typeof value !== 'object') return false;
   const item = value as Record<string, unknown>;
@@ -116,6 +125,10 @@ export async function bootstrapRemoteShell(
   let recoveryCeremony: StepUpCeremony | undefined;
   let recoveryChallenge: RecoveryChallenge | undefined;
   let currentRecoveryOp: RecoveryOp | undefined;
+  // r4 (M2): one scheduled recovery poll per pending challenge; cancelled on any terminal
+  // answer, connection loss or restrictive transition.
+  let recoveryPollCancel: (() => void) | undefined;
+  const schedule = options.schedule ?? defaultSchedule;
 
   function failClosedToSignIn() {
     if (disposed || signedOut) return;
@@ -274,7 +287,19 @@ export async function bootstrapRemoteShell(
     recoveryRequest = undefined;
     recoveryCeremony = undefined;
     recoveryChallenge = undefined;
+    recoveryPollCancel?.();
+    recoveryPollCancel = undefined;
     request?.abort();
+  }
+
+  function finishRecovery(request: AbortController) {
+    recoveryPollCancel?.();
+    recoveryPollCancel = undefined;
+    if (recoveryRequest === request) {
+      recoveryRequest = undefined;
+      recoveryChallenge = undefined;
+      recoveryCeremony = undefined;
+    }
   }
 
   // The recovery path is explicit 2FA: same blank popup + start ticket + /auth/step-up/start,
@@ -348,20 +373,48 @@ export async function bootstrapRemoteShell(
 
   // Executes on the frozen endpoint with the challenge id only; the op comes from the stored
   // challenge, never from the request. No acquire is ever sent afterwards.
+  // r4 (M1/M2): the endpoint is polled only while the same challenge remains pending; HTTP 202
+  // step-up-pending is non-terminal and retains the challenge; a terminal refusal, expiry or
+  // connection loss stops the polling.
   async function executeRecovery(op: RecoveryOp, request: AbortController) {
     const challenge = recoveryChallenge;
     if (!challenge) return;
-    try {
-      const res = await fetchFn(recoveryExecutePath(op), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ recoveryChallengeId: challenge.recoveryChallengeId }),
-        signal: request.signal,
-      });
-      if (disposed || signedOut || request.signal.aborted) return;
+    const path = recoveryExecutePath(op);
+    const stillPending = () =>
+      !disposed && !signedOut && !request.signal.aborted &&
+      recoveryRequest === request && recoveryChallenge === challenge;
+    const poll = async (): Promise<void> => {
+      recoveryPollCancel = undefined;
+      if (!stillPending()) return;
+      let res: Response;
+      try {
+        res = await fetchFn(path, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ recoveryChallengeId: challenge.recoveryChallengeId }),
+          signal: request.signal,
+        });
+      } catch {
+        finishRecovery(request);
+        if (stillPending()) status.textContent = recoveryErrorCopy.generic;
+        return;
+      }
+      if (!stillPending()) return;
+      if (res.status === 202) {
+        // Non-terminal: keep the same recoveryChallengeId and poll again after retryAfterMs.
+        const payload: unknown = await res.json().catch(() => null);
+        const retryAfterMs = payload && typeof payload === 'object' &&
+          Number.isSafeInteger((payload as { retryAfterMs?: unknown }).retryAfterMs)
+          ? (payload as { retryAfterMs: number }).retryAfterMs
+          : RECOVERY_RETRY_DEFAULT_MS;
+        status.textContent = stepUpMessages.pending;
+        recoveryPollCancel = schedule(Math.max(0, retryAfterMs), () => { void poll(); });
+        return;
+      }
+      finishRecovery(request);
       if (res.status === 200) {
-        // 200 { control, stateGeneration }: exactly one latch cleared; conn.state will follow.
+        // 200 { control, latches, stateGeneration }: exactly one latch cleared; conn.state will follow.
         // The previous control grant is never restored: taking control needs its own ceremony.
         status.textContent = 'Verrou levé. Un seul verrou est levé par confirmation ; la prise de contrôle demande sa propre confirmation passkey.';
         return;
@@ -369,15 +422,8 @@ export async function bootstrapRemoteShell(
       const payload: unknown = await res.json().catch(() => null);
       const code = payload && typeof payload === 'object' ? (payload as { code?: unknown }).code : undefined;
       status.textContent = recoveryErrorCopy[code as keyof typeof recoveryErrorCopy] ?? recoveryErrorCopy.generic;
-    } catch {
-      if (!disposed && !signedOut && !request.signal.aborted) status.textContent = recoveryErrorCopy.generic;
-    } finally {
-      if (recoveryRequest === request) {
-        recoveryRequest = undefined;
-        recoveryChallenge = undefined;
-        recoveryCeremony = undefined;
-      }
-    }
+    };
+    await poll();
   }
 
   container.append(status, latchBanner, killFacts, workspace);

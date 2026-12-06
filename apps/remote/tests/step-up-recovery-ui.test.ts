@@ -101,6 +101,8 @@ interface HarnessOptions {
   killResponse?: { status: number; body?: unknown };
   reactivateResponse?: { status: number; body?: unknown };
   quarantineResponse?: { status: number; body?: unknown };
+  reactivateSequence?: { status: number; body?: unknown }[];
+  quarantineSequence?: { status: number; body?: unknown }[];
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -109,10 +111,10 @@ function harness(options: HarnessOptions = {}) {
   const bus = new FakeBus();
   const popups: FakePopup[] = [];
   const calls: RecordedCall[] = [];
-  const routes: Record<string, { status: number; body?: unknown }> = {
+  const routes: Record<string, { status: number; body?: unknown } | { status: number; body?: unknown }[]> = {
     'POST /api/v1/kill': options.killResponse ?? { status: 200, body: { fenced: true, persisted: true, workstationAcked: true, stateGeneration: '7' } },
-    'POST /api/v1/reactivate': options.reactivateResponse ?? { status: 200, body: { control: 'active', stateGeneration: '43' } },
-    'POST /api/v1/quarantine/recover': options.quarantineResponse ?? { status: 200, body: { control: 'active', stateGeneration: '44' } },
+    'POST /api/v1/reactivate': options.reactivateSequence ?? options.reactivateResponse ?? { status: 200, body: { control: 'active', stateGeneration: '43' } },
+    'POST /api/v1/quarantine/recover': options.quarantineSequence ?? options.quarantineResponse ?? { status: 200, body: { control: 'active', stateGeneration: '44' } },
   };
   const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -127,8 +129,10 @@ function harness(options: HarnessOptions = {}) {
     }
     const route = routes[`${method} ${url}`];
     if (!route) return new Response(null, { status: 404 });
-    return new Response(route.body === undefined ? null : JSON.stringify(route.body), {
-      status: route.status, headers: { 'content-type': 'application/json' },
+    // A sequence is consumed one response per call; the last one repeats.
+    const next = Array.isArray(route) ? (route.length > 1 ? route.shift()! : route[0]) : route;
+    return new Response(next.body === undefined ? null : JSON.stringify(next.body), {
+      status: next.status, headers: { 'content-type': 'application/json' },
     });
   }) as typeof fetch;
   const stepUp = createBrowserStepUpClient({
@@ -171,6 +175,7 @@ function recoverState(op: string, extra: Record<string, unknown> = {}) {
 async function mountShell(h: ReturnType<typeof harness>) {
   const shell = await bootstrapRemoteShell(h.fixture.root, {
     fetchImpl: h.fetchImpl, connect: h.fixture.connect, terminal: h.fixture.terminal, stepUp: h.stepUp,
+    schedule: h.scheduler.schedule,
   });
   h.fixture.sockets[0].ready();
   return shell;
@@ -387,6 +392,103 @@ test('should show the predecessor-barrier state and keep recovery controls disab
   assert.equal(banner.hidden, false, 'the latch banner is still up');
   assert.equal(banner.textContent!.includes('broker précédent'), false, 'the barrier state cleared');
   assert.equal(button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).disabled, false);
+});
+
+// Drives a recovery ceremony to its execution phase: latch -> click -> challenge -> ready -> done.
+async function driveRecoveryToExecution(h: ReturnType<typeof harness>, op: 'resume-after-unclean' | 'reactivate' | 'unquarantine') {
+  const socket = h.fixture.sockets[0];
+  const latch = op === 'unquarantine' ? quarantined : op === 'reactivate' ? killed : recoveryRequired;
+  socket.emit(connState(latch));
+  button(h.fixture.root, recoveryButtonLabels[op]).click();
+  assert.equal(h.popups.length, 1, 'fresh blank popup opened synchronously by the recovery click');
+  socket.emit(recoverState(op));
+  sendReady(h.fixture, h.popups[0]);
+  assert.equal(h.popups[0].posted.length, 1, 'ticket handed to the popup');
+  h.bus.done();
+  await flush();
+  await flush();
+  return socket;
+}
+
+test('should poll the recovery endpoint on 202 step-up-pending with the same challenge until it succeeds', async (t) => {
+  const h = harness({
+    reactivateSequence: [
+      { status: 202, body: { code: 'step-up-pending', retryAfterMs: 2_000 } },
+      { status: 202, body: { code: 'step-up-pending', retryAfterMs: 2_000 } },
+      { status: 200, body: { control: 'active', latches: { killed: false, quarantined: false, recoveryRequired: true }, stateGeneration: '43' } },
+    ],
+  });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+
+  // Recovery without any prior proof or grant: initiation needed none.
+  await driveRecoveryToExecution(h, 'resume-after-unclean');
+  let calls = h.calls.filter((call) => call.url === '/api/v1/reactivate');
+  assert.equal(calls.length, 1, 'first execution attempt');
+  assert.deepEqual(calls[0].body, { recoveryChallengeId }, 'only the challenge id crosses the request');
+  assert.match(h.fixture.root.textContent!, /en cours de vérification/, '202 is rendered as non-terminal pending');
+
+  h.scheduler.advance(2_000);
+  await flush();
+  await flush();
+  calls = h.calls.filter((call) => call.url === '/api/v1/reactivate');
+  assert.equal(calls.length, 2, 'the same challenge is polled again after retryAfterMs');
+  assert.deepEqual(calls[1].body, { recoveryChallengeId });
+
+  h.scheduler.advance(2_000);
+  await flush();
+  await flush();
+  calls = h.calls.filter((call) => call.url === '/api/v1/reactivate');
+  assert.equal(calls.length, 3, 'polling continues while pending');
+  assert.match(h.fixture.root.textContent!, /Verrou levé/);
+  // Recovery success never re-enables control: no acquire was sent on the socket.
+  assert.equal(h.fixture.sockets[0].sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0);
+});
+
+test('should stop polling the recovery endpoint on a terminal refusal', async (t) => {
+  const h = harness({
+    reactivateSequence: [
+      { status: 202, body: { code: 'step-up-pending', retryAfterMs: 2_000 } },
+      { status: 409, body: { code: 'refused-state-changed' } },
+    ],
+  });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+
+  await driveRecoveryToExecution(h, 'reactivate');
+  h.scheduler.advance(2_000);
+  await flush();
+  await flush();
+  let calls = h.calls.filter((call) => call.url === '/api/v1/reactivate');
+  assert.equal(calls.length, 2, 'the terminal refusal was polled once more');
+  assert.match(h.fixture.root.textContent!, new RegExp(recoveryErrorCopy['refused-state-changed'].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  h.scheduler.advance(30_000);
+  await flush();
+  calls = h.calls.filter((call) => call.url === '/api/v1/reactivate');
+  assert.equal(calls.length, 2, 'a terminal refusal stops the polling; a new attempt needs a user action');
+  // Nothing was re-enabled: no grant, no acquire.
+  assert.equal(h.fixture.sockets[0].sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0);
+});
+
+test('should stop polling the recovery endpoint when the connection turns restrictive', async (t) => {
+  const h = harness({
+    reactivateSequence: [{ status: 202, body: { code: 'step-up-pending', retryAfterMs: 2_000 } }],
+  });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+
+  await driveRecoveryToExecution(h, 'resume-after-unclean');
+  assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 1);
+
+  // A restrictive transition on the same connection cancels the pending poll.
+  socket.emit(connState(killed, { control: 'killed', persisted: false }));
+  await flush();
+  h.scheduler.advance(30_000);
+  await flush();
+  await flush();
+  assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 1, 'no poll after the connection turned restrictive');
 });
 
 test('should post keep-stopped and revoke-key from the recovery-required dialog', async (t) => {
