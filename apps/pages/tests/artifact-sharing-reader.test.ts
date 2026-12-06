@@ -223,7 +223,7 @@ test('stable and pinned readers share atomic activation across servers and enfor
     const session = await f.login(f.owner);
     const latest = await f.publishB(session);
     const get = (path: string) => f.call(path, { headers: { Cookie: session } });
-    async function activate(selector: string, releaseId: string, channel: 'stable' | 'pinned') {
+    async function activate(selector: string, releaseId: string, channel: 'stable' | 'pinned', consentRequired: boolean) {
       const host = `${selector}.${rawBase}`;
       const targetOrigin = `https://${host}`;
       const direct = await f.call('/', { host, headers: { 'Sec-Fetch-Dest': 'document' } });
@@ -232,7 +232,7 @@ test('stable and pinned readers share atomic activation across servers and enfor
       assert.equal(shell.status, 200);
       assert.match(String(shell.headers['content-security-policy']), new RegExp(`frame-src ${targetOrigin.replaceAll('.', '[.]')};`));
       const gate = JSON.parse((await get('/reader-gate?pageId=' + selector)).body);
-      assert.deepEqual([gate.artifactId, gate.releaseId, gate.channel, gate.consentRequired], [id, releaseId, channel, true]);
+      assert.deepEqual([gate.artifactId, gate.releaseId, gate.channel, gate.consentRequired], [id, releaseId, channel, consentRequired]);
       assert.equal((await f.post('/reader-consents/grant', session, { pageId: selector, releaseId })).status, 204);
       const nonce = await f.call('/_reader/nonce', { host });
       const ticket = await f.post('/reader-activation', session, {
@@ -257,20 +257,18 @@ test('stable and pinned readers share atomic activation across servers and enfor
       assert.match(csp, /^sandbox allow-scripts allow-same-origin;/);
       return { raw, host, headers };
     }
-    const pinned = await activate(original, original, 'pinned');
+    const pinned = await activate(original, original, 'pinned', true);
     assert.equal(pinned.raw.body, '<h1>Page A</h1>');
-    const stable = await activate(id, latest, 'stable');
+    // The consent granted on the pinned release covers the new stable release of
+    // the same artifact: the reader is not asked again (consent is keyed on the
+    // pages.read scope version, not on the release id).
+    const stable = await activate(id, latest, 'stable', false);
     assert.equal(stable.raw.body, '<h1>Page B</h1>');
     assert.match(f.reads.at(-1)!, /Credential=reader\//);
     const legacyPinned = await get(`/p/${id}?releaseId=${original}&view=page`);
     assert.equal(legacyPinned.headers.location, `/p/${original}?view=page`);
     assert.equal((await get(`/p/${id}?releaseId=${other}`)).status, 404);
     assert.equal((await f.call('/index.html', { host: pinned.host, headers: pinned.headers, method: 'HEAD' })).body, '');
-    assert.equal((await f.post('/reader-consents/revoke', session, { pageId: original })).status, 204);
-    for (const method of ['GET', 'HEAD']) {
-      assert.equal((await f.call('/index.html', { host: pinned.host, headers: pinned.headers, method })).status, 404);
-      assert.equal((await f.call('/index.html', { host: stable.host, headers: stable.headers, method })).status, 200);
-    }
     const nonce = await f.call('/_reader/nonce', { host: stable.host });
     const targetOrigin = `https://${stable.host}`;
     const beforeLogout = await f.post('/reader-activation', session, {
@@ -282,4 +280,12 @@ test('stable and pinned readers share atomic activation across servers and enfor
     assert.equal((await second('/_reader/activate', { host: stable.host, method: 'POST', body: beforeLogout.body, headers: {
       ...sameOrigin(targetOrigin), Cookie: cookie(nonce.headers, nonceName), 'X-Artifact-Activation': '1',
     } })).status, 404);
+    // Revocation clears the artifact's pages.read consent, so it covers every
+    // release of the artifact: both the pinned and the stable origin now refuse.
+    const resumed = await f.login(f.owner);
+    assert.equal((await f.post('/reader-consents/revoke', resumed, { pageId: original })).status, 204);
+    for (const method of ['GET', 'HEAD']) {
+      assert.equal((await f.call('/index.html', { host: pinned.host, headers: pinned.headers, method })).status, 404);
+      assert.equal((await f.call('/index.html', { host: stable.host, headers: stable.headers, method })).status, 404);
+    }
   });

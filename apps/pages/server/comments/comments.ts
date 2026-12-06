@@ -42,6 +42,8 @@ type Creation = 'annotation' | 'thread' | 'comment';
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const readPath = new RegExp(`^/(?:annotations/|threads/)?${uuid}(/revisions)?$`);
 const mountPath = new RegExp(`^/api/comments/(${uuid})(/.*)?$`);
+// Issue #1141: POST /threads/:id/lifecycle closes (archive) and reopens (restore) a thread.
+const lifecyclePath = new RegExp(`^/threads/(${uuid})/lifecycle$`);
 const creations = new Map<string, Creation>([['/annotations', 'annotation'], ['/threads', 'thread'], ['/', 'comment']]);
 const invalid = () => Response.json({ code: 'invalid-request' }, { status: 400 });
 async function readBytes(req: IncomingMessage) {
@@ -138,13 +140,16 @@ export function openPagesComments<Actor>(
     }
     const read = req.method === 'GET' ? readPath.exec(tail) : null;
     const creation = req.method === 'POST' ? creations.get(tail) : undefined;
-    if (!read && !creation) return commentsMissing();
+    // Issue #1141: thread lifecycle (close = archive, reopen = restore) is exposed
+    // on the v1 artifact mount only; the canonical router owns the command itself.
+    const lifecycle = artifactAuthority && req.method === 'POST' ? lifecyclePath.exec(tail) : null;
+    if (!read && !creation && !lifecycle) return commentsMissing();
     if (query && (!read?.[1] || [...new URLSearchParams(query)].some(([key, value]) => key !== 'cursor' && (key !== 'limit' || !/^\d+$/.test(value))))) return invalid();
-    const withGrant = async <T>(operation: Creation | 'read', run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
-      const capability = operation === 'annotation' ? 'revise' : operation === 'read' ? 'read' : 'comment';
+    type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive';
+    const withGrant = async <T>(capability: 'read' | 'comment' | 'revise' | LifecycleCapability, run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
       if (!await capabilities.check(principal, capability, [resource])) return null;
       const day = new Date(domainClock.now()).toISOString().slice(0, 10);
-      const operations = operation === 'read' ? ['read'] as const : ['read', 'write'] as const;
+      const operations = capability === 'read' ? ['read'] as const : ['read', 'write'] as const;
       const token = 'pages:' + createHash('sha256').update(JSON.stringify(['grant-v1', scope.tenantId, scope.workspaceId, principal, operations, '1', '1', day])).digest('hex');
       const grant: CommentsGrant = { token, moduleId: 'comments', scope, principalId: principal, operations,
         issuer: 'pages', authorityRevision: '1', policyRevision: '1', moduleAuthority: null,
@@ -155,34 +160,55 @@ export function openPagesComments<Actor>(
     };
     try {
       let body: Uint8Array<ArrayBuffer> | undefined;
-      if (creation) {
+      let capability: 'read' | 'comment' | 'revise' | LifecycleCapability = 'read';
+      if (creation || lifecycle) {
         const bytes = await readBytes(req);
         if (!bytes) return Response.json({ code: 'body_too_large' }, { status: 413 });
         if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') return invalid();
         let envelope;
         try { envelope = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { return invalid(); }
-        if (!envelope || !isDeepStrictEqual(Object.keys(envelope).sort(), ['content', 'decisionRef', 'expected', 'idempotencyKey', 'scope'])) return invalid();
-        const { content, decisionRef, expected, idempotencyKey, scope } = envelope;
-        if (decisionRef !== '' || typeof idempotencyKey !== 'string' || !idempotencyKey.length || idempotencyKey.length > 256 ||
-            !isDeepStrictEqual(scope, page.scope) || !isDeepStrictEqual(expected, { kind: 'creation', aggregateVersion: 0 })) return invalid();
-        const head = (selection: CommentsReadRequest['selection']) => withGrant('read', ({ module }, grant) =>
-          module.withContext(grant, () => module.services.read({ scope: page.scope, selection })));
-        await validateD1Creation(creation, content, page, undefined, {
-          async readAnnotationHead(annotationId) {
-            const record = await head({ kind: 'annotation-revisions', annotationId });
-            return record && 'kind' in record && record.kind === 'annotation-revision' ? record : null;
-          },
-          async readThreadHead(threadId) {
-            const record = await head({ kind: 'thread-structure-revisions', threadId });
-            return record && 'kind' in record && record.kind === 'thread-structure-revision' ? record : null;
-          },
-        });
+        if (creation) {
+          if (!envelope || !isDeepStrictEqual(Object.keys(envelope).sort(), ['content', 'decisionRef', 'expected', 'idempotencyKey', 'scope'])) return invalid();
+          const { content, decisionRef, expected, idempotencyKey, scope } = envelope;
+          if (decisionRef !== '' || typeof idempotencyKey !== 'string' || !idempotencyKey.length || idempotencyKey.length > 256 ||
+              !isDeepStrictEqual(scope, page.scope) || !isDeepStrictEqual(expected, { kind: 'creation', aggregateVersion: 0 })) return invalid();
+          const head = (selection: CommentsReadRequest['selection']) => withGrant('read', ({ module }, grant) =>
+            module.withContext(grant, () => module.services.read({ scope: page.scope, selection })));
+          await validateD1Creation(creation, content, page, undefined, {
+            async readAnnotationHead(annotationId) {
+              const record = await head({ kind: 'annotation-revisions', annotationId });
+              return record && 'kind' in record && record.kind === 'annotation-revision' ? record : null;
+            },
+            async readThreadHead(threadId) {
+              const record = await head({ kind: 'thread-structure-revisions', threadId });
+              return record && 'kind' in record && record.kind === 'thread-structure-revision' ? record : null;
+            },
+          });
+          capability = creation === 'annotation' ? 'revise' : 'comment';
+        } else {
+          const [, threadId] = lifecycle!;
+          if (!envelope || !isDeepStrictEqual(Object.keys(envelope).sort(),
+            ['action', 'archiveKind', 'decisionRef', 'expected', 'idempotencyKey', 'objectId', 'objectKind', 'reason', 'scope'])) return invalid();
+          const { action, archiveKind, decisionRef, expected, idempotencyKey, objectId, objectKind, reason, scope } = envelope;
+          if (objectKind !== 'thread' || objectId !== threadId || !isDeepStrictEqual(scope, page.scope) ||
+              decisionRef !== '' || typeof idempotencyKey !== 'string' || !idempotencyKey.length || idempotencyKey.length > 256 ||
+              (reason !== null && typeof reason !== 'string') ||
+              (action !== 'archive' && action !== 'restore') ||
+              (action === 'archive' && archiveKind !== 'shared' && archiveKind !== 'personal') ||
+              (action === 'restore' && archiveKind !== null) ||
+              !isDeepStrictEqual(expected, { kind: 'creation', aggregateVersion: 0 }) &&
+                !(typeof expected === 'object' && expected !== null && !Array.isArray(expected) &&
+                  (expected as { kind?: unknown }).kind === 'revision' &&
+                  typeof (expected as { revisionHash?: unknown }).revisionHash === 'string' &&
+                  ((expected as { revisionHash: string }).revisionHash.length > 0))) return invalid();
+          capability = action === 'archive' ? (archiveKind === 'personal' ? 'personal-archive' : 'shared-archive') : 'shared-restore';
+        }
         body = new Uint8Array(bytes);
       }
       const headers = new Headers();
       for (const [name, value] of Object.entries(req.headers)) if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
       const request = new Request(origin + tail + query, { method: req.method, headers, body });
-      return await withGrant(creation ?? 'read', (runtime, grant) => runtime.fetch(grant, request)) ?? Response.json({ code: 'denied' }, { status: 403 });
+      return await withGrant(capability, (runtime, grant) => runtime.fetch(grant, request)) ?? Response.json({ code: 'denied' }, { status: 403 });
     } catch (error) {
       return (error as { code?: string } | null)?.code === 'invalid-request' ? invalid() : commentsUnavailable();
     }

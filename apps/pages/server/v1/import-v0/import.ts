@@ -8,6 +8,7 @@ import { deleteConfirmationInstallScript } from '../delete-confirmation.ts';
 import { applyPagesArtifactsMigrations } from '../migrations/artifacts.ts';
 import { sharingReaderInstallScripts } from '../migrations/sharing-reader.ts';
 import { v0ImportInstallScript } from '../migrations/v0-import.ts';
+import { readerScopeVersion } from '../reader.ts';
 import { finalizeClient, transaction } from '../sharing.ts';
 import { inventoryV0Pages, isoDate, readReleaseFile, record, sha256, type V0Inventory, type V0Page, type V0Source } from './inventory.ts';
 
@@ -231,15 +232,19 @@ async function importConsents(db: Db, page: V0Page, scope: PagesScope) {
   const readers = new Set(page.grants.flatMap((grant) => grant.kind === 'bound' ? [grant.principalId] : []));
   readers.add(page.ownerId);
   const releases = new Set(page.releases.map(({ id }) => id));
-  for (const { releaseId, principalId } of page.consents) {
-    if (!readers.has(principalId) || !releases.has(releaseId)) continue;
+  // Legacy v0 consents were keyed per release; the consent contract keys them on
+  // the pages.read scope version, so one imported row covers every release.
+  const consented = new Set(page.consents
+    .filter(({ releaseId, principalId }) => readers.has(principalId) && releases.has(releaseId))
+    .map(({ principalId }) => principalId));
+  for (const principalId of consented) {
     await db.query(`WITH imported AS (
       INSERT INTO artifacts.reader_consents (consent_id, storage_scope_id, reader_account_id, artifact_id, scope_id, scope_version)
       VALUES (gen_random_uuid(),$1,$2,$3,'pages.read',$4) RETURNING consent_id, granted_at
     ) INSERT INTO artifacts.reader_consent_events (consent_id, storage_scope_id, reader_account_id, artifact_id,
       scope_id, scope_version, action, actor, surface, created_at)
     SELECT consent_id,$1,$2,$3,'pages.read',$4,'grant',$2,'screen',granted_at FROM imported`,
-    [scope, principalId, page.meta.id, releaseId]);
+    [scope, principalId, page.meta.id, readerScopeVersion]);
   }
 }
 

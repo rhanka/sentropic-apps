@@ -21,6 +21,11 @@ import { approvedImportQuery, type ImportApproval } from './cutover.ts';
 import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing.ts';
 
 export const readerScope = 'pages.read';
+// The consent contract (design §3.1/§3.2, decideGateB) keys a consent row on the
+// host scope's own version, never on a release: one grant covers every release
+// of the same artifact until revoked. Bump this only when the pages.read data
+// class widens; a new artifact still requires its own consent.
+export const readerScopeVersion = '1';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 export async function revokeReaderSession(db: Pick<PoolClient, 'query'>, storageScopeId: string, policyRevision: string,
@@ -72,8 +77,8 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
     canReadArtifact: async (artifact, principal) => !!await readable(artifact, principal),
     isAdmin: async () => false,
   });
-  const evaluateGate = (artifactId: string, releaseId: string, readerAccountId: string) =>
-    consent.evaluateGate({ artifactId, readerAccountId, scopeId: readerScope, scopeVersion: releaseId, rights: 'ok' });
+  const evaluateGate = (artifactId: string, readerAccountId: string) =>
+    consent.evaluateGate({ artifactId, readerAccountId, scopeId: readerScope, scopeVersion: readerScopeVersion, rights: 'ok' });
 
   async function select(selector: string, principal: string) {
     const selection = await resolve(selector);
@@ -97,7 +102,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
     if (!selection || selection.artifactId !== input.artifactId || selection.releaseId !== input.releaseId ||
         selection.targetOrigin !== input.targetOrigin || selection.channel !== input.channel ||
         !await liveSession(sessionPool, actor.sessionId, subjectId) ||
-        !(await evaluateGate(input.artifactId, input.releaseId, subjectId)).allowed) return;
+        !(await evaluateGate(input.artifactId, subjectId)).allowed) return;
     const flow: BrowserFlowBinding = {
       artifactId: input.artifactId, releaseId: input.releaseId, channel: input.channel, subjectId,
       nonceDigest: digest(input.nonce), sessionId: actor.sessionId, targetOrigin: input.targetOrigin,
@@ -142,12 +147,12 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       const { rows: [row] } = await client.query<{ consent_id: string; granted_at: Date }>(`SELECT consent_id, granted_at
         FROM artifacts.reader_consents WHERE storage_scope_id=$1 AND reader_account_id=$2 AND artifact_id=$3
         AND scope_id=$4 AND scope_version=$5 AND revoked_at IS NULL FOR SHARE`,
-      [storageScopeId, subjectId, artifactId, readerScope, releaseId]);
+      [storageScopeId, subjectId, artifactId, readerScope, readerScopeVersion]);
       const lockedConsent: ReaderConsentRecord | undefined = row && {
-        storageScopeId, readerAccountId: subjectId, artifactId, scopeId: readerScope, scopeVersion: releaseId,
+        storageScopeId, readerAccountId: subjectId, artifactId, scopeId: readerScope, scopeVersion: readerScopeVersion,
         grantedAt: row.granted_at.toISOString(), grantedVia: 'reader_screen', consentId: row.consent_id,
       };
-      return decideGateB({ consent: lockedConsent, scopeId: readerScope, currentScopeVersion: releaseId, rights: 'ok' }).allowed;
+      return decideGateB({ consent: lockedConsent, scopeId: readerScope, currentScopeVersion: readerScopeVersion, rights: 'ok' }).allowed;
     });
     if (consumed) return grants.issue({ subjectId, artifactId, releaseId });
   }
@@ -192,7 +197,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       const canManage = isYou || actor.admin;
       return {
         artifactId, releaseId, channel, targetOrigin,
-        consentRequired: !(await evaluateGate(artifactId, releaseId, principal)).allowed,
+        consentRequired: !(await evaluateGate(artifactId, principal)).allowed,
         canShare: canManage,
         ...(canManage && { owner: { isYou, emailHint: owner?.email ? maskEmailHint(owner.email) : '' } }),
         page: { title: displayTitle, author: owner?.displayName ?? '',
@@ -206,7 +211,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       if (!page || page.releaseId !== releaseId) return false;
       try {
         await consent.grantWithFreshRights({ artifactId: page.artifactId, scopeId: readerScope,
-          scopeVersion: releaseId, readerAccountId }, async () => {
+          scopeVersion: readerScopeVersion, readerAccountId }, async () => {
           const fresh = await select(selector, readerAccountId);
           return fresh?.releaseId === releaseId && fresh.artifactId === page.artifactId;
         });
@@ -221,8 +226,8 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       const readerAccountId = principalOf(actor);
       const page = await select(selector, readerAccountId);
       if (!page) return false;
-      await readerStore.revokeConsent({ storageScopeId, readerAccountId, artifactId: page.artifactId,
-        scopeId: readerScope, scopeVersion: page.releaseId }, 'self', new Date().toISOString(),
+      await readerStore.revokeAllConsents({ storageScopeId, readerAccountId, artifactId: page.artifactId,
+        scopeId: readerScope }, 'self', new Date().toISOString(),
       { actor: readerAccountId, surface: 'api' });
       return true;
     },
@@ -230,7 +235,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       if (!actor.emailVerified) return;
       const subjectId = principalOf(actor);
       const page = await select(selector, subjectId);
-      if (!page || !(await evaluateGate(page.artifactId, page.releaseId, subjectId)).allowed) return;
+      if (!page || !(await evaluateGate(page.artifactId, subjectId)).allowed) return;
       const cookie = `${GRANT_COOKIE_NAME}=${grants.issue({ subjectId, artifactId: page.artifactId, releaseId: page.releaseId })}`;
       const icon = await publishedIcon({
         async getFile(_id, _releaseId, path) {
@@ -240,7 +245,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
             ? { bytes: result.bytes, contentType: result.headers['content-type'] } : null;
         },
       }, { id: page.artifactId, releaseId: page.releaseId }, page.targetOrigin);
-      if ((await evaluateGate(page.artifactId, page.releaseId, subjectId)).allowed) return icon;
+      if ((await evaluateGate(page.artifactId, subjectId)).allowed) return icon;
     },
     async raw(selector: string, request: Parameters<typeof raw.handle>[0], token: string) {
       let claims;
@@ -248,7 +253,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       const permitted = async () => {
         const page = await select(selector, claims.subjectId);
         return page?.artifactId === claims.artifactId && page.releaseId === claims.releaseId &&
-          (await evaluateGate(page.artifactId, page.releaseId, claims.subjectId)).allowed;
+          (await evaluateGate(page.artifactId, claims.subjectId)).allowed;
       };
       if (!await permitted()) return;
       const result = await raw.handle(request);
