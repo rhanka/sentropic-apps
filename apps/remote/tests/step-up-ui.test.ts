@@ -198,6 +198,23 @@ function emitControlRefusal(
   socket.emit({ ...address, t: 'term.ctl.state', ...frame } as unknown as ControlState);
 }
 
+// Connection-bound challenge minted by the broker on the first acquire of this browser connection.
+const fixtureChallengeId = 'ch_' + 'Z'.repeat(19);
+const fixtureTargetId = 'remote-preprod:conn_' + 'Z'.repeat(22) + ':' + fixtureChallengeId;
+
+function emitStepUpChallenge(
+  socket: ReturnType<typeof browserFixture>['sockets'][number],
+  extra: Record<string, unknown> = {},
+) {
+  emitControlRefusal(socket, {
+    state: 'refused-step-up-required',
+    acquireChallengeId: fixtureChallengeId,
+    stepUpTargetId: fixtureTargetId,
+    expiresAtMs: 1_900_000_300_000,
+    ...extra,
+  });
+}
+
 function acquireCount(socket: ReturnType<typeof browserFixture>['sockets'][number]): number {
   return socket.sent.filter((record) => record.t === 'term.ctl' && record.action === 'acquire').length;
 }
@@ -213,7 +230,6 @@ test('should prompt in French on step-up-required without auto-opening popup, th
     headers: { location: authorizeUrl },
   }));
   const stepUp = createBrowserStepUpClient({
-    targetId: 'site-session-42',
     fetchImpl,
     baseHref: 'https://remote.example/',
     openPopup(url, name, features) {
@@ -232,7 +248,7 @@ test('should prompt in French on step-up-required without auto-opening popup, th
   button(fixture.root, 'Take control').click();
   assert.equal(acquireCount(socket), 1);
 
-  emitControlRefusal(socket, { state: 'refused-step-up-required' });
+  emitStepUpChallenge(socket);
 
   // Must show the required French prompt and NEVER POST or open a popup automatically.
   assert.match(fixture.root.textContent!, new RegExp(STEP_UP_PROMPT_COPY));
@@ -257,7 +273,7 @@ test('should prompt in French on step-up-required without auto-opening popup, th
     redirect: 'manual',
     body: {
       purpose: STEP_UP_PURPOSE,
-      targetId: 'site-session-42',
+      targetId: fixtureTargetId,
       returnTo: STEP_UP_RETURN_PATH,
     },
   }]);
@@ -310,7 +326,6 @@ test('should prompt in French on step-up-expired and retry once after passkey co
     headers: { location: '/auth/authorize?prompt=login' },
   }));
   const stepUp = createBrowserStepUpClient({
-    targetId: 'site-session-exp',
     fetchImpl,
     baseHref: 'https://remote.example/',
     openPopup(url, name, features) {
@@ -328,7 +343,7 @@ test('should prompt in French on step-up-expired and retry once after passkey co
   const socket = openSessionInTerminal(fixture);
   button(fixture.root, 'Take control').click();
 
-  emitControlRefusal(socket, { state: 'refused-step-up-required', reason: 'step-up-expired' });
+  emitStepUpChallenge(socket, { reason: 'step-up-expired' });
   assert.match(fixture.root.textContent!, new RegExp(STEP_UP_PROMPT_COPY));
   assert.match(fixture.root.textContent!, /expiré/i);
   assert.equal(calls.length, 0);
@@ -397,7 +412,6 @@ test('should handle closed popup cleanly and preserve BroadcastChannel completio
     headers: { location: 'https://auth.sent-tech.ca/oauth/authorize?prompt=login' },
   }));
   const stepUp = createBrowserStepUpClient({
-    targetId: 'site-session-close',
     fetchImpl,
     baseHref: 'https://remote.example/',
     openPopup(url, name, features) {
@@ -414,7 +428,7 @@ test('should handle closed popup cleanly and preserve BroadcastChannel completio
 
   const socket = openSessionInTerminal(fixture);
   button(fixture.root, 'Take control').click();
-  emitControlRefusal(socket, { state: 'refused-step-up-required' });
+  emitStepUpChallenge(socket);
 
   // Attempt 1: user closes popup manually before completion.
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
@@ -457,7 +471,6 @@ test('should abort popup, clean up channel and show French error after 60 s time
     headers: { location: 'https://auth.sent-tech.ca/oauth/authorize?prompt=login' },
   }));
   const stepUp = createBrowserStepUpClient({
-    targetId: 'site-session-timeout',
     fetchImpl,
     baseHref: 'https://remote.example/',
     openPopup(url, name, features) {
@@ -474,7 +487,7 @@ test('should abort popup, clean up channel and show French error after 60 s time
 
   const socket = openSessionInTerminal(fixture);
   button(fixture.root, 'Take control').click();
-  emitControlRefusal(socket, { state: 'refused-step-up-required' });
+  emitStepUpChallenge(socket);
 
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
   await flushMicrotasks();
@@ -511,7 +524,6 @@ test('should handle blocked popup, unsafe redirects, return error, cancel and te
   const { fetchImpl } = makeStepUpFetch(() => nextResponse());
   const openCalls: string[] = [];
   const stepUp = createBrowserStepUpClient({
-    targetId: 'site-session-edge',
     fetchImpl,
     baseHref: 'https://remote.example/',
     openPopup(url) {
@@ -527,7 +539,7 @@ test('should handle blocked popup, unsafe redirects, return error, cancel and te
 
   const socket = openSessionInTerminal(fixture);
   button(fixture.root, 'Take control').click();
-  emitControlRefusal(socket, { state: 'refused-step-up-required' });
+  emitStepUpChallenge(socket);
 
   // 1. Unsafe redirect is rejected without opening any popup.
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
@@ -577,7 +589,7 @@ test('should handle blocked popup, unsafe redirects, return error, cancel and te
 
   // 5. Closing terminal while step-up is open aborts popup and ignores late broadcast.
   button(fixture.root, 'Take control').click();
-  emitControlRefusal(socket, { state: 'refused-step-up-required' });
+  emitStepUpChallenge(socket);
   const disposePopup = new FakePopup('https://auth.sent-tech.ca/oauth/authorize?prompt=login', 'p', '');
   nextPopup = disposePopup;
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
@@ -634,7 +646,7 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
 
   const socket = openSessionInTerminal(fixture);
   button(fixture.root, 'Take control').click();
-  emitControlRefusal(socket, { state: 'refused-step-up-required' });
+  emitStepUpChallenge(socket);
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
   await flushMicrotasks();
 
@@ -642,7 +654,7 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
   assert.equal(popups[0].url, 'https://auth.sent-tech.ca/oauth/authorize?prompt=login&req=99');
   assert.deepEqual(calls.find((call) => call.url === STEP_UP_ENDPOINT)?.body, {
     purpose: STEP_UP_PURPOSE,
-    targetId: 'site-sess-live-99',
+    targetId: fixtureTargetId,
     returnTo: STEP_UP_RETURN_PATH,
   });
 
