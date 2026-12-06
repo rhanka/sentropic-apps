@@ -12,7 +12,33 @@ export type StepUpErrorCode =
   | 'step-up-required'
   | 'step-up-expired'
   | 'step-up-target-mismatch'
-  | 'step-up-already-consumed';
+  | 'step-up-already-consumed'
+  | 'acquire-challenge-expired';
+
+// Minted server-side per browser connection on the first acquire of that connection.
+export interface StepUpChallenge {
+  readonly acquireChallengeId: string;
+  readonly stepUpTargetId: string;
+  readonly expiresAtMs?: number;
+}
+
+const ACQUIRE_CHALLENGE_ID = /^[A-Za-z0-9_-]{22}$/;
+// `${meshId}:${connectionId}:${acquireChallengeId}`: one targetId per connection and challenge.
+const STEP_UP_TARGET_ID = /^[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{22}$/;
+
+export function readStepUpChallenge(
+  frame: { readonly acquireChallengeId?: unknown; readonly stepUpTargetId?: unknown; readonly expiresAtMs?: unknown },
+): StepUpChallenge | null {
+  const acquireChallengeId = frame.acquireChallengeId;
+  const stepUpTargetId = frame.stepUpTargetId;
+  if (typeof acquireChallengeId !== 'string' || !ACQUIRE_CHALLENGE_ID.test(acquireChallengeId)) return null;
+  if (typeof stepUpTargetId !== 'string' || !STEP_UP_TARGET_ID.test(stepUpTargetId)) return null;
+  // The target is bound to this exact challenge and connection; a foreign pairing is unusable.
+  if (!stepUpTargetId.endsWith(':' + acquireChallengeId)) return null;
+  const expiresAtMs = frame.expiresAtMs;
+  if (expiresAtMs !== undefined && (typeof expiresAtMs !== 'number' || !Number.isSafeInteger(expiresAtMs))) return null;
+  return { acquireChallengeId, stepUpTargetId, ...(expiresAtMs === undefined ? {} : { expiresAtMs }) };
+}
 
 export interface StepUpStartRequest {
   readonly purpose: StepUpPurpose;
@@ -62,7 +88,7 @@ export type StepUpFlowOutcome =
   | { readonly status: 'failed'; readonly reason: StepUpFailureReason };
 
 export interface StepUpClientPort {
-  begin(signal: AbortSignal): Promise<StepUpFlowOutcome>;
+  begin(targetId: string, signal: AbortSignal): Promise<StepUpFlowOutcome>;
 }
 
 export const STEP_UP_PROMPT_COPY = 'Confirme avec ta passkey pour prendre le contrôle';
@@ -73,8 +99,9 @@ export const STEP_UP_CANCEL_LABEL = 'Annuler';
 export const stepUpMessages = {
   'step-up-required': STEP_UP_PROMPT_COPY,
   'step-up-expired': STEP_UP_EXPIRED_PROMPT_COPY,
-  'step-up-target-mismatch': 'La confirmation passkey ne correspond pas à cette session. Recharge la page et réessaie.',
-  'step-up-already-consumed': 'Cette confirmation passkey a déjà été utilisée. Confirme à nouveau avec ta passkey.',
+  'step-up-target-mismatch': 'Cette confirmation passkey ne correspond pas à cette connexion. Recharge la page et réessaie.',
+  'step-up-already-consumed': 'Cette confirmation passkey a déjà servi. Confirme à nouveau avec ta passkey.',
+  'acquire-challenge-expired': 'Le délai de confirmation est dépassé pour cette prise de contrôle. Clique de nouveau sur « Take control ».',
   inProgress: 'Confirmation passkey en cours…',
   retrying: 'Confirmation reçue, prise de contrôle en cours…',
   popupClosed: 'La fenêtre de confirmation a été fermée avant la fin. Réessaie.',
@@ -83,6 +110,7 @@ export const stepUpMessages = {
   requestFailed: 'Impossible de démarrer la confirmation passkey. Réessaie.',
   channelError: 'La confirmation passkey a échoué ou a été annulée. Réessaie.',
   unavailable: 'Confirmation passkey indisponible dans ce navigateur.',
+  noChallenge: 'Aucun défi de confirmation pour cette connexion. Relance la prise de contrôle.',
 } as const;
 
 const stepUpErrorCodes = new Set<string>([
@@ -90,6 +118,7 @@ const stepUpErrorCodes = new Set<string>([
   'step-up-expired',
   'step-up-target-mismatch',
   'step-up-already-consumed',
+  'acquire-challenge-expired',
 ]);
 
 function normalizeStepUpCode(value: unknown): StepUpErrorCode | null {
