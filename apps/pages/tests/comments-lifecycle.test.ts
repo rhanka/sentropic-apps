@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import type { TestContext } from 'node:test';
+import { test } from 'node:test';
+import pg from 'pg';
+import { userKeyFor } from '../server/adapters/s3.ts';
+import { createPagesServer } from '../server/app.ts';
+import { createCommentsPgDriver } from '../server/comments/driver.ts';
+import { applyCommentsMigrations } from '../server/comments/migrate.ts';
+import { ATTRIBUTION, BODY_CODEC } from '../server/comments/validate-d12.ts';
+import { buildInstallScript } from '../server/v1/migrations/runner.ts';
+import { importEmptyPreprod } from './fixtures/v0/empty-import.ts';
+import { startFakeIdp } from './fixtures/v0/oidc.ts';
+import { startStorage } from './fixtures/v0/storage-http.ts';
+import { client, publishAndRead, readPublishedPage, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
+
+const databaseUrl = process.env.DATABASE_URL;
+const commentedHtml = testHtml.replace('<!doctype html>', '<!doctype html><script defer src="/_reader/agent.js"></script>');
+
+async function start(t: TestContext, overrides: Record<string, string> = {}, shared?: {
+  idp: Awaited<ReturnType<typeof startFakeIdp>>;
+  storage: Awaited<ReturnType<typeof startStorage>>;
+}) {
+  const idp = shared?.idp ?? await startFakeIdp(t, site);
+  const storage = shared?.storage ?? await startStorage(t);
+  const env: Record<string, string | undefined> = { PUBLIC_URL: site, PAGES_RAW_BASE: new URL(site).host, OIDC_ISSUER: idp.issuer,
+    S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
+    S3_WRITER_ACCESS_KEY: 'writer', S3_READER_ACCESS_KEY: 'reader', S3_WRITER_SECRET_KEY: 'writer-signing-test-value',
+    S3_READER_SECRET_KEY: 'reader-signing-test-value',
+    PAGES_V1_S3_ENDPOINT: storage.endpoint, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'pages',
+    PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_WRITER_SECRET_KEY: 'writer-secret',
+    PAGES_V1_S3_READER_ACCESS_KEY: 'reader', PAGES_V1_S3_READER_SECRET_KEY: 'reader-secret',
+    SESSION_ENCRYPTION_KEY: '01'.repeat(32),
+    READER_TICKET_HMAC_KEY: '02'.repeat(32), ADMIN_EMAILS: 'admin@example.test', ...overrides };
+  const server = createPagesServer({ env });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return { call: client(address.port), idp, storage };
+}
+
+test('thread lifecycle open/close/reopen and per-block anchoring on the v1 mount (#1141)',
+  { skip: !databaseUrl && 'Run test-pages-db' }, async (t) => {
+    const url = process.env.DATABASE_URL!;
+    const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('pg');
+    const admin = new Pool({ connectionString: url });
+    try { await admin.query('DROP DATABASE IF EXISTS pages_lifecycle'); await admin.query('CREATE DATABASE pages_lifecycle'); }
+    finally { await admin.end(); }
+    const databaseUrl2 = new URL('/pages_lifecycle', url).href;
+    const db = new Pool({ connectionString: databaseUrl2 });
+    t.after(() => db.end());
+    const entries = ['0001_ledger.sql', '0002_receipts.sql', '0003_comments_layout.sql'].map((filename) =>
+      ({ filename, sql: readFileSync(new URL(`../server/v1/migrations/${filename}`, import.meta.url), 'utf8') }));
+    await db.query(entries[0].sql);
+    await db.query(buildInstallScript('pages_app', entries));
+    const { driver, close } = createCommentsPgDriver(databaseUrl2);
+    try { await applyCommentsMigrations(driver); } finally { await close(); }
+    const importEnv = await importEmptyPreprod(db);
+    const { call, idp } = await start(t, {
+      PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl2, ...importEnv, COMMENTS_CURSOR_KEY: '03'.repeat(32),
+    });
+    const sign = (sub: string) => signIn(call, (u) => idp.authorize(u, { claims: { sub, name: sub, email: `${sub}@example.test` } }));
+    const owner = await sign('owner');
+    const commenter = await sign('commenter');
+    const plain = await sign('plain');
+    const outsider = await sign('outsider');
+
+    const { artifactId, releaseId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);
+    const mount = `/api/comments/${artifactId}`;
+    const ownerPrincipal = userKeyFor(idp.issuer, 'owner');
+    const scope = { tenantId: 'pages-preprod', workspaceId: `personal:${ownerPrincipal}` };
+    const resource = { scope, namespace: 'artifacts', kind: 'artifact', id: artifactId };
+    const source = { variant: 'observed', sourceVersion: releaseId, evidence: 'reader-consent' };
+    const json = (cookie: string) => ({ ...sameOrigin(site), Cookie: cookie, 'Content-Type': 'application/json' });
+    const send = (path: string, cookie: string, body: object) => call(path, { method: 'POST', headers: json(cookie), body: JSON.stringify(body) });
+
+    // Give the commenter and the plain reader access; the outsider gets none.
+    assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'commenter@example.test', role: 'commenter' })).status, 204);
+    assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'plain@example.test', role: 'viewer' })).status, 204);
+    await readPublishedPage(call, commenter, artifactId, { grantConsent: true, expectedHtml: commentedHtml });
+    await readPublishedPage(call, plain, artifactId, { grantConsent: true, expectedHtml: commentedHtml });
+
+    // B2: create an annotation anchored on a block of the published HTML.
+    const annotationId = randomUUID();
+    const blockKey = 'block-42';
+    const annotation = {
+      annotationId, primary: { resource, source }, secondary: [],
+      visualAnchors: [{ anchor: { kind: 'ui', resource, source, surfaceKey: blockKey, renderVersion: releaseId },
+        frame: { width: 800, height: 600, digest: 'd' }, shape: { kind: 'box', x: 0, y: 0, width: 100000, height: 100000 }, shapeId: 'pick' }],
+      body: { text: 'pin', codec: BODY_CODEC }, provenance: { attribution: ATTRIBUTION },
+    };
+    assert.equal((await send(`${mount}/annotations`, owner, {
+      scope, content: annotation, decisionRef: '', expected: { kind: 'creation', aggregateVersion: 0 }, idempotencyKey: annotationId,
+    })).status, 200);
+    // The stored annotation is returned with its block anchor intact.
+    const readAnnotation = await call(`${mount}/annotations/${annotationId}`, { headers: { Cookie: owner } });
+    assert.equal(readAnnotation.status, 200, readAnnotation.body);
+    const annotationRecord = JSON.parse(readAnnotation.body);
+    assert.equal(annotationRecord.kind, 'annotation-revision');
+    assert.equal(annotationRecord.visualAnchors[0].anchor.surfaceKey, blockKey);
+    assert.equal(annotationRecord.visualAnchors[0].anchor.renderVersion, releaseId);
+    assert.deepEqual(annotationRecord.visualAnchors[0].anchor.resource, resource);
+
+    // Open a thread pinned to that annotation.
+    const threadId = randomUUID();
+    const thread = { threadId, trigger: 'initial-registration', annotationId, primary: { resource, source }, provenance: { attribution: ATTRIBUTION } };
+    const created = await send(`${mount}/threads`, owner, {
+      scope, content: thread, decisionRef: '', expected: { kind: 'creation', aggregateVersion: 0 }, idempotencyKey: threadId,
+    });
+    assert.equal(created.status, 200, created.body);
+    assert.equal(JSON.parse(created.body).kind, 'thread-structure-revision');
+
+    // B1: close (archive) the thread, then reopen (restore) it.
+    const lifecycle = (cookie: string, body: object) => send(`${mount}/threads/${threadId}/lifecycle`, cookie, body);
+    const closeResponse = await lifecycle(owner, { scope, objectKind: 'thread', objectId: threadId, action: 'archive', archiveKind: 'shared',
+      reason: null, decisionRef: '', idempotencyKey: 'close-1', expected: { kind: 'creation', aggregateVersion: 0 } });
+    assert.equal(closeResponse.status, 200, closeResponse.body);
+    const closed = JSON.parse(closeResponse.body);
+    assert.deepEqual([closed.action, closed.objectKind, closed.objectId], ['archive', 'thread', threadId]);
+    // A repeated close with the stale expected head conflicts: the chain advanced.
+    const stale = await lifecycle(owner, { scope, objectKind: 'thread', objectId: threadId, action: 'archive', archiveKind: 'shared',
+      reason: null, decisionRef: '', idempotencyKey: 'close-2', expected: { kind: 'creation', aggregateVersion: 0 } });
+    assert.equal(stale.status, 409, stale.body);
+    // Reopen with the archive event's hash.
+    const reopen = await lifecycle(owner, { scope, objectKind: 'thread', objectId: threadId, action: 'restore', archiveKind: null,
+      reason: null, decisionRef: '', idempotencyKey: 'reopen-1', expected: { kind: 'revision', revisionHash: closed.hash } });
+    assert.equal(reopen.status, 200, reopen.body);
+    const reopened = JSON.parse(reopen.body);
+    assert.equal(reopened.action, 'restore');
+    // The thread is open again: it can be closed once more on the new head.
+    const reclose = await lifecycle(commenter, { scope, objectKind: 'thread', objectId: threadId, action: 'archive', archiveKind: 'shared',
+      reason: null, decisionRef: '', idempotencyKey: 'close-3', expected: { kind: 'revision', revisionHash: reopened.hash } });
+    assert.equal(reclose.status, 200, reclose.body);
+
+    // Authorization: a commenter may close/reopen; a plain viewer may not; outsiders and anonymous get nothing.
+    const asCommenter = await lifecycle(commenter, { scope, objectKind: 'thread', objectId: threadId, action: 'restore', archiveKind: null,
+      reason: null, decisionRef: '', idempotencyKey: 'reopen-2', expected: { kind: 'revision', revisionHash: JSON.parse(reclose.body).hash } });
+    assert.equal(asCommenter.status, 200, asCommenter.body);
+    const asPlain = await lifecycle(plain, { scope, objectKind: 'thread', objectId: threadId, action: 'archive', archiveKind: 'shared',
+      reason: null, decisionRef: '', idempotencyKey: 'close-plain', expected: { kind: 'creation', aggregateVersion: 0 } });
+    assert.equal(asPlain.status, 403, asPlain.body);
+    assert.equal((await lifecycle(outsider, { scope, objectKind: 'thread', objectId: threadId, action: 'archive', archiveKind: 'shared',
+      reason: null, decisionRef: '', idempotencyKey: 'close-out', expected: { kind: 'creation', aggregateVersion: 0 } })).status, 404);
+    assert.equal((await call(`${mount}/threads/${threadId}/lifecycle`, { method: 'POST', headers: json(''), body: '{}' })).status, 401);
+    // Irreversible actions are not exposed by the Pages mount.
+    assert.equal((await lifecycle(owner, { scope, objectKind: 'thread', objectId: threadId, action: 'tombstone', archiveKind: null,
+      reason: null, decisionRef: '', idempotencyKey: 'tomb-1', expected: { kind: 'revision', revisionHash: JSON.parse(asCommenter.body).hash } })).status, 400);
+    // Malformed lifecycle envelopes are rejected before the runtime.
+    assert.equal((await lifecycle(owner, { scope, objectKind: 'thread', objectId: threadId, action: 'archive' })).status, 400);
+
+    // Documented gaps: thread reads through the v1 mount stay on the 0.4.0 runtime.
+    for (const tail of ['/threads/by-resource', `/threads/${threadId}`, `/threads/${threadId}/comments`]) {
+      const response = await call(mount + tail, { headers: { Cookie: owner } });
+      assert.deepEqual([response.status, response.body], [501, '{"code":"thread_read_unavailable"}'], tail);
+    }
+  });
