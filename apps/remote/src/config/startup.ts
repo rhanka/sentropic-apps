@@ -10,6 +10,7 @@ const secretReferenceKeys = [
   'REMOTE_DB_MIGRATION_URL_REF',
   'REMOTE_AUDIT_APPEND_URL_REF',
   'REMOTE_AUDIT_APPEND_CREDENTIAL_REF',
+  'REMOTE_AUDIT_DB_URL_REF',
 ] as const;
 
 const configKeys = new Set([
@@ -20,16 +21,51 @@ const configKeys = new Set([
   'REMOTE_OIDC_REDIRECT_URI',
   'REMOTE_MAX_ENROLMENT_AGE_DAYS',
   'REMOTE_EDGE_CLIENT_IP_MODE',
+  'REMOTE_AUDIT_BACKEND',
   ...secretReferenceKeys,
 ]);
 
-type SecretReferences = Readonly<Record<(typeof secretReferenceKeys)[number], string>>;
+/**
+ * Only the active backend's references are required. The other backend's
+ * references stay optional and are ignored when supplied, so a deployment can
+ * carry both without the inactive one failing startup.
+ */
+type SecretReferences = Readonly<Partial<Record<(typeof secretReferenceKeys)[number], string>>>;
+
+/** The deployment uses PostgreSQL; the code supports both append transports. */
+export type AuditBackend = 'postgres' | 'http';
+
+/**
+ * Every credential is read from its own file under the mounted credentials
+ * directory, addressed by the secret reference name.
+ */
+export const credentialDirectory = '/run/remote/credentials';
 
 export interface RemoteAuthorityBinding {
   readonly serviceId: 'remote';
   readonly meshId: 'remote-preprod' | 'remote-prod';
   readonly endpoint: string;
 }
+
+interface AuditBindingBase {
+  /** Absolute path of the file holding the credential named by the `*_REF`. */
+  readonly credentialPath: string;
+}
+
+export interface AuditPostgresBinding extends AuditBindingBase {
+  readonly backend: 'postgres';
+  /** File holding the DSN of the append-only writer role. */
+  readonly credentialRef: 'REMOTE_AUDIT_DB_URL_REF';
+}
+
+export interface AuditHttpBinding extends AuditBindingBase {
+  readonly backend: 'http';
+  readonly endpointRef: 'REMOTE_AUDIT_APPEND_URL_REF';
+  readonly endpointPath: string;
+  readonly credentialRef: 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF';
+}
+
+export type AuditBinding = AuditPostgresBinding | AuditHttpBinding;
 
 export interface RemoteConfig extends RemoteAuthorityBinding {
   readonly publicOrigin: string;
@@ -38,8 +74,18 @@ export interface RemoteConfig extends RemoteAuthorityBinding {
   readonly oidcRedirectUri: string;
   readonly maxEnrolmentAgeDays: number;
   readonly edgeClientIpMode: 'unavailable';
+  readonly audit: AuditBinding;
   readonly secretRefs: SecretReferences;
 }
+
+const secretReferenceName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+
+/** Only the active backend's references are required; see `readAuditBinding`. */
+const auditBackendKeys = new Set([
+  'REMOTE_AUDIT_DB_URL_REF',
+  'REMOTE_AUDIT_APPEND_URL_REF',
+  'REMOTE_AUDIT_APPEND_CREDENTIAL_REF',
+]);
 
 function invalid(key: string, reason: string): never {
   throw new Error('Invalid Remote configuration: ' + key + ' ' + reason);
@@ -61,6 +107,46 @@ function httpsUrl(value: string, key: string): URL {
     invalid(key, 'must be a canonical HTTPS URL without credentials, query, or fragment');
   }
   return url;
+}
+
+/**
+ * The audit backend is required and has no default: an absent or unknown value
+ * fails closed at startup rather than falling back to a weaker trail. Only the
+ * refs of the selected backend are read, so the inactive backend's refs cannot
+ * fail an otherwise valid startup.
+ */
+function readAuditBinding(env: Environment): AuditBinding {
+  const backend = required(env, 'REMOTE_AUDIT_BACKEND');
+  if (backend === 'postgres') {
+    return Object.freeze({
+      backend: 'postgres',
+      credentialRef: 'REMOTE_AUDIT_DB_URL_REF',
+      credentialPath: credentialPath(env, 'REMOTE_AUDIT_DB_URL_REF'),
+    });
+  }
+  if (backend === 'http') {
+    return Object.freeze({
+      backend: 'http',
+      endpointRef: 'REMOTE_AUDIT_APPEND_URL_REF',
+      endpointPath: credentialPath(env, 'REMOTE_AUDIT_APPEND_URL_REF'),
+      credentialRef: 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF',
+      credentialPath: credentialPath(env, 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF'),
+    });
+  }
+  invalid('REMOTE_AUDIT_BACKEND', 'must be postgres or http');
+}
+
+/** A reference name resolves to one file under the credentials directory. */
+function requiredName(env: Environment, key: (typeof secretReferenceKeys)[number]): string {
+  const name = required(env, key);
+  if (!secretReferenceName.test(name)) {
+    invalid(key, 'must be a lowercase secret reference name');
+  }
+  return name;
+}
+
+function credentialPath(env: Environment, key: (typeof secretReferenceKeys)[number]): string {
+  return credentialDirectory + '/' + requiredName(env, key);
 }
 
 export function readRemoteConfig(env: Environment): RemoteConfig {
@@ -103,13 +189,23 @@ export function readRemoteConfig(env: Environment): RemoteConfig {
     invalid('REMOTE_EDGE_CLIENT_IP_MODE', 'must be unavailable');
   }
 
-  const secretRefs = Object.fromEntries(secretReferenceKeys.map((key) => {
-    const name = required(env, key);
-    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(name)) {
-      invalid(key, 'must be a lowercase secret reference name');
+  const audit = readAuditBinding(env);
+
+  const ownKeys = audit.backend === 'postgres'
+    ? new Set<string>(['REMOTE_AUDIT_DB_URL_REF'])
+    : new Set<string>(['REMOTE_AUDIT_APPEND_URL_REF', 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF']);
+  const secretRefs: Partial<Record<(typeof secretReferenceKeys)[number], string>> = {};
+  for (const key of secretReferenceKeys) {
+    if (auditBackendKeys.has(key) && !ownKeys.has(key)) {
+      // The inactive backend's refs are optional and enter no binding.
+      const ignored = env[key];
+      if (ignored !== undefined && !secretReferenceName.test(ignored)) {
+        invalid(key, 'must be a lowercase secret reference name when supplied');
+      }
+      continue;
     }
-    return [key, name];
-  })) as SecretReferences;
+    secretRefs[key] = requiredName(env, key);
+  }
 
   return Object.freeze({
     serviceId: 'remote',
@@ -121,6 +217,7 @@ export function readRemoteConfig(env: Environment): RemoteConfig {
     oidcRedirectUri,
     maxEnrolmentAgeDays,
     edgeClientIpMode,
+    audit,
     secretRefs: Object.freeze(secretRefs),
   });
 }
