@@ -47,19 +47,23 @@ function renderSignIn(root: HTMLElement) {
   root.replaceChildren(card);
 }
 
+async function probeSession(fetchFn: typeof fetch): Promise<RemoteShellSessionInfo | null> {
+  try {
+    const response = await fetchFn('/auth/session', { credentials: 'same-origin' });
+    if (response.status === 200) {
+      const payload: unknown = await response.json();
+      if (isSessionInfo(payload)) return payload;
+    }
+  } catch { /* fail closed */ }
+  return null;
+}
+
 export async function bootstrapRemoteShell(
   root: HTMLElement,
   options: BootstrapRemoteShellOptions = {},
 ): Promise<{ dispose(): void }> {
   const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  let session: RemoteShellSessionInfo | null = null;
-  try {
-    const response = await fetchFn('/auth/session', { credentials: 'same-origin' });
-    if (response.status === 200) {
-      const payload: unknown = await response.json();
-      if (isSessionInfo(payload)) session = payload;
-    }
-  } catch { session = null; }
+  const session = await probeSession(fetchFn);
   if (!session) {
     renderSignIn(root);
     return { dispose() { root.replaceChildren(); } };
@@ -84,7 +88,17 @@ export async function bootstrapRemoteShell(
   root.replaceChildren(container);
 
   let disposed = false;
+  let signedOut = false;
+  let probeSeq = 0;
   let remote: ReturnType<typeof mountRemote> | undefined;
+  function failClosedToSignIn() {
+    if (disposed || signedOut) return;
+    signedOut = true;
+    killConfirm.hide();
+    remote?.dispose();
+    remote = undefined;
+    renderSignIn(root);
+  }
   const stopAll = action(actions, 'Stop all remote control', () => {
     killConfirm.show('Stop all remote control across all workstations and close active links?');
   });
@@ -120,7 +134,22 @@ export async function bootstrapRemoteShell(
   remote = mountRemote(workspace, {
     connect: options.connect, terminal: options.terminal, stopIfIncarnation: options.stopIfIncarnation,
     stepUp, autoReconnect: true, schedule: options.schedule,
-    onConnectionState(next) { pulse.textContent = stateLabels[next]; },
+    onConnectionState(next, detail) {
+      pulse.textContent = stateLabels[next];
+      if (next === 'reconnecting' || detail?.authClose) {
+        const seq = ++probeSeq;
+        void probeSession(fetchFn).then((nextSession) => {
+          if (disposed || signedOut) return;
+          if (!nextSession) {
+            failClosedToSignIn();
+            return;
+          }
+          if (detail?.authClose && seq === probeSeq) {
+            remote?.resumeReconnect();
+          }
+        });
+      }
+    },
   });
   return {
     dispose() {
@@ -128,7 +157,8 @@ export async function bootstrapRemoteShell(
       killConfirm.hide();
       remote?.dispose();
       remote = undefined;
-      container.remove();
+      if (signedOut) root.replaceChildren();
+      else container.remove();
     },
   };
 }

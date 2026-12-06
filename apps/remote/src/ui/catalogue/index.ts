@@ -5,12 +5,17 @@ import type { StepUpClientPort } from '../step-up/port.ts';
 import { openTerminal } from '../terminal/view.ts';
 import { createXterm } from '../terminal/xterm.ts';
 import type { MountTerminal } from '../terminal/xterm.ts';
-import { connectBrowser, receiveWindow } from './transport.ts';
+import { AUTH_CLOSE_CODES, connectBrowser, receiveWindow } from './transport.ts';
 import type { BrowserTransport, ConnectBrowser } from './transport.ts';
 import { catalogueView } from './view.ts';
 
 export const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000] as const;
 export type ConnectionState = 'connecting' | 'live' | 'reconnecting' | 'closed';
+
+export interface ConnectionStateDetail {
+  readonly closeCode?: number;
+  readonly authClose?: boolean;
+}
 
 export interface RemoteOptions {
   connect?: ConnectBrowser;
@@ -19,7 +24,7 @@ export interface RemoteOptions {
   stepUp?: StepUpClientPort;
   autoReconnect?: boolean;
   schedule?: (delayMs: number, callback: () => void) => () => void;
-  onConnectionState?: (state: ConnectionState) => void;
+  onConnectionState?: (state: ConnectionState, detail?: ConnectionStateDetail) => void;
 }
 
 const defaultSchedule = (delayMs: number, callback: () => void) => {
@@ -107,7 +112,14 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     else title.focus();
   }
 
-  function disconnect() {
+  function scheduleReconnect() {
+    if (disposed || !options.autoReconnect || cancelReconnect) return;
+    const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt++, RECONNECT_DELAYS_MS.length - 1)];
+    status.textContent = `Connection closed — reconnecting in ${Math.round(delay / 1000)}s…`;
+    cancelReconnect = schedule(delay, () => { cancelReconnect = undefined; connectSocket(false, true); });
+  }
+
+  function disconnect(closeCode?: number) {
     scope++;
     ready = false;
     clearReconnect();
@@ -115,18 +127,21 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     connection = undefined;
     previous?.close();
     const preserveTerminal = !disposed && Boolean(options.autoReconnect);
+    const authClose = closeCode !== undefined && AUTH_CLOSE_CODES.has(closeCode);
     catalogue.clear(preserveTerminal);
     if (preserveTerminal) active?.suspend();
     else active?.disconnected();
     reconnect.hidden = false;
     if (preserveTerminal) {
-      const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt++, RECONNECT_DELAYS_MS.length - 1)];
-      status.textContent = `Connection closed — reconnecting in ${Math.round(delay / 1000)}s…`;
-      options.onConnectionState?.('reconnecting');
-      cancelReconnect = schedule(delay, () => { cancelReconnect = undefined; connectSocket(false, true); });
+      if (authClose) {
+        status.textContent = 'Vérification de la session…';
+      } else {
+        scheduleReconnect();
+      }
+      options.onConnectionState?.('reconnecting', { closeCode, authClose });
     } else {
       status.textContent = 'Connection closed';
-      options.onConnectionState?.('closed');
+      options.onConnectionState?.('closed', { closeCode, authClose });
     }
   }
 
@@ -182,7 +197,7 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
             disconnect();
           }
         },
-        close() { if (current === scope) disconnect(); },
+        close(info) { if (current === scope) disconnect(info?.code); },
       });
     } catch {
       disconnect();
@@ -195,6 +210,9 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
   switchTenant();
   return {
     switchTenant,
+    resumeReconnect() {
+      if (!disposed && !ready && !connection) scheduleReconnect();
+    },
     dispose() {
       disposed = true;
       scope++;

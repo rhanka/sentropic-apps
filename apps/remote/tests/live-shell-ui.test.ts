@@ -214,3 +214,93 @@ test('should end terminal and not schedule reconnect on socket close when autoRe
   assert.equal(button(fixture.root, 'Reconnect').hidden, false);
   assert.equal(fixture.root.querySelector<HTMLInputElement>('input[aria-label="Send prompt or reply"]')!.disabled, true);
 });
+test('should re-probe /auth/session on every reconnect and fail closed to sign-in card when session is gone', async (t) => {
+  const fixture = desktopFixture();
+  let sessionStatus = 200;
+  let sessionCalls = 0;
+  const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    assert.equal(url, '/auth/session');
+    assert.equal(init?.credentials, 'same-origin');
+    sessionCalls++;
+    return new Response(sessionStatus === 200 ? JSON.stringify(sessionOk) : null, {
+      status: sessionStatus, headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+  let cancelled = false;
+  const callbacks: (() => void)[] = [];
+  const shell = await bootstrapRemoteShell(fixture.root, {
+    fetchImpl, connect: fixture.connect, terminal: fixture.terminal,
+    schedule(_delayMs, fn) { callbacks.push(fn); return () => { cancelled = true; }; },
+  });
+  t.after(async () => { shell.dispose(); await fixture.window.happyDOM.close(); });
+  fixture.sockets[0].ready();
+  fixture.sockets[0].emit(snapshotPart(1, 'desk', 'a1', [work]));
+  fixture.sockets[0].emit(snapshotEnd(2, 'desk', 'a1'));
+  button(fixture.root, work.name!).click();
+  fixture.sockets[0].emit(opened);
+
+  // First reconnect succeeds while session is still valid.
+  fixture.sockets[0].handlers.close();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(sessionCalls, 2);
+  assert.equal(fixture.root.querySelector('a[href="/auth/login"]'), null);
+  callbacks.at(-1)!();
+  fixture.sockets[1].ready();
+
+  // Session expires server-side before next disconnect -> fail closed.
+  sessionStatus = 401;
+  fixture.sockets[1].handlers.close();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(sessionCalls, 3);
+  assert.equal(cancelled, true);
+  assert.equal(fixture.surfaces[0].disposed, true);
+  assert.ok(fixture.root.querySelector('a[href="/auth/login"]'));
+  assert.doesNotMatch(fixture.root.textContent!, /Stop all remote control|Sign out/);
+  assert.equal(fixture.sockets.length, 2);
+});
+test('should re-probe /auth/session immediately on server auth close codes and fail closed', async (t) => {
+  for (const closeCode of [1008, 4401]) {
+    const fixture = desktopFixture();
+    let sessionStatus = 200;
+    let sessionCalls = 0;
+    const fetchImpl = (async () => {
+      sessionCalls++;
+      return new Response(sessionStatus === 200 ? JSON.stringify(sessionOk) : null, {
+        status: sessionStatus, headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    let scheduled = 0;
+    const shell = await bootstrapRemoteShell(fixture.root, {
+      fetchImpl, connect: fixture.connect, terminal: fixture.terminal,
+      schedule() { scheduled++; return () => {}; },
+    });
+    t.after(async () => { shell.dispose(); await fixture.window.happyDOM.close(); });
+    fixture.sockets[0].ready();
+    sessionStatus = 401;
+    fixture.sockets[0].handlers.close({ code: closeCode });
+    assert.equal(scheduled, 0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(sessionCalls, 2);
+    assert.equal(scheduled, 0);
+    assert.equal(fixture.sockets.length, 1);
+    assert.ok(fixture.root.querySelector('a[href="/auth/login"]'));
+  }
+
+  // When an auth close code (e.g. 1008) occurs while session is still valid, reconnect resumes after probe.
+  const validFixture = desktopFixture();
+  const { fetchImpl } = makeFetch({ 'GET /auth/session': { status: 200, body: sessionOk } });
+  const callbacks: (() => void)[] = [];
+  const shell = await bootstrapRemoteShell(validFixture.root, {
+    fetchImpl, connect: validFixture.connect, terminal: validFixture.terminal,
+    schedule(_delayMs, fn) { callbacks.push(fn); return () => {}; },
+  });
+  t.after(async () => { shell.dispose(); await validFixture.window.happyDOM.close(); });
+  validFixture.sockets[0].ready();
+  validFixture.sockets[0].handlers.close({ code: 1008 });
+  assert.equal(callbacks.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(callbacks.length, 1);
+  callbacks[0]();
+  assert.equal(validFixture.sockets.length, 2);
+});

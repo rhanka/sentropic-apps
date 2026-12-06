@@ -1,10 +1,17 @@
 import type { BrowserFrame, BrowserRecord } from '../../broker/protocol.ts';
 import { windowBytes, windowRecords } from '../../broker/flow.ts';
 
+export const AUTH_CLOSE_CODES: ReadonlySet<number> = new Set([1008, 4001, 4401, 4403]);
+
+export interface BrowserCloseInfo {
+  readonly code?: number;
+  readonly reason?: string;
+}
+
 export interface BrowserHandlers {
   open(): void;
   frame(frame: BrowserFrame, wireBytes: number): void;
-  close(): void;
+  close(info?: BrowserCloseInfo): void;
 }
 
 export interface BrowserTransport {
@@ -24,7 +31,7 @@ export const connectBrowser: ConnectBrowser = (handlers) => {
   let received = 0;
   const encoder = new TextEncoder();
   socket.addEventListener('open', handlers.open);
-  socket.addEventListener('close', handlers.close);
+  socket.addEventListener('close', (event) => handlers.close({ code: event.code, reason: event.reason }));
   socket.addEventListener('message', ({ data }) => {
     if (typeof data !== 'string' || data.length > 32 * 1024) return socket.close(1002);
     let frame: BrowserFrame;
