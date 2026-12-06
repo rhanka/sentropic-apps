@@ -70,7 +70,7 @@ export interface StepUpConsumeRequest {
   readonly userId: string;
   readonly purpose: StepUpPurpose;
   readonly targetId: string;
-  readonly binding?: StepUpBinding;
+  readonly binding: StepUpBinding;
   readonly meshId?: 'remote-preprod' | 'remote-prod';
   readonly tenantId?: 'sentropic';
   readonly loginJti?: string;

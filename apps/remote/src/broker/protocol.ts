@@ -29,6 +29,7 @@ export interface BrowserSession {
   readonly meshId: string;
   readonly tenantId: string;
   readonly userId: string;
+  readonly loginJti?: string;
 }
 
 interface ChannelAddress {
@@ -110,15 +111,36 @@ interface InputSynced extends ChannelAddress {
   evicted: boolean;
 }
 export type Control = TerminalAddress & { t: 'term.ctl' } & (
-  { action: 'acquire' } | { action: 'release'; epoch: number }
+  { action: 'acquire'; acquireChallengeId?: string } | { action: 'release'; epoch: number }
 );
+export interface Resize extends ChannelAddress {
+  t: 'term.resize';
+  cols: number;
+  rows: number;
+}
+export interface Stop extends TerminalAddress {
+  t: 'term.stop';
+}
 export type Loss = 'taken-back' | 'lost-link' | 'idle-released' | 'released';
-export type ControlRefusalReason = StepUpRefusalReason | 'v1-timebox-expired' | 'audit-unavailable';
+export type ControlRefusalReason =
+  | StepUpRefusalReason
+  | 'v1-timebox-expired'
+  | 'timebox-expired'
+  | 'audit-unavailable'
+  | 'killed'
+  | 'node-quarantined';
 export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
   { state: 'granted'; epoch: number } |
   { state: Loss; epoch: number } |
   { state: 'refused-recent-human' | 'refused-held'; epoch?: never } |
-  { state: 'refused-step-up-required'; reason?: ControlRefusalReason; epoch?: never }
+  {
+    state: 'refused-step-up-required';
+    reason?: ControlRefusalReason;
+    acquireChallengeId?: string;
+    stepUpTargetId?: string;
+    expiresAtMs?: number;
+    epoch?: never;
+  }
 );
 interface Close extends ChannelAddress {
   t: 'term.close';
@@ -135,10 +157,45 @@ interface Gap {
   toSeq: number;
 }
 
-export type BrowserRecord = (Open & { nodeId: string }) | Resume | Input | Control | Close | Credit;
-export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit |
-  { t: 'err'; ch: number; code: 'not-available' | 'protocol-error' | 'capacity'; retryable: boolean };
+export type BrowserErrorCode =
+  | 'not-available'
+  | 'protocol-error'
+  | 'capacity'
+  | 'audit-unavailable'
+  | 'timebox-expired'
+  | 'step-up-required'
+  | 'not-controller'
+  | 'killed'
+  | 'node-quarantined';
+
+export type BrowserRecord =
+  | (Open & { nodeId: string })
+  | Resume
+  | Input
+  | Control
+  | Resize
+  | Stop
+  | Close
+  | Credit;
+export type BrowserMessage =
+  | CatalogueRecord
+  | Opened
+  | Output
+  | InputAck
+  | InputSynced
+  | ControlState
+  | Gap
+  | Exit
+  | { t: 'err'; ch: number; code: BrowserErrorCode; retryable: boolean };
 export type BrowserFrame = BrowserMessage & { v: 1; s: number };
 export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit;
-export type TrunkFrame = Open | Input | InputSync | Control | Close | Credit |
-  { t: 'watch.start' | 'watch.stop'; ch: 1 };
+export type TrunkFrame =
+  | Open
+  | Input
+  | InputSync
+  | Control
+  | Resize
+  | Stop
+  | Close
+  | Credit
+  | { t: 'watch.start' | 'watch.stop'; ch: 1 };

@@ -227,7 +227,7 @@ export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
     isAvailable: () => options.proofSource.isAvailable?.() ?? true,
 
     async consumeStepUpProof(request: StepUpConsumeRequest): Promise<StepUpConsumeResult> {
-      const effectiveBinding: StepUpBinding = request.binding ?? { kind: 'connection', value: request.siteSessionId };
+      const effectiveBinding = request.binding;
       if (!validBinding(effectiveBinding)) {
         return { ok: false, reason: 'step-up-required' };
       }
