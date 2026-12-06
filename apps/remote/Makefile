@@ -17,8 +17,13 @@ test-remote-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 	done;
 test-remote-smoke: TEST_PATTERN := *smoke*
 
-# Remote append-only audit witness. Uses its own container, network and
-# credentials so it never touches the Pages database project.
+# Remote append-only audit and step-up witnesses. Uses its own container,
+# network and credentials so it never touches the Pages database project.
+#
+# Each test file owns a PostgreSQL database and a per-file role suffix, which it
+# creates and drops itself; the cluster roles of one file never collide with
+# another's, so the files need no ordering. The target therefore exports the
+# server coordinates (REMOTE_DB_SERVER_URL) instead of a database URL.
 REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts apps/remote/tests/step-up-pg.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 REMOTE_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -39,7 +44,7 @@ test-remote-db: check-env
 	[ -n "$$present" ] || { echo "test-remote-db selection is empty" >&2; exit 1; }; \
 	status=0; out=$$(docker run --rm -i --network "$$n" --env ENV --env SCOPE --env HOME=$(NODE_HOME) \
 		--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec \
-		--env DATABASE_URL=postgres://postgres:postgres@remote-pg:5432/postgres \
+		--env REMOTE_DB_SERVER_URL=postgres://postgres:postgres@remote-pg:5432/postgres \
 		--user "$$(id -u):$$(id -g)" \
 		--mount "type=bind,source=$(REPO_ROOT),target=/repo" \
 		--workdir /repo "$(NODE_IMAGE)" \

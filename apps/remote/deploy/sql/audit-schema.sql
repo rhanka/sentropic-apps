@@ -53,9 +53,20 @@ revoke all on all sequences in schema audit from public;
 
 -- The writer may append and nothing else: no SELECT, UPDATE, DELETE or TRUNCATE.
 -- Inserting into an identity column needs no privilege on its sequence, so the
--- writer is granted nothing beyond the schema and the table.
-grant usage on schema audit to remote_audit_writer;
-grant insert on audit.events to remote_audit_writer;
+-- writer is granted nothing beyond the schema and the table. The login role is
+-- a platform precondition, not an object of this file: create it when it is
+-- missing so the grants apply on a fresh cluster, and grant only if it exists.
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'remote_audit_writer') then
+    create role remote_audit_writer login;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'remote_audit_writer') then
+    grant usage on schema audit to remote_audit_writer;
+    grant insert on audit.events to remote_audit_writer;
+  end if;
+end
+$$;
 
 -- The application role keeps no privilege on the audit schema at all. The
 -- identity sequence also loses its PUBLIC grants so this role cannot use it.
