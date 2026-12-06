@@ -133,6 +133,13 @@ export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
   { state: 'step-up-pending'; epoch?: never } |
   { state: 'refused-recent-human' | 'refused-held'; epoch?: never }
 );
+// Broker → browser only (r4, M7): the broker closed this channel itself, e.g. on a
+// broker-known opt-out (`reason: 'opt-out'`). Never confused with a transport disconnect,
+// and never treated as proof of anything about the workstation.
+export interface TermClosed extends ChannelAddress {
+  t: 'term.closed';
+  reason: string;
+}
 interface Close extends ChannelAddress {
   t: 'term.close';
 }
@@ -195,7 +202,7 @@ export interface RecoverState {
 }
 
 export type BrowserRecord = (Open & { nodeId: string }) | Resume | Input | Control | Close | Credit | RecoverRequest;
-export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit | ConnStateHint | RecoverState |
+export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit | TermClosed | ConnStateHint | RecoverState |
   { t: 'err'; ch: number; code: 'not-available' | 'protocol-error' | 'capacity'; retryable: boolean };
 export type BrowserFrame = BrowserMessage & { v: 1; s: number };
 export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit;

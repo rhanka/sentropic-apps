@@ -4,7 +4,7 @@ import { receiveWindow } from '../catalogue/transport.ts';
 import type { BrowserTransport } from '../catalogue/transport.ts';
 import { action, confirmation, controlMessages } from '../session-controls/view.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
-import { grantInvalidatedCopy } from '../catalogue/conn-state.ts';
+import { grantInvalidatedCopy, termClosedCopy } from '../catalogue/conn-state.ts';
 import { classifyStepUpRefusal, readStepUpChallenge, stepUpMessages } from '../step-up/port.ts';
 import type { StepUpCeremony, StepUpChallenge, StepUpClientPort, StepUpErrorCode, StepUpFlowOutcome } from '../step-up/port.ts';
 import { createStepUpPrompt } from '../step-up/prompt.ts';
@@ -383,7 +383,8 @@ export function openTerminal(parent: HTMLElement, options: Options) {
 
   function markUncertain() {
     uncertain = true;
-    delivery.textContent = 'Input may have been delivered.';
+    // r4: the outcome stays unknown — check the terminal; mutations are never resent automatically.
+    delivery.textContent = 'Input may have been delivered. Résultat indéterminé — vérifie le terminal ; aucun renvoi automatique.';
   }
 
   function control(frame: ControlState) {
@@ -558,6 +559,13 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           return;
         case 'term.exit':
           if (frame.sid === sid) finish('Session ended');
+          return;
+        case 'term.closed':
+          if (frame.sid !== sid) return;
+          // r4 (M7): a broker-confirmed opt-out is rendered separately from a disconnected or
+          // unavailable workstation; a delayed broker notification is never reported as a
+          // failed local revocation.
+          finish(frame.reason === 'opt-out' ? termClosedCopy['opt-out'] : termClosedCopy.generic);
           return;
         case 'err':
           finish('Terminal unavailable');

@@ -214,6 +214,35 @@ test('should render fenced, persisted and workstationAcked as three distinct fac
   assert.match(h.fixture.root.textContent!, /Remote control stopped/i);
 });
 
+test('should keep the unconfirmed stop facts distinct and never infer workstation ack from socket closure', async (t) => {
+  const h = harness({
+    killResponse: { status: 200, body: { fenced: true, persisted: false, workstationAcked: false, stateGeneration: '9007199254740993' } },
+  });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+
+  button(h.fixture.root, 'Stop all remote control').click();
+  button(h.fixture.root, 'Confirm stop all').click();
+  await flush();
+  await flush();
+
+  const facts = () => [...h.fixture.root.querySelectorAll<HTMLElement>('.remote-kill-facts p')].map((p) => p.textContent);
+  assert.ok(facts().includes(killFactCopy.fenced));
+  assert.ok(facts().includes(killFactCopy.persistedNo), 'persistence unconfirmed is its own fact');
+  assert.ok(facts().includes(killFactCopy.ackedNo), 'workstation acknowledgement unconfirmed is its own fact');
+  assert.ok(!facts().includes(killFactCopy.ackedYes));
+  // r4 copy: local fence on the responding broker only; unclean replacement starts locked.
+  assert.match(h.fixture.root.textContent!, /L’arrêt est actif sur le broker qui répond, mais il n’est pas encore confirmé comme enregistré/);
+  assert.match(h.fixture.root.textContent!, /Un remplacement non propre démarre verrouillé et exige une récupération/);
+
+  // EOF / socket closure is never an acknowledgement: the facts do not change on close.
+  socket.handlers.close({ code: 1006 });
+  await flush();
+  assert.ok(facts().includes(killFactCopy.ackedNo), 'socket closure does not confirm the workstation');
+  assert.ok(!facts().includes(killFactCopy.ackedYes));
+});
+
 test('should show the quarantine latch with its own copy and the 2FA recovery button', async (t) => {
   const h = harness();
   const shell = await mountShell(h);

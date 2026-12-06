@@ -274,3 +274,36 @@ test('should guard disabled key-bar chips and focus terminal only when pane is v
   assert.equal(desktop.surfaces[0].focusCount, focusBeforeFull);
   assert.match(desktop.root.textContent!, /Input buffer full/);
 });
+
+test('should render a broker-confirmed opt-out separately from a workstation disconnect', async (t) => {
+  const fixture = browserFixture();
+  const app = mountRemote(fixture.root, { ...fixture });
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+  const [socket] = fixture.sockets;
+  socket.ready();
+  socket.emit(snapshotPart(1, 'desk', 'o', [work]));
+  socket.emit(snapshotEnd(2, 'desk', 'o'));
+  button(fixture.root, work.name!).click();
+  socket.emit(opened);
+  button(fixture.root, 'Take control').click();
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 1 });
+
+  // Broker-known opt-out: distinct copy, and never worded as a failed local revocation.
+  socket.emit({ t: 'term.closed', ch: 2, sid: work.sid, reason: 'opt-out' });
+  assert.match(fixture.root.textContent!, /retirée du partage/);
+  assert.match(fixture.root.textContent!, /le broker confirme que le poste ne la partage plus/);
+  assert.doesNotMatch(fixture.root.textContent!, /révocation locale|échec de la révocation/i);
+
+  // Any other broker-side closure gets the generic copy, not the opt-out one.
+  const other = browserFixture();
+  const otherApp = mountRemote(other.root, { ...other });
+  t.after(async () => { otherApp.dispose(); await other.window.happyDOM.close(); });
+  other.sockets[0].ready();
+  other.sockets[0].emit(snapshotPart(1, 'desk', 'p', [work]));
+  other.sockets[0].emit(snapshotEnd(2, 'desk', 'p'));
+  button(other.root, work.name!).click();
+  other.sockets[0].emit(opened);
+  other.sockets[0].emit({ t: 'term.closed', ch: 2, sid: work.sid, reason: 'draining' });
+  assert.match(other.root.textContent!, /Connexion au terminal fermée par le broker/);
+  assert.doesNotMatch(other.root.textContent!, /retirée du partage/);
+});
