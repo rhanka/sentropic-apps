@@ -47,7 +47,7 @@ export function createStepUpPrompt(
     show(message: string) {
       prompt.textContent = message;
       detail.textContent = '';
-      confirm.disabled = false;
+      // Not re-enabled here: only `setBusy(false)` proves there is something to confirm.
       panel.hidden = false;
       confirm.focus();
     },

@@ -1,4 +1,5 @@
 import type { CatalogueRow } from '../../catalogue/read-model.ts';
+import type { ConnStateHint } from '../../broker/protocol.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
 import { action } from '../session-controls/view.ts';
 import type { StepUpClientPort } from '../step-up/port.ts';
@@ -15,7 +16,12 @@ export type ConnectionState = 'connecting' | 'live' | 'reconnecting' | 'closed';
 export interface ConnectionStateDetail {
   readonly closeCode?: number;
   readonly authClose?: boolean;
+  /** r3 display hint (`conn.state`): tells the shell which banner to render. The server decides. */
+  readonly connState?: ConnState;
 }
+
+// `conn.state` (§2.4 step 0): zero trust, used only to choose copy and whether to offer a popup.
+export type ConnState = ConnStateHint;
 
 export interface RemoteOptions {
   connect?: ConnectBrowser;
@@ -25,6 +31,8 @@ export interface RemoteOptions {
   autoReconnect?: boolean;
   schedule?: (delayMs: number, callback: () => void) => () => void;
   onConnectionState?: (state: ConnectionState, detail?: ConnectionStateDetail) => void;
+  /** r3: the startTicket of this connection's acquire, handed to the opener tab only. */
+  onStepUpTicket?: (ticket: { readonly startTicket?: string; readonly expiresAtMs?: number }) => void;
 }
 
 const defaultSchedule = (delayMs: number, callback: () => void) => {
@@ -96,6 +104,7 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
       ch, nodeId, sid: row.sid, title: row.name || 'Unnamed session', send,
       terminal: options.terminal ?? createXterm, stopIfIncarnation: options.stopIfIncarnation,
       stepUp: options.stepUp, close: closeTerminal,
+      onStepUpTicket: options.onStepUpTicket,
     });
     syncPane();
     detail.querySelector('button')?.focus();
@@ -190,6 +199,10 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
         },
         frame(frame, bytes) {
           if (current !== scope || !ready) return;
+          if (frame.t === 'conn.state') {
+            options.onConnectionState?.('live', { connState: frame });
+            return;
+          }
           if (frame.ch !== 1) {
             active?.receive(frame);
           } else if (frame.t === 'cat.snapshot.part' || frame.t === 'cat.snapshot.end' || frame.t === 'cat.delta') {

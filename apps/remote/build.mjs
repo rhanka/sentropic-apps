@@ -18,11 +18,13 @@ async function writeAtomic(dest, content) {
 
 await mkdir(distUi, { recursive: true });
 await mkdir(distAssets, { recursive: true });
+await mkdir(new URL('./dist/ui/auth/step-up/', import.meta.url), { recursive: true });
 const result = await build({
   absWorkingDir: app,
   entryPoints: {
     app: 'src/ui/shell/app.ts',
     'step-up-return': 'src/ui/step-up/return.ts',
+    'step-up-popup': 'src/ui/step-up/popup.ts',
   },
   outdir: 'dist/ui/assets',
   bundle: true,
@@ -35,6 +37,7 @@ await Promise.all([
   ...result.outputFiles.map((file) => writeAtomic(file.path, file.contents)),
   writeAtomic(new URL('./dist/ui/index.html', import.meta.url), await readFile(new URL('./src/ui/shell/index.html', import.meta.url))),
   writeAtomic(new URL('./dist/ui/step-up-return.html', import.meta.url), await readFile(new URL('./src/ui/step-up/return.html', import.meta.url))),
+  writeAtomic(new URL('./dist/ui/auth/step-up/blank.html', import.meta.url), await readFile(new URL('./src/ui/step-up/blank.html', import.meta.url))),
   writeAtomic(new URL('./dist/ui/assets/remote.css', import.meta.url), await readFile(new URL('./src/ui/catalogue/remote.css', import.meta.url))),
   writeAtomic(new URL('./dist/ui/assets/xterm.css', import.meta.url), await readFile(require.resolve('@xterm/xterm/css/xterm.css'))),
 ]);

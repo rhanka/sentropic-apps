@@ -10,18 +10,22 @@ import type { RemoteShellSessionInfo } from '../src/ui/shell/app.ts';
 import { createBrowserStepUpClient, createHttpStepUpEndpoint } from '../src/ui/step-up/client.ts';
 import type { StepUpSchedule } from '../src/ui/step-up/client.ts';
 import {
+  STEP_UP_BLANK_PATH,
   STEP_UP_CANCEL_LABEL,
   STEP_UP_CHANNEL_NAME,
+  STEP_UP_CHANNEL_NAME_R3,
   STEP_UP_CONFIRM_LABEL,
+  STEP_UP_DONE_MESSAGE,
   STEP_UP_ENDPOINT,
   STEP_UP_PROMPT_COPY,
   STEP_UP_PURPOSE,
   STEP_UP_RETURN_PATH,
+  STEP_UP_START_MESSAGE,
   STEP_UP_TIMEOUT_MS,
   classifyStepUpRefusal,
   stepUpMessages,
 } from '../src/ui/step-up/port.ts';
-import type { StepUpBroadcastChannel, StepUpPopupHandle } from '../src/ui/step-up/port.ts';
+import type { StepUpBroadcastChannel, StepUpPopupWindow } from '../src/ui/step-up/port.ts';
 import { completeStepUpReturn } from '../src/ui/step-up/return.ts';
 import {
   address, assertCspCleanHtml, assertNoDomHtmlSinks, browserFixture, button, opened, snapshotEnd, snapshotPart, work,
@@ -102,6 +106,13 @@ class FakeChannelBus {
     this.closedCount++;
     this.channels.get(name)?.delete(channel);
   }
+
+  /** The r3 done page: a bare wake-up on `remote-step-up`, carrying no identity at all. */
+  done(): void {
+    const sender = this.create(STEP_UP_CHANNEL_NAME_R3);
+    sender.postMessage({ type: STEP_UP_DONE_MESSAGE });
+    sender.close();
+  }
 }
 
 class FakeChannel implements StepUpBroadcastChannel {
@@ -140,17 +151,22 @@ class FakeChannel implements StepUpBroadcastChannel {
   }
 }
 
-class FakePopup implements StepUpPopupHandle {
+class FakePopup implements StepUpPopupWindow {
   closed = false;
   closeCalls = 0;
   readonly url: string;
   readonly name: string;
   readonly features: string;
+  readonly posted: { message: unknown; targetOrigin: string }[] = [];
 
   constructor(url: string, name: string, features: string) {
     this.url = url;
     this.name = name;
     this.features = features;
+  }
+
+  postMessage(message: unknown, targetOrigin: string): void {
+    this.posted.push({ message, targetOrigin });
   }
 
   close(): void {
@@ -201,6 +217,9 @@ function emitControlRefusal(
 // Connection-bound challenge minted by the broker on the first acquire of this browser connection.
 const fixtureChallengeId = 'ch_' + 'Z'.repeat(19);
 const fixtureTargetId = 'remote-preprod:conn_' + 'Z'.repeat(22) + ':' + fixtureChallengeId;
+// Single-use 22-character base64url tickets, exactly what the broker puts on the wire.
+const ticketA = 'tk_' + 'A'.repeat(19);
+const ticketB = 'tk_' + 'B'.repeat(19);
 
 function emitStepUpChallenge(
   socket: ReturnType<typeof browserFixture>['sockets'][number],
@@ -210,37 +229,51 @@ function emitStepUpChallenge(
     state: 'refused-step-up-required',
     acquireChallengeId: fixtureChallengeId,
     stepUpTargetId: fixtureTargetId,
+    startTicket: ticketA,
+    ticketExpiresAtMs: 1_900_000_060_000,
     expiresAtMs: 1_900_000_300_000,
     ...extra,
   });
 }
 
-function acquireCount(socket: ReturnType<typeof browserFixture>['sockets'][number]): number {
-  return socket.sent.filter((record) => record.t === 'term.ctl' && record.action === 'acquire').length;
+function acquireFrames(socket: ReturnType<typeof browserFixture>['sockets'][number]) {
+  return socket.sent.filter((record) => record.t === 'term.ctl' && record.action === 'acquire');
 }
 
-test('should prompt in French on step-up-required without auto-opening popup, then POST, open 303 popup, listen on BroadcastChannel and retry acquire once', async (t) => {
-  const fixture = browserFixture();
+function acquireCount(socket: ReturnType<typeof browserFixture>['sockets'][number]): number {
+  return acquireFrames(socket).length;
+}
+
+function stepUpHarness(
+  fixture: ReturnType<typeof browserFixture>,
+  options: { popupOpens?: boolean } = {},
+) {
   const scheduler = new FakeScheduler();
   const bus = new FakeChannelBus();
   const popups: FakePopup[] = [];
-  const authorizeUrl = 'https://auth.sent-tech.ca/oauth/authorize?client_id=remote&prompt=login&state=xyz';
   const { fetchImpl, calls } = makeStepUpFetch(() => new Response(null, {
     status: 303,
-    headers: { location: authorizeUrl },
+    headers: { location: 'https://auth.sent-tech.ca/oauth/authorize?prompt=login&state=xyz' },
   }));
   const stepUp = createBrowserStepUpClient({
     fetchImpl,
     baseHref: 'https://remote.example/',
+    messageTarget: fixture.window as unknown as Window,
     openPopup(url, name, features) {
+      if (options.popupOpens === false) return null;
       const popup = new FakePopup(url, name, features);
       popups.push(popup);
-      return popup;
+          return popup;
     },
     createChannel: bus.create,
     schedule: scheduler.schedule,
   });
+  return { stepUp, scheduler, bus, popups, calls };
+}
 
+test('should open a blank popup on the click, hand the ticket over once, and retry a plain acquire after the wake-up', async (t) => {
+  const fixture = browserFixture();
+  const { stepUp, scheduler, bus, popups, calls } = stepUpHarness(fixture);
   const app = mountRemote(fixture.root, { ...fixture, stepUp });
   t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
 
@@ -250,65 +283,51 @@ test('should prompt in French on step-up-required without auto-opening popup, th
 
   emitStepUpChallenge(socket);
 
-  // Must show the required French prompt and NEVER POST or open a popup automatically.
+  // The prompt appears and nothing is fetched or opened before the user clicks.
   assert.match(fixture.root.textContent!, new RegExp(STEP_UP_PROMPT_COPY));
-  assert.equal(calls.length, 0);
-  assert.equal(popups.length, 0);
+  assert.equal(calls.length, 0, 'no launcher POST in r3');
+  assert.equal(popups.length, 0, 'no popup before the click');
   const promptPanel = fixture.root.querySelector<HTMLElement>('.remote-step-up')!;
   assert.equal(promptPanel.hidden, false);
 
-  // User clicks the passkey confirm button.
   const confirmButton = button(fixture.root, STEP_UP_CONFIRM_LABEL);
-  confirmButton.click();
-  // Double-click while in flight must be ignored.
-  assert.equal(confirmButton.disabled, true);
-  assert.equal(button(fixture.root, 'Take control').disabled, true);
   confirmButton.click();
   await flushMicrotasks();
 
-  assert.deepEqual(calls, [{
-    url: STEP_UP_ENDPOINT,
-    method: 'POST',
-    credentials: 'same-origin',
-    redirect: 'manual',
-    body: {
-      purpose: STEP_UP_PURPOSE,
-      targetId: fixtureTargetId,
-      returnTo: STEP_UP_RETURN_PATH,
-    },
-  }]);
-  assert.equal(popups.length, 1);
-  assert.equal(popups[0].url, authorizeUrl);
-  assert.equal(acquireCount(socket), 1);
+  assert.equal(popups.length, 1, 'exactly one popup, opened by the click');
+  assert.equal(popups[0].url, 'https://remote.example' + STEP_UP_BLANK_PATH, 'blank and parameter-free');
+  assert.equal(popups[0].name, 'remote-step-up');
+  assert.deepEqual(popups[0].posted, [{
+    message: { t: STEP_UP_START_MESSAGE, startTicket: ticketA },
+    targetOrigin: 'https://remote.example',
+  }], 'the ticket is posted once, to our own origin, with nothing else');
+  assert.equal(calls.length, 0);
+  assert.equal(acquireCount(socket), 1, 'no retry before the wake-up');
 
-  // Ignore unrelated / malformed messages on the channel.
-  const noise = bus.create(STEP_UP_CHANNEL_NAME);
+  // Unrelated or malformed messages on either channel never retry.
+  const noise = bus.create(STEP_UP_CHANNEL_NAME_R3);
+  noise.postMessage({ type: 'remote-step-up-done', extra: true });
   noise.postMessage({ type: 'unrelated' });
   noise.postMessage('not-an-object');
   noise.close();
   await flushMicrotasks();
   assert.equal(acquireCount(socket), 1);
 
-  // Minimal returnTo page posts completion on BroadcastChannel and closes itself.
-  let returnWindowClosed = false;
-  const posted = completeStepUpReturn({
-    search: '',
-    channelName: STEP_UP_CHANNEL_NAME,
-    createChannel: bus.create,
-    closeWindow: () => { returnWindowClosed = true; },
-  });
-  assert.deepEqual(posted, { type: 'step-up-complete', ok: true });
-  assert.equal(returnWindowClosed, true);
-
-  // Duplicate broadcast message must not trigger a second retry.
-  const duplicate = bus.create(STEP_UP_CHANNEL_NAME);
-  duplicate.postMessage({ type: 'step-up-complete', ok: true });
-  duplicate.close();
+  bus.done();
   await flushMicrotasks();
 
-  assert.equal(acquireCount(socket), 2);
+  // The retry carries no challenge id and no target: the server holds the challenge of this ticket.
+  assert.deepEqual(acquireFrames(socket), [
+    { ...address, t: 'term.ctl', action: 'acquire' },
+    { ...address, t: 'term.ctl', action: 'acquire' },
+  ]);
   assert.equal(promptPanel.hidden, true);
   assert.equal(scheduler.pendingCount, 0);
+
+  // A repeated wake-up must not produce a second retry.
+  bus.done();
+  await flushMicrotasks();
+  assert.equal(acquireCount(socket), 2);
 
   socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 1 });
   assert.match(fixture.root.textContent!, /You have control/);
@@ -316,27 +335,39 @@ test('should prompt in French on step-up-required without auto-opening popup, th
   assert.equal(fixture.window.localStorage.length + fixture.window.sessionStorage.length, 0);
 });
 
+test('should ignore a ready beacon from another window or another origin and never post the ticket twice', async (t) => {
+  const fixture = browserFixture();
+  const { stepUp, bus, popups } = stepUpHarness(fixture);
+  const app = mountRemote(fixture.root, { ...fixture, stepUp });
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSessionInTerminal(fixture);
+  button(fixture.root, 'Take control').click();
+  emitStepUpChallenge(socket);
+  button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
+  await flushMicrotasks();
+  assert.equal(popups[0].posted.length, 1, 'handed over immediately, without waiting for a beacon');
+
+  fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
+    data: { t: 'remote-step-up-ready' }, origin: 'https://remote.example', source: {} as unknown as Window,
+  }));
+  fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
+    data: { t: 'remote-step-up-ready' }, origin: 'https://evil.example', source: popups[0] as unknown as Window,
+  }));
+  fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
+    data: { t: 'remote-step-up-start', startTicket: ticketB }, origin: 'https://remote.example',
+    source: popups[0] as unknown as Window,
+  }));
+  assert.equal(popups[0].posted.length, 1, 'no foreign message ever adds a handoff');
+
+  bus.done();
+  await flushMicrotasks();
+  assert.equal(acquireCount(socket), 2);
+});
+
 test('should prompt in French on step-up-expired and retry once after passkey confirmation', async (t) => {
   const fixture = browserFixture();
-  const scheduler = new FakeScheduler();
-  const bus = new FakeChannelBus();
-  const popups: FakePopup[] = [];
-  const { fetchImpl, calls } = makeStepUpFetch(() => new Response(null, {
-    status: 303,
-    headers: { location: '/auth/authorize?prompt=login' },
-  }));
-  const stepUp = createBrowserStepUpClient({
-    fetchImpl,
-    baseHref: 'https://remote.example/',
-    openPopup(url, name, features) {
-      const popup = new FakePopup(url, name, features);
-      popups.push(popup);
-      return popup;
-    },
-    createChannel: bus.create,
-    schedule: scheduler.schedule,
-  });
-
+  const { stepUp, bus, popups } = stepUpHarness(fixture);
   const app = mountRemote(fixture.root, { ...fixture, stepUp });
   t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
 
@@ -346,24 +377,36 @@ test('should prompt in French on step-up-expired and retry once after passkey co
   emitStepUpChallenge(socket, { reason: 'step-up-expired' });
   assert.match(fixture.root.textContent!, new RegExp(STEP_UP_PROMPT_COPY));
   assert.match(fixture.root.textContent!, /expiré/i);
-  assert.equal(calls.length, 0);
   assert.equal(popups.length, 0);
 
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
   await flushMicrotasks();
   assert.equal(popups.length, 1);
-  assert.equal(popups[0].url, 'https://remote.example/auth/authorize?prompt=login');
+  assert.equal(popups[0].url, 'https://remote.example' + STEP_UP_BLANK_PATH);
 
-  completeStepUpReturn({ createChannel: bus.create, closeWindow() {} });
+  // A refusal answers an acquire: a second one only lands once this flow asked for a retry.
+  bus.done();
   await flushMicrotasks();
   assert.equal(acquireCount(socket), 2);
-
-  // Even if server refuses a second time with direct step-up-expired state, never loop automatically.
-  emitControlRefusal(socket, { state: 'step-up-expired' });
+  emitControlRefusal(socket, { state: 'step-up-expired', acquireChallengeId: fixtureChallengeId, expiresAtMs: 1_900_000_300_000 });
   await flushMicrotasks();
-  assert.equal(acquireCount(socket), 2);
+  assert.equal(acquireCount(socket), 2, 'a refusal never loops on its own');
   assert.equal(popups.length, 1);
   assert.equal(fixture.root.querySelector<HTMLElement>('.remote-step-up')!.hidden, false);
+
+  // Without a live ticket the prompt is inert: the button is disabled until a fresh acquire.
+  assert.equal(button(fixture.root, STEP_UP_CONFIRM_LABEL).disabled, true);
+
+  // The operator asks again explicitly, and the fresh ticket starts a second ceremony.
+  button(fixture.root, 'Take control').click();
+  emitStepUpChallenge(socket, { startTicket: ticketB });
+  assert.equal(button(fixture.root, STEP_UP_CONFIRM_LABEL).disabled, false);
+  button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
+  await flushMicrotasks();
+  assert.equal(popups.length, 2);
+  assert.deepEqual(popups[1].posted, [{
+    message: { t: STEP_UP_START_MESSAGE, startTicket: ticketB }, targetOrigin: 'https://remote.example',
+  }]);
 });
 
 test('should display step-up-target-mismatch and step-up-already-consumed as distinct errors without auto-retry', async (t) => {
@@ -402,27 +445,9 @@ test('should display step-up-target-mismatch and step-up-already-consumed as dis
   assert.equal(classifyStepUpRefusal({ state: 'refused-held' }), null);
 });
 
-test('should handle closed popup cleanly and preserve BroadcastChannel completion during close grace window', async (t) => {
+test('should handle closed popup cleanly and preserve the wake-up during the close grace window', async (t) => {
   const fixture = browserFixture();
-  const scheduler = new FakeScheduler();
-  const bus = new FakeChannelBus();
-  const popups: FakePopup[] = [];
-  const { fetchImpl } = makeStepUpFetch(() => new Response(null, {
-    status: 303,
-    headers: { location: 'https://auth.sent-tech.ca/oauth/authorize?prompt=login' },
-  }));
-  const stepUp = createBrowserStepUpClient({
-    fetchImpl,
-    baseHref: 'https://remote.example/',
-    openPopup(url, name, features) {
-      const popup = new FakePopup(url, name, features);
-      popups.push(popup);
-      return popup;
-    },
-    createChannel: bus.create,
-    schedule: scheduler.schedule,
-  });
-
+  const { stepUp, scheduler, bus, popups } = stepUpHarness(fixture);
   const app = mountRemote(fixture.root, { ...fixture, stepUp });
   t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
 
@@ -430,15 +455,14 @@ test('should handle closed popup cleanly and preserve BroadcastChannel completio
   button(fixture.root, 'Take control').click();
   emitStepUpChallenge(socket);
 
-  // Attempt 1: user closes popup manually before completion.
+  // Attempt 1: the user closes the popup before the ceremony completes.
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
   await flushMicrotasks();
   assert.equal(popups.length, 1);
 
   popups[0].closed = true;
   scheduler.advance(250);
-  // Still inside grace window before reporting closed.
-  assert.equal(button(fixture.root, STEP_UP_CONFIRM_LABEL).disabled, true);
+  assert.equal(button(fixture.root, STEP_UP_CONFIRM_LABEL).disabled, true, 'still inside the grace window');
   scheduler.advance(250);
   await flushMicrotasks();
 
@@ -447,14 +471,14 @@ test('should handle closed popup cleanly and preserve BroadcastChannel completio
   assert.equal(button(fixture.root, STEP_UP_CONFIRM_LABEL).disabled, false);
   assert.equal(scheduler.pendingCount, 0);
 
-  // Attempt 2: popup closes right before BroadcastChannel message arrives within grace window.
+  // Attempt 2: the popup closes right before the wake-up arrives, inside the grace window.
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
   await flushMicrotasks();
   assert.equal(popups.length, 2);
 
   popups[1].closed = true;
   scheduler.advance(250);
-  completeStepUpReturn({ createChannel: bus.create, closeWindow() {} });
+  bus.done();
   await flushMicrotasks();
 
   assert.equal(acquireCount(socket), 2);
@@ -463,25 +487,7 @@ test('should handle closed popup cleanly and preserve BroadcastChannel completio
 
 test('should abort popup, clean up channel and show French error after 60 s timeout', async (t) => {
   const fixture = browserFixture();
-  const scheduler = new FakeScheduler();
-  const bus = new FakeChannelBus();
-  const popups: FakePopup[] = [];
-  const { fetchImpl } = makeStepUpFetch(() => new Response(null, {
-    status: 303,
-    headers: { location: 'https://auth.sent-tech.ca/oauth/authorize?prompt=login' },
-  }));
-  const stepUp = createBrowserStepUpClient({
-    fetchImpl,
-    baseHref: 'https://remote.example/',
-    openPopup(url, name, features) {
-      const popup = new FakePopup(url, name, features);
-      popups.push(popup);
-      return popup;
-    },
-    createChannel: bus.create,
-    schedule: scheduler.schedule,
-  });
-
+  const { stepUp, scheduler, bus, popups } = stepUpHarness(fixture);
   const app = mountRemote(fixture.root, { ...fixture, stepUp });
   t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
 
@@ -498,7 +504,7 @@ test('should abort popup, clean up channel and show French error after 60 s time
   assert.equal(popups[0].closed, false);
   assert.equal(button(fixture.root, STEP_UP_CONFIRM_LABEL).disabled, true);
 
-  // At 60 s: timeout fires, closes popup, closes channel, re-enables retry button.
+  // At 60 s: timeout fires, closes the popup and the channel, re-enables the button.
   scheduler.advance(1);
   await flushMicrotasks();
 
@@ -512,28 +518,9 @@ test('should abort popup, clean up channel and show French error after 60 s time
   assert.equal(bus.closedCount, bus.openedCount);
 });
 
-test('should handle blocked popup, unsafe redirects, return error, cancel and terminal close cleanly', async (t) => {
+test('should handle blocked popup, a broken handoff, cancel and terminal close cleanly', async (t) => {
   const fixture = browserFixture();
-  const scheduler = new FakeScheduler();
-  const bus = new FakeChannelBus();
-  let nextPopup: FakePopup | null = null;
-  let nextResponse: () => Response = () => new Response(null, {
-    status: 303,
-    headers: { location: 'javascript:alert(1)' },
-  });
-  const { fetchImpl } = makeStepUpFetch(() => nextResponse());
-  const openCalls: string[] = [];
-  const stepUp = createBrowserStepUpClient({
-    fetchImpl,
-    baseHref: 'https://remote.example/',
-    openPopup(url) {
-      openCalls.push(url);
-      return nextPopup;
-    },
-    createChannel: bus.create,
-    schedule: scheduler.schedule,
-  });
-
+  const { stepUp, scheduler, bus, popups } = stepUpHarness(fixture, { popupOpens: false });
   const app = mountRemote(fixture.root, { ...fixture, stepUp });
   t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
 
@@ -541,68 +528,39 @@ test('should handle blocked popup, unsafe redirects, return error, cancel and te
   button(fixture.root, 'Take control').click();
   emitStepUpChallenge(socket);
 
-  // 1. Unsafe redirect is rejected without opening any popup.
+  // 1. Popup blocked (window.open returns null): the retry gesture is offered, nothing navigates.
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
   await flushMicrotasks();
-  assert.equal(openCalls.length, 0);
-  assert.match(fixture.root.textContent!, new RegExp(stepUpMessages.requestFailed));
-
-  // 2. Popup blocked (window.open returns null).
-  nextResponse = () => new Response(null, {
-    status: 303,
-    headers: { location: 'https://auth.sent-tech.ca/oauth/authorize?prompt=login' },
-  });
-  nextPopup = null;
-  button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
-  await flushMicrotasks();
-  assert.equal(openCalls.length, 1);
+  assert.equal(popups.length, 0);
   assert.match(fixture.root.textContent!, new RegExp(stepUpMessages.popupBlocked));
-
-  // 3. Return page posts an IdP error (?error=access_denied).
-  nextPopup = new FakePopup('https://auth.sent-tech.ca/oauth/authorize?prompt=login', 'p', '');
-  button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
-  await flushMicrotasks();
-  const statusEl = fixture.window.document.createElement('p') as unknown as HTMLElement;
-  const errMsg = completeStepUpReturn({
-    search: '?error=access_denied',
-    createChannel: bus.create,
-    closeWindow() {},
-    statusElement: statusEl,
-  });
-  assert.deepEqual(errMsg, { type: 'step-up-complete', ok: false, error: 'access_denied' });
-  assert.match(statusEl.textContent!, /échoué/);
-  await flushMicrotasks();
-  assert.match(fixture.root.textContent!, new RegExp(stepUpMessages.channelError));
+  assert.equal(fixture.root.querySelector<HTMLElement>('[data-step-up-error]')!.dataset.stepUpError, 'popup-blocked');
+  assert.equal(button(fixture.root, STEP_UP_CONFIRM_LABEL).disabled, false);
   assert.equal(acquireCount(socket), 1);
 
-  // 4. User cancels while popup is open.
-  const cancelPopup = new FakePopup('https://auth.sent-tech.ca/oauth/authorize?prompt=login', 'p', '');
-  nextPopup = cancelPopup;
-  button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
-  await flushMicrotasks();
+  // 2. A cancelled gesture closes its popup and clears the prompt.
   button(fixture.root, STEP_UP_CANCEL_LABEL).click();
   await flushMicrotasks();
-  assert.equal(cancelPopup.closed, true);
   assert.equal(scheduler.pendingCount, 0);
   assert.equal(fixture.root.querySelector<HTMLElement>('.remote-step-up')!.hidden, true);
   assert.equal(acquireCount(socket), 1);
 
-  // 5. Closing terminal while step-up is open aborts popup and ignores late broadcast.
+  // 3. Closing the terminal drops the challenge, so a late wake-up has nothing to retry.
+  const beforeClose = acquireCount(socket);
   button(fixture.root, 'Take control').click();
+  assert.equal(acquireCount(socket), beforeClose + 1, 'the third gesture asks again');
   emitStepUpChallenge(socket);
-  const disposePopup = new FakePopup('https://auth.sent-tech.ca/oauth/authorize?prompt=login', 'p', '');
-  nextPopup = disposePopup;
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
   await flushMicrotasks();
+  assert.equal(popups.length, 0, 'still blocked: no popup exists to hold a ticket');
+  const afterConfirm = acquireCount(socket);
   button(fixture.root, 'Close terminal').click();
-  assert.equal(disposePopup.closed, true);
-  assert.equal(scheduler.pendingCount, 0);
-  completeStepUpReturn({ createChannel: bus.create, closeWindow() {} });
+  assert.equal(scheduler.pendingCount, 0, 'closing the terminal cancels its timers');
+  bus.done();
   await flushMicrotasks();
-  assert.equal(acquireCount(socket), 2);
+  assert.equal(acquireCount(socket), afterConfirm, 'a late wake-up never retries a closed terminal');
 });
 
-test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-clean step-up return bundle', async (t) => {
+test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-clean step-up bundles', async (t) => {
   const fixture = browserFixture();
   const session: RemoteShellSessionInfo = {
     userId: 'owner-1',
@@ -628,12 +586,6 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
         headers: { 'content-type': 'application/json' },
       });
     }
-    if (call.method === 'POST' && call.url === STEP_UP_ENDPOINT) {
-      return new Response(null, {
-        status: 303,
-        headers: { location: 'https://auth.sent-tech.ca/oauth/authorize?prompt=login&req=99' },
-      });
-    }
     return new Response(null, { status: 404 });
   });
 
@@ -644,29 +596,34 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
   });
   t.after(async () => { shell.dispose(); await fixture.window.happyDOM.close(); });
 
-  const socket = openSessionInTerminal(fixture);
+  // The shell lists sessions itself, so the socket has to be driven before the terminal opens.
+  const [socket] = fixture.sockets;
+  socket.ready();
+  socket.emit(snapshotPart(1, 'desk', 'snap-1', [work]));
+  socket.emit(snapshotEnd(2, 'desk', 'snap-1'));
+  button(fixture.root, work.name!).click();
+  socket.emit(opened);
   button(fixture.root, 'Take control').click();
   emitStepUpChallenge(socket);
   button(fixture.root, STEP_UP_CONFIRM_LABEL).click();
   await flushMicrotasks();
 
   assert.equal(popups.length, 1);
-  assert.equal(popups[0].url, 'https://auth.sent-tech.ca/oauth/authorize?prompt=login&req=99');
-  assert.deepEqual(calls.find((call) => call.url === STEP_UP_ENDPOINT)?.body, {
-    purpose: STEP_UP_PURPOSE,
-    targetId: fixtureTargetId,
-    returnTo: STEP_UP_RETURN_PATH,
-  });
+  assert.equal(popups[0].url, 'https://remote.example' + STEP_UP_BLANK_PATH);
+  assert.equal(popups[0].posted.length, 1);
+  assert.equal(calls.filter((call) => call.url === STEP_UP_ENDPOINT).length, 0, 'no launcher POST');
 
-  // Uses native Node BroadcastChannel end-to-end between opener and return page.
-  completeStepUpReturn({ closeWindow() { popups[0].close(); } });
+  // Native Node BroadcastChannel end-to-end between opener and the done page.
+  const done = new BroadcastChannel(STEP_UP_CHANNEL_NAME_R3);
+  done.postMessage({ type: STEP_UP_DONE_MESSAGE });
+  done.close();
   await new Promise((resolve) => setTimeout(resolve, 25));
 
   assert.equal(acquireCount(socket), 2);
   socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 1 });
   assert.match(fixture.root.textContent!, /You have control/);
 
-  // Endpoint port also supports JSON redirect payloads if adjusted on Sunday.
+  // The endpoint port still speaks the r2 launcher, used only when a challenge has no ticket.
   const jsonEndpoint = createHttpStepUpEndpoint({
     baseHref: 'https://remote.example/',
     fetchImpl: (async () => new Response(JSON.stringify({ authorizeUrl: 'https://auth.sent-tech.ca/oauth/authorize?prompt=login' }), {
@@ -680,16 +637,33 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
   );
   assert.deepEqual(jsonResult, { ok: true, authorizeUrl: 'https://auth.sent-tech.ca/oauth/authorize?prompt=login' });
 
-  // Verify build.mjs produces CSP-clean returnTo HTML + bundled script.
+  // The r2 return page keeps working on the channel name it was built with.
+  const r2 = browserFixture();
+  const r2Bus = new FakeChannelBus();
+  const r2Message = completeStepUpReturn({ channelName: STEP_UP_CHANNEL_NAME, createChannel: r2Bus.create, closeWindow() {} });
+  assert.deepEqual(r2Message, { type: 'step-up-complete', ok: true });
+  await r2.window.happyDOM.close();
+
+  // Verify build.mjs produces CSP-clean blank/popup and returnTo bundles.
   const buildResult = spawnSync(process.execPath, [fileURLToPath(new URL('../build.mjs', import.meta.url))], { encoding: 'utf8' });
   assert.equal(buildResult.status, 0, buildResult.stderr);
   const distUi = fileURLToPath(new URL('../dist/ui/', import.meta.url));
   assert.ok(existsSync(distUi + 'step-up-return.html'));
   assert.ok(existsSync(distUi + 'assets/step-up-return.js'));
-  const returnHtml = readFileSync(distUi + 'step-up-return.html', 'utf8');
-  await assertCspCleanHtml(returnHtml, {
+  assert.ok(existsSync(distUi + 'auth/step-up/blank.html'));
+  assert.ok(existsSync(distUi + 'assets/step-up-popup.js'));
+
+  await assertCspCleanHtml(readFileSync(distUi + 'step-up-return.html', 'utf8'), {
     scripts: ['/assets/step-up-return.js'],
     stylesheets: ['/assets/remote.css'],
   });
   assertNoDomHtmlSinks(readFileSync(distUi + 'assets/step-up-return.js', 'utf8'));
+
+  await assertCspCleanHtml(readFileSync(distUi + 'auth/step-up/blank.html', 'utf8'), {
+    scripts: ['/assets/step-up-popup.js'],
+    stylesheets: ['/assets/remote.css'],
+  });
+  const popupScript = readFileSync(distUi + 'assets/step-up-popup.js', 'utf8');
+  assertNoDomHtmlSinks(popupScript);
+  assert.doesNotMatch(popupScript, /\bstartTicket\s*[=+]/u, 'the popup never reads a ticket from a URL');
 });

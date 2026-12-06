@@ -119,6 +119,9 @@ export type StepUpChallenge = {
   epoch?: never;
   acquireChallengeId?: string;
   stepUpTargetId?: string;
+  // r3: single-use, 60 s; the only value the popup ever receives.
+  startTicket?: string;
+  ticketExpiresAtMs?: number;
   expiresAtMs?: number;
 };
 export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
@@ -142,8 +145,20 @@ interface Gap {
   toSeq: number;
 }
 
+// Display hint only (§2.4 step 0): the server decides; the UI uses it to pick its copy.
+// Carries channel 0: it belongs to the connection, not to a terminal.
+export interface ConnStateHint {
+  t: 'conn.state';
+  ch: 0;
+  mode: 'full' | 'restricted';
+  controlGrant: boolean;
+  grantExpiresAtMs?: number;
+  control: 'active' | 'killed' | 'quarantined' | 'recovery-required';
+  persisted: boolean;
+}
+
 export type BrowserRecord = (Open & { nodeId: string }) | Resume | Input | Control | Close | Credit;
-export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit |
+export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit | ConnStateHint |
   { t: 'err'; ch: number; code: 'not-available' | 'protocol-error' | 'capacity'; retryable: boolean };
 export type BrowserFrame = BrowserMessage & { v: 1; s: number };
 export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit;
