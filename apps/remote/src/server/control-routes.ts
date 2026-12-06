@@ -161,13 +161,17 @@ export function mountControlRoutes(app: Hono, options: ControlRoutesOptions): vo
       return jsonResponse({ ok: false, code: 'step-up-expired' }, 403);
     }
 
-    // Check permanent key revocation / confirmed custody BEFORE consuming 2FA or mutating state.
+    // Check permanent key revocation / confirmed custody and state match BEFORE consuming 2FA.
+    const snap = options.controlState.snapshot();
     if (options.controlState.isKeyRevoked(options.keyFingerprint)) {
-      const snap = options.controlState.snapshot();
       const code = kind === 'unquarantine' && snap.simultaneousCustodyConfirmed
         ? 'key-rotation-required'
         : 'public-key-revoked';
       return jsonResponse({ ok: false, code }, 409);
+    }
+    const expectedState = kind === 'reactivate' ? 'killed' : 'quarantined';
+    if (snap.state !== expectedState) {
+      return jsonResponse({ ok: false, code: 'invalid-state' }, 409);
     }
 
     const stepUp = await options.stepUpGate.consumeStepUpProof({

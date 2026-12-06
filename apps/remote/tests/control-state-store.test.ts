@@ -116,6 +116,7 @@ test('should latch kill in 0 ms during DB outage, persist on recovery, and enfor
   assert.equal(restarted.isKeyRevoked(keyA), true);
 
   // Reactivation refuses revoked keyA, allows rotated keyB, and preserves keyA revocation.
+  assert.deepEqual(await restarted.recoverQuarantine(keyB), { ok: false, reason: 'invalid-state' });
   assert.deepEqual(await restarted.reactivate(keyA), { ok: false, reason: 'public-key-revoked' });
   assert.deepEqual(await restarted.reactivate(keyB), { ok: true });
   assert.equal(restarted.isOperational(), true);
@@ -135,6 +136,8 @@ test('should latch kill in 0 ms during DB outage, persist on recovery, and enfor
   assert.deepEqual(await restarted.recoverQuarantine(keyB), { ok: false, reason: 'key-rotation-required' });
 
   const keyC = computeKeyFingerprint(generateKeyPairSync('ed25519').publicKey);
+  assert.deepEqual(await restarted.reactivate(keyC), { ok: false, reason: 'invalid-state' });
+  assert.equal(restarted.snapshot().state, 'quarantined');
   assert.deepEqual(await restarted.recoverQuarantine(keyC), { ok: true });
   assert.equal(restarted.isOperational(), true);
   assert.equal(restarted.isKeyRevoked(keyB), true);

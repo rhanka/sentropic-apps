@@ -587,12 +587,25 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated reactivate, revokeKey permanence, quara
   assert.equal(reactivateOk.status, 200);
   assert.equal(controlState.isOperational(), true);
 
-  // SAT-09 part A: unconfirmed quarantine can recover after 2FA.
+  // SAT-09 part A: unconfirmed quarantine cannot be cleared via /api/v1/reactivate,
+  // and recovers cleanly via /api/v1/quarantine/recover after 2FA.
   await controlState.quarantineDuplicate({
     reason: 'duplicate-connection',
     keyFingerprint,
     simultaneousCustodyConfirmed: false,
   });
+  const wrongEndpointChal = await (await app.fetch(new Request(origin + '/api/v1/reactivate', {
+    method: 'POST', headers: { origin, cookie: validCookie },
+  }))).json() as { challengeId: string };
+  const wrongEndpointRes = await app.fetch(new Request(origin + '/api/v1/reactivate', {
+    method: 'POST',
+    headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ challengeId: wrongEndpointChal.challengeId }),
+  }));
+  assert.equal(wrongEndpointRes.status, 409);
+  assert.equal((await wrongEndpointRes.json() as { code: string }).code, 'invalid-state');
+  assert.equal(controlState.snapshot().state, 'quarantined');
+
   const qChalRes = await app.fetch(new Request(origin + '/api/v1/quarantine/recover', {
     method: 'POST', headers: { origin, cookie: validCookie },
   }));

@@ -14,7 +14,10 @@ export interface ControlStateSnapshot {
 
 export type RecoveryResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: 'public-key-revoked' | 'key-rotation-required' | 'store-unavailable' };
+  | {
+      readonly ok: false;
+      readonly reason: 'public-key-revoked' | 'key-rotation-required' | 'invalid-state' | 'store-unavailable';
+    };
 
 export interface ControlStateStore {
   /** Synchronous 0 ms read of the local latch/cache. */
@@ -167,6 +170,7 @@ export class InMemoryControlStateStore implements ControlStateStore {
 
   async reactivate(currentKeyFingerprint: string): Promise<RecoveryResult> {
     if (this.#revoked.has(currentKeyFingerprint)) return { ok: false, reason: 'public-key-revoked' };
+    if (this.#state !== 'killed') return { ok: false, reason: 'invalid-state' };
     if (!this.#dbAvailable) return { ok: false, reason: 'store-unavailable' };
     this.#state = 'active';
     this.#reason = null;
@@ -181,6 +185,7 @@ export class InMemoryControlStateStore implements ControlStateStore {
         reason: this.#simultaneousCustodyConfirmed ? 'key-rotation-required' : 'public-key-revoked',
       };
     }
+    if (this.#state !== 'quarantined') return { ok: false, reason: 'invalid-state' };
     if (!this.#dbAvailable) return { ok: false, reason: 'store-unavailable' };
     this.#state = 'active';
     this.#reason = null;
@@ -324,6 +329,7 @@ export class PgControlStateStore implements ControlStateStore {
 
   async reactivate(currentKeyFingerprint: string): Promise<RecoveryResult> {
     if (this.#revoked.has(currentKeyFingerprint)) return { ok: false, reason: 'public-key-revoked' };
+    if (this.snapshot().state !== 'killed') return { ok: false, reason: 'invalid-state' };
     const now = this.#now();
     try {
       await this.#pool.query(controlStateUpsertSql, [
@@ -349,6 +355,7 @@ export class PgControlStateStore implements ControlStateStore {
         reason: this.#simultaneousCustodyConfirmed ? 'key-rotation-required' : 'public-key-revoked',
       };
     }
+    if (this.snapshot().state !== 'quarantined') return { ok: false, reason: 'invalid-state' };
     const now = this.#now();
     try {
       await this.#pool.query(controlStateUpsertSql, [
