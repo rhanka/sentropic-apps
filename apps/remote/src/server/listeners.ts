@@ -97,14 +97,18 @@ function closeSocket(peer: WebSocket, code: number): void {
 }
 
 function trunkTransport(peer: WebSocket): UpgradeSocket {
+  const inflight = new Set<Promise<void>>();
   return {
     write(bytes) {
       if (peer.readyState !== peer.OPEN) return false;
-      peer.send(bytes, { binary: true });
+      const pending = new Promise<void>((resolve) => {
+        peer.send(bytes, { binary: true }, () => resolve());
+      }).finally(() => { inflight.delete(pending); });
+      inflight.add(pending);
       return true;
     },
-    flush: () => Promise.resolve(),
-    close: () => { closeSocket(peer, 1000); },
+    flush: () => Promise.all(inflight).then(() => undefined),
+    close: (code = 1000) => { closeSocket(peer, code); },
     onMessage(listener) {
       peer.on('message', (data, isBinary) => {
         if (!isBinary) {
@@ -119,13 +123,17 @@ function trunkTransport(peer: WebSocket): UpgradeSocket {
 }
 
 function browserSocket(peer: WebSocket): BrokerSocket<BrowserFrame> {
+  const inflight = new Set<Promise<void>>();
   return {
     write(frame) {
       if (peer.readyState !== peer.OPEN) return false;
-      peer.send(JSON.stringify(frame));
+      const pending = new Promise<void>((resolve) => {
+        peer.send(JSON.stringify(frame), () => resolve());
+      }).finally(() => { inflight.delete(pending); });
+      inflight.add(pending);
       return true;
     },
-    flush: () => Promise.resolve(),
+    flush: () => Promise.all(inflight).then(() => undefined),
     close(reason) {
       const code = reason === 'draining' ? 1001 : reason === 'protocol-error' ? 1008 : 1000;
       closeSocket(peer, code);

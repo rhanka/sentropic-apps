@@ -1,4 +1,4 @@
-import { randomBytes, verify } from 'node:crypto';
+import { createHash, randomBytes, verify } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import type { BrokerAudit } from '../audit/broker.ts';
 import type { BrokerClock, BrokerSocket, TrunkFrame, TrunkRecord } from '../broker/protocol.ts';
@@ -6,12 +6,23 @@ import { systemClock } from '../broker/protocol.ts';
 import type { CatalogueAttachment } from '../catalogue/read-model.ts';
 import { remoteMounts } from '../ports/remote.ts';
 import type { TrunkUpgradePort } from '../ports/remote.ts';
+import {
+  computeKeyFingerprint,
+  InMemoryControlStateStore,
+} from './control-state-store.ts';
+import type { ControlStateStore } from './control-state-store.ts';
 import { FrameDecoder, LinkSequence, TRUNK_RECORD_MAX_BYTES, canonicalBytes, encodeRecord } from './jcs-wire.ts';
 
 /**
- * Monday Option A admission: one operator-pinned workstation key, an
- * outbound-only `/trunk/v1` link and a hard configuration timebox. The RM-E
- * enrolment ceremony replaces this file later; the port stays the same.
+ * Monday Option B static-key `/trunk/v1` admission aligned with `SPEC §7.2`
+ * and `h2a` `trunk-client.ts`:
+ * - Ed25519 signature verified first over canonical JCS `TrunkAuthPayload`.
+ * - Single-use 256-bit nonce with mandatory 60 s pre-auth timeout (Clause 23).
+ * - Full `ready` / `state.begin` / `state.end` (SHA-256) / `state.active` sync.
+ * - Channel-0 `ping`/`pong` heartbeats (15 s / 45 s) and `x-*` liveness.
+ * - S2 active timebox expiry (`enrol.lifecycle { kind: 'hard-expired' }`).
+ * - S3 ordered `kill` -> `bye` (1.5 s cap) and durable reconnect rejection.
+ * - S6 duplicate workstation key quarantine with 2 s `ping { probeId }` check.
  */
 export interface StaticPinnedNodeConfig {
   readonly meshId: 'remote-preprod' | 'remote-prod';
@@ -21,10 +32,11 @@ export interface StaticPinnedNodeConfig {
   readonly nodeId: string;
   readonly enrolmentRef: string;
   readonly publicKey: KeyObject;
-  /** Mandatory 14-day ceiling: past it every handshake and acquire fails closed. */
+  /** Mandatory 14-day ceiling: past it every handshake, active trunk, and op fails closed. */
   readonly v1ExpiresAtMs: number;
   readonly clock?: BrokerClock;
   readonly audit: BrokerAudit;
+  readonly controlState?: ControlStateStore;
 }
 
 export interface TrunkServer {
@@ -47,26 +59,45 @@ export interface StaticTrunkConnection {
 export interface UpgradeSocket {
   write(bytes: Uint8Array): boolean;
   flush(): Promise<void>;
-  close(): void;
+  close(code?: number): void;
   onMessage(listener: (chunk: Uint8Array) => void): void;
   onClose(listener: () => void): void;
 }
 
 export interface StaticTrunkAdapter extends TrunkUpgradePort<TrunkServer> {
+  readonly keyFingerprint: string;
   dial(request: Request, transport: UpgradeSocket): StaticTrunkConnection | undefined;
-  killAll(): void;
+  killAll(options?: { readonly reason?: string; readonly revokeKey?: boolean }): Promise<void>;
   activeLinkCount(): number;
+  close(): void;
 }
 
 const PRE_AUTH_LIMIT = 64;
 const NONCE_TTL_MS = 60_000;
 const APPLIED_DEADLINE_MS = 15_000;
+const PING_INTERVAL_MS = 15_000;
+const PONG_TIMEOUT_MS = 45_000;
+const CUSTODY_PROBE_MS = 2_000;
+const KILL_BYE_WAIT_MS = 1_500;
 const REFUSAL_SAMPLE_LIMIT = 5;
 const REFUSAL_WINDOW_MS = 10 * 60_000;
+const WS_POLICY_VIOLATION = 1008;
 
-/** Admission is link-wide, so one predicate fences every acquire on the link. */
-export function mayOperateBefore(clock: BrokerClock, v1ExpiresAtMs: number): () => boolean {
-  return () => clock.now() < v1ExpiresAtMs;
+/** Admission is link-wide, so one predicate fences every acquire and input on the link. */
+export function mayOperateBefore(
+  clock: BrokerClock,
+  v1ExpiresAtMs: number,
+  controlState?: ControlStateStore,
+  keyFingerprint?: string,
+): () => boolean {
+  return () => {
+    if (clock.now() >= v1ExpiresAtMs) return false;
+    if (controlState) {
+      if (!controlState.isOperational()) return false;
+      if (keyFingerprint && controlState.isKeyRevoked(keyFingerprint)) return false;
+    }
+    return true;
+  };
 }
 
 function isTrunkUpgrade(request: Request): boolean {
@@ -84,28 +115,63 @@ function decodeSignature(supplied: unknown): Buffer | undefined {
   return bytes.length === 64 ? bytes : undefined;
 }
 
+function isPositiveIntArray(value: unknown): value is readonly number[] {
+  return Array.isArray(value) && value.length > 0 &&
+    value.every((entry) => typeof entry === 'number' && Number.isSafeInteger(entry) && entry >= 1);
+}
+
+interface IssuedChallenge {
+  readonly nonce: string;
+  readonly issuedAt: number;
+  readonly serverTime: number;
+}
+
 /**
- * Rebuilds the signed bytes. Every server-issued field is taken from the
- * challenge, never from the echo, so a peer cannot move the proof to another
- * mesh, endpoint, tenant, node or nonce. Only the diagnostic fields are echoed.
+ * Rebuilds the canonical `TrunkAuthPayload` matching `h2a` `trunk-client.ts:872-882`.
+ * Every server-issued field comes from the server's challenge, never the client echo.
  */
-function signedBody(
-  challenge: Record<string, unknown>, record: Record<string, unknown>,
+function buildSignedAuthPayload(
+  config: StaticPinnedNodeConfig,
+  issued: IssuedChallenge,
+  record: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
-  for (const field of ['meshId', 'endpoint', 'tenantId', 'nonce', 'serverTime', 'nodeId', 'enrolmentRef']) {
-    if (record[field] !== undefined && record[field] !== challenge[field]) return undefined;
+  // Exact pinned nodeId and enrolmentRef are required in auth (never leaked in hello).
+  if (record.nodeId !== config.nodeId || record.enrolmentRef !== config.enrolmentRef) return undefined;
+  // Reject any tampered echoed challenge field if present.
+  const expectedEchoes: Readonly<Record<string, unknown>> = {
+    nonce: issued.nonce,
+    meshId: config.meshId,
+    endpoint: config.endpoint,
+    tenantId: config.tenantId,
+    serverTime: issued.serverTime,
+  };
+  for (const [field, expected] of Object.entries(expectedEchoes)) {
+    if (record[field] !== undefined && record[field] !== expected) return undefined;
   }
-  if (record.protocolVersions !== undefined &&
-      (typeof record.protocolVersions !== 'object' || record.protocolVersions === null)) return undefined;
-  const body: Record<string, unknown> = { ...challenge };
-  for (const field of ['clientTime', 'clientMeta']) {
-    const supplied = record[field];
-    if (supplied === undefined) continue;
-    if (field === 'clientTime' ? typeof supplied !== 'string' :
-        supplied === null || typeof supplied !== 'object' || Array.isArray(supplied)) return undefined;
-    body[field] = supplied;
+  if (!isPositiveIntArray(record.protocolVersions) || !record.protocolVersions.includes(1)) {
+    return undefined;
   }
-  return body;
+  if (typeof record.clientTime !== 'number' || !Number.isFinite(record.clientTime)) {
+    return undefined;
+  }
+  const payload: Record<string, unknown> = {
+    nonce: issued.nonce,
+    meshId: config.meshId,
+    endpoint: config.endpoint,
+    tenantId: config.tenantId,
+    serverTime: issued.serverTime,
+    nodeId: config.nodeId,
+    enrolmentRef: config.enrolmentRef,
+    protocolVersions: [...record.protocolVersions],
+    clientTime: record.clientTime,
+  };
+  if (record.clientMeta !== undefined) {
+    if (record.clientMeta === null || typeof record.clientMeta !== 'object' || Array.isArray(record.clientMeta)) {
+      return undefined;
+    }
+    payload.clientMeta = record.clientMeta;
+  }
+  return payload;
 }
 
 interface Link {
@@ -114,25 +180,77 @@ interface Link {
   /** Per-direction link sequences (Spec §7.1): inbound from node, outbound from app. */
   readonly inbound: LinkSequence;
   readonly outbound: LinkSequence;
-  challenge?: { nonce: string; issuedAt: number; body: Record<string, unknown> };
-  cancel?: () => void;
+  readonly wireGenToNum: Map<string, number>;
+  readonly numToWireGen: Map<number, string>;
+  nextGenNum: number;
+  usesStringGeneration: boolean;
+  challenge?: IssuedChallenge;
+  expectedImageSha256?: string;
+  cancelPreAuth?: () => void;
+  cancelPing?: () => void;
+  cancelPong?: () => void;
+  cancelProbe?: () => void;
+  pendingProbeId?: string;
+  awaitingKillBye?: () => void;
+  lastPongAt: number;
   connection?: TrunkConnection;
   live: boolean;
+  probing: boolean;
+  suppressChannelClose: boolean;
   closed: boolean;
 }
 
 export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): StaticTrunkAdapter {
   const clock = config.clock ?? systemClock;
   const { audit } = config;
-  const mayOperate = mayOperateBefore(clock, config.v1ExpiresAtMs);
+  const keyFingerprint = computeKeyFingerprint(config.publicKey);
+  const controlState = config.controlState ?? new InMemoryControlStateStore({ now: () => clock.now() });
+  const mayOperate = mayOperateBefore(clock, config.v1ExpiresAtMs, controlState, keyFingerprint);
   const attachment: CatalogueAttachment = Object.freeze({
     meshId: config.meshId, tenantId: config.tenantId, userId: config.userId,
     enrolmentRef: config.enrolmentRef, nodeId: config.nodeId,
   });
   const preAuth = new Set<Link>();
   const live = new Set<Link>();
+  const probing = new Set<Link>();
   let server: TrunkServer | undefined;
+  let linkGeneration = 0;
   let refusalWindow = { openedAt: 0, count: 0 };
+  let cancelTimeboxTimer: (() => void) | undefined;
+
+  function armTimeboxTimer(): void {
+    cancelTimeboxTimer?.();
+    cancelTimeboxTimer = undefined;
+    const remaining = config.v1ExpiresAtMs - clock.now();
+    if (remaining <= 0) {
+      enforceHardExpiry();
+      return;
+    }
+    cancelTimeboxTimer = clock.schedule(remaining, () => {
+      cancelTimeboxTimer = undefined;
+      if (clock.now() >= config.v1ExpiresAtMs) {
+        enforceHardExpiry();
+      } else {
+        armTimeboxTimer();
+      }
+    });
+  }
+
+  function enforceHardExpiry(): void {
+    if (live.size === 0 && preAuth.size === 0) return;
+    audit.record('timebox-expired');
+    const hardExpiresAt = new Date(config.v1ExpiresAtMs).toISOString();
+    for (const link of [...live]) {
+      emit(link, { t: 'enrol.lifecycle', ch: 0, kind: 'hard-expired', hardExpiresAt });
+      shutdown(link, 'draining', WS_POLICY_VIOLATION);
+    }
+    for (const link of [...preAuth]) {
+      emit(link, { t: 'err', ch: 0, code: 'v1-timebox-expired', retryable: false });
+      shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+    }
+  }
+
+  armTimeboxTimer();
 
   /** At most five refusal receipts per ten-minute window, however hard the flood. */
   function sampleRefusal(): boolean {
@@ -143,104 +261,391 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
     return true;
   }
 
-  /**
-   * One outbound counter numbers every app-to-node record for the life of the
-   * connection generation, from `hello` through post-admission broker frames.
-   */
   function emit(link: Link, record: Record<string, unknown>): boolean {
     if (link.closed) return false;
+    const wireRecord = translateOutbound(link, record);
     return link.transport.write(
-      encodeRecord({ ...record, v: 1, s: link.outbound.reserve() }, TRUNK_RECORD_MAX_BYTES),
+      encodeRecord({ ...wireRecord, v: 1, s: link.outbound.reserve() }, TRUNK_RECORD_MAX_BYTES),
     );
   }
 
-  function displaceLive(): void {
-    // One pinned node: any prior live socket yields with `superseded`.
-    for (const stale of [...live]) {
-      emit(stale, { t: 'superseded', ch: 0 });
-      shutdown(stale, 'protocol-error');
-    }
+  function mapInboundGeneration(link: Link, value: unknown): number | undefined {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1) return value;
+    if (typeof value !== 'string' || value.length === 0) return undefined;
+    link.usesStringGeneration = true;
+    const existing = link.wireGenToNum.get(value);
+    if (existing !== undefined) return existing;
+    const assigned = link.nextGenNum++;
+    link.wireGenToNum.set(value, assigned);
+    link.numToWireGen.set(assigned, value);
+    return assigned;
   }
 
-  function shutdown(link: Link, reason: 'disconnected' | 'protocol-error' | 'draining'): void {
+  function translateInbound(link: Link, record: Record<string, unknown>): Record<string, unknown> {
+    const t = record.t;
+    if (t === 'term.opened') {
+      const generation = mapInboundGeneration(link, record.generation);
+      const holderKind = record.holderKind === 'human' ? 'local' : record.holderKind;
+      const gap = typeof record.gap === 'boolean' ? record.gap : Boolean(record.gap);
+      return {
+        ...record,
+        ...(generation !== undefined ? { generation } : {}),
+        holderKind,
+        gap,
+        modePrefix: typeof record.modePrefix === 'string' ? record.modePrefix : '',
+        controllerEpoch: typeof record.controllerEpoch === 'number' ? record.controllerEpoch : 0,
+      };
+    }
+    if (t === 'term.ctl.state') {
+      const generation = mapInboundGeneration(link, record.generation);
+      return generation !== undefined ? { ...record, generation } : record;
+    }
+    if (t === 'term.out') {
+      return {
+        ...record,
+        seg: typeof record.seg === 'number' ? record.seg : 0,
+        segLast: typeof record.segLast === 'boolean' ? record.segLast : true,
+      };
+    }
+    return record;
+  }
+
+  function translateOutbound(link: Link, record: Record<string, unknown>): Record<string, unknown> {
+    if (!link.usesStringGeneration) return record;
+    const t = record.t;
+    if ((t === 'term.ctl' || t === 'term.in' || t === 'term.in.sync' || t === 'term.stop') &&
+        typeof record.generation === 'number') {
+      const wireGen = link.numToWireGen.get(record.generation) ?? String(record.generation);
+      return { ...record, generation: wireGen };
+    }
+    return record;
+  }
+
+  function clearLinkTimers(link: Link): void {
+    link.cancelPreAuth?.();
+    link.cancelPreAuth = undefined;
+    link.cancelPing?.();
+    link.cancelPing = undefined;
+    link.cancelPong?.();
+    link.cancelPong = undefined;
+    link.cancelProbe?.();
+    link.cancelProbe = undefined;
+  }
+
+  function shutdown(link: Link, reason: 'disconnected' | 'protocol-error' | 'draining', closeCode = 1000): void {
     if (link.closed) return;
     link.closed = true;
     preAuth.delete(link);
     live.delete(link);
-    link.cancel?.();
-    link.cancel = undefined;
+    probing.delete(link);
+    clearLinkTimers(link);
+    const killDone = link.awaitingKillBye;
+    link.awaitingKillBye = undefined;
     const connection = link.connection;
     link.connection = undefined;
     link.channel.close(reason);
-    link.transport.close();
+    link.transport.close(closeCode);
     connection?.disconnect();
+    killDone?.();
   }
 
-  function refuse(link: Link, event: 'auth-refused' | 'timebox-expired' | 'protocol-error'): void {
-    // Refusals are sampled: a forged-key flood must not become an audit flood.
+  function refuse(
+    link: Link,
+    event: 'auth-refused' | 'timebox-expired' | 'protocol-error',
+    code: string,
+  ): void {
     if (event !== 'auth-refused' || sampleRefusal()) audit.record(event);
-    shutdown(link, 'protocol-error');
+    emit(link, { t: 'err', ch: 0, code, retryable: false });
+    shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+  }
+
+  function scheduleHeartbeat(link: Link): void {
+    link.lastPongAt = clock.now();
+    const armPing = () => {
+      link.cancelPing = clock.schedule(PING_INTERVAL_MS, () => {
+        link.cancelPing = undefined;
+        if (link.closed || !link.live) return;
+        emit(link, { t: 'ping', ch: 0, at: clock.now() });
+        armPing();
+      });
+    };
+    const armPong = () => {
+      link.cancelPong?.();
+      const elapsed = Math.max(0, clock.now() - link.lastPongAt);
+      const remaining = Math.max(0, PONG_TIMEOUT_MS - elapsed);
+      link.cancelPong = clock.schedule(remaining, () => {
+        link.cancelPong = undefined;
+        if (link.closed || !link.live) return;
+        shutdown(link, 'disconnected', 1000);
+      });
+    };
+    armPing();
+    armPong();
+  }
+
+  function reschedulePongTimeout(link: Link): void {
+    link.lastPongAt = clock.now();
+    link.cancelPong?.();
+    link.cancelPong = clock.schedule(PONG_TIMEOUT_MS, () => {
+      link.cancelPong = undefined;
+      if (link.closed || !link.live) return;
+      shutdown(link, 'disconnected', 1000);
+    });
+  }
+
+  function rejectIfControlFenced(link: Link): boolean {
+    if (controlState.isKeyRevoked(keyFingerprint)) {
+      emit(link, { t: 'err', ch: 0, code: 'public-key-revoked', retryable: false });
+      shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+      return true;
+    }
+    const snap = controlState.snapshot();
+    if (snap.state === 'killed') {
+      emit(link, { t: 'err', ch: 0, code: 'killed', retryable: false });
+      shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+      return true;
+    }
+    if (snap.state === 'quarantined') {
+      emit(link, { t: 'err', ch: 0, code: 'node-quarantined', retryable: false });
+      shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * S6 duplicate workstation key quarantine:
+   * - Never silently supersedes the live link.
+   * - Immediately latches durable `quarantined` state, closes L2 without `ready`,
+   *   detaches L1's broker connection (releasing all leases immediately), and
+   *   runs a 2 s `ping { probeId }` check on L1 to detect simultaneous custody.
+   */
+  function quarantineDuplicate(newcomer: Link): void {
+    const existingLinks = [...live];
+    // 0 ms in-memory latch + durable persist before closing L2.
+    void controlState.quarantineDuplicate({
+      reason: 'duplicate-connection',
+      keyFingerprint,
+      simultaneousCustodyConfirmed: false,
+    });
+    emit(newcomer, { t: 'err', ch: 0, code: 'node-quarantined', retryable: false });
+    shutdown(newcomer, 'protocol-error', WS_POLICY_VIOLATION);
+
+    for (const prior of existingLinks) {
+      live.delete(prior);
+      prior.live = false;
+      prior.probing = true;
+      probing.add(prior);
+      prior.cancelPing?.();
+      prior.cancelPing = undefined;
+      prior.cancelPong?.();
+      prior.cancelPong = undefined;
+      // Detach broker immediately so all leases release and zero terminal traffic passes,
+      // without letting broker.#dropLink close the underlying WS before the 2 s probe runs.
+      prior.suppressChannelClose = true;
+      const conn = prior.connection;
+      prior.connection = undefined;
+      conn?.disconnect();
+
+      const probeId = randomBytes(16).toString('base64url');
+      prior.pendingProbeId = probeId;
+      emit(prior, { t: 'ping', ch: 0, at: clock.now(), probeId });
+      prior.cancelProbe = clock.schedule(CUSTODY_PROBE_MS, () => {
+        prior.cancelProbe = undefined;
+        prior.pendingProbeId = undefined;
+        if (prior.closed) return;
+        audit.record('duplicate-key-quarantined');
+        shutdown(prior, 'protocol-error', WS_POLICY_VIOLATION);
+      });
+    }
+  }
+
+  function handleChannel0(link: Link, record: Record<string, unknown>): boolean {
+    if (record.ch !== 0) return false;
+    const t = record.t;
+    if (typeof t === 'string' && t.startsWith('x-')) {
+      // SPEC §7.2 / h2a idle `x-liveness` extension record on ch:0.
+      return true;
+    }
+    if (t === 'ping') {
+      if (typeof record.at !== 'number' || !Number.isFinite(record.at)) {
+        refuse(link, 'protocol-error', 'invalid-record');
+        return true;
+      }
+      if (!link.probing) {
+        emit(link, {
+          t: 'pong',
+          ch: 0,
+          at: record.at,
+          ...(typeof record.probeId === 'string' ? { probeId: record.probeId } : {}),
+        });
+      }
+      return true;
+    }
+    if (t === 'pong') {
+      if (typeof record.at !== 'number' || !Number.isFinite(record.at)) {
+        refuse(link, 'protocol-error', 'invalid-record');
+        return true;
+      }
+      if (link.probing && link.pendingProbeId !== undefined) {
+        if (record.probeId === link.pendingProbeId) {
+          link.pendingProbeId = undefined;
+          link.cancelProbe?.();
+          link.cancelProbe = undefined;
+          void controlState.quarantineDuplicate({
+            reason: 'proven-custody',
+            keyFingerprint,
+            simultaneousCustodyConfirmed: true,
+          });
+          audit.record('duplicate-key-quarantined');
+          emit(link, { t: 'revoked', ch: 0, reason: 'proven-custody' });
+          shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+        }
+        return true;
+      }
+      if (link.live) reschedulePongTimeout(link);
+      return true;
+    }
+    if (t === 'bye') {
+      shutdown(link, 'disconnected', 1000);
+      return true;
+    }
+    return false;
   }
 
   function receiveAuth(link: Link, record: Record<string, unknown>): void {
     const issued = link.challenge;
     link.challenge = undefined;
-    if (!issued) return refuse(link, 'protocol-error');
-    // A single-use nonce: any mismatch or staleness settles the link for good.
-    if (record.nonce !== issued.nonce || clock.now() - issued.issuedAt >= NONCE_TTL_MS) return refuse(link, 'auth-refused');
-    const bytes = decodeSignature(record.sigB64);
-    if (!bytes) return refuse(link, 'auth-refused');
-    const body = signedBody(issued.body, record);
-    if (!body) return refuse(link, 'auth-refused');
+    if (!issued) return refuse(link, 'protocol-error', 'unexpected-record-before-ready');
+    if (clock.now() - issued.issuedAt >= NONCE_TTL_MS) {
+      return refuse(link, 'auth-refused', 'challenge-expired');
+    }
+    const sigBytes = decodeSignature(record.signature);
+    if (!sigBytes) return refuse(link, 'auth-refused', 'invalid-signature');
+    const payload = buildSignedAuthPayload(config, issued, record);
+    if (!payload) return refuse(link, 'auth-refused', 'identity-mismatch');
+
+    // Ed25519 signature MUST verify before any state mutation or fence inspection.
     let valid = false;
     try {
-      valid = verify(null, canonicalBytes(body), config.publicKey, bytes);
+      valid = verify(null, canonicalBytes(payload), config.publicKey, sigBytes);
     } catch {
       valid = false;
     }
-    if (!valid) return refuse(link, 'auth-refused');
-    if (!mayOperate()) {
-      emit(link, { t: 'err', ch: 0, code: 'v1-timebox-expired', retryable: false });
-      return refuse(link, 'timebox-expired');
+    if (!valid) return refuse(link, 'auth-refused', 'invalid-signature');
+
+    if (clock.now() >= config.v1ExpiresAtMs) {
+      return refuse(link, 'timebox-expired', 'v1-timebox-expired');
     }
-    displaceLive();
+    if (rejectIfControlFenced(link)) return;
+
+    // S6: duplicate authenticated link while a prior link is active -> quarantine both!
+    if (live.size > 0 || probing.size > 0) {
+      quarantineDuplicate(link);
+      return;
+    }
+
+    // Cancel 60 s pre-auth nonce timeout and arm 15 s state.applied deadline.
+    link.cancelPreAuth?.();
+    link.cancelPreAuth = clock.schedule(APPLIED_DEADLINE_MS, () => {
+      link.cancelPreAuth = undefined;
+      if (preAuth.has(link)) refuse(link, 'protocol-error', 'sync-timeout');
+    });
+
+    const gen = ++linkGeneration;
     const serverTime = new Date(clock.now()).toISOString();
-    emit(link, { t: 'ready', ch: 0, serverTime });
-    emit(link, { t: 'state.begin', ch: 0, revocationCount: 0, grantCount: 0, partCount: 0 });
-    emit(link, { t: 'state.end', ch: 0 });
-    link.cancel = clock.schedule(APPLIED_DEADLINE_MS, () => {
-      if (preAuth.has(link)) refuse(link, 'protocol-error');
+    const bindNonce = randomBytes(16).toString('base64url');
+    emit(link, {
+      t: 'ready',
+      ch: 0,
+      linkGeneration: gen,
+      serverTime,
+      bindNonce,
+      syncGeneration: 1,
+      stateSync: 'full',
+      hardExpiresAt: new Date(config.v1ExpiresAtMs).toISOString(),
+    });
+
+    // Reserve exact sequence for state.begin so AuthoritySyncStager hashes identical JCS bytes.
+    const beginSeq = link.outbound.reserve();
+    const stateBeginRecord = {
+      v: 1,
+      t: 'state.begin',
+      ch: 0,
+      s: beginSeq,
+      syncGeneration: 1,
+      stateRevision: 0,
+      revocationCount: 0,
+      grantCount: 0,
+      partCount: 0,
+    };
+    const stateBeginBytes = canonicalBytes(stateBeginRecord);
+    const imageSha256 = createHash('sha256').update(stateBeginBytes).digest('hex');
+    link.expectedImageSha256 = imageSha256;
+    link.transport.write(encodeRecord(stateBeginRecord, TRUNK_RECORD_MAX_BYTES));
+
+    emit(link, {
+      t: 'state.end',
+      ch: 0,
+      syncGeneration: 1,
+      stateRevision: 0,
+      partCount: 0,
+      imageSha256,
     });
   }
 
-  function admit(link: Link): void {
-    if (!preAuth.has(link) || link.challenge) return refuse(link, 'protocol-error');
-    if (!mayOperate()) {
-      emit(link, { t: 'err', ch: 0, code: 'v1-timebox-expired', retryable: false });
-      return refuse(link, 'timebox-expired');
+  function admit(link: Link, record: Record<string, unknown>): void {
+    if (!preAuth.has(link) || link.challenge || !link.expectedImageSha256) {
+      return refuse(link, 'protocol-error', 'sync-state-invalid');
     }
+    if (record.ch !== 0 ||
+        record.syncGeneration !== 1 ||
+        record.stateRevision !== 0 ||
+        record.imageSha256 !== link.expectedImageSha256) {
+      return refuse(link, 'protocol-error', 'sync-state-invalid');
+    }
+    if (clock.now() >= config.v1ExpiresAtMs) {
+      return refuse(link, 'timebox-expired', 'v1-timebox-expired');
+    }
+    if (rejectIfControlFenced(link)) return;
+    if (live.size > 0 || probing.size > 0) {
+      quarantineDuplicate(link);
+      return;
+    }
+
     preAuth.delete(link);
-    link.cancel?.();
-    link.cancel = undefined;
-    displaceLive();
+    link.cancelPreAuth?.();
+    link.cancelPreAuth = undefined;
     live.add(link);
     link.live = true;
-    const serverTime = new Date(clock.now()).toISOString();
-    emit(link, { t: 'state.active', ch: 0, serverTime });
+    emit(link, {
+      t: 'state.active',
+      ch: 0,
+      syncGeneration: 1,
+      stateRevision: 0,
+      imageSha256: link.expectedImageSha256,
+    });
     const connection = server?.onAdmitted(attachment, link.channel, mayOperate);
-    if (!connection) return shutdown(link, 'draining');
+    if (!connection) return shutdown(link, 'draining', 1001);
     link.connection = connection;
+    scheduleHeartbeat(link);
   }
 
   function deliver(link: Link, record: Record<string, unknown>): void {
+    if (handleChannel0(link, record)) return;
+    if (link.probing) return;
     if (preAuth.has(link)) {
       if (record.t === 'auth') return receiveAuth(link, record);
-      if (record.t === 'state.applied') return admit(link);
-      return refuse(link, 'protocol-error');
+      if (record.t === 'state.applied') return admit(link, record);
+      return refuse(link, 'protocol-error', 'unexpected-record-before-active');
     }
-    if (!link.live || !link.connection || !Number.isSafeInteger(record.ch)) return refuse(link, 'protocol-error');
-    // The broker validates the record; the adapter only measures its wire size.
-    link.connection.receive(record as unknown as TrunkRecord, canonicalBytes(record).length);
+    if (!link.live || !link.connection || !Number.isSafeInteger(record.ch)) {
+      return refuse(link, 'protocol-error', 'protocol-error');
+    }
+    // Measure raw encoded JCS bytes on the inbound record before local translation.
+    const wireBytes = canonicalBytes(record).length;
+    const translated = translateInbound(link, record);
+    link.connection.receive(translated as unknown as TrunkRecord, wireBytes);
   }
 
   function onChunk(link: Link, decoder: FrameDecoder, chunk: Uint8Array): void {
@@ -248,63 +653,139 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
     try {
       records = decoder.push(chunk);
     } catch {
-      return refuse(link, 'protocol-error');
+      return refuse(link, 'protocol-error', 'invalid-frame');
     }
     for (const record of records) {
-      if (!link.inbound.accept(record)) return refuse(link, 'protocol-error');
+      if (!link.inbound.accept(record)) return refuse(link, 'protocol-error', 'sequence-error');
       deliver(link, record);
       if (link.closed) return;
     }
   }
 
   return {
+    keyFingerprint,
+
     dial(request, transport) {
       if (!isTrunkUpgrade(request) || preAuth.size >= PRE_AUTH_LIMIT) {
-        transport.close();
-        return undefined;
-      }
-      if (!mayOperate()) {
-        audit.record('timebox-expired');
-        transport.close();
+        transport.close(WS_POLICY_VIOLATION);
         return undefined;
       }
       const link = {
-        transport, inbound: new LinkSequence(), outbound: new LinkSequence(), live: false, closed: false,
+        transport,
+        inbound: new LinkSequence(),
+        outbound: new LinkSequence(),
+        wireGenToNum: new Map<string, number>(),
+        numToWireGen: new Map<number, string>(),
+        nextGenNum: 1,
+        usesStringGeneration: false,
+        lastPongAt: clock.now(),
+        live: false,
+        probing: false,
+        suppressChannelClose: false,
+        closed: false,
         channel: {
           write: (frame: TrunkFrame) => emit(link, frame as unknown as Record<string, unknown>),
           flush: () => transport.flush(),
-          close: () => { shutdown(link, 'disconnected'); },
+          close: () => { if (!link.suppressChannelClose) shutdown(link, 'disconnected', 1000); },
         },
       } as Link;
+
+      if (clock.now() >= config.v1ExpiresAtMs) {
+        audit.record('timebox-expired');
+        emit(link, { t: 'err', ch: 0, code: 'v1-timebox-expired', retryable: false });
+        transport.close(WS_POLICY_VIOLATION);
+        return undefined;
+      }
+      if (rejectIfControlFenced(link)) return undefined;
+
       preAuth.add(link);
       const nonce = randomBytes(32).toString('base64url');
-      const challenge = {
-        v: 1, t: 'hello', ch: 0, meshId: config.meshId, endpoint: config.endpoint, tenantId: config.tenantId,
-        nonce, serverTime: new Date(clock.now()).toISOString(), nodeId: config.nodeId,
-        enrolmentRef: config.enrolmentRef, protocolVersions: [1],
-      };
-      // The signature covers the challenge fields only, never the envelope.
-      const { v: _version, t: _type, ch: _channel, ...body } = challenge;
-      link.challenge = { nonce, issuedAt: clock.now(), body };
+      const serverTime = clock.now();
+      link.challenge = { nonce, issuedAt: serverTime, serverTime };
+      // Review #3: arm 60 s pre-auth timeout immediately so idle sockets never lock out the workstation.
+      link.cancelPreAuth = clock.schedule(NONCE_TTL_MS, () => {
+        link.cancelPreAuth = undefined;
+        if (preAuth.has(link)) refuse(link, 'auth-refused', 'challenge-expired');
+      });
+
       const decoder = new FrameDecoder();
       transport.onMessage((chunk) => { onChunk(link, decoder, chunk); });
-      transport.onClose(() => { shutdown(link, 'disconnected'); });
-      emit(link, challenge);
+      transport.onClose(() => { shutdown(link, 'disconnected', 1000); });
+      // SPEC §7.2 / h2a types.ts:561-570: no nodeId or enrolmentRef leaked pre-auth; numeric serverTime.
+      emit(link, {
+        t: 'hello',
+        ch: 0,
+        protocolVersions: [1],
+        nonce,
+        meshId: config.meshId,
+        endpoint: config.endpoint,
+        tenantId: config.tenantId,
+        serverTime,
+      });
       return { attachment, socket: link.channel };
     },
+
     install(target, path) {
       if (path !== remoteMounts.trunk) throw new Error('Invalid Remote trunk mount');
       server = target;
     },
-    killAll() {
+
+    async killAll(options = {}) {
+      // 0 ms synchronous in-memory latch + best-effort DB persist; never throws or blocks on DB/audit outage.
+      const persistPromise = controlState.kill({
+        reason: options.reason ?? 'killed',
+        ...(options.revokeKey ? { revokeKeyFingerprint: keyFingerprint } : {}),
+      });
       audit.record('site-kill-all');
-      const reason = () => 'draining' as const;
-      for (const link of [...live]) {
-        emit(link, { t: 'kill', ch: 0 });
-        shutdown(link, reason());
+      for (const link of [...preAuth]) {
+        emit(link, { t: 'err', ch: 0, code: 'killed', retryable: false });
+        shutdown(link, 'draining', WS_POLICY_VIOLATION);
       }
-      for (const link of [...preAuth]) shutdown(link, reason());
+      for (const link of [...probing]) {
+        shutdown(link, 'draining', WS_POLICY_VIOLATION);
+      }
+      const liveLinks = [...live];
+      const byeWaits = liveLinks.map((link) => new Promise<void>((resolve) => {
+        live.delete(link);
+        link.live = false;
+        clearLinkTimers(link);
+        // Immediately detach broker connection so all leases release now,
+        // without letting broker.#dropLink close the WS before `kill` -> `bye` completes.
+        link.suppressChannelClose = true;
+        const conn = link.connection;
+        link.connection = undefined;
+        conn?.disconnect();
+
+        let done = false;
+        let cancelWait: (() => void) | undefined;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          cancelWait?.();
+          cancelWait = undefined;
+          link.awaitingKillBye = undefined;
+          if (!link.closed) shutdown(link, 'draining', 1000);
+          resolve();
+        };
+        link.awaitingKillBye = finish;
+        emit(link, { t: 'kill', ch: 0, ...(options.reason ? { reason: options.reason } : {}) });
+        if (link.closed) {
+          finish();
+          return;
+        }
+        cancelWait = clock.schedule(KILL_BYE_WAIT_MS, finish);
+      }));
+      await Promise.all([persistPromise, ...byeWaits]);
     },
+
     activeLinkCount: () => live.size,
+
+    close() {
+      cancelTimeboxTimer?.();
+      cancelTimeboxTimer = undefined;
+      for (const link of [...live, ...preAuth, ...probing]) {
+        shutdown(link, 'draining', 1001);
+      }
+    },
   };
 }

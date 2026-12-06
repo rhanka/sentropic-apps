@@ -1,11 +1,16 @@
 import type { AuditSinkPort } from '../ports/remote.ts';
 
-type BrokerEvent =
+export type BrokerEvent =
   | 'upgrade-refused' | 'browser-connected' | 'trunk-connected' | 'link-disconnected'
   | 'control-granted' | 'control-refused' | 'taken-back' | 'lost-link' | 'idle-released'
   | 'released' | 'uncertain' | 'protocol-error' | 'catalogue-omitted' | 'draining' | 'audit-unavailable'
-  // Monday static-key trunk admission (Option A compensations 2 and 3).
-  | 'auth-refused' | 'timebox-expired' | 'site-kill-all';
+  // Monday Option B admission, kill, quarantine, step-up & write-ahead op audit.
+  | 'auth-refused' | 'timebox-expired' | 'site-kill-all' | 'duplicate-key-quarantined'
+  | 'step-up-consumed' | 'site-reactivate' | 'quarantine-recovered'
+  | 'term-ctl-intent' | 'term-ctl-outcome'
+  | 'term-in-intent' | 'term-in-outcome'
+  | 'term-resize-intent' | 'term-resize-outcome'
+  | 'term-stop-intent' | 'term-stop-outcome';
 
 export interface BrokerReceipt {
   readonly event: BrokerEvent;

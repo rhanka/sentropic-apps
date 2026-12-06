@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { test } from 'node:test';
 import type { BrokerAudit } from '../src/audit/broker.ts';
 import type { BrokerSocket, TrunkFrame } from '../src/broker/protocol.ts';
@@ -15,6 +15,7 @@ const upgrade = { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-ke
 class Peer implements UpgradeSocket {
   readonly bytes: Uint8Array[] = [];
   closes = 0;
+  readonly closeCodes: number[] = [];
   #message = (_chunk: Uint8Array) => {};
   #close = () => {};
 
@@ -24,7 +25,7 @@ class Peer implements UpgradeSocket {
   }
 
   flush = () => Promise.resolve();
-  close = () => { this.closes += 1; this.#close(); };
+  close = (code = 1000) => { this.closes += 1; this.closeCodes.push(code); this.#close(); };
   onMessage(listener: (chunk: Uint8Array) => void) { this.#message = listener; }
   onClose(listener: () => void) { this.#close = listener; }
 
@@ -88,34 +89,46 @@ function connected(adapter: StaticTrunkAdapter, headers: Record<string, string> 
   return { peer, server: accepted.socket };
 }
 
-/** The signed bytes: the challenge fields only, never the `v`/`t`/`ch` envelope. */
+/** Canonical `h2a` `TrunkAuthPayload` fields signed by the workstation key. */
 function challenge(hello: Record<string, unknown>, extra: Record<string, unknown> = {}) {
   return {
-    nonce: hello.nonce, meshId: hello.meshId, endpoint: hello.endpoint,
-    tenantId: hello.tenantId, serverTime: hello.serverTime, nodeId: 'workstation-1',
-    enrolmentRef: 'remote-pinned-node', protocolVersions: [1], clientTime: hello.serverTime,
-    clientMeta: { agent: 'h2a', agentVersion: '0.98.12' }, ...extra,
+    nonce: hello.nonce,
+    meshId: hello.meshId,
+    endpoint: hello.endpoint,
+    tenantId: hello.tenantId,
+    serverTime: hello.serverTime,
+    nodeId: 'workstation-1',
+    enrolmentRef: 'remote-pinned-node',
+    protocolVersions: [1],
+    clientTime: typeof hello.serverTime === 'number' ? hello.serverTime : 0,
+    clientMeta: { clientVersion: '0.98.12', platform: 'linux', arch: 'x64' },
+    ...extra,
   };
 }
 
-/** The agent echoes every field it signed, so the server can rebuild the exact bytes. */
+/** Canonical `h2a` `auth` record carrying `signature` over the payload. */
 function auth(body: Record<string, unknown>, privateKey = keys.privateKey, s = 1) {
   return {
-    v: 1, t: 'auth', ch: 0, s, ...body,
-    sigB64: sign(null, canonicalBytes(body), privateKey).toString('base64'),
+    v: 1,
+    t: 'auth',
+    ch: 0,
+    s,
+    nodeId: body.nodeId,
+    enrolmentRef: body.enrolmentRef,
+    protocolVersions: body.protocolVersions,
+    clientTime: body.clientTime,
+    ...(body.clientMeta !== undefined ? { clientMeta: body.clientMeta } : {}),
+    signature: sign(null, canonicalBytes(body), privateKey).toString('base64'),
   };
 }
 
-function admitted(adapter: StaticTrunkAdapter) {
-  const link = connected(adapter);
-  const hello = link.peer.last('hello');
-  const body = challenge(hello);
-  link.server.receive?.(undefined as never);
-  void body;
-  return { ...link, hello, body };
+function stateApplied(peer: Peer, s = 2) {
+  const begin = peer.last('state.begin');
+  const imageSha256 = createHash('sha256').update(canonicalBytes(begin)).digest('hex');
+  return { v: 1, t: 'state.applied', ch: 0, s, syncGeneration: 1, stateRevision: 0, imageSha256 };
 }
 
-test('should expose a canonical hello challenge bound to the pinned node tuple', () => {
+test('should expose a canonical hello challenge bound to the pinned node tuple without leaking nodeId', () => {
   const { adapter } = harness();
   const hello = connected(adapter).peer.last('hello');
   assert.deepEqual(
@@ -124,7 +137,9 @@ test('should expose a canonical hello challenge bound to the pinned node tuple',
   );
   assert.deepEqual(hello.protocolVersions, [1]);
   assert.match(String(hello.nonce), /^[A-Za-z0-9_-]{43}$/u);
-  assert.match(String(hello.serverTime), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u);
+  assert.equal(typeof hello.serverTime, 'number');
+  assert.equal('nodeId' in hello, false);
+  assert.equal('enrolmentRef' in hello, false);
 });
 
 test('should verify the signature first, number per direction, and admit only on state.applied', () => {
@@ -134,14 +149,16 @@ test('should verify the signature first, number per direction, and admit only on
   peer.send(auth(challenge(hello)));
   assert.equal(peer.last('ready').s, 2);
   assert.match(String(peer.last('ready').serverTime), /^\d{4}-\d\d-\d\dT/u);
+  assert.equal(peer.last('ready').stateSync, 'full');
   assert.deepEqual(peer.last('state.begin'), {
-    v: 1, t: 'state.begin', ch: 0, s: 3, revocationCount: 0, grantCount: 0, partCount: 0,
+    v: 1, t: 'state.begin', ch: 0, s: 3, syncGeneration: 1, stateRevision: 0,
+    revocationCount: 0, grantCount: 0, partCount: 0,
   });
   assert.equal(peer.last('state.end').s, 4);
   assert.equal(admissions.length, 0);
-  peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
+  peer.send(stateApplied(peer));
   assert.equal(peer.last('state.active').s, 5);
-  assert.match(String(peer.last('state.active').serverTime), /^\d{4}-\d\d-\d\dT/u);
+  assert.equal(peer.last('state.active').syncGeneration, 1);
   assert.equal(events.filter((event) => event === 'trunk-connected').length, 0);
   assert.equal(admissions.length, 1);
   assert.equal(admissions[0].socket, server);
@@ -159,8 +176,8 @@ test('should verify the signature first, number per direction, and admit only on
   assert.equal(received[0].bytes, canonicalBytes(catEnd).length);
 });
 
-test('should accept clientTime skewed by one hour either way and never reject on it', () => {
-  for (const body of [{ clientTime: '1970-01-01T00:00:00.000Z' }, { clientTime: '2099-01-01T00:00:00.000Z' }]) {
+test('should accept clientTime skewed by years either way and never reject on it', () => {
+  for (const body of [{ clientTime: 0 }, { clientTime: 4_102_444_800_000 }]) {
     const { adapter } = harness();
     const { peer } = connected(adapter);
     peer.send(auth(challenge(peer.last('hello'), body)));
@@ -174,8 +191,10 @@ test('should never lock out after 100 bad signatures and admit the 101st valid h
   for (let attempt = 0; attempt < 100; attempt++) {
     const { peer } = connected(adapter);
     peer.send(auth(challenge(peer.last('hello')), foreign.privateKey));
-    assert.deepEqual(peer.records().map(({ t }) => t), ['hello'], 'attempt ' + attempt);
+    assert.deepEqual(peer.records().map(({ t }) => t), ['hello', 'err'], 'attempt ' + attempt);
+    assert.equal(peer.last('err').retryable, false);
     assert.equal(peer.closes, 1);
+    assert.equal(peer.closeCodes[0], 1008);
   }
   // Refusals are sampled: a forged-key flood must not become an audit flood.
   assert.equal(events.filter((event) => event === 'auth-refused').length, 5);
@@ -193,7 +212,7 @@ test('should refuse a used nonce, an expired nonce, a foreign tenant, endpoint o
   peer.send(reusable);
   // The same nonce signed again is replayed onto a link that already consumed it.
   peer.send(auth(challenge(hello), keys.privateKey, 2));
-  assert.deepEqual(peer.records().map(({ t }) => t), ['hello', 'ready', 'state.begin', 'state.end']);
+  assert.deepEqual(peer.records().map(({ t }) => t), ['hello', 'ready', 'state.begin', 'state.end', 'err']);
   assert.equal(peer.closes, 1);
   for (const forged of [
     (carrier: Peer) => auth(challenge(carrier.last('hello'), { tenantId: 'other' })),
@@ -202,28 +221,30 @@ test('should refuse a used nonce, an expired nonce, a foreign tenant, endpoint o
   ]) {
     const probe = connected(adapter);
     probe.peer.send(forged(probe.peer));
-    assert.deepEqual(probe.peer.records().map(({ t }) => t), ['hello']);
+    assert.deepEqual(probe.peer.records().map(({ t }) => t), ['hello', 'err']);
+    assert.equal(probe.peer.closeCodes[0], 1008);
   }
   const expired = connected(adapter);
   const stale = auth(challenge(expired.peer.last('hello')));
   clock.advance(60_001);
   expired.peer.send(stale);
-  assert.deepEqual(expired.peer.records().map(({ t }) => t), ['hello']);
+  assert.deepEqual(expired.peer.records().map(({ t }) => t), ['hello', 'err']);
   assert.equal(clock.now() >= 60_001, true);
 });
 
-test('should displace a prior live socket for the pinned node', () => {
-  const { adapter, events } = harness();
+test('should quarantine duplicate live workstation connections instead of silently superseding (S6)', () => {
+  const { adapter, clock, events } = harness();
   const first = connected(adapter);
   first.peer.send(auth(challenge(first.peer.last('hello'))));
-  first.peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
+  first.peer.send(stateApplied(first.peer));
   const second = connected(adapter);
   second.peer.send(auth(challenge(second.peer.last('hello'))));
-  second.peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
-  assert.equal(first.peer.last('superseded').ch, 0);
+  assert.equal(second.peer.last('err').code, 'node-quarantined');
+  assert.equal(second.peer.closes, 1);
+  clock.advance(2_000);
   assert.equal(first.peer.closes, 1);
-  assert.ok(events.includes('disconnected'));
-  assert.equal(adapter.activeLinkCount(), 1);
+  assert.ok(events.includes('duplicate-key-quarantined'));
+  assert.equal(adapter.activeLinkCount(), 0);
 });
 
 test('should refuse a Cookie or Origin header on the trunk upgrade', () => {
@@ -237,38 +258,43 @@ test('should refuse a Cookie or Origin header on the trunk upgrade', () => {
   }
 });
 
-test('should cap concurrent pre-auth sockets and refuse further upgrades', () => {
-  const { adapter } = harness();
+test('should cap concurrent pre-auth sockets and evict them after the 60 s nonce TTL', () => {
+  const { adapter, clock } = harness();
   for (let opened = 0; opened < 64; opened++) assert.equal(dial(adapter).peer.closes, 0);
   const overflow = new Peer();
   assert.equal(dial(adapter, {}, overflow).accepted, undefined);
   assert.equal(overflow.closes, 1);
+  clock.advance(60_000);
+  assert.ok(dial(adapter).accepted);
 });
 
-test('should fail closed past the v1 timebox for handshakes and control acquire', () => {
+test('should fail closed past the v1 timebox for handshakes, active trunks, and control acquire (S2)', () => {
   const { adapter, clock, admissions } = harness();
+  clock.advance(timeboxEnd - 5_000);
   const { peer } = connected(adapter);
   peer.send(auth(challenge(peer.last('hello'))));
-  peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
-  clock.advance(timeboxEnd);
+  peer.send(stateApplied(peer));
+  assert.equal(adapter.activeLinkCount(), 1);
+  clock.advance(5_000);
+  assert.equal(peer.last('enrol.lifecycle').kind, 'hard-expired');
+  assert.equal(adapter.activeLinkCount(), 0);
   const late = new Peer();
   assert.equal(dial(adapter, {}, late).accepted, undefined);
   assert.equal(late.closes, 1);
   assert.equal(admissions[0].mayOperate(), false);
-  assert.equal(adapter.activeLinkCount(), 1);
 });
 
-test('should send kill to every active trunk and disconnect it', () => {
+test('should send kill to every active trunk, wait for bye, and disconnect it', async () => {
   const { adapter, events } = harness();
   const { peer } = connected(adapter);
   peer.send(auth(challenge(peer.last('hello'))));
-  peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
-  adapter.killAll();
+  peer.send(stateApplied(peer));
+  const killDone = adapter.killAll();
   assert.equal(peer.last('kill').ch, 0);
+  peer.send({ v: 1, t: 'bye', ch: 0, s: 3 });
+  await killDone;
   assert.equal(peer.closes, 1);
   assert.equal(adapter.activeLinkCount(), 0);
   assert.ok(events.includes('site-kill-all'));
   assert.ok(events.includes('disconnected'));
 });
-
-void admitted;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { test } from 'node:test';
 import { Hono } from 'hono';
 import { WebSocket } from 'ws';
@@ -103,8 +103,8 @@ function createHarness(): Harness {
     ownerUserId,
     audit,
     runMutation: (operation) => health.runMutation(operation),
-    kill: () => {
-      trunk.killAll();
+    kill: async () => {
+      await trunk.killAll();
       listeners.closeBrowsers(1000);
     },
   });
@@ -292,16 +292,22 @@ test('should bridge live trunk catalogue and terminal I/O to browser and close b
     enrolmentRef,
     protocolVersions: [1],
     clientTime: hello.serverTime,
-    clientMeta: { agent: 'h2a', agentVersion: '0.98.12' },
+    clientMeta: { clientVersion: '0.98.12', platform: 'linux', arch: 'x64' },
   };
   trunk.send({
     t: 'auth',
     ch: 0,
-    ...authBody,
-    sigB64: sign(null, canonicalBytes(authBody), keys.privateKey).toString('base64'),
+    nodeId,
+    enrolmentRef,
+    protocolVersions: [1],
+    clientTime: hello.serverTime,
+    clientMeta: authBody.clientMeta,
+    signature: sign(null, canonicalBytes(authBody), keys.privateKey).toString('base64'),
   });
+  const stateBegin = await trunk.waitFor((frame) => frame.t === 'state.begin');
   await trunk.waitFor((frame) => frame.t === 'state.end');
-  trunk.send({ t: 'state.applied', ch: 0 });
+  const imageSha256 = createHash('sha256').update(canonicalBytes(stateBegin)).digest('hex');
+  trunk.send({ t: 'state.applied', ch: 0, syncGeneration: 1, stateRevision: 0, imageSha256 });
   await trunk.waitFor((frame) => frame.t === 'state.active');
 
   // 2. Connect authenticated browser and grant channel-1 catalogue credit.
@@ -409,11 +415,13 @@ test('should bridge live trunk catalogue and terminal I/O to browser and close b
   state.auditReady = true;
 
   // 6. Owner-authenticated exact-Origin kill sends `kill` to trunk and closes both channels.
-  const killResponse = await fetch('http://127.0.0.1:' + port + '/api/v1/kill', {
+  const killResponsePromise = fetch('http://127.0.0.1:' + port + '/api/v1/kill', {
     method: 'POST', headers: { origin, cookie: validCookie },
   });
-  assert.equal(killResponse.status, 200);
   await trunk.waitFor((frame) => frame.t === 'kill');
+  trunk.send({ t: 'bye', ch: 0 });
+  const killResponse = await killResponsePromise;
+  assert.equal(killResponse.status, 200);
   await Promise.all([browser.closed, trunk.closed]);
   assert.ok(events.includes('site-kill-all'));
 });

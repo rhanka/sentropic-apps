@@ -1,0 +1,405 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { test } from 'node:test';
+import type { BrokerAudit } from '../src/audit/broker.ts';
+import type { BrokerSocket, TrunkFrame } from '../src/broker/protocol.ts';
+import { computeKeyFingerprint, InMemoryControlStateStore } from '../src/server/control-state-store.ts';
+import { canonicalBytes, encodeRecord, FrameDecoder } from '../src/server/jcs-wire.ts';
+import { createStaticTrunkAdapter } from '../src/server/trunk-v1-static.ts';
+import type { StaticTrunkAdapter, UpgradeSocket } from '../src/server/trunk-v1-static.ts';
+import { Clock } from './fixtures/broker/scenario.ts';
+
+/**
+ * Wire-compatibility tests mirroring `h2a` `trunk-client.ts`, `types.ts`,
+ * `trunk-authority.ts`, and `remote-trunk-peer.js` (Review #2, #3, #6, #7, S3).
+ */
+const keys = generateKeyPairSync('ed25519');
+const keyFingerprint = computeKeyFingerprint(keys.publicKey);
+const startTimeMs = Date.parse('2026-12-07T12:00:00.000Z');
+const timeboxEndMs = Date.parse('2026-12-21T00:00:00.000Z');
+const upgradeHeaders = {
+  connection: 'Upgrade',
+  upgrade: 'websocket',
+  'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+};
+
+const isoUtc24Re = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+const base64Url22Re = /^[A-Za-z0-9_-]{22}$/u;
+const sha256HexRe = /^[0-9a-f]{64}$/u;
+
+/** Exact `canonicalAuthBytes` from `h2a` `test/helpers/remote-trunk-peer.js:253-266`. */
+function h2aCanonicalAuthBytes(payload: {
+  nonce: string;
+  meshId: string;
+  endpoint: string;
+  tenantId: string;
+  serverTime: number;
+  nodeId: string;
+  enrolmentRef: string;
+  protocolVersions: readonly number[];
+  clientTime: number;
+}): Uint8Array {
+  return canonicalBytes({
+    nonce: payload.nonce,
+    meshId: payload.meshId,
+    endpoint: payload.endpoint,
+    tenantId: payload.tenantId,
+    serverTime: payload.serverTime,
+    nodeId: payload.nodeId,
+    enrolmentRef: payload.enrolmentRef,
+    protocolVersions: payload.protocolVersions,
+    clientTime: payload.clientTime,
+  });
+}
+
+/** Exact `h2a` `trunk-client.ts:871-894` `auth` frame encoder. */
+function encodeH2aAuth(hello: Record<string, unknown>, privateKey = keys.privateKey, s = 1, clientTime = startTimeMs) {
+  const payload = {
+    nonce: hello.nonce as string,
+    meshId: hello.meshId as string,
+    endpoint: hello.endpoint as string,
+    tenantId: hello.tenantId as string,
+    serverTime: hello.serverTime as number,
+    nodeId: 'workstation-1',
+    enrolmentRef: 'remote-pinned-node',
+    protocolVersions: [1],
+    clientTime,
+  };
+  const signature = sign(null, h2aCanonicalAuthBytes(payload), privateKey).toString('base64');
+  // Notice: h2a does NOT echo nonce/meshId/endpoint/tenantId/serverTime on the auth record!
+  return {
+    v: 1,
+    t: 'auth',
+    ch: 0,
+    s,
+    nodeId: payload.nodeId,
+    enrolmentRef: payload.enrolmentRef,
+    protocolVersions: payload.protocolVersions,
+    clientTime,
+    signature,
+  };
+}
+
+class WirePeer implements UpgradeSocket {
+  readonly bytes: Uint8Array[] = [];
+  readonly closeCodes: number[] = [];
+  #message = (_chunk: Uint8Array) => {};
+  #close = () => {};
+
+  write(bytes: Uint8Array) {
+    this.bytes.push(bytes);
+    return true;
+  }
+
+  flush = () => Promise.resolve();
+  close = (code = 1000) => {
+    this.closeCodes.push(code);
+    this.#close();
+  };
+  onMessage(listener: (chunk: Uint8Array) => void) { this.#message = listener; }
+  onClose(listener: () => void) { this.#close = listener; }
+
+  send(record: unknown) {
+    this.#message(encodeRecord(record, 32_768));
+  }
+
+  records(): Record<string, unknown>[] {
+    const decoder = new FrameDecoder();
+    return this.bytes.flatMap((chunk) => decoder.push(chunk));
+  }
+
+  last(t: string): Record<string, unknown> {
+    const rec = this.records().filter((f) => f.t === t).at(-1);
+    assert.ok(rec, `expected ${t} in ${JSON.stringify(this.records().map((f) => f.t))}`);
+    return rec;
+  }
+}
+
+function harness() {
+  const clock = new Clock();
+  clock.advance(startTimeMs);
+  const events: string[] = [];
+  const received: { record: Record<string, unknown>; bytes: number | undefined }[] = [];
+  const admissions: { socket: BrokerSocket<TrunkFrame>; mayOperate: () => boolean }[] = [];
+  const controlState = new InMemoryControlStateStore({ now: () => clock.now() });
+  const audit = {
+    record: (event: string) => { events.push(event); },
+    flush: () => Promise.resolve(),
+  } as unknown as BrokerAudit;
+  const adapter = createStaticTrunkAdapter({
+    meshId: 'remote-preprod',
+    endpoint: 'wss://preprod.remote.sent-tech.ca/trunk/v1',
+    tenantId: 'sentropic',
+    userId: 'owner',
+    nodeId: 'workstation-1',
+    enrolmentRef: 'remote-pinned-node',
+    publicKey: keys.publicKey,
+    v1ExpiresAtMs: timeboxEndMs,
+    clock,
+    audit,
+    controlState,
+  });
+  adapter.install({
+    onAdmitted: (_attachment, socket, mayOperate) => {
+      admissions.push({ socket, mayOperate });
+      return {
+        receive: (record, bytes) => { received.push({ record: record as unknown as Record<string, unknown>, bytes }); },
+        disconnect: () => { events.push('disconnected'); },
+      };
+    },
+  }, '/trunk/v1');
+  return { adapter, clock, events, admissions, received, controlState };
+}
+
+function dial(adapter: StaticTrunkAdapter, peer = new WirePeer()) {
+  const accepted = adapter.dial(
+    new Request('https://preprod.remote.sent-tech.ca/trunk/v1', { headers: upgradeHeaders }),
+    peer,
+  );
+  return { peer, accepted };
+}
+
+function completeH2aHandshake(adapter: StaticTrunkAdapter, peer = new WirePeer()) {
+  const { accepted } = dial(adapter, peer);
+  assert.ok(accepted, 'expected trunk dial to accept');
+  const hello = peer.last('hello');
+  peer.send(encodeH2aAuth(hello));
+  const stateBegin = peer.last('state.begin');
+  const stateEnd = peer.last('state.end');
+  const expectedSha = createHash('sha256').update(canonicalBytes(stateBegin)).digest('hex');
+  assert.equal(stateEnd.imageSha256, expectedSha);
+  peer.send({
+    v: 1,
+    t: 'state.applied',
+    ch: 0,
+    s: 2,
+    syncGeneration: 1,
+    stateRevision: 0,
+    imageSha256: expectedSha,
+  });
+  return { peer, accepted, hello, stateBegin, stateEnd, expectedSha };
+}
+
+test('should match h2a trunk-client handshake, AuthoritySyncStager SHA-256, ch:0 ping/pong, x-liveness, and string generation', () => {
+  const { adapter, clock, admissions, received } = harness();
+  const { peer, hello, stateEnd, expectedSha } = completeH2aHandshake(adapter);
+
+  // hello must NOT leak nodeId or enrolmentRef pre-auth, and serverTime is a finite epoch number.
+  assert.equal('nodeId' in hello, false);
+  assert.equal('enrolmentRef' in hello, false);
+  assert.equal(typeof hello.serverTime, 'number');
+  assert.equal(Number.isFinite(hello.serverTime), true);
+
+  // ready matches h2a types.ts:580-588 plus S2 hardExpiresAt.
+  const ready = peer.last('ready');
+  assert.equal(ready.ch, 0);
+  assert.equal(ready.s, 2);
+  assert.equal(ready.linkGeneration, 1);
+  assert.match(String(ready.serverTime), isoUtc24Re);
+  assert.match(String(ready.bindNonce), base64Url22Re);
+  assert.equal(ready.syncGeneration, 1);
+  assert.equal(ready.stateSync, 'full');
+  assert.equal(ready.hardExpiresAt, new Date(timeboxEndMs).toISOString());
+
+  // state.end and state.active carry exact AuthoritySyncStager empty-image SHA-256.
+  assert.match(String(stateEnd.imageSha256), sha256HexRe);
+  assert.equal(stateEnd.syncGeneration, 1);
+  assert.equal(stateEnd.stateRevision, 0);
+  assert.equal(stateEnd.partCount, 0);
+  const stateActive = peer.last('state.active');
+  assert.equal(stateActive.syncGeneration, 1);
+  assert.equal(stateActive.stateRevision, 0);
+  assert.equal(stateActive.imageSha256, expectedSha);
+  assert.equal(admissions.length, 1);
+
+  // ch: 0 ping from h2a (every 15 s) is answered with pong inside the adapter and never hits broker.
+  peer.send({ v: 1, t: 'ping', ch: 0, s: 3, at: startTimeMs + 15_000 });
+  const pong = peer.last('pong');
+  assert.equal(pong.ch, 0);
+  assert.equal(pong.at, startTimeMs + 15_000);
+  assert.equal(received.length, 0);
+  assert.equal(peer.closeCodes.length, 0);
+
+  // ch: 0 x-liveness from h2a is ignored without dropping the trunk.
+  peer.send({ v: 1, t: 'x-liveness', ch: 0, s: 4, at: startTimeMs + 20_000 });
+  assert.equal(peer.closeCodes.length, 0);
+  assert.equal(adapter.activeLinkCount(), 1);
+
+  // String generation & holderKind: 'human' from h2a translate cleanly across the broker boundary.
+  peer.send({
+    v: 1,
+    t: 'term.opened',
+    ch: 2,
+    s: 5,
+    sid: 'sess-1',
+    generation: 'gen-alpha-9',
+    incarnation: 'inc-1',
+    status: 'running',
+    latestSeq: 0,
+    gap: null,
+    holderKind: 'human',
+    size: { cols: 80, rows: 24 },
+  });
+  assert.equal(received.length, 1);
+  assert.equal(typeof received[0].record.generation, 'number');
+  assert.equal(received[0].record.holderKind, 'local');
+  assert.equal(received[0].record.gap, false);
+
+  const brokerGen = received[0].record.generation as number;
+  admissions[0].socket.write({
+    t: 'term.ctl',
+    ch: 2,
+    sid: 'sess-1',
+    generation: brokerGen,
+    incarnation: 'inc-1',
+    action: 'acquire',
+  });
+  assert.equal(peer.last('term.ctl').generation, 'gen-alpha-9');
+
+  // Server heartbeat ping every 15 s and 45 s pong timeout.
+  clock.advance(15_000);
+  assert.equal(peer.records().filter((f) => f.t === 'ping').length >= 1, true);
+  clock.advance(30_000);
+  assert.equal(adapter.activeLinkCount(), 0);
+});
+
+test('should emit err retryable:false and close 1008 on bad signature or non-array protocolVersions', () => {
+  const { adapter } = harness();
+  const foreign = generateKeyPairSync('ed25519');
+  const { peer } = dial(adapter);
+  peer.send(encodeH2aAuth(peer.last('hello'), foreign.privateKey));
+  const err = peer.last('err');
+  assert.equal(err.ch, 0);
+  assert.equal(err.retryable, false);
+  assert.equal(peer.closeCodes[0], 1008);
+
+  const { peer: badPv } = dial(adapter);
+  const hello = badPv.last('hello');
+  const forged = encodeH2aAuth(hello) as Record<string, unknown>;
+  forged.protocolVersions = { not: 'an array' };
+  badPv.send(forged);
+  assert.equal(badPv.last('err').retryable, false);
+  assert.equal(badPv.closeCodes[0], 1008);
+});
+
+test('should evict 64 idle unauthenticated sockets after 60 s so the workstation is never locked out (Review #3)', () => {
+  const { adapter, clock } = harness();
+  const idlePeers: WirePeer[] = [];
+  for (let i = 0; i < 64; i++) {
+    const { peer, accepted } = dial(adapter);
+    assert.ok(accepted);
+    idlePeers.push(peer);
+  }
+  // 65th socket is rejected while all 64 slots are occupied.
+  const overflow = new WirePeer();
+  assert.equal(dial(adapter, overflow).accepted, undefined);
+  assert.equal(overflow.closeCodes.length, 1);
+
+  // Advancing 60 s evicts all 64 silent pre-auth sockets.
+  clock.advance(60_000);
+  assert.equal(idlePeers.every((p) => p.closeCodes.length === 1), true);
+
+  // Legitimate workstation now connects and completes handshake immediately.
+  const { peer } = completeH2aHandshake(adapter);
+  assert.equal(peer.last('state.active').syncGeneration, 1);
+  assert.equal(adapter.activeLinkCount(), 1);
+});
+
+test('should close active trunk within 1 s when REMOTE_V1_EXPIRES_AT is reached (Review #6 / S2)', () => {
+  const { adapter, clock } = harness();
+  // Connect 5 seconds before the hard deadline so heartbeats do not drop the link first.
+  clock.advance(timeboxEndMs - startTimeMs - 5_000);
+  const { peer } = completeH2aHandshake(adapter);
+  assert.equal(adapter.activeLinkCount(), 1);
+
+  clock.advance(5_000);
+  assert.equal(peer.last('enrol.lifecycle').kind, 'hard-expired');
+  assert.equal(adapter.activeLinkCount(), 0);
+  assert.equal(peer.closeCodes.length, 1);
+});
+
+test('should quarantine duplicate workstation key and burn keyId on proven simultaneous custody (Review #7 / S6)', async () => {
+  const { adapter, clock, controlState } = harness();
+  const l1 = completeH2aHandshake(adapter).peer;
+  assert.equal(adapter.activeLinkCount(), 1);
+
+  // Second valid Ed25519 link arrives while L1 is live.
+  const l2 = new WirePeer();
+  dial(adapter, l2);
+  l2.send(encodeH2aAuth(l2.last('hello')));
+
+  // L2 is never given ready; immediately refused with node-quarantined + 1008.
+  assert.equal(l2.records().some((f) => f.t === 'ready'), false);
+  assert.equal(l2.last('err').code, 'node-quarantined');
+  assert.equal(l2.closeCodes[0], 1008);
+  assert.equal(controlState.snapshot().state, 'quarantined');
+
+  // L1 receives a 22-char probeId ping to test simultaneous custody.
+  const probePing = l1.records().filter((f) => f.t === 'ping' && typeof f.probeId === 'string').at(-1);
+  assert.ok(probePing, 'L1 must receive a probeId ping');
+  assert.match(String(probePing.probeId), base64Url22Re);
+
+  // L1 echoes probeId -> simultaneous custody confirmed -> key permanently burned!
+  l1.send({ v: 1, t: 'pong', ch: 0, s: 3, at: probePing.at, probeId: probePing.probeId });
+  assert.equal(l1.last('revoked').reason, 'proven-custody');
+  assert.equal(l1.closeCodes[0], 1008);
+  assert.equal(adapter.activeLinkCount(), 0);
+  assert.equal(controlState.snapshot().simultaneousCustodyConfirmed, true);
+  assert.equal(controlState.isKeyRevoked(keyFingerprint), true);
+
+  // Reconnect with the burned key is rejected before ready.
+  const l3 = new WirePeer();
+  dial(adapter, l3);
+  assert.equal(l3.last('err').code, 'public-key-revoked');
+  assert.equal(l3.closeCodes[0], 1008);
+  clock.advance(2_000);
+});
+
+test('should quarantine without burning key when L1 does not answer 2 s probeId check (S6)', async () => {
+  const { adapter, clock, controlState } = harness();
+  const l1 = completeH2aHandshake(adapter).peer;
+
+  const l2 = new WirePeer();
+  dial(adapter, l2);
+  l2.send(encodeH2aAuth(l2.last('hello')));
+  assert.equal(l2.last('err').code, 'node-quarantined');
+  assert.equal(l2.closeCodes[0], 1008);
+
+  // L1 stays silent for 2 s -> closes both without burning keyId.
+  clock.advance(2_000);
+  assert.equal(l1.closeCodes[0], 1008);
+  assert.equal(adapter.activeLinkCount(), 0);
+  assert.equal(controlState.snapshot().state, 'quarantined');
+  assert.equal(controlState.snapshot().simultaneousCustodyConfirmed, false);
+  assert.equal(controlState.isKeyRevoked(keyFingerprint), false);
+
+  // Subsequent reconnect is refused with node-quarantined until 2FA recovery.
+  const l3 = new WirePeer();
+  dial(adapter, l3);
+  assert.equal(l3.last('err').code, 'node-quarantined');
+  assert.equal(l3.closeCodes[0], 1008);
+});
+
+test('should order kill -> bye (1.5 s cap) and reject reconnects before ready (S3 / SAT-07)', async () => {
+  const { adapter, clock, controlState } = harness();
+  const l1 = completeH2aHandshake(adapter).peer;
+
+  const killDone = adapter.killAll({ reason: 'owner-stop' });
+  // kill frame sent immediately, TCP not closed yet while waiting for workstation bye.
+  assert.equal(l1.last('kill').ch, 0);
+  assert.equal(l1.closeCodes.length, 0);
+  assert.equal(controlState.snapshot().state, 'killed');
+
+  // Workstation acknowledges with bye -> socket closes promptly before 1.5 s.
+  l1.send({ v: 1, t: 'bye', ch: 0, s: 3 });
+  await killDone;
+  assert.equal(l1.closeCodes.length, 1);
+  assert.equal(adapter.activeLinkCount(), 0);
+
+  // Reconnect rejected before ready with killed + 1008.
+  const l2 = new WirePeer();
+  dial(adapter, l2);
+  assert.equal(l2.last('err').code, 'killed');
+  assert.equal(l2.closeCodes[0], 1008);
+  clock.advance(1_500);
+});

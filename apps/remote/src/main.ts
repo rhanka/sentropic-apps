@@ -336,8 +336,8 @@ export function createMondayRemoteRuntime(
     ownerUserId: config.ownerUserId,
     audit,
     runMutation: (operation) => health.runMutation(operation),
-    kill: () => {
-      trunk.killAll();
+    kill: async () => {
+      await trunk.killAll();
       listeners.closeBrowsers(1000);
     },
   });
