@@ -57,6 +57,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
 
   let opened: Opened | undefined;
   let mapped = false;
+  let resuming = false;
   let epoch: number | undefined;
   let syncing = false;
   let waiting = false;
@@ -66,11 +67,13 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   let paste: Uint8Array | undefined;
   let stopRequest: AbortController | undefined;
   let stepUpRequest: AbortController | undefined;
+  let afterSeq: number | null = null;
+  let receivedSegBytes = 0;
   let inSeq = 0;
   let ackThrough = 0;
   const pending = new Map<number, number>();
   let pendingBytes = 0;
-  const credit = receiveWindow(ch, send);
+  let credit = receiveWindow(ch, send);
 
   function address() {
     return opened && { ch, sid, generation: opened.generation, incarnation: opened.incarnation };
@@ -363,7 +366,9 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           if (frame.sid !== sid || (opened && (frame.incarnation !== opened.incarnation ||
             frame.generation !== opened.generation))) return;
           const firstOpen = !opened;
-          if (!firstOpen && mapped) {
+          const wasResuming = resuming;
+          resuming = false;
+          if (!firstOpen && (mapped || wasResuming)) {
             syncing = epoch !== undefined;
             if (syncing) status.textContent = 'Checking input delivery…';
             if (epoch === undefined) waiting = false;
@@ -375,7 +380,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
             status.textContent = 'Viewing only';
           }
           refresh();
-          if (firstOpen) credit.grant();
+          if (firstOpen || wasResuming) credit.grant();
           return;
         }
         case 'term.out': {
@@ -384,6 +389,13 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           let data: string;
           try { data = atob(frame.dataB64); } catch { return; }
           const bytes = Uint8Array.from(data, (char) => char.charCodeAt(0));
+          if (frame.segLast) {
+            afterSeq = frame.lastSeq;
+            receivedSegBytes = 0;
+          } else {
+            if (afterSeq === null || afterSeq < frame.firstSeq - 1) afterSeq = frame.firstSeq - 1;
+            receivedSegBytes += bytes.length;
+          }
           const lease = epoch;
           const reply = canType() && frame.firstSeq > opened.latestSeq ? (value: string) => {
             if (lease === epoch) sendInput(encoder.encode(value), 'terminal-reply');
@@ -421,6 +433,8 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           return;
         case 'term.gap':
           mapped = false;
+          afterSeq = frame.toSeq;
+          receivedSegBytes = 0;
           cancelStepUp();
           outputStatus.textContent = 'Some terminal output was lost.';
           surface.reset();
@@ -431,6 +445,50 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           return;
         case 'err':
           finish('Terminal unavailable');
+      }
+    },
+    suspend() {
+      if (disposed || ended) return;
+      mapped = false;
+      waiting = false;
+      syncing = false;
+      stopRequest?.abort();
+      if (!stepUpRequest && !stepUpPrompt.isVisible()) {
+        status.textContent = 'Reconnexion en cours…';
+      }
+      refresh();
+    },
+    resume() {
+      if (disposed || ended) return;
+      credit = receiveWindow(ch, send);
+      mapped = false;
+      waiting = false;
+      syncing = false;
+      if (opened) {
+        resuming = true;
+        if (!stepUpRequest && !stepUpPrompt.isVisible()) {
+          status.textContent = 'Reprise du terminal…';
+        }
+        refresh();
+        send({
+          t: 'resume',
+          ch,
+          nodeId,
+          sid,
+          generation: opened.generation,
+          incarnation: opened.incarnation,
+          afterSeq,
+          receivedSegBytes,
+          epoch: epoch ?? null,
+          lastAckedInSeq: epoch === undefined ? 0 : ackThrough,
+        });
+      } else {
+        resuming = false;
+        refresh();
+        send({
+          t: 'term.open', ch, nodeId, sid, mode: 'observe',
+          afterSeq, receivedSegBytes, cols: surface.cols, rows: surface.rows,
+        });
       }
     },
     disconnected() { finish('Connection closed'); },

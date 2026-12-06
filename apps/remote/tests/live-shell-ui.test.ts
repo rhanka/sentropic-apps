@@ -3,6 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { mountRemote } from '../src/ui/catalogue/index.ts';
+import type { ConnectionState } from '../src/ui/catalogue/index.ts';
 import { bootstrapRemoteShell } from '../src/ui/shell/app.ts';
 import type { RemoteShellSessionInfo } from '../src/ui/shell/app.ts';
 import { address, browserFixture, button, opened, snapshotEnd, snapshotPart, work } from './fixtures/ui/browser.ts';
@@ -135,4 +137,80 @@ test('should reconnect with bounded backoff, confirm Stop all, and build CSP-cle
   const html = readFileSync(distUi + 'index.html', 'utf8');
   assert.match(html, /href="\/assets\/xterm\.css"[\s\S]*href="\/assets\/remote\.css"[\s\S]*src="\/assets\/app\.js"/);
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>|<script[^>]*>[^<]+<\/script>|\bstyle\s*=|<style\b|\bon[a-z]+\s*=/i);
+});
+test('should keep open terminal across reconnect, send resume from last seq and reconcile remap', async (t) => {
+  const fixture = desktopFixture();
+  const { fetchImpl } = makeFetch({ 'GET /auth/session': { status: 200, body: sessionOk } });
+  const callbacks: (() => void)[] = [];
+  const shell = await bootstrapRemoteShell(fixture.root, {
+    fetchImpl, connect: fixture.connect, terminal: fixture.terminal,
+    schedule(_delayMs, fn) { callbacks.push(fn); return () => {}; },
+  });
+  t.after(async () => { shell.dispose(); await fixture.window.happyDOM.close(); });
+  const first = fixture.sockets[0];
+  first.ready();
+  first.emit(snapshotPart(1, 'desk', 'r1', [work]));
+  first.emit(snapshotEnd(2, 'desk', 'r1'));
+  button(fixture.root, work.name!).click();
+  first.emit(opened);
+  first.emit({ ...address, t: 'term.out', firstSeq: 1, lastSeq: 2, seg: 0, segLast: true, dataB64: btoa('hello ') });
+  first.emit({ ...address, t: 'term.out', firstSeq: 3, lastSeq: 3, seg: 0, segLast: false, dataB64: btoa('wor') });
+  button(fixture.root, 'Take control').click();
+  first.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 1 });
+  const input = fixture.root.querySelector<HTMLInputElement>('input[aria-label="Send prompt or reply"]')!;
+  fixture.surfaces[0].callbacks.key('a');
+  first.emit({ t: 'term.in.ack', ch: 2, inSeq: 1, result: 'applied' });
+  assert.equal(input.disabled, false);
+
+  first.handlers.close();
+  assert.equal(fixture.surfaces.length, 1);
+  assert.equal(fixture.surfaces[0].disposed, false);
+  assert.ok(fixture.root.querySelector('.remote-terminal'));
+  assert.equal(input.disabled, true);
+
+  callbacks.at(-1)!();
+  assert.equal(fixture.sockets.length, 2);
+  assert.equal(fixture.surfaces.length, 1);
+  assert.equal(fixture.surfaces[0].disposed, false);
+  const second = fixture.sockets[1];
+  second.ready();
+  assert.deepEqual(second.sent.find((record) => record.t === 'resume'), {
+    t: 'resume', ch: 2, nodeId: 'desk', sid: work.sid,
+    generation: address.generation, incarnation: address.incarnation,
+    afterSeq: 2, receivedSegBytes: 3, epoch: 1, lastAckedInSeq: 1,
+  });
+  second.emit(snapshotPart(1, 'desk', 'r2', [work]));
+  second.emit(snapshotEnd(2, 'desk', 'r2'));
+  assert.ok(fixture.root.querySelector('[aria-current="true"]'));
+  second.emit({ ...opened, controllerEpoch: 1, holderKind: 'remote', latestSeq: 3 });
+  assert.ok(second.sent.some((record) => record.t === 'credit' && record.ch === 2));
+  assert.match(fixture.root.textContent!, /Checking input delivery/);
+  assert.equal(input.disabled, true);
+  second.emit({ ...address, t: 'term.in.synced', epoch: 1, syncedThroughInSeq: 1, evicted: false });
+  assert.equal(input.disabled, false);
+  second.emit({ ...address, t: 'term.out', firstSeq: 3, lastSeq: 3, seg: 1, segLast: true, dataB64: btoa('ld!') });
+  assert.equal(fixture.surfaces[0].chunks.map((bytes) => new TextDecoder().decode(bytes)).join(''), 'hello world!');
+});
+test('should end terminal and not schedule reconnect on socket close when autoReconnect is off', async (t) => {
+  const fixture = desktopFixture();
+  const states: ConnectionState[] = [];
+  let scheduled = 0;
+  const app = mountRemote(fixture.root, {
+    ...fixture, autoReconnect: false,
+    schedule(_delayMs, _fn) { scheduled++; return () => {}; },
+    onConnectionState(state) { states.push(state); },
+  });
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+  const [socket] = fixture.sockets;
+  socket.ready();
+  socket.emit(snapshotPart(1, 'desk', 's1', [work]));
+  socket.emit(snapshotEnd(2, 'desk', 's1'));
+  button(fixture.root, work.name!).click();
+  socket.emit(opened);
+  socket.handlers.close();
+  assert.equal(scheduled, 0);
+  assert.equal(states.at(-1), 'closed');
+  assert.match(fixture.root.textContent!, /Connection closed/);
+  assert.equal(button(fixture.root, 'Reconnect').hidden, false);
+  assert.equal(fixture.root.querySelector<HTMLInputElement>('input[aria-label="Send prompt or reply"]')!.disabled, true);
 });

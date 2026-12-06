@@ -112,8 +112,8 @@ export function catalogueView(parent: HTMLElement, open: (nodeId: string, row: C
         if (slice) publish(id, slice.rows, slice.omitted);
       }
     },
-    clear() {
-      activeTarget = undefined;
+    clear(preserveActive = false) {
+      if (!preserveActive) activeTarget = undefined;
       published.clear();
       pending.clear();
       seq = 0;

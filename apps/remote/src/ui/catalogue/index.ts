@@ -43,7 +43,9 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
   const detail = doc.createElement('div');
   detail.className = 'remote-detail';
   detail.hidden = true;
-  const reconnect = action(list, 'Reconnect', switchTenant);
+  const reconnect = action(list, 'Reconnect', () => {
+    connectSocket(true, Boolean(options.autoReconnect && active));
+  });
   reconnect.hidden = true;
   list.prepend(title, status);
   list.append(nodes);
@@ -52,7 +54,7 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
 
   let connection: BrowserTransport | undefined;
   let active: ReturnType<typeof openTerminal> | undefined;
-  let activeRow: { ch: number; sid: string; opener: HTMLElement | null } | undefined;
+  let activeRow: { ch: number; nodeId: string; sid: string; opener: HTMLElement | null } | undefined;
   let nextChannel = 2;
   let scope = 0;
   let ready = false;
@@ -79,7 +81,7 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     if (!ready || !row.operable) return;
     const ch = nextChannel++;
     if (active) closeTerminal();
-    activeRow = { ch, sid: row.sid, opener: doc.activeElement as HTMLElement | null };
+    activeRow = { ch, nodeId, sid: row.sid, opener: doc.activeElement as HTMLElement | null };
     catalogue.setActive({ nodeId, sid: row.sid });
     detail.hidden = false;
     active = openTerminal(detail, {
@@ -112,39 +114,45 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     const previous = connection;
     connection = undefined;
     previous?.close();
-    catalogue.clear();
-    active?.disconnected();
+    const preserveTerminal = !disposed && Boolean(options.autoReconnect);
+    catalogue.clear(preserveTerminal);
+    if (preserveTerminal) active?.suspend();
+    else active?.disconnected();
     reconnect.hidden = false;
-    if (!disposed && options.autoReconnect) {
+    if (preserveTerminal) {
       const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt++, RECONNECT_DELAYS_MS.length - 1)];
       status.textContent = `Connection closed — reconnecting in ${Math.round(delay / 1000)}s…`;
       options.onConnectionState?.('reconnecting');
-      cancelReconnect = schedule(delay, () => { cancelReconnect = undefined; connectSocket(false); });
+      cancelReconnect = schedule(delay, () => { cancelReconnect = undefined; connectSocket(false, true); });
     } else {
       status.textContent = 'Connection closed';
       options.onConnectionState?.('closed');
     }
   }
 
-  function retireConnection() {
+  function retireConnection(preserveTerminal = false) {
     const previous = connection;
     const row = ready ? activeRow : undefined;
     ready = false;
     connection = undefined;
-    closeTerminal();
-    catalogue.clear();
-    if (row) previous?.send({ t: 'term.close', ch: row.ch, sid: row.sid });
+    if (!preserveTerminal) {
+      closeTerminal();
+      catalogue.clear(false);
+      if (row) previous?.send({ t: 'term.close', ch: row.ch, sid: row.sid });
+    } else {
+      catalogue.clear(true);
+    }
     previous?.close();
   }
 
-  function connectSocket(resetBackoff: boolean) {
+  function connectSocket(resetBackoff: boolean, preserveTerminal = false) {
     if (disposed) return;
     clearReconnect();
     if (resetBackoff) reconnectAttempt = 0;
     // The caller switches its cookie-backed session before requesting a fresh socket.
     const current = ++scope;
-    retireConnection();
-    nextChannel = 2;
+    retireConnection(preserveTerminal);
+    nextChannel = preserveTerminal && activeRow ? Math.max(nextChannel, activeRow.ch + 1) : 2;
     reconnect.hidden = true;
     status.textContent = 'Connecting…';
     options.onConnectionState?.('connecting');
@@ -160,6 +168,7 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
           status.textContent = 'Waiting for sessions…';
           options.onConnectionState?.('live');
           credit.grant();
+          if (preserveTerminal) active?.resume();
         },
         frame(frame, bytes) {
           if (current !== scope || !ready) return;
@@ -180,7 +189,7 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     }
   }
 
-  function switchTenant() { connectSocket(true); }
+  function switchTenant() { connectSocket(true, false); }
 
   title.tabIndex = -1;
   switchTenant();
