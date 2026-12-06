@@ -89,6 +89,8 @@ export async function bootstrapRemoteShell(
 
   let disposed = false;
   let signedOut = false;
+  let killInFlight = false;
+  let killed = false;
   let probeSeq = 0;
   let remote: ReturnType<typeof mountRemote> | undefined;
   function failClosedToSignIn() {
@@ -104,24 +106,38 @@ export async function bootstrapRemoteShell(
   });
   const signOut = action(actions, 'Sign out', () => {
     signOut.disabled = true;
-    void fetchFn('/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => undefined).finally(() => {
-      if (disposed) return;
-      remote?.dispose();
-      remote = undefined;
-      renderSignIn(root);
+    status.textContent = '';
+    void fetchFn('/auth/logout', { method: 'POST', credentials: 'same-origin' }).then((res) => {
+      if (disposed || signedOut) return;
+      if (!res.ok) {
+        signOut.disabled = false;
+        status.textContent = 'Échec de la déconnexion. Réessaie.';
+        return;
+      }
+      failClosedToSignIn();
+    }, () => {
+      if (disposed || signedOut) return;
+      signOut.disabled = false;
+      status.textContent = 'Échec de la déconnexion. Réessaie.';
     });
   });
   const killConfirm = confirmation(container, 'Confirm stop all', 'Cancel', () => {
+    killInFlight = true;
     stopAll.disabled = true;
     void fetchFn('/api/v1/kill', { method: 'POST', credentials: 'same-origin' }).then((res) => {
-      if (disposed) return;
+      killInFlight = false;
+      if (disposed || signedOut) return;
       if (!res.ok) { stopAll.disabled = false; status.textContent = 'Stop all request failed'; return; }
+      killed = true;
       remote?.dispose();
       remote = undefined;
       pulse.textContent = 'Stopped';
       workspace.replaceChildren();
       status.textContent = 'Remote control stopped across all workstations.';
-    }, () => { if (!disposed) { stopAll.disabled = false; status.textContent = 'Stop all request failed'; } });
+    }, () => {
+      killInFlight = false;
+      if (!disposed && !signedOut) { stopAll.disabled = false; status.textContent = 'Stop all request failed'; }
+    });
   });
   container.append(status, workspace);
 
@@ -136,6 +152,10 @@ export async function bootstrapRemoteShell(
     stepUp, autoReconnect: true, schedule: options.schedule,
     onConnectionState(next, detail) {
       pulse.textContent = stateLabels[next];
+      if (next === 'reconnecting' || next === 'closed') {
+        killConfirm.hide();
+        if (!killInFlight && !killed) stopAll.disabled = false;
+      }
       if (next === 'reconnecting' || detail?.authClose) {
         const seq = ++probeSeq;
         void probeSession(fetchFn).then((nextSession) => {

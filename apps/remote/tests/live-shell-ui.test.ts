@@ -322,3 +322,68 @@ test('should re-probe /auth/session immediately on server auth close codes and f
   callbacks[0]();
   assert.equal(validFixture.sockets.length, 2);
 });
+test('should disarm Stop all confirmation on reconnect so stale arming cannot trigger kill', async (t) => {
+  const fixture = desktopFixture();
+  const { fetchImpl, calls } = makeFetch({
+    'GET /auth/session': { status: 200, body: sessionOk },
+    'POST /api/v1/kill': { status: 200, body: { ok: true } },
+  });
+  const shell = await bootstrapRemoteShell(fixture.root, {
+    fetchImpl, connect: fixture.connect, terminal: fixture.terminal,
+    schedule() { return () => {}; },
+  });
+  t.after(async () => { shell.dispose(); await fixture.window.happyDOM.close(); });
+  fixture.sockets[0].ready();
+  button(fixture.root, 'Stop all remote control').click();
+  const confirmPanel = fixture.root.querySelector<HTMLElement>('[role="group"][aria-label="Confirm stop all"]')!;
+  assert.equal(confirmPanel.hidden, false);
+
+  fixture.sockets[0].handlers.close();
+  assert.equal(confirmPanel.hidden, true);
+  assert.equal(button(fixture.root, 'Stop all remote control').disabled, false);
+  button(fixture.root, 'Confirm stop all').click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.some((call) => call.url === '/api/v1/kill'), false);
+});
+test('should keep session mounted on failed Sign out and return to sign-in only on HTTP ok', async (t) => {
+  const fixture = desktopFixture();
+  let logoutMode: '500' | 'reject' | '200' = '500';
+  const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === '/auth/session') {
+      return new Response(JSON.stringify(sessionOk), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    assert.equal(url, '/auth/logout');
+    assert.equal(init?.method, 'POST');
+    assert.equal(init?.credentials, 'same-origin');
+    if (logoutMode === 'reject') throw new Error('network down');
+    return new Response(null, { status: logoutMode === '200' ? 204 : 500 });
+  }) as typeof fetch;
+  const shell = await bootstrapRemoteShell(fixture.root, {
+    fetchImpl, connect: fixture.connect, terminal: fixture.terminal,
+  });
+  t.after(async () => { shell.dispose(); await fixture.window.happyDOM.close(); });
+  fixture.sockets[0].ready();
+
+  // HTTP 500 -> keep session mounted and report French error.
+  button(fixture.root, 'Sign out').click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(Boolean(fixture.root.querySelector('a[href="/auth/login"]')), false);
+  assert.equal(button(fixture.root, 'Sign out').disabled, false);
+  assert.match(fixture.root.textContent!, /Échec de la déconnexion/);
+
+  // Network rejection -> keep session mounted and report French error.
+  logoutMode = 'reject';
+  button(fixture.root, 'Sign out').click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(Boolean(fixture.root.querySelector('a[href="/auth/login"]')), false);
+  assert.equal(button(fixture.root, 'Sign out').disabled, false);
+  assert.match(fixture.root.textContent!, /Échec de la déconnexion/);
+
+  // HTTP 204 -> dispose remote and render sign-in card.
+  logoutMode = '200';
+  button(fixture.root, 'Sign out').click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(fixture.root.querySelector('a[href="/auth/login"]'));
+  assert.equal(fixture.sockets[0].closed, true);
+});
