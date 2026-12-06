@@ -11,6 +11,7 @@ import { createPagesServer } from '../server/app.ts';
 import type { PageMetadata } from '../server/ports.ts';
 import { importV0Pages, prepareV0Import } from '../server/v1/import-v0/import.ts';
 import { inventoryV0Pages, sha256 } from '../server/v1/import-v0/inventory.ts';
+import { readerScope, readerScopeVersion } from '../server/v1/reader.ts';
 import { openPagesBrowser } from './fixtures/v0/browser.ts';
 import { seedV0Page } from './fixtures/v0/page.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
@@ -198,8 +199,8 @@ test('PostgreSQL import should retain links, pinned bytes, order and ACLs, with 
     [viewer])).rows, [{ user_ref: viewerRef, display_name: 'Lecteur', verified_email_at: new Date(createdAt) }]);
   assert.deepEqual((await pool.query('SELECT actor_id, email FROM pages_app.artifact_principals WHERE actor_id != $1 ORDER BY actor_id',
     [viewer])).rows, [ownerId, commenter].sort().map((actor_id) => ({ actor_id, email: '' })));
-  assert.deepEqual((await pool.query('SELECT reader_account_id, artifact_id, scope_version FROM artifacts.reader_consents')).rows,
-    [{ reader_account_id: viewer, artifact_id: pageId, scope_version: releaseA }]);
+  assert.deepEqual((await pool.query('SELECT reader_account_id, artifact_id, scope_id, scope_version FROM artifacts.reader_consents')).rows,
+    [{ reader_account_id: viewer, artifact_id: pageId, scope_id: readerScope, scope_version: readerScopeVersion }]);
   const { rows: [journal] } = await pool.query('SELECT display_title, releases, grant_audit FROM pages_app.v0_imports WHERE artifact_id=$1', [pageId]);
   assert.equal(journal.display_title, title);
   assert.deepEqual(journal.releases.map(({ digest }: { digest: string }) => digest), versions.map(({ manifestDigest }) => manifestDigest));
