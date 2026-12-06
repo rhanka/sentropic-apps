@@ -57,6 +57,7 @@ export type PredicateRefusal =
   | 'stale-incarnation'
   | 'audit-unavailable'
   | 'recovery-unavailable'
+  | 'refused-state-changed'
   | 'payload-too-large'
   | 'invalid-origin'
   | 'disallowed-terminal-reply'

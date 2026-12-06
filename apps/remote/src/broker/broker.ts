@@ -672,6 +672,7 @@ export class RemoteBroker {
       case 'clock-unqualified': return 'recovery-unavailable';
       case 'restrictive-pending': return 'recovery-unavailable';
       case 'step-up-pending': return 'step-up-required';
+      case 'refused-state-changed': return 'refused-state-changed';
       case 'lease-too-short': return 'lease-too-short';
       case 'stale-incarnation': return 'stale-incarnation';
       case 'refused-held': return 'refused-held';
