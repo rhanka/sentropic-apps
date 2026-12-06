@@ -1,4 +1,4 @@
-import { copyFile, mkdir } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -8,9 +8,17 @@ const distUi = new URL('./dist/ui/', import.meta.url);
 const distAssets = new URL('./dist/ui/assets/', import.meta.url);
 const require = createRequire(import.meta.url);
 
+let stagingSeq = 0;
+async function writeAtomic(dest, content) {
+  const destPath = dest instanceof URL ? fileURLToPath(dest) : dest;
+  const stagingPath = `${destPath}.stage-${process.pid}-${++stagingSeq}`;
+  await writeFile(stagingPath, content);
+  await rename(stagingPath, destPath);
+}
+
 await mkdir(distUi, { recursive: true });
 await mkdir(distAssets, { recursive: true });
-await build({
+const result = await build({
   absWorkingDir: app,
   entryPoints: {
     app: 'src/ui/shell/app.ts',
@@ -18,13 +26,15 @@ await build({
   },
   outdir: 'dist/ui/assets',
   bundle: true,
+  write: false,
   format: 'esm',
   platform: 'browser',
   target: 'es2022',
 });
 await Promise.all([
-  copyFile(new URL('./src/ui/shell/index.html', import.meta.url), new URL('./dist/ui/index.html', import.meta.url)),
-  copyFile(new URL('./src/ui/step-up/return.html', import.meta.url), new URL('./dist/ui/step-up-return.html', import.meta.url)),
-  copyFile(new URL('./src/ui/catalogue/remote.css', import.meta.url), new URL('./dist/ui/assets/remote.css', import.meta.url)),
-  copyFile(require.resolve('@xterm/xterm/css/xterm.css'), new URL('./dist/ui/assets/xterm.css', import.meta.url)),
+  ...result.outputFiles.map((file) => writeAtomic(file.path, file.contents)),
+  writeAtomic(new URL('./dist/ui/index.html', import.meta.url), await readFile(new URL('./src/ui/shell/index.html', import.meta.url))),
+  writeAtomic(new URL('./dist/ui/step-up-return.html', import.meta.url), await readFile(new URL('./src/ui/step-up/return.html', import.meta.url))),
+  writeAtomic(new URL('./dist/ui/assets/remote.css', import.meta.url), await readFile(new URL('./src/ui/catalogue/remote.css', import.meta.url))),
+  writeAtomic(new URL('./dist/ui/assets/xterm.css', import.meta.url), await readFile(require.resolve('@xterm/xterm/css/xterm.css'))),
 ]);
