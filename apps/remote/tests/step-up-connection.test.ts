@@ -408,6 +408,60 @@ test('should preserve the same challenge across step-up-pending polls with one r
   assert.equal(popups.length, 1, 'the pending polls never reopened a popup');
 });
 
+test('should disable write controls immediately when the grant is invalidated on the connection', async (t) => {
+  const { fixture, bus, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  const full = (extra: Record<string, unknown>) => ({
+    t: 'conn.state', ch: 0, mode: 'full', control: 'active', controlGrant: true,
+    latches: { killed: false, quarantined: false, recoveryRequired: false },
+    recoveryAvailable: true, brokerFencePending: false, persisted: true, stateGeneration: '10',
+    ...extra,
+  });
+  button(fixture.root, 'Take control').click();
+  challenge(socket, 'ch_GGGGGGGGGGGGGGGGGGG', ticketA);
+  sendReady(fixture, popups[0]);
+  bus.complete();
+  await flushMicrotasks();
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 7 });
+  const input = fixture.root.querySelector<HTMLInputElement>('input[aria-label="Send prompt or reply"]')!;
+  assert.equal(input.disabled, false, 'typing enabled while the grant is held');
+  socket.emit(full({ grantExpiresAtMs: Date.now() + 60_000 }));
+  assert.equal(input.disabled, false);
+
+  const acquiresBefore = acquireFrames(socket).length;
+  // controlGrant drops to false (e.g. predecessor barrier with no durable latch): immediate M8 cut.
+  socket.emit(full({ controlGrant: false }));
+  assert.equal(input.disabled, true, 'write controls disabled immediately on controlGrant=false');
+  assert.match(fixture.root.textContent!, /Autorisation de contrôle révoquée/);
+  input.value = 'x';
+  input.form!.dispatchEvent(new fixture.window.Event('submit', { bubbles: true, cancelable: true }));
+  assert.equal(socket.sent.filter((record) => record.t === 'term.in').length, 0, 'no mutation is sent while fenced');
+  // A late wake-up does not retry the cleared challenge.
+  bus.complete();
+  await flushMicrotasks();
+  assert.equal(acquireFrames(socket).length, acquiresBefore, 'no acquire retry after the invalidation');
+
+  // A state-generation change invalidates too, and a later controlGrant=true hint does not
+  // re-enable the old grant: recovery success never restores it.
+  socket.emit(full({ stateGeneration: '11' }));
+  assert.equal(input.disabled, true, 'the write fence survives the generation change');
+  // The lease expiry is enforced live from the hint as well.
+  socket.emit(full({ stateGeneration: '12', grantExpiresAtMs: Date.now() - 1 }));
+  assert.equal(input.disabled, true, 'an elapsed grant expiry disables typing immediately');
+
+  // Only a fresh acquire step-up lifts the fence: a fresh hint with a live grant expiry still
+  // does not re-enable the old grant...
+  socket.emit(full({ stateGeneration: '13', grantExpiresAtMs: Date.now() + 60_000 }));
+  assert.equal(input.disabled, true, 'a new hint alone never lifts the write fence');
+  // ...the click sends a new acquire (the hint says the grant is held, so no popup)...
+  button(fixture.root, 'Take control').click();
+  assert.equal(acquireFrames(socket).length, acquiresBefore + 1);
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 9 });
+  assert.equal(input.disabled, false, 'a fresh granted epoch lifts the write fence');
+});
+
 test('should clear the pending ceremony and acquire challenge when a restrictive latch is set', async (t) => {
   const { fixture, bus, popups, app } = harness();
   t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });

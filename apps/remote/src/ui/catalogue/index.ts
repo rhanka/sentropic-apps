@@ -209,16 +209,26 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
         frame(frame, bytes) {
           if (current !== scope || !ready) return;
           if (frame.t === 'conn.state') {
-            // r3b: the browser reads the latch set (never a scalar state); the hint is display-only.
+            // r3b/r4: the browser reads the latch set (never a scalar state); the hint is display-only.
             const hint = readConnStateHint(frame);
             if (!hint) return;
+            const previous = lastConnState;
             lastConnState = hint;
             options.onConnectionState?.('live', { connState: hint });
+            // Every hint re-evaluates the write controls (grant held / lease expiry).
+            active?.hintUpdated();
             if (hasRestrictiveLatch(hint.latches)) {
               // A restrictive transition clears any pending step-up ceremony and acquire challenge.
               active?.restrict();
               options.onRestrictiveTransition?.(hint);
+              return;
             }
+            // r4 (M8): a state-generation change or a dropped controlGrant invalidates grants,
+            // ceremonies and leases on this connection (§4.3.8) — write controls disable now.
+            const grantDropped = previous?.controlGrant === true && hint.controlGrant === false;
+            const generationChanged = previous?.stateGeneration !== undefined &&
+              hint.stateGeneration !== undefined && hint.stateGeneration !== previous.stateGeneration;
+            if (grantDropped || generationChanged) active?.grantRevoked();
             return;
           }
           if (frame.t === 'ctl.recover.state') {

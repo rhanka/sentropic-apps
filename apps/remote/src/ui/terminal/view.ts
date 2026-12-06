@@ -4,6 +4,7 @@ import { receiveWindow } from '../catalogue/transport.ts';
 import type { BrowserTransport } from '../catalogue/transport.ts';
 import { action, confirmation, controlMessages } from '../session-controls/view.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
+import { grantInvalidatedCopy } from '../catalogue/conn-state.ts';
 import { classifyStepUpRefusal, readStepUpChallenge, stepUpMessages } from '../step-up/port.ts';
 import type { StepUpCeremony, StepUpChallenge, StepUpClientPort, StepUpErrorCode, StepUpFlowOutcome } from '../step-up/port.ts';
 import { createStepUpPrompt } from '../step-up/prompt.ts';
@@ -66,6 +67,10 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   let ended = false;
   let disposed = false;
   let uncertain = false;
+  // r4 (M8): set when the connection's grant is invalidated (controlGrant false, lease expiry,
+  // restrictive transition, state-generation change). Write controls stay disabled until a
+  // fresh acquire grants a new epoch — recovery success never re-enables an old grant.
+  let writeFenced = false;
   let paste: Uint8Array | undefined;
   let stopRequest: AbortController | undefined;
   let stepUpRequest: AbortController | undefined;
@@ -85,8 +90,18 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     return opened && { ch, sid, generation: opened.generation, incarnation: opened.incarnation };
   }
 
+  // The conn.state hint is display-only, but M8 uses it to cut write controls immediately:
+  // controlGrant false or an elapsed grant expiry disables typing without waiting for a click.
+  function grantHintOff(): boolean {
+    const hint = options.getConnState?.();
+    if (!hint) return false;
+    if (hint.controlGrant === false) return true;
+    return hint.grantExpiresAtMs !== undefined && Date.now() >= hint.grantExpiresAtMs;
+  }
+
   function canType() {
-    return mapped && epoch !== undefined && !waiting && !syncing && !uncertain && !ended && !disposed;
+    return mapped && epoch !== undefined && !waiting && !syncing && !uncertain && !ended &&
+      !disposed && !writeFenced && !grantHintOff();
   }
 
   function refresh() {
@@ -380,6 +395,8 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       delivery.textContent = '';
       inSeq = ackThrough = 0;
       epoch = frame.epoch;
+      // A fresh acquire-execute granted a new epoch: the M8 write fence lifts with it.
+      writeFenced = false;
       challenge = undefined;
       // The grant may have arrived on a stale hint: the popup opened by the click is not needed.
       cancelStepUp();
@@ -437,6 +454,20 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     status.textContent = message;
     stopRequest?.abort();
     refresh();
+  }
+
+  // r4 (M8): the shared core of every authorization invalidation on this connection. Queued
+  // mutations are cancelled (never resent automatically), the lease epoch is dropped and
+  // write controls stay disabled until a fresh acquire grants a new epoch.
+  function fenceWrites() {
+    waiting = false;
+    clearPending();
+    syncing = false;
+    epoch = undefined;
+    writeFenced = true;
+    challenge = undefined;
+    cancelStepUp();
+    clearStepUpError();
   }
 
   return {
@@ -536,11 +567,21 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     // pending ceremony and acquire challenge: recovery never restores the previous grant.
     restrict() {
       if (disposed || ended) return;
-      waiting = false;
-      challenge = undefined;
-      cancelStepUp();
-      clearStepUpError();
+      fenceWrites();
       status.textContent = stepUpMessages.restricted;
+      refresh();
+    },
+    // r4 (M8): controlGrant became false or the state generation changed on this connection —
+    // grants, ceremonies and leases are invalidated immediately at the UI too.
+    grantRevoked() {
+      if (disposed || ended) return;
+      fenceWrites();
+      status.textContent = grantInvalidatedCopy;
+      refresh();
+    },
+    // A new conn.state hint arrived: re-evaluate the write controls (grant / lease expiry).
+    hintUpdated() {
+      if (disposed || ended) return;
       refresh();
     },
     suspend() {
