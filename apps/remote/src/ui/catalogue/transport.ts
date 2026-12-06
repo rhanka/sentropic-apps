@@ -36,7 +36,10 @@ export const connectBrowser: ConnectBrowser = (handlers) => {
     if (typeof data !== 'string' || data.length > 32 * 1024) return socket.close(1002);
     let frame: BrowserFrame;
     try { frame = JSON.parse(data); } catch { return socket.close(1002); }
-    if (frame?.v !== 1 || frame.s !== received + 1 || !Number.isSafeInteger(frame.ch) || frame.ch < 1) {
+    // Connection-scoped frames (conn.state, ctl.recover.state) carry channel 0.
+    const connectionScoped = frame?.t === 'conn.state' || frame?.t === 'ctl.recover.state';
+    if (frame?.v !== 1 || frame.s !== received + 1 || !Number.isSafeInteger(frame.ch) ||
+      (frame.ch < 1 && !(frame.ch === 0 && connectionScoped))) {
       return socket.close(1002);
     }
     received = frame.s;

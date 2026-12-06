@@ -114,11 +114,11 @@ export type Control = TerminalAddress & { t: 'term.ctl' } & (
 export type Loss = 'taken-back' | 'lost-link' | 'idle-released' | 'released';
 // The first acquire on a browser connection answers 'refused-step-up-required' with the single-use
 // challenge minted on that connection; both ids die with the connection that received them.
+// r3b: no `stepUpTargetId` ever crosses the wire — the server derives purpose and targetId itself.
 export type StepUpChallenge = {
   state: 'refused-step-up-required';
   epoch?: never;
   acquireChallengeId?: string;
-  stepUpTargetId?: string;
   // r3: single-use, 60 s; the only value the popup ever receives.
   startTicket?: string;
   ticketExpiresAtMs?: number;
@@ -147,18 +147,44 @@ interface Gap {
 
 // Display hint only (§2.4 step 0): the server decides; the UI uses it to pick its copy.
 // Carries channel 0: it belongs to the connection, not to a terminal.
+// r3b (review addendum): the browser reads the LATCH SET, not one scalar state, and
+// `stateGeneration` travels as a decimal string — never as a JS number.
+export interface ControlLatchSet {
+  readonly killed: boolean;
+  readonly quarantined: boolean;
+  readonly recoveryRequired: boolean;
+}
 export interface ConnStateHint {
   t: 'conn.state';
   ch: 0;
   mode: 'full' | 'restricted';
   controlGrant: boolean;
   grantExpiresAtMs?: number;
-  control: 'active' | 'killed' | 'quarantined' | 'recovery-required';
+  latches: ControlLatchSet;
   persisted: boolean;
+  stateGeneration?: string;
 }
 
-export type BrowserRecord = (Open & { nodeId: string }) | Resume | Input | Control | Close | Credit;
-export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit | ConnStateHint |
+// Recovery challenge request (§2.4 frozen recovery contract): connection-scoped, channel 0.
+export interface RecoverRequest {
+  t: 'ctl.recover';
+  ch: 0;
+  op: string;
+}
+export interface RecoverState {
+  t: 'ctl.recover.state';
+  ch: 0;
+  op: string;
+  state: string;
+  recoveryChallengeId?: string;
+  startTicket?: string;
+  stateGeneration?: string;
+  ticketExpiresAtMs?: number;
+  expiresAtMs?: number;
+}
+
+export type BrowserRecord = (Open & { nodeId: string }) | Resume | Input | Control | Close | Credit | RecoverRequest;
+export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit | ConnStateHint | RecoverState |
   { t: 'err'; ch: number; code: 'not-available' | 'protocol-error' | 'capacity'; retryable: boolean };
 export type BrowserFrame = BrowserMessage & { v: 1; s: number };
 export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit;
