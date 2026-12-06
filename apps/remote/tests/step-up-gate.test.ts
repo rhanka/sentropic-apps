@@ -34,7 +34,9 @@ function createFakePgPool() {
       }
       if (failWrites) throw new Error('db down');
       if (sql === stepUpJtiConsumeSql) {
-        const [jti, consumedAt, expiresAt] = values as [string, string, string];
+        const jti = values[0] as string;
+        const consumedAt = values[7] as string;
+        const expiresAt = values[8] as string;
         if (table.has(jti)) return { rows: [], rowCount: 0 };
         table.set(jti, { consumedAt, expiresAt });
         return { rows: [{ jti }], rowCount: 1 };
@@ -139,7 +141,9 @@ test('should consume a valid step-up proof once and refuse replays, mismatches, 
     targetId: 'site-1',
     expiresAtMs: clock.now() + 120_000,
   });
-  assert.deepEqual(await gate.consumeStepUpProof(req), { ok: true, jti: jtiA });
+  const resOk = await gate.consumeStepUpProof(req);
+  assert.equal(resOk.ok, true);
+  if (resOk.ok) assert.equal(resOk.jti, jtiA);
   assert.equal(pg.table.size, 1);
   assert.deepEqual(await gate.consumeStepUpProof(req), { ok: false, reason: 'step-up-already-consumed' });
 
@@ -163,7 +167,7 @@ test('should consume a valid step-up proof once and refuse replays, mismatches, 
   // 6. Store outage fails closed and invalidates readiness
   assert.equal(await store.isReady(), true);
   pg.setFail(true);
-  assert.deepEqual(await gate.consumeStepUpProof(req2), { ok: false, reason: 'step-up-required' });
+  assert.deepEqual(await gate.consumeStepUpProof(req2), { ok: false, reason: 'step-up-store-unavailable' });
   assert.equal(await store.isReady(), false);
   pg.setFail(false);
   assert.equal(await store.isReady(), true);

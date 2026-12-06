@@ -33,23 +33,89 @@ export interface AuditSinkPort<Receipt> {
   append(receipt: Receipt): Promise<void>;
 }
 
-export type StepUpRefusalReason =
+/** Frozen `@sentropic/auth-hono/site-login` 0.19.0 step-up contract types (MONDAY.md §2.4). */
+export type StepUpPurpose = 'operate-acquire' | 'enrol-approve' | 'anomaly-step-up';
+
+export type StepUpBinding =
+  | { readonly kind: 'connection'; readonly value: string }
+  | { readonly kind: 'pop-jkt'; readonly value: string };
+
+export interface ConsumedStepUpJtiRecord {
+  readonly siteSessionId: string;
+  readonly userId: string;
+  readonly purpose: StepUpPurpose;
+  readonly targetId: string;
+  readonly binding: StepUpBinding;
+  readonly consumedAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface StepUpAuthorization {
+  readonly jti: string;
+  readonly binding: StepUpBinding;
+  readonly expiresAt: number;
+}
+
+export type StepUpProofErrorCode =
   | 'step-up-required'
   | 'step-up-target-mismatch'
   | 'step-up-already-consumed'
-  | 'step-up-expired';
+  | 'step-up-expired'
+  | 'step-up-store-unavailable';
+
+export type StepUpRefusalReason = StepUpProofErrorCode;
 
 export interface StepUpConsumeRequest {
   readonly siteSessionId: string;
   readonly userId: string;
-  readonly purpose: 'operate-acquire';
+  readonly purpose: StepUpPurpose;
   readonly targetId: string;
+  readonly binding?: StepUpBinding;
+  readonly meshId?: 'remote-preprod' | 'remote-prod';
+  readonly tenantId?: 'sentropic';
+  readonly loginJti?: string;
 }
 
 export type StepUpConsumeResult =
-  | { readonly ok: true; readonly jti: string }
+  | {
+      readonly ok: true;
+      readonly jti: string;
+      readonly binding: StepUpBinding;
+      readonly expiresAtMs: number;
+      readonly authorization: StepUpAuthorization;
+    }
   | { readonly ok: false; readonly reason: StepUpRefusalReason };
 
 export interface StepUpGatePort {
   consumeStepUpProof(request: StepUpConsumeRequest): Promise<StepUpConsumeResult>;
+  isAvailable?(): boolean | Promise<boolean>;
+}
+
+export interface ConnectionControlGrant {
+  readonly jti: string;
+  readonly connectionId: string;
+  readonly siteSessionId: string;
+  readonly userId: string;
+  readonly meshId: string;
+  readonly tenantId: string;
+  readonly grantedAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+/** Canonical targetId builder for connection-bound `operate-acquire` step-up. */
+export function buildOperateAcquireTargetId(
+  meshId: string,
+  connectionId: string,
+  acquireChallengeId: string,
+): string {
+  return `${meshId}:${connectionId}:${acquireChallengeId}`;
+}
+
+/** Canonical targetId builder for 2FA-gated kill reactivation and quarantine recovery. */
+export function buildRecoveryTargetId(
+  meshId: string,
+  kind: 'reactivate' | 'unquarantine',
+  challengeId: string,
+): string {
+  return `${meshId}:${kind}:${challengeId}`;
 }

@@ -1,38 +1,38 @@
+import { readFileSync } from 'node:fs';
 import pg from 'pg';
 import type { BrokerClock } from '../broker/protocol.ts';
 import { systemClock } from '../broker/protocol.ts';
 import type {
+  ConsumedStepUpJtiRecord,
+  StepUpBinding,
   StepUpConsumeRequest,
   StepUpConsumeResult,
   StepUpGatePort,
+  StepUpPurpose,
 } from '../ports/remote.ts';
 
 /**
- * Schema DDL for single-use step-up proof consumption (Option B).
- * Applied by the migration role; the app inserts once per consumed `jti`.
+ * Schema DDL for single-use step-up proof consumption and durable control state.
+ * Sourced directly from `apps/remote/deploy/sql/step-up-schema.sql`.
  */
-export const stepUpJtiSchemaSql = `
-create schema if not exists remote;
-
-create table if not exists remote.step_up_jti (
-  jti uuid primary key,
-  consumed_at timestamptz not null default now(),
-  expires_at timestamptz not null
-);
-
-create index if not exists step_up_jti_expires_at_idx
-  on remote.step_up_jti (expires_at);
-`.trim();
+export const stepUpJtiSchemaSql = readFileSync(
+  new URL('../../deploy/sql/step-up-schema.sql', import.meta.url),
+  'utf8',
+).trim();
 
 /**
  * Atomic single-use consumption: exactly one caller inserts a given `jti` and
  * receives a row back; every replay or concurrent race gets zero rows.
  */
 export const stepUpJtiConsumeSql =
-  'insert into remote.step_up_jti (jti, consumed_at, expires_at) ' +
-  'values ($1::uuid, $2::timestamptz, $3::timestamptz) ' +
+  'insert into remote.step_up_jti ' +
+  '(jti, site_session_id, user_id, purpose, target_id, binding_kind, binding_value, consumed_at, expires_at) ' +
+  'values ($1::uuid, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz) ' +
   'on conflict (jti) do nothing ' +
   'returning jti';
+
+export const stepUpJtiSchemaCheckSql =
+  "select to_regclass('remote.step_up_jti') is not null as exists";
 
 export const stepUpJtiPruneSql =
   'delete from remote.step_up_jti where expires_at <= $1::timestamptz';
@@ -40,14 +40,29 @@ export const stepUpJtiPruneSql =
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const queryTimeoutMs = 5_000;
 const readinessCacheMs = 10_000;
+const maxAuthTimeAgeSec = 300;
+const authTimeClockSlackSec = 5;
 
 export interface StepUpProof {
   readonly jti: string;
   readonly siteSessionId: string;
   readonly userId: string;
-  readonly purpose: string;
+  readonly purpose: StepUpPurpose | string;
   readonly targetId: string;
   readonly expiresAtMs: number;
+  /** Optional upper bound for the resulting connection grant (defaults to expiresAtMs). */
+  readonly authorizationExpiresAtMs?: number;
+  readonly binding?: StepUpBinding;
+  readonly meshId?: string;
+  readonly tenantId?: string;
+  /** Optional login JTI carried on the site session; reuse is rejected (SAT-03). */
+  readonly loginJti?: string;
+  /** Optional OIDC `auth_time` (epoch seconds) and step-up issue time (epoch ms). */
+  readonly authTime?: number;
+  readonly issuedAtMs?: number;
+  /** Optional OIDC assurance claims checked when supplied by the proof source. */
+  readonly acr?: string;
+  readonly amr?: readonly string[];
 }
 
 /**
@@ -56,11 +71,16 @@ export interface StepUpProof {
  */
 export interface StepUpProofSource {
   readProof(request: StepUpConsumeRequest): Promise<StepUpProof | null>;
+  isAvailable?(): boolean | Promise<boolean>;
 }
 
 export interface StepUpJtiStore {
   /** Atomically consumes `jti` once; returns `true` only on the first insert. */
-  consumeOnce(jti: string, expiresAtMs: number): Promise<boolean>;
+  consumeOnce(jti: string, expiresAtMs: number, record?: ConsumedStepUpJtiRecord): Promise<boolean>;
+  /** Frozen `@sentropic/auth-hono@0.19.0` `StepUpJtiStore` adapter method. */
+  markConsumed?(jti: string, record?: ConsumedStepUpJtiRecord): Promise<boolean>;
+  schemaCompatible?(): boolean | Promise<boolean>;
+  pruneExpired?(): Promise<number>;
   isReady(): boolean | Promise<boolean>;
   close?(): Promise<void>;
 }
@@ -104,19 +124,48 @@ export class PgStepUpJtiStore implements StepUpJtiStore {
     return ready;
   }
 
-  async consumeOnce(jti: string, expiresAtMs: number): Promise<boolean> {
+  async schemaCompatible(): Promise<boolean> {
+    try {
+      const result = await this.#pool.query<{ exists?: boolean }>(stepUpJtiSchemaCheckSql);
+      return result.rows[0]?.exists === true;
+    } catch {
+      this.#readiness = undefined;
+      return false;
+    }
+  }
+
+  async consumeOnce(
+    jti: string,
+    expiresAtMs: number,
+    record?: ConsumedStepUpJtiRecord,
+  ): Promise<boolean> {
     if (!uuidPattern.test(jti) || !Number.isFinite(expiresAtMs)) {
       throw new TypeError('Invalid step-up JTI or expiration');
     }
-    const consumedAt = new Date(this.#now()).toISOString();
-    const expiresAt = new Date(expiresAtMs).toISOString();
+    const consumedAt = new Date(record?.consumedAtMs ?? this.#now()).toISOString();
+    const expiresAt = new Date(record?.expiresAtMs ?? expiresAtMs).toISOString();
     try {
-      const result = await this.#pool.query(stepUpJtiConsumeSql, [jti.toLowerCase(), consumedAt, expiresAt]);
+      const result = await this.#pool.query(stepUpJtiConsumeSql, [
+        jti.toLowerCase(),
+        record?.siteSessionId ?? null,
+        record?.userId ?? null,
+        record?.purpose ?? null,
+        record?.targetId ?? null,
+        record?.binding.kind ?? null,
+        record?.binding.value ?? null,
+        consumedAt,
+        expiresAt,
+      ]);
       return result.rows.length === 1;
     } catch (error) {
       this.#readiness = undefined;
       throw error;
     }
+  }
+
+  async markConsumed(jti: string, record?: ConsumedStepUpJtiRecord): Promise<boolean> {
+    const expiresAtMs = record?.expiresAtMs ?? (this.#now() + 8 * 60 * 60_000);
+    return this.consumeOnce(jti, expiresAtMs, record);
   }
 
   async pruneExpired(): Promise<number> {
@@ -142,6 +191,7 @@ export class PgStepUpJtiStore implements StepUpJtiStore {
 /** Fail-closed proof source used until `@sentropic/auth-hono` 0.19.0 is wired. */
 export function createUnavailableStepUpProofSource(): StepUpProofSource {
   return {
+    isAvailable: () => false,
     readProof: async () => null,
   };
 }
@@ -152,10 +202,35 @@ export interface StepUpGateOptions {
   readonly clock?: BrokerClock;
 }
 
+function validBinding(binding: StepUpBinding | undefined): binding is StepUpBinding {
+  return binding !== undefined &&
+    (binding.kind === 'connection' || binding.kind === 'pop-jkt') &&
+    typeof binding.value === 'string' &&
+    binding.value.length > 0;
+}
+
+function isPasskeyFresh(proof: StepUpProof): boolean {
+  if (proof.acr !== undefined && proof.acr !== 'passkey-fresh' &&
+      proof.acr !== 'urn:sentropic:loa:passkey-fresh') {
+    return false;
+  }
+  if (proof.amr !== undefined) {
+    const set = new Set(proof.amr);
+    if (!set.has('hwk') || !set.has('user') || !set.has('mfa')) return false;
+  }
+  return true;
+}
+
 export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
   const clock = options.clock ?? systemClock;
   return {
+    isAvailable: () => options.proofSource.isAvailable?.() ?? true,
+
     async consumeStepUpProof(request: StepUpConsumeRequest): Promise<StepUpConsumeResult> {
+      const effectiveBinding: StepUpBinding = request.binding ?? { kind: 'connection', value: request.siteSessionId };
+      if (!validBinding(effectiveBinding)) {
+        return { ok: false, reason: 'step-up-required' };
+      }
       let proof: StepUpProof | null;
       try {
         proof = await options.proofSource.readProof(request);
@@ -165,25 +240,79 @@ export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
       if (!proof || !uuidPattern.test(proof.jti)) {
         return { ok: false, reason: 'step-up-required' };
       }
+      const normalizedJti = proof.jti.toLowerCase();
+      // Reject reuse of the initial site login JTI (SAT-03).
+      const loginJti = request.loginJti ?? proof.loginJti;
+      if (loginJti && normalizedJti === loginJti.toLowerCase()) {
+        return { ok: false, reason: 'step-up-already-consumed' };
+      }
+      if (!isPasskeyFresh(proof)) {
+        return { ok: false, reason: 'step-up-required' };
+      }
       if (proof.purpose !== request.purpose ||
           proof.targetId !== request.targetId ||
           proof.siteSessionId !== request.siteSessionId ||
           proof.userId !== request.userId) {
         return { ok: false, reason: 'step-up-target-mismatch' };
       }
-      if (!Number.isFinite(proof.expiresAtMs) || proof.expiresAtMs <= clock.now()) {
+      if (proof.binding &&
+          (proof.binding.kind !== effectiveBinding.kind || proof.binding.value !== effectiveBinding.value)) {
+        return { ok: false, reason: 'step-up-target-mismatch' };
+      }
+      if (proof.tenantId !== undefined && request.tenantId !== undefined && proof.tenantId !== request.tenantId) {
+        return { ok: false, reason: 'step-up-target-mismatch' };
+      }
+      if (proof.meshId !== undefined && request.meshId !== undefined && proof.meshId !== request.meshId) {
+        return { ok: false, reason: 'step-up-target-mismatch' };
+      }
+      const nowMs = clock.now();
+      if (!Number.isFinite(proof.expiresAtMs) || proof.expiresAtMs <= nowMs) {
         return { ok: false, reason: 'step-up-expired' };
       }
+      if (proof.authTime !== undefined) {
+        const nowSec = Math.floor(nowMs / 1000);
+        if (!Number.isFinite(proof.authTime) ||
+            proof.authTime > nowSec + authTimeClockSlackSec ||
+            nowSec - proof.authTime > maxAuthTimeAgeSec) {
+          return { ok: false, reason: 'step-up-expired' };
+        }
+        if (proof.issuedAtMs !== undefined) {
+          const issuedSec = Math.floor(proof.issuedAtMs / 1000);
+          if (proof.authTime < issuedSec - authTimeClockSlackSec) {
+            return { ok: false, reason: 'step-up-expired' };
+          }
+        }
+      }
+      const record: ConsumedStepUpJtiRecord = {
+        siteSessionId: request.siteSessionId,
+        userId: request.userId,
+        purpose: request.purpose,
+        targetId: request.targetId,
+        binding: effectiveBinding,
+        consumedAtMs: nowMs,
+        expiresAtMs: proof.expiresAtMs,
+      };
       let consumed: boolean;
       try {
-        consumed = await options.jtiStore.consumeOnce(proof.jti, proof.expiresAtMs);
+        consumed = await options.jtiStore.consumeOnce(normalizedJti, proof.expiresAtMs, record);
       } catch {
-        return { ok: false, reason: 'step-up-required' };
+        return { ok: false, reason: 'step-up-store-unavailable' };
       }
       if (!consumed) {
         return { ok: false, reason: 'step-up-already-consumed' };
       }
-      return { ok: true, jti: proof.jti.toLowerCase() };
+      const grantExpiresAt = proof.authorizationExpiresAtMs ?? proof.expiresAtMs;
+      return {
+        ok: true,
+        jti: normalizedJti,
+        binding: effectiveBinding,
+        expiresAtMs: grantExpiresAt,
+        authorization: {
+          jti: normalizedJti,
+          binding: effectiveBinding,
+          expiresAt: grantExpiresAt,
+        },
+      };
     },
   };
 }

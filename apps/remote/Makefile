@@ -19,7 +19,7 @@ test-remote-smoke: TEST_PATTERN := *smoke*
 
 # Remote append-only audit witness. Uses its own container, network and
 # credentials so it never touches the Pages database project.
-REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts
+REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts apps/remote/tests/step-up-pg.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 REMOTE_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
 
