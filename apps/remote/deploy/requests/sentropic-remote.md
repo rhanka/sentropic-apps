@@ -50,3 +50,8 @@ Destination for conductor review `poc-k8s:requests/`. This draft is staged in
   adapters, migration Job and platform receipt. The k8s conductor owns applying
   the qualified RM-Q workload after the required approvals. stp-apps produces
   the render and review receipt.
+- The stp-apps-side rollback runbook (r4 §3.6 governed client neutralization,
+  session invalidation, seven-unit sequence, Wave 3 rehearsal), the mandatory
+  workstation detachment (§4.4) and the clock-qualification wiring live in
+  `apps/remote/deploy/ROLLBACK-r4.md` and must be reviewed with the manifests
+  before any shared apply.
