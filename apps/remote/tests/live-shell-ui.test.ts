@@ -7,7 +7,9 @@ import { mountRemote } from '../src/ui/catalogue/index.ts';
 import type { ConnectionState } from '../src/ui/catalogue/index.ts';
 import { bootstrapRemoteShell } from '../src/ui/shell/app.ts';
 import type { RemoteShellSessionInfo } from '../src/ui/shell/app.ts';
-import { address, browserFixture, button, opened, snapshotEnd, snapshotPart, work } from './fixtures/ui/browser.ts';
+import {
+  address, assertCspCleanHtml, assertNoDomHtmlSinks, browserFixture, button, opened, snapshotEnd, snapshotPart, work,
+} from './fixtures/ui/browser.ts';
 
 const sessionOk: RemoteShellSessionInfo = {
   userId: 'owner-1', email: 'owner@sent-tech.ca', tenantId: 'sentropic', expiresAt: 1_900_000_000_000,
@@ -135,8 +137,24 @@ test('should reconnect with bounded backoff, confirm Stop all, and build CSP-cle
   const distUi = fileURLToPath(new URL('../dist/ui/', import.meta.url));
   for (const file of ['index.html', 'assets/app.js', 'assets/remote.css', 'assets/xterm.css']) assert.ok(existsSync(distUi + file));
   const html = readFileSync(distUi + 'index.html', 'utf8');
-  assert.match(html, /href="\/assets\/xterm\.css"[\s\S]*href="\/assets\/remote\.css"[\s\S]*src="\/assets\/app\.js"/);
-  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>|<script[^>]*>[^<]+<\/script>|\bstyle\s*=|<style\b|\bon[a-z]+\s*=/i);
+  await assertCspCleanHtml(html, {
+    scripts: ['/assets/app.js'],
+    stylesheets: ['/assets/xterm.css', '/assets/remote.css'],
+  });
+  assertNoDomHtmlSinks(readFileSync(distUi + 'assets/app.js', 'utf8'));
+  // Negative fixtures proving the parsed CSP check rejects attribute-quoted/inline/event payloads.
+  for (const hostile of [
+    '<!doctype html><html><head><link rel="stylesheet" href="/assets/xterm.css"><link rel="stylesheet" href="/assets/remote.css"><script type="module" src="/assets/app.js" data-x="&quot;>&lt;/script&gt;&lt;script&gt;alert(1)"></script></head><body></body></html>',
+    '<!doctype html><html><head><link rel="stylesheet" href="/assets/xterm.css"><link rel="stylesheet" href="/assets/remote.css"><script type="module" src="/assets/app.js">alert(1)</script></head><body></body></html>',
+    '<!doctype html><html><head><link rel="stylesheet" href="/assets/xterm.css"><link rel="stylesheet" href="/assets/remote.css"><script type="module" src="/assets/app.js"></script></head><body onclick="alert(1)"></body></html>',
+    '<!doctype html><html><head><link rel="stylesheet" href="/assets/xterm.css"><link rel="stylesheet" href="/assets/remote.css"><script type="module" src="/assets/app.js"></script></head><body style="color:red"></body></html>',
+  ]) {
+    await assert.rejects(() => assertCspCleanHtml(hostile, {
+      scripts: ['/assets/app.js'],
+      stylesheets: ['/assets/xterm.css', '/assets/remote.css'],
+    }));
+  }
+  assert.throws(() => assertNoDomHtmlSinks('el.innerHTML = x;'));
 });
 test('should keep open terminal across reconnect, send resume from last seq and reconcile remap', async (t) => {
   const fixture = desktopFixture();

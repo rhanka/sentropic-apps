@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { Window } from 'happy-dom';
 import type { BrowserFrame, BrowserRecord } from '../../../src/broker/protocol.ts';
 import type { CatalogueRow } from '../../../src/catalogue/read-model.ts';
@@ -83,3 +84,53 @@ export const opened = {
 
 export const ansiOutput = '\x1b[2J\x1b[1;1H\x1b[1;38;2;240;160;20mBUILD\x1b[0m\r\n✅ ready\r\n\x1b[?25l';
 export const hostileOutput = '\x1b]52;c;Y2xpcGJvYXJk\x07\x1b]52;c;?\x1b\\\x1b[6n\x1b[>c\x1b]11;?\x07';
+
+export async function assertCspCleanHtml(
+  html: string,
+  expected: { readonly scripts: readonly string[]; readonly stylesheets: readonly string[] },
+): Promise<void> {
+  const win = new Window({ url: 'https://remote.example/' });
+  try {
+    const doc = new win.DOMParser().parseFromString(html, 'text/html');
+    assert.equal(doc.querySelectorAll('style').length, 0, 'Unexpected <style> element');
+    const scripts = [...doc.querySelectorAll('script')];
+    assert.equal(scripts.length, expected.scripts.length, 'Unexpected <script> count');
+    assert.deepEqual(
+      scripts.map((el) => el.getAttribute('src')),
+      [...expected.scripts],
+      'Unexpected <script src> list',
+    );
+    for (const script of scripts) {
+      assert.equal(script.textContent?.trim() ?? '', '', 'Inline script content forbidden');
+      assert.equal(script.getAttribute('type'), 'module', 'Script must use type="module"');
+      const attrNames = [...script.attributes].map((attr) => attr.name.toLowerCase()).sort();
+      assert.deepEqual(attrNames, ['src', 'type'], 'Unexpected attributes on <script>');
+    }
+    const links = [...doc.querySelectorAll('link')];
+    for (const link of links) {
+      assert.equal(link.getAttribute('rel'), 'stylesheet', 'Unexpected <link rel>');
+    }
+    assert.deepEqual(
+      links.map((el) => el.getAttribute('href')),
+      [...expected.stylesheets],
+      'Unexpected stylesheet <link href> list',
+    );
+    for (const el of [...doc.querySelectorAll('*')]) {
+      for (const attr of [...el.attributes]) {
+        const name = attr.name.toLowerCase();
+        assert.equal(name.startsWith('on'), false, `Inline event handler attribute forbidden: ${name}`);
+        assert.notEqual(name, 'style', 'Inline style attribute forbidden');
+        if (name === 'href' || name === 'src' || name === 'action') {
+          const val = attr.value.trim().toLowerCase();
+          assert.equal(val.startsWith('javascript:') || val.startsWith('data:'), false, `Unsafe URL scheme in ${name}`);
+        }
+      }
+    }
+  } finally {
+    await win.happyDOM.close();
+  }
+}
+
+export function assertNoDomHtmlSinks(bundleJs: string): void {
+  assert.doesNotMatch(bundleJs, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/);
+}

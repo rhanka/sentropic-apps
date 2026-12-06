@@ -23,7 +23,9 @@ import {
 } from '../src/ui/step-up/port.ts';
 import type { StepUpBroadcastChannel, StepUpPopupHandle } from '../src/ui/step-up/port.ts';
 import { completeStepUpReturn } from '../src/ui/step-up/return.ts';
-import { address, browserFixture, button, opened, snapshotEnd, snapshotPart, work } from './fixtures/ui/browser.ts';
+import {
+  address, assertCspCleanHtml, assertNoDomHtmlSinks, browserFixture, button, opened, snapshotEnd, snapshotPart, work,
+} from './fixtures/ui/browser.ts';
 
 interface RecordedFetch {
   url: string;
@@ -673,6 +675,9 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
   assert.ok(existsSync(distUi + 'step-up-return.html'));
   assert.ok(existsSync(distUi + 'assets/step-up-return.js'));
   const returnHtml = readFileSync(distUi + 'step-up-return.html', 'utf8');
-  assert.match(returnHtml, /href="\/assets\/remote\.css"[\s\S]*src="\/assets\/step-up-return\.js"/);
-  assert.doesNotMatch(returnHtml, /<script(?![^>]*\bsrc=)[^>]*>|<script[^>]*>[^<]+<\/script>|\bstyle\s*=|<style\b|\bon[a-z]+\s*=/i);
+  await assertCspCleanHtml(returnHtml, {
+    scripts: ['/assets/step-up-return.js'],
+    stylesheets: ['/assets/remote.css'],
+  });
+  assertNoDomHtmlSinks(readFileSync(distUi + 'assets/step-up-return.js', 'utf8'));
 });

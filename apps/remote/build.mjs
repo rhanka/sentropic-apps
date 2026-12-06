@@ -4,9 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const app = fileURLToPath(new URL('./', import.meta.url));
+const distUi = new URL('./dist/ui/', import.meta.url);
 const distAssets = new URL('./dist/ui/assets/', import.meta.url);
 const require = createRequire(import.meta.url);
 
+await mkdir(distUi, { recursive: true });
 await mkdir(distAssets, { recursive: true });
 await build({
   absWorkingDir: app,
