@@ -148,7 +148,7 @@ function harness(options: HarnessOptions = {}) {
 function connState(latches: { killed: boolean; quarantined: boolean; recoveryRequired: boolean }, extra: Record<string, unknown> = {}) {
   return {
     t: 'conn.state', ch: 0, mode: 'restricted', control: controlSummaryOf(latches), controlGrant: false,
-    latches, recoveryAvailable: false, brokerFencePending: false, persisted: true,
+    latches, recoveryAvailable: true, brokerFencePending: false, persisted: true,
     ...extra,
   } as const;
 }
@@ -346,6 +346,47 @@ test('should clear a pending recovery ceremony when a restrictive latch lands on
   assert.equal(h.calls.length, callsBefore, 'no recovery execute after a restrictive transition');
   assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 0);
   assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0);
+});
+
+test('should show the predecessor-barrier state and keep recovery controls disabled while recoveryAvailable is false', async (t) => {
+  const h = harness();
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+
+  // Barrier pending with no durable latch: the banner still shows the distinct waiting state.
+  socket.emit(connState(noLatches, {
+    mode: 'full', control: 'active', controlGrant: true, recoveryAvailable: false,
+    brokerFencePending: true, persisted: true, stateGeneration: '41',
+  }));
+  let banner = h.fixture.root.querySelector<HTMLElement>('.remote-latch-banner')!;
+  assert.equal(banner.hidden, false, 'the barrier state renders even without a latch');
+  assert.match(banner.textContent!, /Attente de l’expiration de l’autorité du broker précédent/);
+  assert.match(banner.textContent!, /Récupération indisponible/);
+
+  // Barrier pending on top of the recovery-required latch: recovery buttons are disabled...
+  socket.emit(connState(recoveryRequired, {
+    control: 'recovery-required', recoveryAvailable: false, brokerFencePending: true,
+  }));
+  banner = h.fixture.root.querySelector<HTMLElement>('.remote-latch-banner')!;
+  assert.match(banner.textContent!, /Attente de l’expiration de l’autorité du broker précédent/);
+  const resume = button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']);
+  assert.equal(resume.disabled, true, 'recovery control disabled while recoveryAvailable is false');
+  // ...while the emergency keep-stopped / revoke-key controls stay available.
+  assert.equal(button(h.fixture.root, recoveryDialogCopy.keepStopped).disabled, false);
+  assert.equal(button(h.fixture.root, recoveryDialogCopy.revokeKey).disabled, false);
+  resume.click();
+  assert.equal(h.popups.length, 0, 'no ceremony starts while the barrier is pending');
+  assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'ctl.recover').length, 0);
+
+  // The barrier completes: the hint re-enables the recovery controls (the server still decides).
+  socket.emit(connState(recoveryRequired, {
+    control: 'recovery-required', recoveryAvailable: true, brokerFencePending: false, stateGeneration: '42',
+  }));
+  banner = h.fixture.root.querySelector<HTMLElement>('.remote-latch-banner')!;
+  assert.equal(banner.hidden, false, 'the latch banner is still up');
+  assert.equal(banner.textContent!.includes('broker précédent'), false, 'the barrier state cleared');
+  assert.equal(button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).disabled, false);
 });
 
 test('should post keep-stopped and revoke-key from the recovery-required dialog', async (t) => {

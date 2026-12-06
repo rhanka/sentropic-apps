@@ -198,13 +198,14 @@ export async function bootstrapRemoteShell(
     killFacts.hidden = false;
   }
 
-  // Renders the latch set of `conn.state` (display hint only, zero trust).
+  // Renders the latch set of `conn.state` (display hint only, zero trust). r4: every effective
+  // latch is listed separately, and the predecessor-barrier hint gets its own distinct state.
   function renderConnState(hint: ConnState) {
     connHint = hint;
     latchBanner.replaceChildren();
     const latches = hint.latches;
     const anyLatch = hasRestrictiveLatch(latches);
-    if (!anyLatch && hint.persisted) {
+    if (!anyLatch && hint.persisted && !hint.brokerFencePending) {
       latchBanner.hidden = true;
       return;
     }
@@ -216,6 +217,12 @@ export async function bootstrapRemoteShell(
       latchBanner.append(recoveryButton('resume-after-unclean'));
       latchBanner.append(action(latchBanner, recoveryDialogCopy.keepStopped, () => { void postKill(false); }));
       latchBanner.append(action(latchBanner, recoveryDialogCopy.revokeKey, () => { void postKill(true); }));
+    }
+    // r4 §4.3.9: distinct « waiting for the previous broker authority to expire » state while the
+    // predecessor-fencing barrier has not completed. Display hint, not client-side authorization.
+    if (hint.brokerFencePending) {
+      latchBanner.append(latchLine(latchBannerCopy.brokerFencePending));
+      if (!hint.recoveryAvailable) latchBanner.append(latchLine(latchBannerCopy.recoveryUnavailable));
     }
     if (!hint.persisted) {
       const danger = doc.createElement('p');
@@ -237,7 +244,11 @@ export async function bootstrapRemoteShell(
   }
 
   function recoveryButton(op: RecoveryOp): HTMLButtonElement {
-    return action(latchBanner, recoveryButtonLabels[op], () => { startRecovery(op); });
+    const buttonEl = action(latchBanner, recoveryButtonLabels[op], () => { startRecovery(op); });
+    // r4: recovery controls stay disabled while recoveryAvailable is false (e.g. during the
+    // predecessor barrier). The hint never authorizes anything; the server re-checks anyway.
+    buttonEl.disabled = !(connHint?.recoveryAvailable ?? true);
+    return buttonEl;
   }
 
   function postKill(revokeKey: boolean): Promise<void> {
@@ -270,6 +281,12 @@ export async function bootstrapRemoteShell(
   // then the frozen endpoint. A recovery never retries an acquire and never restores a grant.
   function startRecovery(op: RecoveryOp) {
     if (disposed || signedOut || recoveryRequest) return;
+    // r4 display hint: while recoveryAvailable is false (predecessor barrier pending) no
+    // recovery ceremony starts. The server independently refuses with recovery-unavailable.
+    if (connHint && !connHint.recoveryAvailable) {
+      status.textContent = latchBannerCopy.recoveryUnavailable;
+      return;
+    }
     const request = new AbortController();
     recoveryRequest = request;
     currentRecoveryOp = op;
