@@ -734,6 +734,11 @@ export class RemoteBroker {
         return;
       case 'term.ctl':
         if (channel && sameTerminal(channel, record)) this.#control(channel, record);
+        else if (channel?.identity && !sameTerminal(channel, record)) {
+          // §7 item 6: a term.* that does not match the current row's
+          // (generation, incarnation) is answered stale-incarnation.
+          this.#sendBrowser(browser, { t: 'err', ch: record.ch, code: 'stale-incarnation', retryable: false });
+        }
         return;
       case 'term.in':
         this.#input(browser, channel, record);
@@ -1143,7 +1148,13 @@ export class RemoteBroker {
     };
     const optIn = evaluateOptIn(this.#optInOf(channel.node.attachment), terminal);
     if (!optIn.ok) {
-      this.#sendBrowser(browser, { t: 'err', ch: channel.ch, code: 'excluded', retryable: false });
+      // §7 item 6: a term.* that does not match the current row's
+      // (generation, incarnation) is `stale-incarnation`; an absent sid is
+      // `excluded`.
+      this.#sendBrowser(browser, {
+        t: 'err', ch: channel.ch, code: optIn.reason === 'stale-incarnation' ? 'stale-incarnation' : 'excluded',
+        retryable: false,
+      });
       return;
     }
     let allowed = false;
@@ -1672,6 +1683,28 @@ export class RemoteBroker {
       return refuseAndRelease('audit-unavailable', opId);
     }
     if (!this.#accepting || channel.lease !== lease || channel.mapping !== mapping || !mapping.opened) {
+      // SAT-16: torn down while the intent was in flight (kill, logout,
+      // opt-out, lease loss) — zero bytes forwarded, and the outcome is
+      // recorded refused so reconciliation never replays the frame.
+      lease.pending.delete(outbound.inSeq);
+      lease.pendingBytes = Math.max(0, lease.pendingBytes - bytes);
+      auditGate.recordOutcome('term-in-outcome', {
+        opId,
+        outcome: 'refused',
+        reason: 'revoked-during-audit-wait',
+        nodeId: channel.node.attachment.nodeId,
+        sid: channel.sid,
+        epoch: lease.epoch,
+        inSeq: outbound.inSeq,
+        origin: outbound.origin,
+        byteCount: bytes,
+        connectionId: browser.id,
+      });
+      if (browser.socket && channel.browserReady) {
+        this.#sendBrowser(browser, {
+          t: 'term.in.ack', ch: channel.ch, inSeq: outbound.inSeq, result: 'refused', reason: 'revoked-during-audit-wait',
+        });
+      }
       return;
     }
     // §4.3.2 / SAT-16: the full mutate predicate is re-evaluated here and the
@@ -1680,10 +1713,16 @@ export class RemoteBroker {
     // therefore forwards zero bytes.
     const lateMutate = this.#mutateDecision(browser, channel, 1);
     if (!lateMutate.ok) {
+      // SAT-16: a kill, lease deadline, opt-out or logout that landed during
+      // the audit wait is reported as revoked-during-audit-wait.
       return refuseAndRelease(
         lateMutate.reason === 'lease-expired'
           ? 'timebox-expired'
-          : lateMutate.reason === 'not-controller' ? 'revoked-during-audit-wait' : this.#refusalReason(lateMutate),
+          : lateMutate.reason === 'killed' || lateMutate.reason === 'node-quarantined' ||
+              lateMutate.reason === 'recovery-required' || lateMutate.reason === 'not-controller' ||
+              lateMutate.reason === 'stale-incarnation' || lateMutate.reason === 'not-opted-in'
+            ? 'revoked-during-audit-wait'
+            : this.#refusalReason(lateMutate),
         opId,
       );
     }
