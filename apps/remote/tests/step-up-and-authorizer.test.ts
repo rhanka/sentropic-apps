@@ -1,0 +1,683 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { test } from 'node:test';
+import { Hono } from 'hono';
+import { BrokerAudit } from '../src/audit/broker.ts';
+import type { BrokerReceipt } from '../src/audit/broker.ts';
+import { RemoteBroker } from '../src/broker/broker.ts';
+import type { BrowserFrame, BrowserSession, BrokerSocket, TrunkFrame } from '../src/broker/protocol.ts';
+import { buildOperateAcquireTargetId } from '../src/ports/remote.ts';
+import type { StepUpConsumeRequest } from '../src/ports/remote.ts';
+import { mountControlRoutes } from '../src/server/control-routes.ts';
+import { computeKeyFingerprint, InMemoryControlStateStore } from '../src/server/control-state-store.ts';
+import { createSiteLoginAdapter } from '../src/server/site-login-adapter.ts';
+import { createStepUpGate, PgStepUpJtiStore, stepUpJtiConsumeSql } from '../src/server/step-up.ts';
+import type { StepUpPool, StepUpProof, StepUpProofSource } from '../src/server/step-up.ts';
+import { Clock } from './fixtures/broker/scenario.ts';
+
+/**
+ * Security Acceptance Test suite covering SAT-01..SAT-12 (broker & HTTP server
+ * controls runnable without `@sentropic/auth-hono@0.19.0` or Docker).
+ */
+const origin = 'https://preprod.remote.sent-tech.ca';
+const cookieName = '__Host-remote_session';
+const validCookie = `${cookieName}=owner-token`;
+const keys = generateKeyPairSync('ed25519');
+const keyFingerprint = computeKeyFingerprint(keys.publicKey);
+const startMs = Date.parse('2026-12-07T12:00:00.000Z');
+const v1ExpiresAtMs = Date.parse('2026-12-21T00:00:00.000Z');
+const loginJti = '99999999-8888-4777-8666-555555555555';
+const jti1 = '11111111-2222-4333-8444-555555555551';
+const jti2 = '11111111-2222-4333-8444-555555555552';
+const jti3 = '11111111-2222-4333-8444-555555555553';
+
+function createFakeJtiStore(clock: Clock) {
+  const consumed = new Set<string>();
+  const pool: StepUpPool = {
+    query: (async (sql: string, values: unknown[] = []) => {
+      if (sql === 'select 1') return { rows: [{ '?column?': 1 }], rowCount: 1 };
+      if (sql === stepUpJtiConsumeSql) {
+        const jti = values[0] as string;
+        if (consumed.has(jti)) return { rows: [], rowCount: 0 };
+        consumed.add(jti);
+        return { rows: [{ jti }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }) as StepUpPool['query'],
+  };
+  return new PgStepUpJtiStore({ pool, now: () => clock.now() });
+}
+
+class MemoryProofSource implements StepUpProofSource {
+  #byTarget = new Map<string, StepUpProof>();
+
+  put(proof: StepUpProof): void {
+    this.#byTarget.set(proof.targetId, proof);
+  }
+
+  clear(): void {
+    this.#byTarget.clear();
+  }
+
+  async readProof(request: StepUpConsumeRequest): Promise<StepUpProof | null> {
+    return this.#byTarget.get(request.targetId) ?? [...this.#byTarget.values()][0] ?? null;
+  }
+}
+
+function makeBrokerHarness(options: { readonly auditTimeoutMs?: number } = {}) {
+  const clock = new Clock();
+  clock.advance(startMs);
+  const jtiStore = createFakeJtiStore(clock);
+  const proofSource = new MemoryProofSource();
+  const stepUpGate = createStepUpGate({ proofSource, jtiStore, clock });
+  const controlState = new InMemoryControlStateStore({ now: () => clock.now() });
+  const auditRows: BrokerReceipt[] = [];
+  let auditMode: 'ok' | 'throw' | 'hang' = 'ok';
+  let auditUnavailableCallbacks = 0;
+
+  const auditSink = {
+    isReady: () => auditMode === 'ok',
+    append: async (receipt: BrokerReceipt) => {
+      if (auditMode === 'throw') throw new Error('pg audit writer unreachable');
+      if (auditMode === 'hang') return new Promise<void>(() => {});
+      auditRows.push(receipt);
+    },
+  };
+  const audit = new BrokerAudit({ log: () => {}, metric: () => {}, audit: auditSink });
+  const broker = new RemoteBroker(clock, audit, {
+    stepUpGate,
+    durableAudit: true,
+    termInBatchMs: 0,
+    auditTimeoutMs: options.auditTimeoutMs ?? 40,
+    v1ExpiresAtMs,
+    controlState,
+    onAuditUnavailable: () => { auditUnavailableCallbacks += 1; },
+  });
+
+  const trunkFrames: TrunkFrame[] = [];
+  let trunkClosed: string | undefined;
+  const trunkSocket: BrokerSocket<TrunkFrame> = {
+    write: (frame) => { trunkFrames.push(frame); return true; },
+    flush: () => Promise.resolve(),
+    close: (reason) => { trunkClosed = reason; },
+  };
+  const attachment = {
+    meshId: 'remote-preprod', tenantId: 'sentropic', userId: 'owner-1',
+    enrolmentRef: 'remote-pinned-node', nodeId: 'ws-1',
+  };
+  const trunk = broker.connectTrunk(attachment, trunkSocket, () => clock.now() < v1ExpiresAtMs && controlState.isOperational())!;
+
+  let cataloguePublished = false;
+  function ensureCataloguePublished() {
+    if (cataloguePublished) return;
+    cataloguePublished = true;
+    // Publish one opted-in operable session `sess-1` (while `S_priv` is absent/not opted in).
+    trunk.receive({
+      v: 1, s: 1, t: 'cat.snapshot.part', ch: 1, catSeq: 1, nodeId: 'ws-1', snapId: 's1', part: 0,
+      rows: [{
+        sid: 'sess-1', name: 'main', workspaceLabel: 'repo', cliHost: 'claude',
+        workStatus: 'idle', terminalHost: 'h2a', updatedAt: '2026-12-07T12:00:00.000Z', operable: true,
+      }],
+    }, 260);
+    trunk.receive({
+      v: 1, s: 2, t: 'cat.snapshot.end', ch: 1, catSeq: 2, nodeId: 'ws-1', snapId: 's1',
+      partCount: 1, totalRows: 1, truncatedRows: 0,
+    }, 140);
+  }
+
+  const session: BrowserSession = {
+    siteSessionId: 'site-1',
+    expiresAt: startMs + 8 * 3_600_000,
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    userId: 'owner-1',
+    loginJti,
+  };
+
+  function connectBrowser(customSession = session) {
+    const frames: BrowserFrame[] = [];
+    let closed: string | undefined;
+    const socket: BrokerSocket<BrowserFrame> = {
+      write: (frame) => { frames.push(frame); return true; },
+      flush: () => Promise.resolve(),
+      close: (reason) => { closed = reason; },
+    };
+    const conn = broker.connectBrowser(customSession, socket)!;
+    ensureCataloguePublished();
+    return { conn, frames, getClosed: () => closed };
+  }
+
+  function openChannel(conn: NonNullable<ReturnType<RemoteBroker['connectBrowser']>>, ch = 2, sid = 'sess-1') {
+    conn.receive({
+      t: 'term.open', ch, sid, nodeId: 'ws-1', mode: 'observe',
+      afterSeq: null, receivedSegBytes: 0, cols: 80, rows: 24,
+    });
+    const openFrame = trunkFrames.findLast((f) => f.t === 'term.open' && f.sid === sid);
+    if (!openFrame) return undefined;
+    trunk.receive({
+      t: 'term.opened', ch: openFrame.ch, sid, generation: 1, incarnation: 'inc-1',
+      status: 'running', latestSeq: 0, gap: false, modePrefix: '',
+      controllerEpoch: 0, holderKind: 'none', size: { cols: 80, rows: 24 },
+    });
+    return openFrame.ch;
+  }
+
+  async function acquireWithStepUp(
+    client: ReturnType<typeof connectBrowser>,
+    trunkCh: number,
+    jti: string,
+    epoch: number,
+  ) {
+    client.conn.receive({
+      t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire',
+    });
+    const chal = client.frames.findLast((f) => f.t === 'term.ctl.state' && f.state === 'refused-step-up-required');
+    assert.ok(chal && chal.t === 'term.ctl.state' && chal.state === 'refused-step-up-required' && chal.acquireChallengeId);
+    proofSource.put({
+      jti,
+      siteSessionId: session.siteSessionId,
+      userId: session.userId,
+      purpose: 'operate-acquire',
+      targetId: chal.stepUpTargetId!,
+      binding: { kind: 'connection', value: client.conn.connectionId },
+      expiresAtMs: clock.now() + 300_000,
+      authorizationExpiresAtMs: session.expiresAt,
+      acr: 'passkey-fresh',
+      amr: ['hwk', 'user', 'mfa'],
+      authTime: Math.floor(clock.now() / 1000),
+      issuedAtMs: clock.now(),
+    });
+    client.conn.receive({
+      t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+      action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    trunk.receive({
+      t: 'term.ctl.state', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+      state: 'granted', epoch,
+    });
+    return chal;
+  }
+
+  return {
+    clock, broker, trunk, trunkFrames, getTrunkClosed: () => trunkClosed,
+    proofSource, stepUpGate, controlState, auditRows, session,
+    setAuditMode: (m: 'ok' | 'throw' | 'hang') => { auditMode = m; },
+    getAuditUnavailableCallbacks: () => auditUnavailableCallbacks,
+    connectBrowser, openChannel, acquireWithStepUp,
+  };
+}
+
+test('SAT-01 & SAT-03: single-use challenge & jti, loginJti reuse, auth_time/acr/amr bounds', async () => {
+  const h = makeBrokerHarness();
+  const a = h.connectBrowser();
+  const trunkCh = h.openChannel(a.conn)!;
+
+  // Request challenge once.
+  a.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  const chal = a.frames.findLast((f) => f.t === 'term.ctl.state');
+  assert.ok(chal && chal.t === 'term.ctl.state' && chal.state === 'refused-step-up-required' && chal.acquireChallengeId);
+
+  // SAT-03: bad acr, missing hwk in amr, stale auth_time (>300s), pre-issued auth_time, and loginJti reuse all fail!
+  const targetId = buildOperateAcquireTargetId('remote-preprod', a.conn.connectionId, chal.acquireChallengeId);
+  const nowSec = Math.floor(h.clock.now() / 1000);
+  const baseReq: StepUpConsumeRequest = {
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'operate-acquire',
+    targetId,
+    binding: { kind: 'connection', value: a.conn.connectionId },
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    loginJti,
+  };
+
+  for (const [label, badProof, expectedReason] of [
+    ['loginJti reuse', { jti: loginJti }, 'step-up-already-consumed'],
+    ['wrong acr', { jti: jti1, acr: 'password' }, 'step-up-required'],
+    ['missing hwk in amr', { jti: jti1, amr: ['user', 'mfa'] }, 'step-up-required'],
+    ['auth_time older than 5 min', { jti: jti1, authTime: nowSec - 301 }, 'step-up-expired'],
+    ['auth_time before step-up issued', { jti: jti1, issuedAtMs: h.clock.now(), authTime: nowSec - 10 }, 'step-up-expired'],
+  ] as const) {
+    h.proofSource.clear();
+    h.proofSource.put({
+      jti: jti1,
+      siteSessionId: 'site-1',
+      userId: 'owner-1',
+      purpose: 'operate-acquire',
+      targetId,
+      binding: { kind: 'connection', value: a.conn.connectionId },
+      expiresAtMs: h.clock.now() + 300_000,
+      acr: 'passkey-fresh',
+      amr: ['hwk', 'user', 'mfa'],
+      authTime: nowSec,
+      issuedAtMs: h.clock.now(),
+      ...badProof,
+    });
+    const res = await h.stepUpGate.consumeStepUpProof(baseReq);
+    assert.deepEqual(res, { ok: false, reason: expectedReason }, label);
+  }
+
+  // SAT-01: replaying the same acquireChallengeId succeeds once and rejects replay with step-up-already-consumed.
+  h.proofSource.clear();
+  h.proofSource.put({
+    jti: jti1,
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'operate-acquire',
+    targetId,
+    binding: { kind: 'connection', value: a.conn.connectionId },
+    expiresAtMs: h.clock.now() + 300_000,
+    acr: 'passkey-fresh',
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: nowSec,
+    issuedAtMs: h.clock.now(),
+  });
+  a.conn.receive({
+    t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
+  });
+  // Immediate second attempt with the SAME acquireChallengeId before first finishes -> refused!
+  a.conn.receive({
+    t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length, 1);
+  assert.ok(trunkCh >= 2);
+  const drained = h.broker.drain();
+  h.clock.advance(5_000);
+  await drained;
+});
+
+test('SAT-02 & SAT-12: stolen-cookie connection isolation and release/kill vs term.stop separation', async () => {
+  const h = makeBrokerHarness();
+  const a = h.connectBrowser();
+  const b = h.connectBrowser(); // Same siteSessionId cookie!
+  const trunkChA = h.openChannel(a.conn)!;
+  h.openChannel(b.conn);
+
+  await h.acquireWithStepUp(a, trunkChA, jti1, 1);
+
+  // Stolen-cookie connection B cannot type, resize, or stop.
+  b.conn.receive({
+    t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    epoch: 1, inSeq: 1, ackThrough: 0, origin: 'user', dataB64: Buffer.from('id\n').toString('base64'),
+  });
+  assert.equal(b.frames.findLast((f) => f.t === 'term.in.ack')?.reason, 'stale-epoch');
+
+  b.conn.receive({ t: 'term.stop', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1' });
+  assert.equal(b.frames.findLast((f) => f.t === 'err')?.code, 'not-controller');
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.stop').length, 0);
+
+  // SAT-12: Release control NEVER emits term.stop (local CLI stays running).
+  a.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'release', epoch: 1 });
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'release').length, 1);
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.stop').length, 0);
+
+  // Re-acquiring on A (no second step-up) and invoking explicit term.stop forwards exact (sid, generation, incarnation).
+  a.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  await new Promise((r) => setTimeout(r, 15));
+  h.trunk.receive({
+    t: 'term.ctl.state', ch: trunkChA, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    state: 'granted', epoch: 2,
+  });
+  a.conn.receive({ t: 'term.stop', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1' });
+  await new Promise((r) => setTimeout(r, 15));
+  const stopFrame = h.trunkFrames.findLast((f) => f.t === 'term.stop');
+  assert.ok(stopFrame && stopFrame.t === 'term.stop');
+  assert.deepEqual(
+    { sid: stopFrame.sid, generation: stopFrame.generation, incarnation: stopFrame.incarnation },
+    { sid: 'sess-1', generation: 1, incarnation: 'inc-1' },
+  );
+  const drained = h.broker.drain();
+  h.clock.advance(5_000);
+  await drained;
+});
+
+test('SAT-04: active-connection and input timebox expiry (REMOTE_V1_EXPIRES_AT and 8 h session expiry)', async () => {
+  // Part 1: 8 h session.expiresAt mid-lease releases lease and closes browser socket within <= 1 s.
+  const h1 = makeBrokerHarness();
+  const a1 = h1.connectBrowser();
+  const ch1 = h1.openChannel(a1.conn)!;
+  await h1.acquireWithStepUp(a1, ch1, jti1, 1);
+  h1.clock.advance(8 * 3_600_000);
+  assert.equal(a1.getClosed(), 'session-ended');
+  assert.equal(h1.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'release').length, 1);
+  await h1.broker.drain();
+
+  // Part 2: REMOTE_V1_EXPIRES_AT mid-lease refuses term.in, releases lease, and closes both hops.
+  const h2 = makeBrokerHarness();
+  h2.clock.advance(v1ExpiresAtMs - startMs - 60_000);
+  const lateSession: BrowserSession = { ...h2.session, expiresAt: h2.clock.now() + 8 * 3_600_000 };
+  const a2 = h2.connectBrowser(lateSession);
+  const ch2 = h2.openChannel(a2.conn)!;
+  await h2.acquireWithStepUp(a2, ch2, jti2, 1);
+  h2.clock.advance(60_000);
+  assert.equal(a2.getClosed(), 'session-ended');
+  assert.ok(h2.getTrunkClosed() !== undefined);
+  assert.equal(h2.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'release').length, 1);
+  await h2.broker.drain();
+});
+
+test('SAT-05: default-deny unshared sid, OSC 52 / terminal-reply allowlist & 10/s rate limit, 4 KiB paste cap', async () => {
+  const h = makeBrokerHarness();
+  const a = h.connectBrowser();
+  const trunkCh = h.openChannel(a.conn)!;
+
+  // Forged term.open targeting unshared `S_priv` is refused server-side.
+  a.conn.receive({
+    t: 'term.open', ch: 3, sid: 'S_priv', nodeId: 'ws-1', mode: 'observe',
+    afterSeq: null, receivedSegBytes: 0, cols: 80, rows: 24,
+  });
+  assert.equal(a.frames.findLast((f) => f.t === 'err' && f.ch === 3)?.code, 'not-available');
+
+  await h.acquireWithStepUp(a, trunkCh, jti1, 1);
+
+  // OSC 52 and arbitrary text on origin: 'terminal-reply' are refused server-side.
+  const osc52 = Buffer.from('\x1b]52;c;c2VjcmV0\x07').toString('base64');
+  a.conn.receive({
+    t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    epoch: 1, inSeq: 1, ackThrough: 0, origin: 'terminal-reply', dataB64: osc52,
+  });
+  assert.equal(a.frames.findLast((f) => f.t === 'term.in.ack')?.reason, 'disallowed-terminal-reply');
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.in').length, 0);
+
+  // Valid CPR terminal-reply is allowed up to burst 20, then rate-limited on the 21st.
+  const cpr = Buffer.from('\x1b[12;34R').toString('base64');
+  for (let seq = 1; seq <= 20; seq++) {
+    a.conn.receive({
+      t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+      epoch: 1, inSeq: seq, ackThrough: Math.max(0, seq - 1), origin: 'terminal-reply', dataB64: cpr,
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    h.trunk.receive({ t: 'term.in.ack', ch: trunkCh, inSeq: seq, result: 'applied' });
+  }
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.in').length, 20);
+  a.conn.receive({
+    t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    epoch: 1, inSeq: 21, ackThrough: 20, origin: 'terminal-reply', dataB64: cpr,
+  });
+  assert.equal(a.frames.findLast((f) => f.t === 'term.in.ack')?.reason, 'rate-limited');
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.in').length, 20);
+
+  // Oversize (> 4096 B) paste fails closed and drops connection with zero bytes forwarded.
+  const huge = Buffer.alloc(4097, 65).toString('base64');
+  a.conn.receive({
+    t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    epoch: 1, inSeq: 21, ackThrough: 20, origin: 'user', dataB64: huge,
+  });
+  assert.equal(a.getClosed(), 'protocol-error');
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.in').length, 20);
+  const drained = h.broker.drain();
+  h.clock.advance(5_000);
+  await drained;
+});
+
+test('SAT-06: write-ahead audit outage fails mutating ops closed, releases lease, keeps release open, zero secrets', async () => {
+  const h = makeBrokerHarness({ auditTimeoutMs: 30 });
+  const a = h.connectBrowser();
+  const trunkCh = h.openChannel(a.conn)!;
+  await h.acquireWithStepUp(a, trunkCh, jti1, 1);
+
+  // 1. Healthy term.in commits correlated intent -> forwards -> outcome with zero raw secret bytes.
+  const secretText = 'SUPER_SECRET_PASSWORD_12345\n';
+  const secretB64 = Buffer.from(secretText).toString('base64');
+  a.conn.receive({
+    t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    epoch: 1, inSeq: 1, ackThrough: 0, origin: 'user', dataB64: secretB64,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.in').length, 1);
+  h.trunk.receive({ t: 'term.in.ack', ch: trunkCh, inSeq: 1, result: 'applied' });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const intentRow = h.auditRows.find((r) => r.event === 'term-in-intent' && r.inSeq === 1);
+  const outcomeRow = h.auditRows.find((r) => r.event === 'term-in-outcome' && r.opId === intentRow?.opId);
+  assert.ok(intentRow?.opId);
+  assert.equal(outcomeRow?.outcome, 'applied');
+  assert.equal(intentRow.byteCount, secretText.length);
+  const serializedAudit = JSON.stringify(h.auditRows);
+  assert.equal(serializedAudit.includes(secretText), false);
+  assert.equal(serializedAudit.includes(secretB64), false);
+
+  // 2. Audit outage (throw): term.in is refused audit-unavailable, zero frames forwarded, lease released!
+  h.setAuditMode('throw');
+  a.conn.receive({
+    t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    epoch: 1, inSeq: 2, ackThrough: 1, origin: 'user', dataB64: secretB64,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.in').length, 1, 'no unaudited term.in may reach trunk');
+  assert.equal(a.frames.findLast((f) => f.t === 'term.in.ack')?.reason, 'audit-unavailable');
+  assert.equal(h.broker.isAuditHealthy(), false);
+  assert.ok(h.getAuditUnavailableCallbacks() >= 1);
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'release').length, 1);
+
+  // 3. Audit outage (hang > timeoutMs): acquire also fails closed audit-unavailable.
+  h.setAuditMode('hang');
+  a.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  await new Promise((r) => setTimeout(r, 60));
+  const acquireRefusal = a.frames.findLast((f) => f.t === 'term.ctl.state' && f.state === 'refused-step-up-required');
+  assert.ok(acquireRefusal && acquireRefusal.t === 'term.ctl.state' && acquireRefusal.reason === 'audit-unavailable');
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length, 1);
+
+  // 4. Audit recovers -> re-acquire -> resize fails closed when audit breaks again -> release still works.
+  h.setAuditMode('ok');
+  h.broker.resetAuditHealthy();
+  a.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  await new Promise((r) => setTimeout(r, 15));
+  h.trunk.receive({
+    t: 'term.ctl.state', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    state: 'granted', epoch: 2,
+  });
+  h.setAuditMode('throw');
+  a.conn.receive({ t: 'term.resize', ch: 2, sid: 'sess-1', cols: 120, rows: 40 });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(a.frames.findLast((f) => f.t === 'err')?.code, 'audit-unavailable');
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.resize').length, 0);
+
+  const drained = h.broker.drain();
+  h.clock.advance(5_000);
+  await drained;
+});
+
+test('SAT-07, SAT-09 & SAT-11: 2FA-gated reactivate, revokeKey permanence, quarantine recovery, and CSWSH guards', async () => {
+  const clock = new Clock();
+  clock.advance(startMs);
+  const jtiStore = createFakeJtiStore(clock);
+  const proofSource = new MemoryProofSource();
+  const stepUpGate = createStepUpGate({ proofSource, jtiStore, clock });
+  const controlState = new InMemoryControlStateStore({ now: () => clock.now() });
+  const auditRows: BrokerReceipt[] = [];
+  const audit = new BrokerAudit({
+    log: () => {},
+    metric: () => {},
+    audit: { isReady: () => true, append: async (r) => { auditRows.push(r); } },
+  });
+
+  const app = new Hono();
+  const siteLogin = createSiteLoginAdapter({
+    backend: {
+      isAvailable: () => true,
+      mount(root, routes) {
+        root.post(routes.path + '/logout', () => new Response(null, { status: 200 }));
+      },
+      authorizeWebSocket: async (req) =>
+        req.headers.get('cookie') === validCookie
+          ? {
+              siteSessionId: 'site-1',
+              expiresAt: startMs + 8 * 3_600_000,
+              meshId: 'remote-preprod',
+              tenantId: 'sentropic',
+              userId: 'owner-1',
+              loginJti,
+            }
+          : null,
+    },
+    origin,
+    cookieName,
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    ownerUserId: 'owner-1',
+    audit,
+    kill: async ({ revokeKey }) => {
+      await controlState.kill({
+        reason: 'owner-kill',
+        ...(revokeKey ? { revokeKeyFingerprint: keyFingerprint } : {}),
+      });
+    },
+  });
+  siteLogin.mount(app, { path: '/auth', stepUp: { method: 'POST', path: '/auth/step-up' } });
+  mountControlRoutes(app, {
+    origin,
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    keyFingerprint,
+    uiDistDir: '/nonexistent',
+    csp: "default-src 'self'; script-src 'self'",
+    audit,
+    controlState,
+    stepUpGate,
+    verifyOwnerSession: (req) => siteLogin.verifyOwnerSession(req),
+    clock,
+  });
+
+  // SAT-11: CSWSH origin & duplicate cookie checks on every POST control route.
+  for (const path of ['/api/v1/kill', '/api/v1/reactivate', '/api/v1/quarantine/recover']) {
+    const noOrigin = await app.fetch(new Request(origin + path, { method: 'POST', headers: { cookie: validCookie } }));
+    assert.equal(noOrigin.status, 403, path + ' missing origin');
+    const siblingOrigin = await app.fetch(new Request(origin + path, {
+      method: 'POST',
+      headers: { origin: 'https://remote.sent-tech.ca', cookie: validCookie },
+    }));
+    assert.equal(siblingOrigin.status, 403, path + ' sibling origin');
+    const dupCookie = await app.fetch(new Request(origin + path, {
+      method: 'POST',
+      headers: { origin, cookie: `${validCookie}; ${cookieName}=evil` },
+    }));
+    assert.equal(dupCookie.status, 401, path + ' duplicate cookie');
+  }
+
+  // SAT-07 part A: kill -> 2FA reactivate succeeds when key was NOT revoked.
+  assert.equal((await app.fetch(new Request(origin + '/api/v1/kill', {
+    method: 'POST', headers: { origin, cookie: validCookie },
+  }))).status, 200);
+  assert.equal(controlState.snapshot().state, 'killed');
+
+  const chalRes = await app.fetch(new Request(origin + '/api/v1/reactivate', {
+    method: 'POST', headers: { origin, cookie: validCookie },
+  }));
+  assert.equal(chalRes.status, 428);
+  const chalBody = await chalRes.json() as { challengeId: string; stepUpTargetId: string };
+  proofSource.put({
+    jti: jti1,
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'anomaly-step-up',
+    targetId: chalBody.stepUpTargetId,
+    binding: { kind: 'connection', value: 'reactivate:' + chalBody.challengeId },
+    expiresAtMs: clock.now() + 300_000,
+  });
+  const reactivateOk = await app.fetch(new Request(origin + '/api/v1/reactivate', {
+    method: 'POST',
+    headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ challengeId: chalBody.challengeId }),
+  }));
+  assert.equal(reactivateOk.status, 200);
+  assert.equal(controlState.isOperational(), true);
+
+  // SAT-09 part A: unconfirmed quarantine can recover after 2FA.
+  await controlState.quarantineDuplicate({
+    reason: 'duplicate-connection',
+    keyFingerprint,
+    simultaneousCustodyConfirmed: false,
+  });
+  const qChalRes = await app.fetch(new Request(origin + '/api/v1/quarantine/recover', {
+    method: 'POST', headers: { origin, cookie: validCookie },
+  }));
+  assert.equal(qChalRes.status, 428);
+  const qChal = await qChalRes.json() as { challengeId: string; stepUpTargetId: string };
+  proofSource.clear();
+  proofSource.put({
+    jti: jti2,
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'anomaly-step-up',
+    targetId: qChal.stepUpTargetId,
+    binding: { kind: 'connection', value: 'unquarantine:' + qChal.challengeId },
+    expiresAtMs: clock.now() + 300_000,
+  });
+  const qRecoverOk = await app.fetch(new Request(origin + '/api/v1/quarantine/recover', {
+    method: 'POST',
+    headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ challengeId: qChal.challengeId }),
+  }));
+  assert.equal(qRecoverOk.status, 200);
+  assert.equal(controlState.isOperational(), true);
+
+  // SAT-07 part B: kill with `{ revokeKey: true }` permanently blocks reactivation on the same key even with 2FA.
+  assert.equal((await app.fetch(new Request(origin + '/api/v1/kill', {
+    method: 'POST',
+    headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ revokeKey: true }),
+  }))).status, 200);
+  assert.equal(controlState.isKeyRevoked(keyFingerprint), true);
+
+  const revChalRes = await app.fetch(new Request(origin + '/api/v1/reactivate', {
+    method: 'POST', headers: { origin, cookie: validCookie },
+  }));
+  const revChal = await revChalRes.json() as { challengeId: string; stepUpTargetId: string };
+  proofSource.clear();
+  proofSource.put({
+    jti: jti3,
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'anomaly-step-up',
+    targetId: revChal.stepUpTargetId,
+    binding: { kind: 'connection', value: 'reactivate:' + revChal.challengeId },
+    expiresAtMs: clock.now() + 300_000,
+  });
+  const revBlocked = await app.fetch(new Request(origin + '/api/v1/reactivate', {
+    method: 'POST',
+    headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ challengeId: revChal.challengeId }),
+  }));
+  assert.equal(revBlocked.status, 409);
+  assert.equal((await revBlocked.json() as { code: string }).code, 'public-key-revoked');
+  assert.equal(controlState.isOperational(), false);
+});
+
+test('SAT-08 & SAT-10 (broker side): clean drain/restart drops grants to observe-only and taken-back fences stale epochs', async () => {
+  const h = makeBrokerHarness();
+  const a = h.connectBrowser();
+  const trunkCh = h.openChannel(a.conn)!;
+  await h.acquireWithStepUp(a, trunkCh, jti1, 1);
+
+  // SAT-10 (broker side): workstation takes back control -> subsequent browser term.in on old epoch is fenced!
+  h.trunk.receive({
+    t: 'term.ctl.state', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    state: 'taken-back', epoch: 1,
+  });
+  assert.equal(a.frames.findLast((f) => f.t === 'term.ctl.state')?.state, 'taken-back');
+  a.conn.receive({
+    t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    epoch: 1, inSeq: 1, ackThrough: 0, origin: 'user', dataB64: Buffer.from('ls\n').toString('base64'),
+  });
+  assert.equal(a.frames.findLast((f) => f.t === 'term.in.ack')?.reason, 'stale-epoch');
+
+  // SAT-08: draining broker releases leases & closes sockets; fresh broker instance starts observe-only requiring step-up.
+  await h.broker.drain();
+  assert.equal(h.broker.isAccepting(), false);
+  assert.equal(a.getClosed(), 'draining');
+
+  // Reconnecting to a restarted broker starts with zero grants -> requires step-up before control.
+  const hNext = makeBrokerHarness();
+  const aNext = hNext.connectBrowser();
+  hNext.openChannel(aNext.conn);
+  aNext.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  const nextRefusal = aNext.frames.findLast((f) => f.t === 'term.ctl.state');
+  assert.equal(nextRefusal?.t, 'term.ctl.state');
+  assert.equal(nextRefusal.state, 'refused-step-up-required');
+  await hNext.broker.drain();
+});

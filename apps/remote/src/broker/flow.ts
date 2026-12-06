@@ -13,7 +13,8 @@ export function ordinal(value: number, minimum = 0): boolean {
 export function base64Bytes(data: string, max: number): number {
   if (data.length > 4 * Math.ceil(max / 3) ||
       !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data)) return -1;
-  return Buffer.byteLength(data, 'base64');
+  const bytes = Buffer.byteLength(data, 'base64');
+  return bytes <= max ? bytes : -1;
 }
 
 // This ordinal counts records on this hop. Host sequence numbers have a different lifetime.
