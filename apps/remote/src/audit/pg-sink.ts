@@ -69,6 +69,11 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
     return ready;
   }
 
+  /** Clears cached readiness immediately when a write-ahead audit append times out. */
+  invalidateReadiness(): void {
+    this.#readiness = undefined;
+  }
+
   async append(receipt: Receipt): Promise<void> {
     // One parameterized INSERT per receipt. No interpolation, no RETURNING.
     try {

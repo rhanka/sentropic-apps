@@ -378,11 +378,14 @@ export function createMondayRemoteRuntime(
       },
     },
     audit: {
-      // Review #9: refuse non-probing AuditHttpSink; reflect live write-ahead audit health.
+      // Review #9: refuse non-probing AuditHttpSink; reflect live write-ahead audit health
+      // and allow clean recovery once a fresh sink readiness probe succeeds.
       isReady: async () => {
         if (auditSink instanceof AuditHttpSink) return false;
-        if (!server.isAuditHealthy()) return false;
-        return (await auditSink.isReady()) === true;
+        const sinkReady = (await auditSink.isReady()) === true;
+        if (!sinkReady) return false;
+        if (!server.isAuditHealthy()) server.resetAuditHealthy();
+        return true;
       },
     },
     broker: {
@@ -431,6 +434,9 @@ export function createMondayRemoteRuntime(
     auditTimeoutMs: deps.auditTimeoutMs ?? 500,
     v1ExpiresAtMs: config.v1ExpiresAtMs,
     controlState,
+    onAuditUnavailable: () => {
+      if (auditSink instanceof AuditPgSink) auditSink.invalidateReadiness();
+    },
     canMutate: async () => {
       try {
         await health.runMutation(() => true);

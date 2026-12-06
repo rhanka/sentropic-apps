@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,9 +13,10 @@ import {
   readMondayServerConfig,
 } from '../src/main.ts';
 import { InMemoryControlStateStore } from '../src/server/control-state-store.ts';
+import { canonicalBytes, encodeRecord, FrameDecoder } from '../src/server/jcs-wire.ts';
 import type { SiteLoginBackend } from '../src/server/site-login-adapter.ts';
-import { PgStepUpJtiStore, stepUpJtiSchemaCheckSql } from '../src/server/step-up.ts';
-import type { StepUpProofSource } from '../src/server/step-up.ts';
+import { PgStepUpJtiStore, stepUpJtiConsumeSql, stepUpJtiSchemaCheckSql } from '../src/server/step-up.ts';
+import type { StepUpProof, StepUpProofSource } from '../src/server/step-up.ts';
 import { Clock } from './fixtures/broker/scenario.ts';
 import { preprodConfig } from './fixtures/config/activation.ts';
 
@@ -219,7 +220,11 @@ test('should boot dual listeners with AuditPgSink fail-closed, strict UI CSP, po
     host: '127.0.0.1',
   });
   const ports = await runtime.start();
-  t.after(() => runtime.stop());
+  t.after(async () => {
+    const stopping = runtime.stop();
+    clock.advance(5_000);
+    await stopping;
+  });
 
   // Static UI on public port with strict CSP; /readyz is 404 on public port.
   const index = await fetch(`http://127.0.0.1:${ports.publicPort}/`);
@@ -297,7 +302,11 @@ test('should fail closed on real /trunk/v1 and /ws/v1 dials past REMOTE_V1_EXPIR
     host: '127.0.0.1',
   });
   const ports = await runtime.start();
-  t.after(() => runtime.stop());
+  t.after(async () => {
+    const stopping = runtime.stop();
+    clock.advance(5_000);
+    await stopping;
+  });
 
   assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 503);
   const trunkWs = new WebSocket(`ws://127.0.0.1:${ports.publicPort}/trunk/v1`);
@@ -308,4 +317,218 @@ test('should fail closed on real /trunk/v1 and /ws/v1 dials past REMOTE_V1_EXPIR
   });
   assert.equal(trunkCloseCode, 1008);
   assert.equal(runtime.trunk.activeLinkCount(), 0);
+});
+
+test('should flip /readyz to 503 immediately on write-ahead audit outage and recover when AuditPgSink probes healthy again', async (t) => {
+  const clock = new Clock();
+  clock.advance(nowMs);
+  const origin = 'https://preprod.remote.sent-tech.ca';
+  const cookie = '__Host-remote_session=owner-tok';
+  let auditMode: 'ok' | 'hang' | 'down' = 'ok';
+  const consumed = new Set<string>();
+  const proofs = new Map<string, StepUpProof>();
+
+  const auditSink = new AuditPgSink<BrokerReceipt>({
+    now: () => clock.now(),
+    pool: {
+      query: (async (sql: string) => {
+        if (auditMode === 'down') throw new Error('pg audit down');
+        if (auditMode === 'hang') {
+          if (sql.includes('insert into audit.events')) return new Promise(() => {});
+          throw new Error('pg audit slow/down');
+        }
+        return { rows: [{ '?column?': 1 }], rowCount: 1 };
+      }) as never,
+    },
+  });
+  const jtiStore = new PgStepUpJtiStore({
+    now: () => clock.now(),
+    pool: {
+      query: (async (sql: string, values: unknown[] = []) => {
+        if (sql === stepUpJtiSchemaCheckSql) return { rows: [{ exists: true }], rowCount: 1 };
+        if (sql === stepUpJtiConsumeSql) {
+          const jti = values[0] as string;
+          if (consumed.has(jti)) return { rows: [], rowCount: 0 };
+          consumed.add(jti);
+          return { rows: [{ jti }], rowCount: 1 };
+        }
+        return { rows: [{ '?column?': 1 }], rowCount: 1 };
+      }) as never,
+    },
+  });
+  const config = readMondayServerConfig(mondayEnv(), {
+    readCredential: readFakeCredential,
+    now: () => clock.now(),
+  });
+  const runtime = createMondayRemoteRuntime(config, {
+    readCredential: readFakeCredential,
+    clock,
+    siteLoginBackend: {
+      isAvailable: () => true,
+      mount(root, routes) {
+        root.post(routes.path + '/logout', () => new Response(null, { status: 200 }));
+      },
+      authorizeWebSocket: async (req) =>
+        req.headers.get('cookie') === cookie
+          ? {
+              siteSessionId: 'site-1',
+              expiresAt: clock.now() + 3_600_000,
+              meshId: 'remote-preprod',
+              tenantId: 'sentropic',
+              userId: 'owner-sub',
+            }
+          : null,
+    },
+    stepUpProofSource: {
+      isAvailable: () => true,
+      readProof: async (req) => proofs.get(req.targetId) ?? null,
+    },
+    auditSink,
+    stepUpJtiStore: jtiStore,
+    controlStateStore: new InMemoryControlStateStore({ now: () => clock.now() }),
+    termInBatchMs: 0,
+    auditTimeoutMs: 30,
+    host: '127.0.0.1',
+  });
+  const ports = await runtime.start();
+  t.after(async () => {
+    const stopping = runtime.stop();
+    clock.advance(5_000);
+    await stopping;
+  });
+
+  // Populate AuditPgSink's 10 s readiness cache with `true`.
+  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 200);
+
+  // Connect trunk & complete handshake.
+  const trunkWs = new WebSocket(`ws://127.0.0.1:${ports.publicPort}/trunk/v1`);
+  t.after(() => trunkWs.terminate());
+  const decoder = new FrameDecoder();
+  const trunkReceived: Record<string, unknown>[] = [];
+  const trunkWaiters: ((rec: Record<string, unknown>) => void)[] = [];
+  let trunkSeq = 0;
+  const sendTrunk = (rec: Record<string, unknown>) =>
+    trunkWs.send(encodeRecord({ v: 1, s: ++trunkSeq, ...rec }, 32_768), { binary: true });
+  const waitTrunk = (pred: (rec: Record<string, unknown>) => boolean) => {
+    const hit = trunkReceived.find(pred);
+    if (hit) return Promise.resolve(hit);
+    return new Promise<Record<string, unknown>>((resolve) => {
+      const check = (rec: Record<string, unknown>) => {
+        if (pred(rec)) resolve(rec);
+        else trunkWaiters.push(check);
+      };
+      trunkWaiters.push(check);
+    });
+  };
+  trunkWs.on('message', (data) => {
+    for (const rec of decoder.push(new Uint8Array(data as Buffer))) {
+      trunkReceived.push(rec);
+      trunkWaiters.shift()?.(rec);
+    }
+  });
+  const hello = await waitTrunk((r) => r.t === 'hello');
+  const authPayload = {
+    nonce: hello.nonce,
+    meshId: hello.meshId,
+    endpoint: hello.endpoint,
+    tenantId: hello.tenantId,
+    serverTime: hello.serverTime,
+    nodeId: 'ws-1',
+    enrolmentRef: 'remote-pinned-node',
+    protocolVersions: [1],
+    clientTime: hello.serverTime,
+  };
+  sendTrunk({
+    t: 'auth', ch: 0, nodeId: 'ws-1', enrolmentRef: 'remote-pinned-node', protocolVersions: [1],
+    clientTime: hello.serverTime, signature: sign(null, canonicalBytes(authPayload), ed25519.privateKey).toString('base64'),
+  });
+  const stateBegin = await waitTrunk((r) => r.t === 'state.begin');
+  await waitTrunk((r) => r.t === 'state.end');
+  const sha = createHash('sha256').update(canonicalBytes(stateBegin)).digest('hex');
+  sendTrunk({ t: 'state.applied', ch: 0, syncGeneration: 1, stateRevision: 0, imageSha256: sha });
+  await waitTrunk((r) => r.t === 'state.active');
+
+  // Connect browser, open terminal, acquire control with step-up.
+  const browserWs = new WebSocket(`ws://127.0.0.1:${ports.publicPort}/ws/v1`, { headers: { origin, cookie } });
+  t.after(() => browserWs.terminate());
+  const browserReceived: Record<string, unknown>[] = [];
+  const browserWaiters: ((rec: Record<string, unknown>) => void)[] = [];
+  let browserSeq = 0;
+  const sendBrowser = (rec: Record<string, unknown>) =>
+    browserWs.send(JSON.stringify({ v: 1, s: ++browserSeq, ...rec }));
+  const waitBrowser = (pred: (rec: Record<string, unknown>) => boolean) => {
+    const hit = browserReceived.find(pred);
+    if (hit) return Promise.resolve(hit);
+    return new Promise<Record<string, unknown>>((resolve) => {
+      const check = (rec: Record<string, unknown>) => {
+        if (pred(rec)) resolve(rec);
+        else browserWaiters.push(check);
+      };
+      browserWaiters.push(check);
+    });
+  };
+  browserWs.on('message', (data) => {
+    const rec = JSON.parse(String(data)) as Record<string, unknown>;
+    browserReceived.push(rec);
+    browserWaiters.shift()?.(rec);
+  });
+  await new Promise<void>((resolve) => browserWs.once('open', resolve));
+  await waitTrunk((r) => r.t === 'watch.start');
+  await waitTrunk((r) => r.t === 'credit' && r.ch === 1);
+  sendBrowser({ t: 'credit', ch: 1, receivedThroughSeq: 0, receivedThroughBytes: 0, sendLimitSeq: 8, sendLimitBytes: 131_072 });
+  sendTrunk({
+    t: 'cat.snapshot.part', ch: 1, catSeq: 1, nodeId: 'ws-1', snapId: 's1', part: 0,
+    rows: [{
+      sid: 'sess-1', name: 'main', workspaceLabel: 'repo', cliHost: 'claude',
+      workStatus: 'idle', terminalHost: 'h2a', updatedAt: '2026-12-07T12:00:00.000Z', operable: true,
+    }],
+  });
+  sendTrunk({ t: 'cat.snapshot.end', ch: 1, catSeq: 2, nodeId: 'ws-1', snapId: 's1', partCount: 1, totalRows: 1, truncatedRows: 0 });
+  await waitBrowser((r) => r.t === 'cat.snapshot.end');
+  sendBrowser({ t: 'term.open', ch: 2, sid: 'sess-1', nodeId: 'ws-1', mode: 'observe', afterSeq: null, receivedSegBytes: 0, cols: 80, rows: 24 });
+  const openFrame = await waitTrunk((r) => r.t === 'term.open');
+  const trunkCh = openFrame.ch as number;
+  sendTrunk({
+    t: 'term.opened', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    status: 'running', latestSeq: 0, gap: false, modePrefix: '', controllerEpoch: 0, holderKind: 'none', size: { cols: 80, rows: 24 },
+  });
+  await waitBrowser((r) => r.t === 'term.opened');
+
+  sendBrowser({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  const chal = await waitBrowser((r) => r.t === 'term.ctl.state' && r.state === 'refused-step-up-required');
+  proofs.set(String(chal.stepUpTargetId), {
+    jti: '11111111-2222-4333-8444-555555555599',
+    siteSessionId: 'site-1',
+    userId: 'owner-sub',
+    purpose: 'operate-acquire',
+    targetId: String(chal.stepUpTargetId),
+    expiresAtMs: clock.now() + 300_000,
+    authorizationExpiresAtMs: clock.now() + 3_600_000,
+  });
+  sendBrowser({
+    t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
+  });
+  await waitTrunk((r) => r.t === 'term.ctl' && r.action === 'acquire');
+  sendTrunk({ t: 'term.ctl.state', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1', state: 'granted', epoch: 1 });
+  await waitBrowser((r) => r.t === 'term.ctl.state' && r.state === 'granted');
+
+  // Trigger a write-ahead audit hang (> 30 ms) while AuditPgSink's readiness cache is still warm!
+  auditMode = 'hang';
+  sendBrowser({
+    t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    epoch: 1, inSeq: 1, ackThrough: 0, origin: 'user', dataB64: Buffer.from('a').toString('base64'),
+  });
+  const refusal = await waitBrowser((r) => r.t === 'term.in.ack' && r.reason === 'audit-unavailable');
+  assert.equal(refusal.result, 'refused');
+  // /readyz MUST flip to 503 immediately without waiting 10 s for the readiness cache!
+  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 503);
+
+  // When AuditPgSink recovers after the 10 s probe cache expires, /readyz MUST recover to 200
+  // and allow subsequent re-acquire without restarting the pod!
+  auditMode = 'ok';
+  clock.advance(10_000);
+  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 200);
+  sendBrowser({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  await waitTrunk((r) => r.t === 'term.ctl' && r.action === 'acquire' && Number(r.s) > Number(openFrame.s) + 2);
 });
