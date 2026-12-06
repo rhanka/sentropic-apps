@@ -7,9 +7,16 @@ import type {
 import { BrowserCatalogue } from './catalogue.ts';
 import { base64Bytes, CreditLedger, inputBytes, inputRecords, ordinal, recordBytes, windowBytes, windowRecords } from './flow.ts';
 import type {
-  BrowserFrame, BrowserMessage, BrowserRecord, BrowserSession, BrokerClock, BrokerSocket, Control, ControlState,
-  Credit, Input, InputAck, InputSync, Loss, Open, Opened, Output, Resume, TrunkFrame, TrunkRecord,
+  BrowserFrame, BrowserMessage, BrowserRecord, BrowserSession, BrokerClock, BrokerSocket, Control,
+  ControlRefusalReason, ControlState, Credit, Input, InputAck, InputSync, Loss, Open, Opened, Output,
+  Resume, TrunkFrame, TrunkRecord,
 } from './protocol.ts';
+import type { StepUpConsumeResult, StepUpGatePort } from '../ports/remote.ts';
+
+export interface RemoteBrokerOptions {
+  readonly stepUpGate?: StepUpGatePort;
+  readonly canMutate?: () => boolean | Promise<boolean>;
+}
 
 const graceMs = 30_000;
 const idleMs = 15 * 60_000;
@@ -129,14 +136,20 @@ export class RemoteBroker {
   readonly #losses = new Map<string, Loss>();
   readonly #clock: BrokerClock;
   readonly #audit: BrokerAudit;
+  readonly #stepUpGate?: StepUpGatePort;
+  readonly #canMutate?: () => boolean | Promise<boolean>;
+  readonly #steppedUpSessions = new Set<string>();
+  readonly #stepUpInFlight = new Set<string>();
   #accepting = true;
   #catalogueRevision = 0;
   #cancelTimer?: () => void;
   #drained?: Promise<void>;
 
-  constructor(clock: BrokerClock, audit: BrokerAudit) {
+  constructor(clock: BrokerClock, audit: BrokerAudit, options?: RemoteBrokerOptions) {
     this.#clock = clock;
     this.#audit = audit;
+    this.#stepUpGate = options?.stepUpGate;
+    this.#canMutate = options?.canMutate;
     let catalogue!: CatalogueTrunkServer;
     this.#readModel.installTrunk({ install: (adapter) => { catalogue = adapter; } });
     this.#catalogue = catalogue;
@@ -233,6 +246,8 @@ export class RemoteBroker {
   }
 
   logout(siteSessionId: string): void {
+    this.#steppedUpSessions.delete(siteSessionId);
+    this.#stepUpInFlight.delete(siteSessionId);
     for (const browser of this.#browsers.values()) {
       if (browser.session.siteSessionId === siteSessionId) this.#endBrowser(browser);
     }
@@ -243,6 +258,8 @@ export class RemoteBroker {
     if (this.#drained) return this.#drained;
     this.#accepting = false;
     this.#cancelTimer?.();
+    this.#steppedUpSessions.clear();
+    this.#stepUpInFlight.clear();
     const sockets = [
       ...[...this.#browsers.values()].flatMap(({ socket }) => socket ? [socket] : []),
       ...[...this.#nodes.values()].flatMap(({ link }) => link ? [link.socket] : []),
@@ -528,11 +545,89 @@ export class RemoteBroker {
     let allowed = false;
     try { allowed = mapping.link.mayOperate(); } catch { /* Authority errors fail closed. */ }
     if (!allowed) {
-      this.#refuseControl(channel, 'refused-step-up-required');
+      this.#refuseControl(channel, 'refused-step-up-required', 'v1-timebox-expired');
+      return;
+    }
+    const siteSessionId = channel.browser.session.siteSessionId;
+    const needsStepUp = this.#stepUpGate !== undefined && !this.#steppedUpSessions.has(siteSessionId);
+    if (!needsStepUp && this.#canMutate === undefined) {
+      channel.acquireUntil = this.#clock.now() + graceMs;
+      this.#sendTrunk(mapping.link, { ...record, ch: mapping.ch });
       return;
     }
     channel.acquireUntil = this.#clock.now() + graceMs;
+    this.#schedule();
+    void this.#authorizeAcquire(channel, mapping, record, needsStepUp);
+  }
+
+  async #authorizeAcquire(
+    channel: Channel, mapping: Mapping, record: Control, needsStepUp: boolean,
+  ): Promise<void> {
+    const socket = channel.browser.socket;
+    const { siteSessionId, userId } = channel.browser.session;
+    const isStillLive = () =>
+      this.#accepting && channel.mapping === mapping && mapping.opened && channel.browserReady &&
+      channel.browser.socket === socket && !channel.sync && channel.acquireUntil !== undefined &&
+      channel.browser.channels.get(channel.ch) === channel;
+
+    if (this.#canMutate) {
+      let healthy = false;
+      try { healthy = await this.#canMutate(); } catch { healthy = false; }
+      if (!healthy) {
+        if (isStillLive()) {
+          channel.acquireUntil = undefined;
+          this.#refuseControl(channel, 'refused-step-up-required', 'audit-unavailable');
+          this.#schedule();
+        }
+        return;
+      }
+    }
+
+    if (needsStepUp && this.#stepUpGate && !this.#steppedUpSessions.has(siteSessionId)) {
+      if (this.#stepUpInFlight.has(siteSessionId)) {
+        if (isStillLive()) {
+          channel.acquireUntil = undefined;
+          this.#refuseControl(channel, 'refused-step-up-required', 'step-up-required');
+          this.#schedule();
+        }
+        return;
+      }
+      this.#stepUpInFlight.add(siteSessionId);
+      let result: StepUpConsumeResult;
+      try {
+        result = await this.#stepUpGate.consumeStepUpProof({
+          siteSessionId,
+          userId,
+          purpose: 'operate-acquire',
+          targetId: siteSessionId,
+        });
+      } catch {
+        result = { ok: false, reason: 'step-up-required' };
+      } finally {
+        this.#stepUpInFlight.delete(siteSessionId);
+      }
+      if (!result.ok) {
+        if (isStillLive()) {
+          channel.acquireUntil = undefined;
+          this.#refuseControl(channel, 'refused-step-up-required', result.reason);
+          this.#schedule();
+        }
+        return;
+      }
+      this.#steppedUpSessions.add(siteSessionId);
+    }
+
+    if (!isStillLive()) return;
+    let allowed = false;
+    try { allowed = mapping.link.mayOperate(); } catch { allowed = false; }
+    if (!allowed) {
+      channel.acquireUntil = undefined;
+      this.#refuseControl(channel, 'refused-step-up-required', 'v1-timebox-expired');
+      this.#schedule();
+      return;
+    }
     this.#sendTrunk(mapping.link, { ...record, ch: mapping.ch });
+    this.#schedule();
   }
 
   #controlState(channel: Channel, record: ControlState): void {
@@ -675,11 +770,14 @@ export class RemoteBroker {
     });
   }
 
-  #refuseControl(channel: Channel, state: 'refused-held' | 'refused-step-up-required'): void {
+  #refuseControl(
+    channel: Channel, state: 'refused-held' | 'refused-step-up-required', reason?: ControlRefusalReason,
+  ): void {
     this.#audit.record('control-refused');
-    this.#sendChannel(channel, {
-      t: 'term.ctl.state', ch: channel.ch, sid: channel.sid, ...channel.identity!, state,
-    });
+    const frame: BrowserMessage = state === 'refused-step-up-required' && reason !== undefined
+      ? { t: 'term.ctl.state', ch: channel.ch, sid: channel.sid, ...channel.identity!, state, reason }
+      : { t: 'term.ctl.state', ch: channel.ch, sid: channel.sid, ...channel.identity!, state };
+    this.#sendChannel(channel, frame);
   }
 
   #forgetLease(channel: Channel, state: Loss, notify: boolean): Lease | undefined {
@@ -773,9 +871,14 @@ export class RemoteBroker {
 
   #endBrowser(browser: Browser): void {
     const socket = browser.socket;
+    const siteSessionId = browser.session.siteSessionId;
     browser.socket = undefined;
     for (const channel of browser.channels.values()) this.#remove(channel);
     this.#browsers.delete(browser.id);
+    if (![...this.#browsers.values()].some((other) => other.session.siteSessionId === siteSessionId)) {
+      this.#steppedUpSessions.delete(siteSessionId);
+      this.#stepUpInFlight.delete(siteSessionId);
+    }
     socket?.close('session-ended');
     for (const node of this.#nodes.values()) this.#watch(node);
   }

@@ -6,7 +6,7 @@ import type {
 } from '../broker/protocol.ts';
 import type { CatalogueAttachment } from '../catalogue/read-model.ts';
 import { remoteMounts } from '../ports/remote.ts';
-import type { SiteLoginPort, TrunkUpgradePort } from '../ports/remote.ts';
+import type { SiteLoginPort, StepUpGatePort, TrunkUpgradePort } from '../ports/remote.ts';
 
 const browserPath = '/ws/v1';
 
@@ -43,6 +43,8 @@ interface Options<Router> {
   trunk: TrunkUpgradePort<TrunkServer>;
   audit: BrokerAudit;
   clock?: BrokerClock;
+  stepUpGate?: StepUpGatePort;
+  canMutate?: () => boolean | Promise<boolean>;
 }
 
 function hasSessionCookie(request: Request, name: string): boolean {
@@ -56,7 +58,10 @@ export function createRemoteServer<Router>(options: Options<Router>) {
   if (!/^__Host-[A-Za-z0-9_-]+$/.test(cookieName) || new URL(origin).origin !== origin || !origin.startsWith('https://')) {
     throw new Error('Invalid Remote browser upgrade configuration');
   }
-  const broker = new RemoteBroker(options.clock ?? systemClock, audit);
+  const broker = new RemoteBroker(options.clock ?? systemClock, audit, {
+    stepUpGate: options.stepUpGate,
+    canMutate: options.canMutate,
+  });
   siteLogin.mount(root, remoteMounts.siteLogin);
   browser.install(browserPath, async (request, socket, previousConnectionId) => {
     if (broker.isAccepting() && request.method === 'GET' && new URL(request.url).pathname === browserPath &&

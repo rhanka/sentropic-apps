@@ -1,4 +1,5 @@
 import type { CatalogueRecord } from '../catalogue/read-model.ts';
+import type { StepUpRefusalReason } from '../ports/remote.ts';
 
 // The upgrade adapters authenticate and decode their own wire records before dispatch.
 // write accepts one whole frame, in order, into a bounded transport or returns false.
@@ -112,10 +113,12 @@ export type Control = TerminalAddress & { t: 'term.ctl' } & (
   { action: 'acquire' } | { action: 'release'; epoch: number }
 );
 export type Loss = 'taken-back' | 'lost-link' | 'idle-released' | 'released';
+export type ControlRefusalReason = StepUpRefusalReason | 'v1-timebox-expired' | 'audit-unavailable';
 export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
   { state: 'granted'; epoch: number } |
   { state: Loss; epoch: number } |
-  { state: 'refused-recent-human' | 'refused-held' | 'refused-step-up-required'; epoch?: never }
+  { state: 'refused-recent-human' | 'refused-held'; epoch?: never } |
+  { state: 'refused-step-up-required'; reason?: ControlRefusalReason; epoch?: never }
 );
 interface Close extends ChannelAddress {
   t: 'term.close';
