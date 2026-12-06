@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  controlSummaryOf,
   hasRestrictiveLatch,
   isDecimalStateGeneration,
   readConnStateHint,
@@ -9,50 +10,98 @@ import {
 } from '../src/ui/catalogue/conn-state.ts';
 import { readKillResult } from '../src/ui/session-controls/kill.ts';
 
-test('should read the latch set from conn.state and never a scalar state', () => {
-  const hint = readConnStateHint({
-    t: 'conn.state', ch: 0, mode: 'restricted', controlGrant: false,
-    latches: { killed: true, quarantined: false, recoveryRequired: true },
-    persisted: false, stateGeneration: '42',
-  });
+// r4 §2.4 step 0: the complete conn.state contract — latch set, scalar `control` summary,
+// `recoveryAvailable` and `brokerFencePending` hints.
+function connStateFrame(latches: { killed: boolean; quarantined: boolean; recoveryRequired: boolean }, extra: Record<string, unknown> = {}) {
+  return {
+    t: 'conn.state', ch: 0, mode: 'restricted', control: controlSummaryOf(latches), controlGrant: false,
+    latches, recoveryAvailable: false, brokerFencePending: false, persisted: false,
+    ...extra,
+  };
+}
+
+test('should read the latch set from conn.state and cross-check the scalar control summary', () => {
+  const hint = readConnStateHint(connStateFrame(
+    { killed: true, quarantined: false, recoveryRequired: true },
+    { stateGeneration: '42' },
+  ));
   assert.deepEqual(hint?.latches, { killed: true, quarantined: false, recoveryRequired: true });
   assert.equal(hint?.mode, 'restricted');
   assert.equal(hint?.persisted, false);
   assert.equal(hint?.stateGeneration, '42');
+  assert.equal(hint?.control, 'killed', 'killed wins the priority summary over recovery-required');
+  assert.equal(hint?.recoveryAvailable, false);
+  assert.equal(hint?.brokerFencePending, false);
   assert.equal(hasRestrictiveLatch(hint!.latches), true);
 
-  // A scalar `control` field is not the wire: the latch set is required.
+  // A scalar `control` without the latch set is not the wire: the latch set is required.
   assert.equal(readConnStateHint({
-    t: 'conn.state', ch: 0, mode: 'full', controlGrant: true, control: 'killed', persisted: true,
+    t: 'conn.state', ch: 0, mode: 'full', control: 'killed', controlGrant: true,
+    recoveryAvailable: true, brokerFencePending: false, persisted: true,
   }), null);
+  // A scalar summary that contradicts the latch set is dropped: compatibility only, never authority.
+  assert.equal(readConnStateHint(connStateFrame(
+    { killed: false, quarantined: false, recoveryRequired: false },
+    { mode: 'full', control: 'killed', controlGrant: true, recoveryAvailable: true, persisted: true },
+  )), null);
   // Missing or partial latch sets are dropped.
   assert.equal(readConnStateHint({
-    t: 'conn.state', ch: 0, mode: 'full', controlGrant: true, latches: { killed: true }, persisted: true,
+    t: 'conn.state', ch: 0, mode: 'full', control: 'active', controlGrant: true,
+    latches: { killed: true }, recoveryAvailable: true, brokerFencePending: false, persisted: true,
   }), null);
   assert.equal(readControlLatches({ killed: 1, quarantined: false, recoveryRequired: false }), null);
-  // No latch set means no restrictive transition.
-  const clear = readConnStateHint({
-    t: 'conn.state', ch: 0, mode: 'full', controlGrant: true,
+  // The r4 hint fields are required: a frame without them is dropped.
+  assert.equal(readConnStateHint({
+    t: 'conn.state', ch: 0, mode: 'full', control: 'active', controlGrant: true,
     latches: { killed: false, quarantined: false, recoveryRequired: false }, persisted: true,
-  });
+  }), null);
+  // No latch set means no restrictive transition.
+  const clear = readConnStateHint(connStateFrame(
+    { killed: false, quarantined: false, recoveryRequired: false },
+    { mode: 'full', control: 'active', controlGrant: true, recoveryAvailable: true, persisted: true },
+  ));
   assert.equal(hasRestrictiveLatch(clear!.latches), false);
+  assert.equal(clear?.control, 'active');
+});
+
+test('should derive every control summary with the priority killed, quarantined, recovery-required, active', () => {
+  assert.equal(controlSummaryOf({ killed: true, quarantined: true, recoveryRequired: true }), 'killed');
+  assert.equal(controlSummaryOf({ killed: false, quarantined: true, recoveryRequired: true }), 'quarantined');
+  assert.equal(controlSummaryOf({ killed: false, quarantined: false, recoveryRequired: true }), 'recovery-required');
+  assert.equal(controlSummaryOf({ killed: false, quarantined: false, recoveryRequired: false }), 'active');
+  // Independent latch combinations are all readable on the wire.
+  const combo = readConnStateHint(connStateFrame(
+    { killed: false, quarantined: true, recoveryRequired: true },
+    { control: 'quarantined', stateGeneration: '9007199254740993' },
+  ));
+  assert.equal(combo?.control, 'quarantined');
+  assert.equal(combo?.latches.quarantined && combo.latches.recoveryRequired, true, 'each latch stays listed separately');
+  // The predecessor-barrier hints ride on the same frame.
+  const barrier = readConnStateHint(connStateFrame(
+    { killed: false, quarantined: false, recoveryRequired: true },
+    { control: 'recovery-required', recoveryAvailable: false, brokerFencePending: true },
+  ));
+  assert.equal(barrier?.brokerFencePending, true);
+  assert.equal(barrier?.recoveryAvailable, false);
+  assert.equal(readConnStateHint(connStateFrame(
+    { killed: false, quarantined: false, recoveryRequired: false },
+    { control: 'active', controlGrant: true, recoveryAvailable: true, brokerFencePending: 'yes', persisted: true, mode: 'full' },
+  )), null, 'brokerFencePending must be a boolean');
 });
 
 test('should treat stateGeneration as a decimal string and never a JS number', () => {
   // Above Number.MAX_SAFE_INTEGER: a JS number would silently round, the string must not.
   const big = '9007199254740993';
   assert.equal(isDecimalStateGeneration(big), true);
-  assert.equal(readConnStateHint({
-    t: 'conn.state', ch: 0, mode: 'full', controlGrant: false,
-    latches: { killed: true, quarantined: false, recoveryRequired: false },
-    persisted: false, stateGeneration: big,
-  })?.stateGeneration, big);
+  assert.equal(readConnStateHint(connStateFrame(
+    { killed: true, quarantined: false, recoveryRequired: false },
+    { stateGeneration: big },
+  ))?.stateGeneration, big);
   // A JSON number is rejected on the wire even when it is a safe integer.
-  assert.equal(readConnStateHint({
-    t: 'conn.state', ch: 0, mode: 'full', controlGrant: false,
-    latches: { killed: true, quarantined: false, recoveryRequired: false },
-    persisted: false, stateGeneration: 9007199254740993,
-  }), null);
+  assert.equal(readConnStateHint(connStateFrame(
+    { killed: true, quarantined: false, recoveryRequired: false },
+    { stateGeneration: 9007199254740993 },
+  )), null);
   assert.equal(isDecimalStateGeneration('0x10'), false);
   assert.equal(isDecimalStateGeneration('1e3'), false);
   assert.equal(isDecimalStateGeneration(' 12'), false);

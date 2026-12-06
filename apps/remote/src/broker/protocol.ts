@@ -149,18 +149,26 @@ interface Gap {
 // Carries channel 0: it belongs to the connection, not to a terminal.
 // r3b (review addendum): the browser reads the LATCH SET, not one scalar state, and
 // `stateGeneration` travels as a decimal string — never as a JS number.
+// r4: `control` is a compatibility summary only (priority killed, quarantined,
+// recovery-required, active); the latch set stays authoritative. `recoveryAvailable` is a
+// UI hint only — every request is independently authorized — and `brokerFencePending` is true
+// while the predecessor-fencing barrier of §4.3.9 has not completed.
 export interface ControlLatchSet {
   readonly killed: boolean;
   readonly quarantined: boolean;
   readonly recoveryRequired: boolean;
 }
+export type ControlSummary = 'active' | 'killed' | 'quarantined' | 'recovery-required';
 export interface ConnStateHint {
   t: 'conn.state';
   ch: 0;
   mode: 'full' | 'restricted';
+  control: ControlSummary;
   controlGrant: boolean;
   grantExpiresAtMs?: number;
   latches: ControlLatchSet;
+  recoveryAvailable: boolean;
+  brokerFencePending: boolean;
   persisted: boolean;
   stateGeneration?: string;
 }

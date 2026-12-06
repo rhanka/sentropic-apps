@@ -1,4 +1,4 @@
-import type { ConnStateHint, ControlLatchSet } from '../../broker/protocol.ts';
+import type { ConnStateHint, ControlLatchSet, ControlSummary } from '../../broker/protocol.ts';
 
 // r3b review addendum: `stateGeneration` is a decimal string on the wire. The browser never
 // converts it to a JS number (values above 2^53 would silently lose precision).
@@ -16,25 +16,46 @@ export function readControlLatches(value: unknown): ControlLatchSet | null {
   return { killed: record.killed, quarantined: record.quarantined, recoveryRequired: record.recoveryRequired };
 }
 
+// r4 §2.4 step 0: the scalar `control` is a compatibility summary only, with priority
+// killed, quarantined, recovery-required, active. The latch set stays authoritative.
+export function controlSummaryOf(latches: ControlLatchSet): ControlSummary {
+  if (latches.killed) return 'killed';
+  if (latches.quarantined) return 'quarantined';
+  if (latches.recoveryRequired) return 'recovery-required';
+  return 'active';
+}
+
+const CONTROL_SUMMARIES: ReadonlySet<string> = new Set(['active', 'killed', 'quarantined', 'recovery-required']);
+
 /**
- * Validates a `conn.state` hint (§2.4 step 0). The hint is a display hint only — zero trust —
- * but its shape is still checked: the browser reads the latch set, never one scalar state.
+ * Validates a `conn.state` hint (§2.4 step 0, r4 contract). The hint is a display hint only —
+ * zero trust — but its shape is still checked: the browser reads the complete independent latch
+ * set, cross-checks the scalar `control` summary against it, and treats `recoveryAvailable` /
+ * `brokerFencePending` as hints only.
  */
 export function readConnStateHint(frame: {
   readonly t?: unknown;
   readonly mode?: unknown;
+  readonly control?: unknown;
   readonly controlGrant?: unknown;
   readonly grantExpiresAtMs?: unknown;
   readonly latches?: unknown;
+  readonly recoveryAvailable?: unknown;
+  readonly brokerFencePending?: unknown;
   readonly persisted?: unknown;
   readonly stateGeneration?: unknown;
 }): ConnStateHint | null {
   if (frame.t !== 'conn.state') return null;
   if (frame.mode !== 'full' && frame.mode !== 'restricted') return null;
+  if (typeof frame.control !== 'string' || !CONTROL_SUMMARIES.has(frame.control)) return null;
   if (typeof frame.controlGrant !== 'boolean') return null;
+  if (typeof frame.recoveryAvailable !== 'boolean') return null;
+  if (typeof frame.brokerFencePending !== 'boolean') return null;
   if (typeof frame.persisted !== 'boolean') return null;
   const latches = readControlLatches(frame.latches);
   if (!latches) return null;
+  // The scalar summary must agree with the latch set: it is compatibility, never authority.
+  if (frame.control !== controlSummaryOf(latches)) return null;
   const grantExpiresAtMs = frame.grantExpiresAtMs;
   if (grantExpiresAtMs !== undefined &&
     (typeof grantExpiresAtMs !== 'number' || !Number.isSafeInteger(grantExpiresAtMs))) return null;
@@ -43,8 +64,11 @@ export function readConnStateHint(frame: {
     t: 'conn.state',
     ch: 0,
     mode: frame.mode,
+    control: frame.control as ControlSummary,
     controlGrant: frame.controlGrant,
     latches,
+    recoveryAvailable: frame.recoveryAvailable,
+    brokerFencePending: frame.brokerFencePending,
     persisted: frame.persisted,
     ...(grantExpiresAtMs === undefined ? {} : { grantExpiresAtMs }),
     ...(frame.stateGeneration === undefined ? {} : { stateGeneration: frame.stateGeneration }),
@@ -79,10 +103,29 @@ export const latchBannerCopy = {
   recoveryRequired:
     'Un arrêt, une révocation de clé ou une quarantaine émis peu avant le redémarrage du service ' +
     'peut ne pas avoir été enregistré.',
+  // r4 §R4 Delta: the unpersisted-stop banner states the three facts conservatively — local fence
+  // on the responding broker, unconfirmed persistence, and unconfirmed workstation/other brokers.
   persistedPending:
-    'L’arrêt est actif sur ce broker mais pas encore enregistré. Si le service redémarre maintenant, ' +
-    'il reviendra verrouillé, jamais actif.',
+    'L’arrêt est actif sur le broker qui répond, mais il n’est pas encore confirmé comme enregistré. ' +
+    'Le poste de travail et les autres brokers peuvent rester non confirmés. ' +
+    'Un remplacement non propre démarre verrouillé et exige une récupération.',
   restrictedMode: 'Mode restreint : seules les confirmations 2FA sont servies sur cette connexion.',
+  // r4 §4.3.9: distinct display while the predecessor-fencing barrier has not completed.
+  brokerFencePending:
+    'Attente de l’expiration de l’autorité du broker précédent… Aucune récupération n’est disponible pour le moment.',
+  recoveryUnavailable: 'Récupération indisponible tant que le broker précédent n’est pas exclu.',
+} as const;
+
+// r4 (M8): a grant invalidated on this connection (controlGrant false, lease expiry, restrictive
+// transition or state-generation change) disables write controls until a fresh acquire step-up.
+export const grantInvalidatedCopy =
+  'Autorisation de contrôle révoquée sur cette connexion. Reprends le contrôle avec une nouvelle confirmation passkey.';
+
+// r4 (M7): broker-confirmed opt-out is rendered separately from a disconnected or unavailable
+// workstation; a delayed broker notification is never reported as a failed local revocation.
+export const termClosedCopy = {
+  'opt-out': 'Session retirée du partage : le broker confirme que le poste ne la partage plus.',
+  generic: 'Connexion au terminal fermée par le broker.',
 } as const;
 
 export const recoveryButtonLabels: Record<RecoveryOp, string> = {

@@ -599,8 +599,9 @@ test('should not open a popup when the hint says the grant is held, and open it 
   const socket = openSessionInTerminal(fixture);
   // Stale hint: the connection already holds a grant, so the click must not open a popup.
   socket.emit({
-    t: 'conn.state', ch: 0, mode: 'full', controlGrant: true,
-    latches: { killed: false, quarantined: false, recoveryRequired: false }, persisted: true, stateGeneration: '7',
+    t: 'conn.state', ch: 0, mode: 'full', control: 'active', controlGrant: true,
+    latches: { killed: false, quarantined: false, recoveryRequired: false },
+    recoveryAvailable: true, brokerFencePending: false, persisted: true, stateGeneration: '7',
   });
   button(fixture.root, 'Take control').click();
   assert.equal(popups.length, 0, 'no popup when the hint says the grant is held');

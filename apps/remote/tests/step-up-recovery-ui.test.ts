@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { BrowserRecord } from '../src/broker/protocol.ts';
-import { latchBannerCopy, recoveryButtonLabels, recoveryDialogCopy, recoveryErrorCopy } from '../src/ui/catalogue/conn-state.ts';
+import { controlSummaryOf, latchBannerCopy, recoveryButtonLabels, recoveryDialogCopy, recoveryErrorCopy } from '../src/ui/catalogue/conn-state.ts';
 import { bootstrapRemoteShell } from '../src/ui/shell/app.ts';
 import type { RemoteShellSessionInfo } from '../src/ui/shell/app.ts';
 import { createBrowserStepUpClient } from '../src/ui/step-up/client.ts';
@@ -147,7 +147,8 @@ function harness(options: HarnessOptions = {}) {
 
 function connState(latches: { killed: boolean; quarantined: boolean; recoveryRequired: boolean }, extra: Record<string, unknown> = {}) {
   return {
-    t: 'conn.state', ch: 0, mode: 'restricted', controlGrant: false, latches, persisted: true,
+    t: 'conn.state', ch: 0, mode: 'restricted', control: controlSummaryOf(latches), controlGrant: false,
+    latches, recoveryAvailable: false, brokerFencePending: false, persisted: true,
     ...extra,
   } as const;
 }

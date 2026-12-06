@@ -381,8 +381,9 @@ test('should clear the pending ceremony and acquire challenge when a restrictive
 
   // A kill lands on this very connection: the latch set arrives on the wire.
   socket.emit({
-    t: 'conn.state', ch: 0, mode: 'restricted', controlGrant: false,
+    t: 'conn.state', ch: 0, mode: 'restricted', control: 'killed', controlGrant: false,
     latches: { killed: true, quarantined: false, recoveryRequired: false },
+    recoveryAvailable: false, brokerFencePending: false,
     persisted: false, stateGeneration: '9007199254740993',
   });
   await flushMicrotasks();
