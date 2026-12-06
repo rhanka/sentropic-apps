@@ -378,12 +378,12 @@ test('should preserve the same challenge across step-up-pending polls with one r
   assert.equal(popups[0].posted.length, 1);
   assert.equal(acquireFrames(socket).length, 1);
 
-  // Multiple polls before the callback: each 2 s tick retries the plain acquire...
+  // Multiple polls before the callback: exactly one plain acquire per 2 s tick (one retry
+  // chain per pending challenge).
   scheduler.advance(2_000);
   assert.equal(acquireFrames(socket).length, 2, 'the 2 s poll retries before the callback');
-  // ...but only one retry stays in flight while the previous one is unanswered.
   scheduler.advance(2_000);
-  assert.equal(acquireFrames(socket).length, 2, 'one in-flight retry per pending challenge');
+  assert.equal(acquireFrames(socket).length, 3, 'one retry per 2 s tick while pending');
 
   // A pending reply is non-terminal: the same challenge survives, no popup reopens, no
   // re-handoff, and the record is not discarded.
@@ -395,13 +395,13 @@ test('should preserve the same challenge across step-up-pending polls with one r
   // Polling continues while the challenge is pending...
   socket.emit({ ...address, t: 'term.ctl.state', state: 'step-up-pending' } as unknown as ControlState);
   scheduler.advance(2_000);
-  assert.equal(acquireFrames(socket).length, 3, 'polling continues while the challenge is pending');
-  // ...and duplicate wake-ups add exactly one retry (one in-flight per pending challenge).
+  assert.equal(acquireFrames(socket).length, 4, 'polling continues while the challenge is pending');
+  // ...and duplicate wake-ups add exactly one retry (one in-flight retry per wake-up).
   socket.emit({ ...address, t: 'term.ctl.state', state: 'step-up-pending' } as unknown as ControlState);
   bus.complete();
   bus.complete();
   await flushMicrotasks();
-  assert.equal(acquireFrames(socket).length, 4, 'duplicate wake-ups trigger a single retry');
+  assert.equal(acquireFrames(socket).length, 5, 'duplicate wake-ups trigger a single retry');
 
   socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 7 });
   assert.match(fixture.root.textContent!, /You have control/);

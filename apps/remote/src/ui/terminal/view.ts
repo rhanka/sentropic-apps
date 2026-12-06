@@ -128,12 +128,12 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   }
 
   // §8.3 retry: a plain acquire — the server holds the challenge the ticket belongs to.
+  // r4 (M2): one pending ceremony record and one retry chain per live connection: each 2 s
+  // tick fires exactly one acquire, and each BroadcastChannel wake-up fires exactly one (the
+  // broker serializes the reservations; concurrent consumption is refused server-side).
   function retryAcquire() {
     const target = address();
     if (!target || !mapped || epoch !== undefined || ended || disposed) return;
-    // r4 (M2): one in-flight retry per pending challenge — a tick or wake-up while a previous
-    // retry is still unanswered sends nothing.
-    if (waiting) return;
     waiting = true;
     status.textContent = stepUpMessages.retrying;
     refresh();
