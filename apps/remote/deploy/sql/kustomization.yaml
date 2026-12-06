@@ -4,10 +4,15 @@
 # Kustomize only loads files below its own kustomization directory, so the
 # generator lives here rather than in `k8s/base`. `make render-remote-manifests`
 # builds this directory too, and the overlay consumes it as a resource.
+#
+# This branch owns only the audit schema. The step-up / control-state migration
+# (`remote.step_up_jti`, `remote.v1_control_state`, the restricted maintenance
+# functions and their grants) belongs to the server branch
+# `feat/remote-monday-server` — `apps/remote/deploy/sql/step-up-schema.sql`
+# there — and is applied by that branch's migration before this Job runs.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 configMapGenerator:
   - name: remote-sql
     files:
       - audit-schema.sql
-      - step-up-schema.sql

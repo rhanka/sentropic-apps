@@ -5,6 +5,14 @@
 # The SQL is not inlined here: the overlay generates a ConfigMap from
 # `deploy/sql/*.sql`, so the reviewed files are the only source of truth and the
 # Job cannot drift from them.
+#
+# Ownership split (r3): this branch carries only `audit-schema.sql`. The
+# step-up / control-state migration — `remote.step_up_jti`,
+# `remote.v1_control_state`, the two restricted maintenance functions and their
+# grants — belongs to the server branch `feat/remote-monday-server`
+# (`apps/remote/deploy/sql/step-up-schema.sql` there) and must complete before
+# this Job runs. The probes below verify that migration's objects and
+# privileges with real connections and fail closed if it has not run.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -13,6 +21,9 @@ metadata:
     # Deleted by the operator before a fresh run; the manifests are not applied
     # by this lot, so no ArgoCD self-heal is configured yet.
     helm.sh/hook: pre-install,pre-upgrade
+    # The step-up / control-state migration this Job's probes depend on is owned
+    # by the server branch and applied by its own migration first.
+    monday.sentropic/stepup-migration: feat/remote-monday-server:apps/remote/deploy/sql/step-up-schema.sql
 spec:
   backoffLimit: 0
   ttlSecondsAfterFinished: 86400
@@ -55,17 +66,30 @@ spec:
           args:
             - |
               migration_url="$$(cat "$$MIGRATION_URL_FILE")"
-              for script in /sql/audit-schema.sql /sql/step-up-schema.sql; do
+              # Only the audit schema is mounted here; the step-up /
+              # control-state migration is owned by feat/remote-monday-server
+              # and must already have run (see the annotation above).
+              for script in /sql/audit-schema.sql; do
                 printf 'applying %s\n' "$$script"
                 psql "$$migration_url" -v ON_ERROR_STOP=1 -q -f "$$script"
               done
 
-              # remote_audit_writer is INSERT-only. Probe the three forbidden
+              # The server branch's migration must have created its objects:
+              # fail closed here if it has not run yet.
+              if ! psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                  "select 1 from pg_tables where schemaname = 'remote' and table_name in ('step_up_jti', 'v1_control_state')" \
+                  | grep -q 1; then
+                printf 'server-branch step-up/control-state migration missing (feat/remote-monday-server)\n' >&2
+                exit 1
+              fi
+
+              # remote_audit_writer is INSERT-only. Probe the forbidden
               # statements; each must be refused with `permission denied`.
               writer_url="$$(cat "$$AUDIT_WRITER_URL_FILE")"
               for statement in 'UPDATE audit.events SET count = count' \
                                'DELETE FROM audit.events' \
-                               'TRUNCATE audit.events'; do
+                               'TRUNCATE audit.events' \
+                               'SELECT count(*) FROM audit.events'; do
                 if out="$$(psql "$$writer_url" -v ON_ERROR_STOP=1 -tA -c "$$statement" 2>&1)"; then
                   printf 'remote_audit_writer executed: %s\n' "$$statement" >&2
                   exit 1
@@ -79,10 +103,13 @@ spec:
 
               # The control-state latch is rewritten in place by remote_app and
               # must never be deleted: a role that could empty it would erase the
-              # kill and quarantine record. Probe the two refusals.
+              # kill and quarantine record. The consumed-proof table has no
+              # DELETE either: the purge function is the only deletion path.
+              # Probe the three refusals.
               app_url="$$(cat "$$APP_URL_FILE")"
-              for statement in 'DELETE FROM remote.control_state' \
-                               'TRUNCATE remote.control_state'; do
+              for statement in 'DELETE FROM remote.v1_control_state' \
+                               'TRUNCATE remote.v1_control_state' \
+                               'DELETE FROM remote.step_up_jti'; do
                 if out="$$(psql "$$app_url" -v ON_ERROR_STOP=1 -tA -c "$$statement" 2>&1)"; then
                   printf 'remote_app executed: %s\n' "$$statement" >&2
                   exit 1

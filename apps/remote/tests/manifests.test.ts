@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -180,33 +180,41 @@ test('base holds the host-neutral IngressRoute, middleware and workload sources'
   assert.deepEqual(read('base/middleware.yaml').spec?.headers?.customRequestHeaders, { 'Sec-WebSocket-Extensions': '' });
 });
 
-test('the migration Job applies the reviewed SQL and proves the latch is not deletable', () => {
+test('the migration Job applies only the deploy-owned SQL and references the server branch migration', () => {
   const sql = new URL('../deploy/sql/', import.meta.url);
-  const stepUp = readFileSync(new URL('step-up-schema.sql', sql), 'utf8');
-  // Kill and quarantine persist in `remote.control_state`, never in a Secret or
-  // in a scaled-down Deployment: the latch survives a pod restart.
-  assert.match(stepUp, /create table if not exists remote\.control_state/u);
-  assert.match(stepUp, /check \(state in \('active', 'killed', 'quarantined'\)\)/u);
-  assert.match(stepUp, /revoked_node_fingerprints text\[\] not null default '\{\}'/u);
-  // Step-up proofs are the replay fence: a consumed jti stays until it expires.
-  assert.match(stepUp, /create table if not exists remote\.step_up_jti/u);
-  assert.match(stepUp, /jti uuid primary key/u);
+  // The step-up / control-state SQL and stores belong to the server branch
+  // (feat/remote-monday-server); this branch must not carry a duplicate copy.
+  assert.ok(!existsSync(new URL('step-up-schema.sql', sql)), 'the duplicate step-up SQL must stay on the server branch');
 
-  // The generator carries every reviewed file, keyed by its own name.
+  // The generator carries every reviewed file this branch owns, keyed by its
+  // own name.
   const generator = read('../sql/kustomization.yaml') as unknown as { configMapGenerator: unknown };
   assert.deepEqual(generator.configMapGenerator,
-    [{ name: 'remote-sql', files: ['audit-schema.sql', 'step-up-schema.sql'] }]);
+    [{ name: 'remote-sql', files: ['audit-schema.sql'] }]);
 
-  // The Job applies them in order and then probes both refusals, so a
-  // mis-provisioned database stops the rollout instead of failing in the app.
+  // The Job applies the mounted audit schema, names the server branch's
+  // migration as the owner of the step-up/control-state objects, and then
+  // probes the refusals, so a mis-provisioned database stops the rollout
+  // instead of failing in the app.
   const job = read('base/migration-job.yaml');
+  assert.equal(job.metadata.annotations['monday.sentropic/stepup-migration'],
+    'feat/remote-monday-server:apps/remote/deploy/sql/step-up-schema.sql');
   const script = (job.spec?.template.spec.containers[0].args[0] as string);
-  assert.ok(script.indexOf('audit-schema.sql') < script.indexOf('step-up-schema.sql'), 'audit runs first');
-  assert.match(script, /DELETE FROM remote\.control_state/u);
-  assert.match(script, /TRUNCATE remote\.control_state/u);
-  // remote_audit_writer stays INSERT-only: the three forbidden statements are
+  assert.ok(script.includes('/sql/audit-schema.sql'), 'the Job applies the mounted audit schema');
+  assert.ok(!/for script in [^\n]*step-up-schema\.sql/u.test(script), 'the Job must not apply the server branch file itself');
+  assert.match(script, /feat\/remote-monday-server/u);
+  // The Job fails closed when the server branch migration has not run.
+  assert.match(script, /step_up_jti/u);
+  assert.match(script, /v1_control_state/u);
+  // remote_audit_writer stays INSERT-only: the forbidden statements are
   // probed on the writer DSN, not on the app DSN.
-  for (const statement of ['UPDATE audit.events', 'DELETE FROM audit.events', 'TRUNCATE audit.events']) {
+  for (const statement of ['UPDATE audit.events', 'DELETE FROM audit.events', 'TRUNCATE audit.events', 'SELECT count(*) FROM audit.events']) {
     assert.ok(script.includes(statement), 'missing writer probe: ' + statement);
+  }
+  // The latch is rewritten in place by remote_app and never deleted, and the
+  // consumed-proof table has no DELETE either: the purge function is the only
+  // deletion path.
+  for (const statement of ['DELETE FROM remote.v1_control_state', 'TRUNCATE remote.v1_control_state', 'DELETE FROM remote.step_up_jti']) {
+    assert.ok(script.includes(statement), 'missing app probe: ' + statement);
   }
 });
