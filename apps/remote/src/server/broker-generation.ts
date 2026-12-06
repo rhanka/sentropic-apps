@@ -2,25 +2,36 @@ import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import type { BrokerClock } from '../broker/protocol.ts';
 import { systemClock } from '../broker/protocol.ts';
+import type { QualifiedClockPort, QualifiedClockSample } from './qualified-clock.ts';
+import { deadlineHolds, isQualifiedSample } from './qualified-clock.ts';
 
 /**
- * MONDAY.md r3 §4.3.9 — broker-generation fencing and fail-closed replacement.
+ * MONDAY.md r4 §4.3.9 — broker-generation fencing and fail-closed replacement.
  *
- * `replicas: 1` and `strategy: Recreate` reduce overlap during an ordinary
- * rollout; they do not exclude two live brokers (node partition, unreachable
- * kubelet, forced deletion, manual scale, a second ReplicaSet). The guarantee
- * comes from this module:
+ * `replicas: 1` + `Recreate` reduce rollout overlap; they are not a singleton
+ * guarantee. The enforceable guarantee is:
  *
- * - every broker claims a new `broker_generation` at boot, before any trunk
- *   link or operation is accepted;
- * - the claim folds the previous `run_state` into `recovery_required`, so a
- *   predecessor that crashed **or is still alive** makes this one start
- *   fail-closed in `recovery-required`;
- * - a 2 s heartbeat proves the generation is still ours; zero rows means we
- *   were superseded and we fence ourselves;
- * - a broker that cannot confirm its generation for 6 s releases every lease,
- *   refuses acquire and mutate, and closes `/trunk/v1`.
+ * - an atomic PostgreSQL generation claim at boot (`broker_generation + 1`,
+ *   fresh `boot_id`, unclean predecessor folded into `recovery_required`);
+ * - a 2 s heartbeat matching generation AND boot identity AND `run_state =
+ *   'running'`, returning the FULL row (`RETURNING *`) so a restrictive
+ *   transition written by another broker is merged immediately;
+ * - generation authority bounded by 6 s, anchored at the REQUEST's qualified
+ *   clock sample — a delayed response never renews from its receipt time —
+ *   plus a request-anchored boot-time cap of at most 5 900 ms;
+ * - a conservative 7 s predecessor barrier on the suspend-aware boot clock,
+ *   then a durable `fenced_through_generation` watermark advance;
+ * - rejection of stale asynchronous completions: zero heartbeat rows means
+ *   superseded, and the process fences itself irrevocably.
  */
+
+/** r4 constants (§4.3.9). */
+export const brokerHeartbeatMs = 2_000;
+export const brokerLeaseTtlMs = 6_000;
+export const brokerAuthGuardMs = 100;
+export const predecessorBarrierMs = 7_000;
+/** Request-anchored boot-time cap of at most 5 900 ms. */
+export const brokerAuthBootCapMs = 5_900;
 
 /** Claim a new generation and fold an unclean predecessor into `recovery-required`. */
 export const brokerClaimSql =
@@ -30,27 +41,58 @@ export const brokerClaimSql =
   "recovery_required = recovery_required or (run_state = 'running'), " +
   "run_state = 'running', " +
   'state_generation = state_generation + 1, ' +
-  'heartbeat_at = now(), ' +
-  'updated_at = now() ' +
-  'returning broker_generation, boot_id, killed, quarantined, recovery_required, run_state, ' +
-  'revoked_node_fingerprints, state_generation';
+  'heartbeat_at = clock_timestamp(), ' +
+  'updated_at = clock_timestamp() ' +
+  'where singleton_id = true ' +
+  'returning *';
 
-/** Proves the generation is still ours; zero rows means we were superseded. */
+/**
+ * Proves the generation is still ours. Matches generation AND boot identity
+ * AND `run_state = 'running'`, and returns the complete row so the caller
+ * merges any newly discovered restrictive transition (§4.3.8 rule 3).
+ */
 export const brokerHeartbeatSql =
-  'update remote.v1_control_state set heartbeat_at = now() ' +
-  'where singleton_id = true and broker_generation = $1 and boot_id = $2 ' +
-  'returning broker_generation';
+  'update remote.v1_control_state set heartbeat_at = clock_timestamp() ' +
+  'where singleton_id = true and broker_generation = $1 and boot_id = $2 and run_state = \'running\' ' +
+  'returning *';
+
+/**
+ * Advances the durable fencing watermark after the predecessor barrier. Only a
+ * confirmed update on the current generation, boot identity and run state
+ * completes the barrier.
+ */
+export const brokerAdvanceWatermarkSql =
+  'update remote.v1_control_state set ' +
+  'fenced_through_generation = greatest(fenced_through_generation, $3 - 1), ' +
+  'updated_at = clock_timestamp() ' +
+  'where singleton_id = true and broker_generation = $1 and boot_id = $2 and run_state = \'running\' ' +
+  'returning *';
 
 /** Last step of the drain: marks a clean stop so the next boot is `active`. */
 export const brokerCleanStopSql =
-  "update remote.v1_control_state set run_state = 'clean', updated_at = now() " +
+  "update remote.v1_control_state set run_state = 'clean', updated_at = clock_timestamp() " +
   "where singleton_id = true and broker_generation = $1 and boot_id = $2 and run_state = 'running' " +
-  'returning broker_generation';
+  'returning *';
 
 /** Releases generation ownership without claiming a clean stop. */
 export const brokerReleaseSql =
   'update remote.v1_control_state set heartbeat_at = null ' +
   'where singleton_id = true and broker_generation = $1 and boot_id = $2';
+
+export interface ControlStateFullRow {
+  readonly killed?: boolean;
+  readonly quarantined?: boolean;
+  readonly recovery_required?: boolean;
+  readonly overlap_observed?: boolean;
+  readonly revoked_node_fingerprints?: readonly string[] | null;
+  readonly state_generation?: number | string;
+  readonly broker_generation?: number | string;
+  readonly fenced_through_generation?: number | string;
+  readonly boot_id?: string | null;
+  readonly run_state?: 'running' | 'clean';
+  readonly heartbeat_at?: unknown;
+  readonly updated_at?: unknown;
+}
 
 export interface BrokerGenerationState {
   readonly confirmed: boolean;
@@ -61,6 +103,20 @@ export interface BrokerGenerationState {
   /** Milliseconds since the generation was last confirmed; `Infinity` if never. */
   readonly confirmedAgeMs: number;
   readonly superseded: boolean;
+  /** r4: `state_generation` of the last merged durable row. */
+  readonly stateGeneration: number;
+  /** r4: durable `fenced_through_generation` watermark of the last merged row. */
+  readonly fencedThroughGeneration: number;
+  /** r4: absolute end of the request-anchored generation-authority window. */
+  readonly authorityExpiresAtMs: number | null;
+  /** r4: boot-time cap paired with `authorityExpiresAtMs`. */
+  readonly authorityBootDeadline: number | null;
+  /** r4: `true` while the predecessor barrier has not completed. */
+  readonly barrierPending: boolean;
+  /** r4: the barrier completed and the watermark committed. */
+  readonly barrierComplete: boolean;
+  /** r4: `true` while a qualified clock sample is unavailable. */
+  readonly clockUnqualified: boolean;
 }
 
 export interface BrokerClaim {
@@ -71,6 +127,8 @@ export interface BrokerClaim {
   readonly killed: boolean;
   readonly quarantined: boolean;
   readonly revokedNodeFingerprints: readonly string[];
+  readonly stateGeneration: number;
+  readonly fencedThroughGeneration: number;
 }
 
 export type BrokerGenerationOutcome =
@@ -83,14 +141,24 @@ export interface BrokerGenerationHooks {
   readonly onSuperseded: () => void;
   /** Called once when the 6 s unconfirmed window elapses. */
   readonly onGenerationLost: () => void;
+  /** Called once when the request-anchored authority window expires. */
+  readonly onAuthorityExpired?: () => void;
+  /** Every successful full-row heartbeat: merge newly discovered restrictions. */
+  readonly onHeartbeatRow?: (row: ControlStateFullRow) => void;
+  /** The predecessor barrier completed and the watermark committed. */
+  readonly onBarrierComplete?: (fencedThroughGeneration: number) => void;
 }
 
 export interface BrokerGenerationOptions {
   readonly connectionString?: string;
   readonly pool?: BrokerGenerationPool;
   readonly clock?: BrokerClock;
+  /** r4 §4.3.2: qualified suspend-aware clock. Without it authority cannot be installed. */
+  readonly qualifiedClock?: QualifiedClockPort;
+  readonly v1ExpiresAtMs?: number;
   readonly heartbeatMs?: number;
   readonly leaseTtlMs?: number;
+  readonly barrierMs?: number;
   readonly log?: (message: string) => void;
   readonly hooks?: BrokerGenerationHooks;
 }
@@ -100,16 +168,7 @@ export type BrokerGenerationPool = Pick<pg.Pool, 'query'> & {
   on?(event: 'error', listener: (error: Error) => void): unknown;
 };
 
-export type ClaimRow = {
-  broker_generation: number | string;
-  boot_id: string | null;
-  killed: boolean;
-  quarantined: boolean;
-  recovery_required: boolean;
-  run_state: 'running' | 'clean';
-  revoked_node_fingerprints: string[] | null;
-  state_generation: number | string;
-};
+export type ClaimRow = ControlStateFullRow;
 
 export interface BrokerGeneration {
   /**
@@ -117,10 +176,22 @@ export interface BrokerGeneration {
    * handshake; an `unavailable` result must keep the trunk closed.
    */
   claim(): Promise<BrokerGenerationOutcome>;
-  /** Starts the 2 s heartbeat and the 6 s unconfirmed timer. Idempotent. */
+  /** Starts the heartbeat, watchdog and predecessor barrier. Idempotent. */
   start(): void;
-  /** `true` while mutate/acquire may be accepted (§4.3.7 `BASE`). */
+  /** `true` while mutate/acquire may be accepted (§4.3.7 `BASE`/`AUTHORITY`). */
   isConfirmed(): boolean;
+  /**
+   * r4: `true` while the request-anchored generation-authority window is
+   * valid on both the UTC and the boot-time deadline.
+   */
+  authorityValid(): boolean;
+  /** r4: `true` once the predecessor barrier completed and the watermark committed. */
+  barrierComplete(): boolean;
+  /**
+   * r4: obtains a fresh qualified sample and reports whether it is continuous
+   * with the previous one. `false` is clock uncertainty: fence the data plane.
+   */
+  checkClockContinuity(): boolean;
   state(): BrokerGenerationState;
   /** Marks a clean stop; `false` when the marker could not be written. */
   markCleanStop(): Promise<boolean>;
@@ -129,9 +200,6 @@ export interface BrokerGeneration {
   close(): Promise<void>;
 }
 
-const defaultHeartbeatMs = 2_000;
-/** `BROKER_LEASE_TTL_MS`: the unconfirmed-generation window. */
-export const brokerLeaseTtlMs = 6_000;
 const queryTimeoutMs = 5_000;
 
 function toNumber(value: number | string | null | undefined): number {
@@ -141,8 +209,10 @@ function toNumber(value: number | string | null | undefined): number {
 
 export function createBrokerGeneration(options: BrokerGenerationOptions = {}): BrokerGeneration {
   const clock = options.clock ?? systemClock;
-  const heartbeatMs = options.heartbeatMs ?? defaultHeartbeatMs;
+  const heartbeatMs = options.heartbeatMs ?? brokerHeartbeatMs;
   const leaseTtlMs = options.leaseTtlMs ?? brokerLeaseTtlMs;
+  const barrierMs = options.barrierMs ?? predecessorBarrierMs;
+  const qualifiedClock = options.qualifiedClock;
   const log = options.log ?? (() => {});
   const pool: BrokerGenerationPool = options.pool ?? new pg.Pool({
     ...(options.connectionString === undefined ? {} : { connectionString: options.connectionString }),
@@ -161,10 +231,33 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
   let claimedAt = -1;
   let lastConfirmedAt = -1;
   let lostAnnounced = false;
+  let authorityExpiredAnnounced = false;
+  let stateGeneration = 0;
+  let fencedThroughGeneration = 0;
+  let authorityExpiresAtMs: number | null = null;
+  let authorityBootDeadline: number | null = null;
+  let barrierPending = false;
+  let barrierDone = false;
+  let barrierBootDeadline: number | null = null;
+  let clockUnqualified = false;
+  let lastSample: QualifiedClockSample | null = null;
+  let beatInFlight = false;
   let cancelHeartbeat: (() => void) | undefined;
   let cancelWatchdog: (() => void) | undefined;
+  let cancelBarrier: (() => void) | undefined;
   let started = false;
   let closed = false;
+
+  /** A qualified sample before every database request; test mode falls back to the broker clock. */
+  function qualifiedSample(): QualifiedClockSample | null {
+    if (qualifiedClock === undefined) {
+      const now = clock.now();
+      return { bootTimeMs: now, utcMs: now, utcErrorBoundMs: 0 };
+    }
+    const sample = qualifiedClock.sample();
+    if (sample !== null && !isQualifiedSample(sample)) return null;
+    return sample;
+  }
 
   function state(): BrokerGenerationState {
     const age = lastConfirmedAt < 0 ? Number.POSITIVE_INFINITY : Math.max(0, clock.now() - lastConfirmedAt);
@@ -176,6 +269,13 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
       recoveryRequiredAtBoot,
       confirmedAgeMs: age,
       superseded,
+      stateGeneration,
+      fencedThroughGeneration,
+      authorityExpiresAtMs,
+      authorityBootDeadline,
+      barrierPending,
+      barrierComplete: barrierDone,
+      clockUnqualified,
     });
   }
 
@@ -183,45 +283,152 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
     if (superseded) return;
     superseded = true;
     confirmed = false;
+    authorityExpiresAtMs = null;
+    authorityBootDeadline = null;
     options.hooks?.onSuperseded();
   }
 
+  function mergeRow(row: ControlStateFullRow): void {
+    if (row.state_generation !== undefined) stateGeneration = Math.max(stateGeneration, toNumber(row.state_generation));
+    if (row.fenced_through_generation !== undefined) {
+      fencedThroughGeneration = Math.max(fencedThroughGeneration, toNumber(row.fenced_through_generation));
+    }
+    options.hooks?.onHeartbeatRow?.(row);
+  }
+
+  /**
+   * Installs the authority window anchored at the REQUEST sample, never at
+   * response receipt. A response arriving after its own window cannot install
+   * authority.
+   */
+  function installAuthority(requestSample: QualifiedClockSample, receivedAtMs: number): boolean {
+    const expires = Math.min(
+      options.v1ExpiresAtMs ?? Number.POSITIVE_INFINITY,
+      Math.floor(
+        requestSample.utcMs - requestSample.utcErrorBoundMs + leaseTtlMs - brokerAuthGuardMs,
+      ),
+    );
+    if (receivedAtMs >= expires) return false;
+    if (superseded || closed || brokerGeneration === null) return false;
+    authorityExpiresAtMs = expires;
+    authorityBootDeadline = requestSample.bootTimeMs + Math.min(brokerAuthBootCapMs, leaseTtlMs - brokerAuthGuardMs);
+    return true;
+  }
+
+  async function beat(): Promise<void> {
+    if (closed || brokerGeneration === null || superseded || beatInFlight) return;
+    beatInFlight = true;
+    try {
+      // Qualified sample captured BEFORE the request is submitted (§4.3.9).
+      const requestSample = qualifiedSample();
+      if (requestSample === null) {
+        clockUnqualified = true;
+        confirmed = false;
+      } else {
+        clockUnqualified = false;
+        const result = await pool.query<ControlStateFullRow>(brokerHeartbeatSql, [brokerGeneration, bootId]);
+        const receivedAtMs = clock.now();
+        if (result.rows.length === 0) {
+          fenceSelf();
+          return;
+        }
+        const row = result.rows[0];
+        mergeRow(row);
+        confirmed = true;
+        lastConfirmedAt = receivedAtMs;
+        // The window is anchored at the request sample, not at receipt.
+        installAuthority(requestSample, receivedAtMs);
+      }
+    } catch {
+      confirmed = false;
+    } finally {
+      beatInFlight = false;
+      checkUnconfirmed();
+    }
+  }
+
   function checkUnconfirmed(): void {
-    if (closed || superseded || brokerGeneration === null) return;
+    if (closed || brokerGeneration === null) return;
+    if (superseded) return;
     if (confirmed) {
       lostAnnounced = false;
+      authorityExpiredAnnounced = false;
       return;
     }
-    // In the window before the first heartbeat the claim itself is the confirmation.
     const since = lastConfirmedAt >= 0 ? lastConfirmedAt : claimedAt;
     if (since < 0 || clock.now() - since < leaseTtlMs) return;
     if (lostAnnounced) return;
     lostAnnounced = true;
+    authorityExpiresAtMs = null;
+    authorityBootDeadline = null;
     options.hooks?.onGenerationLost();
   }
 
-  async function beat(): Promise<void> {
+  /** Authority-expiry watchdog: an expired window cannot be extended by a late heartbeat. */
+  function checkAuthority(): void {
     if (closed || brokerGeneration === null || superseded) return;
-    try {
-      const result = await pool.query<{ broker_generation: number | string }>(
-        brokerHeartbeatSql, [brokerGeneration, bootId],
-      );
-      if (result.rows.length === 0) {
-        fenceSelf();
-        return;
-      }
-      confirmed = true;
-      lastConfirmedAt = clock.now();
-    } catch {
-      // Unreachable database: the generation cannot be confirmed any longer.
-      confirmed = false;
-      checkUnconfirmed();
+    if (authorityExpiresAtMs === null || authorityBootDeadline === null) return;
+    const sample = qualifiedSample();
+    if (sample === null) {
+      clockUnqualified = true;
+      return;
     }
+    clockUnqualified = false;
+    if (deadlineHolds(sample, authorityBootDeadline, authorityExpiresAtMs)) return;
+    if (authorityExpiredAnnounced) return;
+    authorityExpiredAnnounced = true;
+    authorityExpiresAtMs = null;
+    authorityBootDeadline = null;
+    confirmed = false;
+    options.hooks?.onAuthorityExpired?.();
+    checkUnconfirmed();
+  }
+
+  /**
+   * Predecessor barrier: wait `barrierMs` on the qualified suspend-aware boot
+   * clock from receipt of the claim, then durably advance the watermark. If
+   * qualification is lost mid-wait, restart the wait from a newly qualified
+   * sample, remaining fenced throughout.
+   */
+  function runBarrier(): void {
+    if (barrierDone || !barrierPending || brokerGeneration === null) return;
+    const sample = qualifiedSample();
+    if (sample === null) {
+      clockUnqualified = true;
+      // Remain fenced; the wait restarts from a newly qualified sample.
+      barrierBootDeadline = null;
+      return;
+    }
+    clockUnqualified = false;
+    // Re-arm after a qualification loss: the wait restarts from this sample.
+    barrierBootDeadline ??= sample.bootTimeMs + barrierMs;
+    if (sample.bootTimeMs < barrierBootDeadline) return;
+    // The conservative wait elapsed on the boot clock; commit the watermark.
+    barrierPending = false;
+    void pool.query<ControlStateFullRow>(brokerAdvanceWatermarkSql, [brokerGeneration, bootId, brokerGeneration])
+      .then((result) => {
+        if (result.rows.length === 0) {
+          // Not on the current generation any more: the heartbeat watchdog fences us.
+          return;
+        }
+        mergeRow(result.rows[0]);
+        if (!barrierDone) {
+          barrierDone = true;
+          options.hooks?.onBarrierComplete?.(fencedThroughGeneration);
+        }
+      })
+      .catch(() => {
+        // The watermark commit failed: the barrier is NOT complete. Retry on
+        // the next watchdog tick; the data plane stays closed meanwhile.
+        barrierPending = true;
+        barrierBootDeadline = null;
+      });
   }
 
   return {
     async claim() {
       bootId = randomBytes(16).toString('hex');
+      const requestSample = qualifiedSample();
       try {
         const result = await pool.query<ClaimRow>(brokerClaimSql, [bootId]);
         const row = result.rows[0];
@@ -231,6 +438,18 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
         confirmed = true;
         claimedAt = clock.now();
         lastConfirmedAt = claimedAt;
+        stateGeneration = toNumber(row.state_generation);
+        fencedThroughGeneration = toNumber(row.fenced_through_generation);
+        mergeRow(row);
+        if (requestSample !== null) {
+          installAuthority(requestSample, clock.now());
+          // The barrier is measured from receipt of the successful claim, on
+          // the qualified suspend-aware boot clock.
+          barrierBootDeadline = requestSample.bootTimeMs + barrierMs;
+        }
+        // The data plane stays closed until the barrier completes.
+        barrierPending = true;
+        barrierDone = false;
         return {
           kind: 'claimed',
           claim: Object.freeze({
@@ -240,6 +459,8 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
             killed: Boolean(row.killed),
             quarantined: Boolean(row.quarantined),
             revokedNodeFingerprints: Object.freeze([...(row.revoked_node_fingerprints ?? [])]),
+            stateGeneration,
+            fencedThroughGeneration,
           }),
         };
       } catch {
@@ -264,6 +485,8 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
         cancelWatchdog = clock.schedule(Math.max(50, Math.floor(leaseTtlMs / 4)), () => {
           cancelWatchdog = undefined;
           checkUnconfirmed();
+          checkAuthority();
+          runBarrier();
           if (!closed) armWatchdog();
         });
       };
@@ -272,6 +495,41 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
 
     isConfirmed() {
       return confirmed && !superseded && brokerGeneration !== null;
+    },
+
+    authorityValid() {
+      if (!this.isConfirmed()) return false;
+      if (authorityExpiresAtMs === null || authorityBootDeadline === null) return false;
+      const sample = qualifiedSample();
+      if (sample === null) {
+        clockUnqualified = true;
+        return false;
+      }
+      clockUnqualified = false;
+      return deadlineHolds(sample, authorityBootDeadline, authorityExpiresAtMs);
+    },
+
+    barrierComplete() {
+      return barrierDone;
+    },
+
+    checkClockContinuity() {
+      const sample = qualifiedSample();
+      if (sample === null) {
+        clockUnqualified = true;
+        lastSample = null;
+        return false;
+      }
+      clockUnqualified = false;
+      const previous = lastSample;
+      lastSample = sample;
+      if (previous === null) return true;
+      const bootDelta = sample.bootTimeMs - previous.bootTimeMs;
+      const utcDelta = sample.utcMs - previous.utcMs;
+      const tolerance = previous.utcErrorBoundMs + sample.utcErrorBoundMs +
+        bootDelta * 0.002 + 20;
+      if (bootDelta < 0 || Math.abs(utcDelta - bootDelta) > tolerance) return false;
+      return true;
     },
 
     state,
@@ -293,6 +551,8 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
       cancelHeartbeat = undefined;
       cancelWatchdog?.();
       cancelWatchdog = undefined;
+      cancelBarrier?.();
+      cancelBarrier = undefined;
     },
 
     async close() {
