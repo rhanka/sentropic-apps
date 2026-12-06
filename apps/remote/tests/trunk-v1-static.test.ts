@@ -46,6 +46,7 @@ class Peer implements UpgradeSocket {
 function harness() {
   const clock = new Clock();
   const events: string[] = [];
+  const received: { record: unknown; bytes: number | undefined }[] = [];
   const admissions: { socket: BrokerSocket<TrunkFrame>; mayOperate: () => boolean }[] = [];
   const audit = {
     record: (event: string) => { events.push(event); },
@@ -66,10 +67,13 @@ function harness() {
   adapter.install({
     onAdmitted: (_attachment, socket, mayOperate) => {
       admissions.push({ socket, mayOperate });
-      return { receive: () => {}, disconnect: () => { events.push('disconnected'); } };
+      return {
+        receive: (record, bytes) => { received.push({ record, bytes }); },
+        disconnect: () => { events.push('disconnected'); },
+      };
     },
   }, '/trunk/v1');
-  return { adapter, clock, events, admissions };
+  return { adapter, clock, events, admissions, received };
 }
 
 function dial(adapter: StaticTrunkAdapter, headers: Record<string, string> = {}, peer = new Peer()) {
@@ -95,9 +99,9 @@ function challenge(hello: Record<string, unknown>, extra: Record<string, unknown
 }
 
 /** The agent echoes every field it signed, so the server can rebuild the exact bytes. */
-function auth(body: Record<string, unknown>, privateKey = keys.privateKey) {
+function auth(body: Record<string, unknown>, privateKey = keys.privateKey, s = 1) {
   return {
-    v: 1, t: 'auth', ch: 0, s: 2, ...body,
+    v: 1, t: 'auth', ch: 0, s, ...body,
     sigB64: sign(null, canonicalBytes(body), privateKey).toString('base64'),
   };
 }
@@ -123,22 +127,36 @@ test('should expose a canonical hello challenge bound to the pinned node tuple',
   assert.match(String(hello.serverTime), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u);
 });
 
-test('should verify the signature first and admit only on state.applied', () => {
-  const { adapter, events, admissions } = harness();
+test('should verify the signature first, number per direction, and admit only on state.applied', () => {
+  const { adapter, events, admissions, received } = harness();
   const { peer, server } = connected(adapter);
   const hello = peer.last('hello');
   peer.send(auth(challenge(hello)));
+  assert.equal(peer.last('ready').s, 2);
+  assert.match(String(peer.last('ready').serverTime), /^\d{4}-\d\d-\d\dT/u);
   assert.deepEqual(peer.last('state.begin'), {
     v: 1, t: 'state.begin', ch: 0, s: 3, revocationCount: 0, grantCount: 0, partCount: 0,
   });
   assert.equal(peer.last('state.end').s, 4);
   assert.equal(admissions.length, 0);
-  peer.send({ v: 1, t: 'state.applied', ch: 0, s: 1 });
+  peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
+  assert.equal(peer.last('state.active').s, 5);
   assert.match(String(peer.last('state.active').serverTime), /^\d{4}-\d\d-\d\dT/u);
   assert.equal(events.filter((event) => event === 'trunk-connected').length, 0);
   assert.equal(admissions.length, 1);
   assert.equal(admissions[0].socket, server);
   assert.equal(adapter.activeLinkCount(), 1);
+  // Outbound broker frames carry v: 1 and the next outbound link sequence.
+  assert.equal(admissions[0].socket.write({ t: 'watch.start', ch: 1 }), true);
+  assert.deepEqual(peer.last('watch.start'), { v: 1, t: 'watch.start', ch: 1, s: 6 });
+  // Inbound post-admission records advance the inbound sequence independently.
+  const catEnd = {
+    v: 1, t: 'cat.snapshot.end', ch: 1, s: 3, catSeq: 1, nodeId: 'workstation-1',
+    snapId: 's1', partCount: 0, totalRows: 0, truncatedRows: 0,
+  };
+  peer.send(catEnd);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].bytes, canonicalBytes(catEnd).length);
 });
 
 test('should accept clientTime skewed by one hour either way and never reject on it', () => {
@@ -174,8 +192,8 @@ test('should refuse a used nonce, an expired nonce, a foreign tenant, endpoint o
   const reusable = auth(challenge(hello));
   peer.send(reusable);
   // The same nonce signed again is replayed onto a link that already consumed it.
-  peer.send(reusable);
-  assert.deepEqual(peer.records().map(({ t }) => t), ['hello', 'state.begin', 'state.end']);
+  peer.send(auth(challenge(hello), keys.privateKey, 2));
+  assert.deepEqual(peer.records().map(({ t }) => t), ['hello', 'ready', 'state.begin', 'state.end']);
   assert.equal(peer.closes, 1);
   for (const forged of [
     (carrier: Peer) => auth(challenge(carrier.last('hello'), { tenantId: 'other' })),
@@ -198,11 +216,11 @@ test('should displace a prior live socket for the pinned node', () => {
   const { adapter, events } = harness();
   const first = connected(adapter);
   first.peer.send(auth(challenge(first.peer.last('hello'))));
-  first.peer.send({ v: 1, t: 'state.applied', ch: 0, s: 1 });
+  first.peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
   const second = connected(adapter);
   second.peer.send(auth(challenge(second.peer.last('hello'))));
-  second.peer.send({ v: 1, t: 'state.applied', ch: 0, s: 1 });
-  assert.equal(first.peer.last('kill').superseded, true);
+  second.peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
+  assert.equal(first.peer.last('superseded').ch, 0);
   assert.equal(first.peer.closes, 1);
   assert.ok(events.includes('disconnected'));
   assert.equal(adapter.activeLinkCount(), 1);
@@ -231,7 +249,7 @@ test('should fail closed past the v1 timebox for handshakes and control acquire'
   const { adapter, clock, admissions } = harness();
   const { peer } = connected(adapter);
   peer.send(auth(challenge(peer.last('hello'))));
-  peer.send({ v: 1, t: 'state.applied', ch: 0, s: 1 });
+  peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
   clock.advance(timeboxEnd);
   const late = new Peer();
   assert.equal(dial(adapter, {}, late).accepted, undefined);
@@ -244,7 +262,7 @@ test('should send kill to every active trunk and disconnect it', () => {
   const { adapter, events } = harness();
   const { peer } = connected(adapter);
   peer.send(auth(challenge(peer.last('hello'))));
-  peer.send({ v: 1, t: 'state.applied', ch: 0, s: 1 });
+  peer.send({ v: 1, t: 'state.applied', ch: 0, s: 2 });
   adapter.killAll();
   assert.equal(peer.last('kill').ch, 0);
   assert.equal(peer.closes, 1);

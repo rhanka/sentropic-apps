@@ -111,10 +111,9 @@ function signedBody(
 interface Link {
   readonly transport: UpgradeSocket;
   readonly channel: BrokerSocket<TrunkFrame>;
-  /** Handshake hop: `hello`, `auth` and `state.applied` on channel 0. */
-  readonly handshake: LinkSequence;
-  /** Outbound link hop, owned here and shared with the broker's frames. */
-  readonly sequence: LinkSequence;
+  /** Per-direction link sequences (Spec §7.1): inbound from node, outbound from app. */
+  readonly inbound: LinkSequence;
+  readonly outbound: LinkSequence;
   challenge?: { nonce: string; issuedAt: number; body: Record<string, unknown> };
   cancel?: () => void;
   connection?: TrunkConnection;
@@ -145,12 +144,22 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
   }
 
   /**
-   * One counter numbers every outbound record. Before admission it is the
-   * handshake hop; afterwards it is the link-wide stream the broker shares.
+   * One outbound counter numbers every app-to-node record for the life of the
+   * connection generation, from `hello` through post-admission broker frames.
    */
   function emit(link: Link, record: Record<string, unknown>): boolean {
-    const hop = link.live ? link.sequence : link.handshake;
-    return link.transport.write(encodeRecord({ ...record, v: 1, s: hop.reserve() }, TRUNK_RECORD_MAX_BYTES));
+    if (link.closed) return false;
+    return link.transport.write(
+      encodeRecord({ ...record, v: 1, s: link.outbound.reserve() }, TRUNK_RECORD_MAX_BYTES),
+    );
+  }
+
+  function displaceLive(): void {
+    // One pinned node: any prior live socket yields with `superseded`.
+    for (const stale of [...live]) {
+      emit(stale, { t: 'superseded', ch: 0 });
+      shutdown(stale, 'protocol-error');
+    }
   }
 
   function shutdown(link: Link, reason: 'disconnected' | 'protocol-error' | 'draining'): void {
@@ -190,7 +199,13 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       valid = false;
     }
     if (!valid) return refuse(link, 'auth-refused');
-    if (!mayOperate()) return refuse(link, 'timebox-expired');
+    if (!mayOperate()) {
+      emit(link, { t: 'err', ch: 0, code: 'v1-timebox-expired', retryable: false });
+      return refuse(link, 'timebox-expired');
+    }
+    displaceLive();
+    const serverTime = new Date(clock.now()).toISOString();
+    emit(link, { t: 'ready', ch: 0, serverTime });
     emit(link, { t: 'state.begin', ch: 0, revocationCount: 0, grantCount: 0, partCount: 0 });
     emit(link, { t: 'state.end', ch: 0 });
     link.cancel = clock.schedule(APPLIED_DEADLINE_MS, () => {
@@ -199,20 +214,18 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
   }
 
   function admit(link: Link): void {
-    if (!preAuth.has(link)) return refuse(link, 'protocol-error');
-    if (!mayOperate()) return refuse(link, 'timebox-expired');
+    if (!preAuth.has(link) || link.challenge) return refuse(link, 'protocol-error');
+    if (!mayOperate()) {
+      emit(link, { t: 'err', ch: 0, code: 'v1-timebox-expired', retryable: false });
+      return refuse(link, 'timebox-expired');
+    }
     preAuth.delete(link);
     link.cancel?.();
     link.cancel = undefined;
-    // One pinned node: the previous live socket yields before its replacement joins.
-    for (const stale of [...live]) {
-      emit(stale, { t: 'kill', ch: 0, superseded: true });
-      shutdown(stale, 'protocol-error');
-    }
+    displaceLive();
     live.add(link);
     link.live = true;
     const serverTime = new Date(clock.now()).toISOString();
-    emit(link, { t: 'ready', ch: 0, serverTime });
     emit(link, { t: 'state.active', ch: 0, serverTime });
     const connection = server?.onAdmitted(attachment, link.channel, mayOperate);
     if (!connection) return shutdown(link, 'draining');
@@ -220,8 +233,11 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
   }
 
   function deliver(link: Link, record: Record<string, unknown>): void {
-    if (record.t === 'auth') return receiveAuth(link, record);
-    if (record.t === 'state.applied' && preAuth.has(link)) return admit(link);
+    if (preAuth.has(link)) {
+      if (record.t === 'auth') return receiveAuth(link, record);
+      if (record.t === 'state.applied') return admit(link);
+      return refuse(link, 'protocol-error');
+    }
     if (!link.live || !link.connection || !Number.isSafeInteger(record.ch)) return refuse(link, 'protocol-error');
     // The broker validates the record; the adapter only measures its wire size.
     link.connection.receive(record as unknown as TrunkRecord, canonicalBytes(record).length);
@@ -235,10 +251,7 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       return refuse(link, 'protocol-error');
     }
     for (const record of records) {
-      // The peer numbers `hello`/`auth` and then `state.applied` as the first
-      // record of the link stream it will speak after admission.
-      const hop = preAuth.has(link) && record.t !== 'state.applied' ? link.handshake : link.sequence;
-      if (!hop.accept(record)) return refuse(link, 'protocol-error');
+      if (!link.inbound.accept(record)) return refuse(link, 'protocol-error');
       deliver(link, record);
       if (link.closed) return;
     }
@@ -256,9 +269,9 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
         return undefined;
       }
       const link = {
-        transport, handshake: new LinkSequence(), sequence: new LinkSequence(), live: false, closed: false,
+        transport, inbound: new LinkSequence(), outbound: new LinkSequence(), live: false, closed: false,
         channel: {
-          write: (frame: TrunkFrame) => link.transport.write(encodeRecord(frame, TRUNK_RECORD_MAX_BYTES)),
+          write: (frame: TrunkFrame) => emit(link, frame as unknown as Record<string, unknown>),
           flush: () => transport.flush(),
           close: () => { shutdown(link, 'disconnected'); },
         },
