@@ -667,6 +667,11 @@ export class RemoteBroker {
       case 'node-quarantined': return 'node-quarantined';
       case 'recovery-required': return 'recovery-required';
       case 'broker-generation-unconfirmed': return 'broker-generation-unconfirmed';
+      case 'authority-expired': return 'broker-generation-unconfirmed';
+      case 'barrier-pending': return 'recovery-unavailable';
+      case 'clock-unqualified': return 'recovery-unavailable';
+      case 'restrictive-pending': return 'recovery-unavailable';
+      case 'step-up-pending': return 'step-up-required';
       case 'lease-too-short': return 'lease-too-short';
       case 'stale-incarnation': return 'stale-incarnation';
       case 'refused-held': return 'refused-held';

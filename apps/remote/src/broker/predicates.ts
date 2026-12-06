@@ -1,25 +1,39 @@
 import type { BrokerClock } from './protocol.ts';
 
 /**
- * MONDAY.md r3 §4.3.7 — one authorization predicate per operation class.
+ * MONDAY.md r4 §4.3.7 — one authorization predicate per operation class.
  *
- * r2 required « an exclusive controller lease » on every `term.ctl`, which made
- * the first acquisition impossible (circular: « lease required to acquire a
- * lease »). r3 defines six classes and evaluates one predicate each, at receipt
- * and — for acquire and mutate — a second time after the audit wait.
+ * r4 splits initiation from execution (M1): `acquire-init` mints the ceremony
+ * without requiring the grant or lease it creates, `acquire-execute` performs
+ * the granted acquire without requiring a pre-existing controller lease, and
+ * `recover-init` / `recover-execute` do the same for recovery. The r2 circular
+ * predicate (« lease required to acquire a lease ») stays removed.
  *
- * `BASE` = authenticated owner session + `now < session.expiresAt` +
- * `now < v1ExpiresAtMs` + broker generation confirmed (§4.3.9) + no latch set
- * (`killed`, `quarantined`, `recovery_required`) + pinned key not revoked.
+ * `OWNER` = authenticated owner + tenant/mesh + valid session + transport checks.
+ * `AUTHORITY` = current claimed broker generation + qualified clock + unexpired
+ * generation authority + completed predecessor barrier + no supersession/drain.
+ * `BASE` = OWNER + AUTHORITY + `now < v1ExpiresAtMs` + no effective restrictive
+ * latch + no unpersisted restrictive transition + pinned key not revoked +
+ * payload bounds.
  */
-export type OperationClass = 'observe' | 'acquire' | 'mutate' | 'release' | 'emergency' | 'recover';
+export type OperationClass =
+  | 'observe'
+  | 'acquire-init'
+  | 'acquire-execute'
+  | 'mutate'
+  | 'release'
+  | 'emergency'
+  | 'recover-init'
+  | 'recover-execute';
 
 export const operationClasses: readonly OperationClass[] = Object.freeze([
-  'observe', 'acquire', 'mutate', 'release', 'emergency', 'recover',
+  'observe', 'acquire-init', 'acquire-execute', 'mutate', 'release', 'emergency', 'recover-init', 'recover-execute',
 ]);
 
 /** Classes that fail closed when PostgreSQL or the audit sink is down. */
-export const failClosedClasses: readonly OperationClass[] = Object.freeze(['observe', 'acquire', 'mutate', 'recover']);
+export const failClosedClasses: readonly OperationClass[] = Object.freeze([
+  'observe', 'acquire-init', 'acquire-execute', 'mutate', 'recover-init', 'recover-execute',
+]);
 
 export type PredicateRefusal =
   | 'timebox-expired'
@@ -29,7 +43,12 @@ export type PredicateRefusal =
   | 'recovery-required'
   | 'public-key-revoked'
   | 'broker-generation-unconfirmed'
+  | 'authority-expired'
+  | 'barrier-pending'
+  | 'clock-unqualified'
+  | 'restrictive-pending'
   | 'step-up-required'
+  | 'step-up-pending'
   | 'not-controller'
   | 'lease-expired'
   | 'refused-held'
@@ -51,7 +70,7 @@ export type PredicateDecision =
 const allow: PredicateDecision = Object.freeze({ ok: true });
 const deny = (reason: PredicateRefusal): PredicateDecision => Object.freeze({ ok: false, reason });
 
-/** Everything `BASE` needs, gathered once per frame. */
+/** Everything `BASE` needs, gathered once per frame (r4 §4.3.7). */
 export interface BaseContext {
   readonly nowMs: number;
   readonly sessionExpiresAtMs: number;
@@ -62,6 +81,14 @@ export interface BaseContext {
   readonly keyRevoked: boolean;
   /** `false` while the generation is unconfirmed (§4.3.9) or the broker was superseded. */
   readonly brokerGenerationConfirmed: boolean;
+  /** AUTHORITY (r4): qualified suspend-aware clock sample available (§4.3.2 M5). */
+  readonly clockQualified?: boolean;
+  /** AUTHORITY (r4): absolute end of the request-anchored generation-authority window. */
+  readonly authorityExpiresAtMs?: number;
+  /** AUTHORITY (r4): the 7 s predecessor barrier completed and the watermark committed. */
+  readonly barrierComplete?: boolean;
+  /** BASE (r4): a restrictive transition is admitted but not yet durably committed. */
+  readonly unpersistedRestrictive?: boolean;
 }
 
 export function evaluateBase(context: BaseContext): PredicateDecision {
@@ -69,7 +96,13 @@ export function evaluateBase(context: BaseContext): PredicateDecision {
   if (context.latch === 'killed') return deny('killed');
   if (context.latch === 'quarantined') return deny('node-quarantined');
   if (context.latch === 'recovery_required') return deny('recovery-required');
+  if (context.unpersistedRestrictive) return deny('restrictive-pending');
   if (!context.brokerGenerationConfirmed) return deny('broker-generation-unconfirmed');
+  if (context.clockQualified === false) return deny('clock-unqualified');
+  if (context.authorityExpiresAtMs !== undefined && context.nowMs >= context.authorityExpiresAtMs) {
+    return deny('authority-expired');
+  }
+  if (context.barrierComplete === false) return deny('barrier-pending');
   if (context.v1ExpiresAtMs !== undefined && context.nowMs >= context.v1ExpiresAtMs) return deny('timebox-expired');
   if (context.nowMs >= context.sessionExpiresAtMs) return deny('session-expired');
   return allow;
@@ -161,6 +194,56 @@ export function evaluateAcquire(base: PredicateDecision, facts: AcquireFacts): P
   return allow;
 }
 
+/** Facts shared by `acquire-init` and `acquire-execute` (r4 §4.3.7). */
+export interface AcquireInitFacts {
+  /** The exact `(sid, generation, incarnation)` is opted in and operable. */
+  readonly optedIn: PredicateDecision;
+  /** Control dependencies (PostgreSQL, audit) are healthy. */
+  readonly healthyControlDeps: boolean;
+  /** Another connection holds a remote lease on that session. */
+  readonly heldByOther: boolean;
+  /**
+   * The lease bound computable WITHOUT the grant (session, epoch cap and v1
+   * deadlines only), `undefined` when even that bound is too short.
+   */
+  readonly possibleLeaseExpiresAtMs?: number;
+}
+
+/**
+ * r4 M1 — `acquire-init`: `BASE` + `SHARED` + operable session + healthy
+ * control dependencies + no conflicting holder + sufficient possible lease
+ * duration. Explicitly NOT required: an existing grant, an existing controller
+ * lease, or a completed proof — initiation creates the ceremony that will
+ * produce them.
+ */
+export function evaluateAcquireInit(base: PredicateDecision, facts: AcquireInitFacts): PredicateDecision {
+  if (!base.ok) return base;
+  if (!facts.optedIn.ok) return facts.optedIn;
+  if (!facts.healthyControlDeps) return deny('recovery-unavailable');
+  if (facts.heldByOther) return deny('refused-held');
+  if (facts.possibleLeaseExpiresAtMs === undefined) return deny('lease-too-short');
+  return allow;
+}
+
+export interface AcquireExecuteFacts {
+  /** A live `ConnectionControlGrant` on this exact browser connection. */
+  readonly hasGrant: boolean;
+  /** The per-lease deadline computed WITH the grant, `undefined` when too short. */
+  readonly leaseExpiresAtMs?: number;
+}
+
+/**
+ * r4 M1 — `acquire-execute`: `acquire-init` + a valid grant on this exact
+ * connection + a computed valid per-lease deadline. Explicitly NOT required:
+ * an existing controller lease.
+ */
+export function evaluateAcquireExecute(init: PredicateDecision, facts: AcquireExecuteFacts): PredicateDecision {
+  if (!init.ok) return init;
+  if (!facts.hasGrant) return deny('step-up-required');
+  if (facts.leaseExpiresAtMs === undefined) return deny('lease-too-short');
+  return allow;
+}
+
 /**
  * §4.3.7 release and emergency are **never refused**: no latch, timebox,
  * grant, audit or database condition applies. The caller keeps the lease
@@ -197,6 +280,78 @@ export function evaluateRecover(base: PredicateDecision, facts: RecoverFacts): P
     return base;
   }
   if (facts.expectedStateGeneration !== facts.currentStateGeneration) return deny('not-controller');
+  return allow;
+}
+
+/** Facts for r4 `recover-init` — evaluated WITHOUT `BASE` (a latch is set by definition). */
+export interface RecoverInitFacts {
+  readonly nowMs: number;
+  readonly sessionExpiresAtMs: number;
+  readonly v1ExpiresAtMs?: number;
+  /** OWNER: authenticated owner, tenant/mesh, valid session (checked by the caller). */
+  readonly ownerOk: boolean;
+  /** AUTHORITY: claimed generation confirmed, clock qualified, authority unexpired, barrier done. */
+  readonly brokerGenerationConfirmed: boolean;
+  readonly clockQualified?: boolean;
+  readonly authorityExpiresAtMs?: number;
+  readonly barrierComplete?: boolean;
+  /** The targeted durable latch is set. */
+  readonly targetedLatchSet: boolean;
+  readonly databaseReachable: boolean;
+  readonly auditHealthy: boolean;
+  readonly pendingRestrictive: boolean;
+  /** The pinned key is eligible (not revoked). */
+  readonly keyEligible: boolean;
+  readonly supersededOrDraining?: boolean;
+}
+
+/**
+ * r4 M1 — `recover-init`: `OWNER` + `AUTHORITY` + v1 not expired + targeted
+ * durable latch set + healthy PostgreSQL/audit + no pending restrictive
+ * persistence + eligible pinned key. Deliberately NOT `BASE` (recovery operates
+ * while a latch is set) and explicitly NOT required: an existing grant, an
+ * existing lease, a completed recovery proof, or all other latches clear.
+ */
+export function evaluateRecoverInit(facts: RecoverInitFacts): PredicateDecision {
+  if (!facts.ownerOk) return deny('step-up-required');
+  if (facts.supersededOrDraining) return deny('broker-generation-unconfirmed');
+  if (!facts.brokerGenerationConfirmed) return deny('broker-generation-unconfirmed');
+  if (facts.clockQualified === false) return deny('clock-unqualified');
+  if (facts.authorityExpiresAtMs !== undefined && facts.nowMs >= facts.authorityExpiresAtMs) {
+    return deny('authority-expired');
+  }
+  if (facts.barrierComplete === false) return deny('barrier-pending');
+  if (facts.v1ExpiresAtMs !== undefined && facts.nowMs >= facts.v1ExpiresAtMs) return deny('timebox-expired');
+  if (facts.nowMs >= facts.sessionExpiresAtMs) return deny('session-expired');
+  if (!facts.targetedLatchSet) return deny('recovery-unavailable');
+  if (!facts.databaseReachable || !facts.auditHealthy || facts.pendingRestrictive) return deny('recovery-unavailable');
+  if (!facts.keyEligible) return deny('public-key-revoked');
+  return allow;
+}
+
+export interface RecoverExecuteFacts {
+  /** The exact live challenge reservation (`checking`) on the owning connection. */
+  readonly reservationLive: boolean;
+  /** The matching proof was freshly consumed exactly once (durable JTI winner). */
+  readonly proofConsumed: boolean;
+  /** The recovery operation intent is durably committed. */
+  readonly recoveryIntentCommitted: boolean;
+  /** The generation-conditional CAS is armed on the captured identities. */
+  readonly casArmed: boolean;
+}
+
+/**
+ * r4 M1 — `recover-execute`: `recover-init` + exact live challenge reservation
+ * + matching freshly consumed single-use proof + committed recovery intent +
+ * generation-conditional CAS. Explicitly NOT required: an existing control
+ * grant or controller lease — recovery never attaches one.
+ */
+export function evaluateRecoverExecute(init: PredicateDecision, facts: RecoverExecuteFacts): PredicateDecision {
+  if (!init.ok) return init;
+  if (!facts.reservationLive) return deny('step-up-pending');
+  if (!facts.proofConsumed) return deny('step-up-required');
+  if (!facts.recoveryIntentCommitted) return deny('audit-unavailable');
+  if (!facts.casArmed) return deny('refused-state-changed');
   return allow;
 }
 
