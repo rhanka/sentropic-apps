@@ -10,6 +10,9 @@ export interface StepUpPopupOptions {
   readonly timeoutMs?: number;
   readonly opener?: unknown;
   readonly submit?: (ticket: string) => void;
+  /** Overrides for tests: the page's own query string / fragment. */
+  readonly search?: string;
+  readonly hash?: string;
 }
 
 const START_TICKET = /^[A-Za-z0-9_-]{22}$/;
@@ -22,19 +25,29 @@ interface HandoffEvent {
 
 const inertMessages = {
   noOpener: 'Cette fenêtre ne peut pas démarrer une confirmation passkey seule. Reviens à l’onglet Remote et clique sur la prise de contrôle.',
+  unexpectedInput: 'Cette page n’accepte aucun paramètre. Reviens à l’onglet Remote et clique sur la prise de contrôle.',
   expired: 'Le délai de confirmation est dépassé. Ferme cette fenêtre et réessaie depuis l’onglet Remote.',
 } as const;
 
 /**
  * Popup side of the §2.4 handoff. Accepts exactly one message: same origin, source is our opener,
  * `remote-step-up-start`, and a 22-character base64url startTicket. Nothing else starts a ceremony,
- * and no query string, fragment or form field of this page can supply a target.
+ * and no query string, fragment or form field of this page can supply a ticket or a target.
  */
 export function startStepUpPopup(options: StepUpPopupOptions = {}) {
   const origin = options.origin ?? (typeof window !== 'undefined' ? window.location.origin : '');
   const opener = options.opener ?? (typeof window !== 'undefined' ? window.opener : null);
   const submit = options.submit ?? defaultSubmit;
   let consumed = false;
+
+  // The blank page accepts no input: a query string or a fragment renders an inert refusal.
+  const location = typeof window !== 'undefined' ? window.location : undefined;
+  const search = options.search ?? location?.search ?? '';
+  const hash = options.hash ?? location?.hash ?? '';
+  if (search || hash) {
+    renderInert(inertMessages.unexpectedInput);
+    return { started: false as const, reason: 'unexpected-input' as const };
+  }
 
   if (!opener) {
     renderInert(inertMessages.noOpener);

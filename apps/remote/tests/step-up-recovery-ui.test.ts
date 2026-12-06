@@ -5,7 +5,7 @@ import { latchBannerCopy, recoveryButtonLabels, recoveryDialogCopy, recoveryErro
 import { bootstrapRemoteShell } from '../src/ui/shell/app.ts';
 import type { RemoteShellSessionInfo } from '../src/ui/shell/app.ts';
 import { createBrowserStepUpClient } from '../src/ui/step-up/client.ts';
-import type { StepUpSchedule } from '../src/ui/step-up/client.ts';
+import type { MessageTarget, StepUpSchedule } from '../src/ui/step-up/client.ts';
 import {
   STEP_UP_BLANK_PATH,
   STEP_UP_DONE_MESSAGE,
@@ -86,6 +86,14 @@ class FakePopup implements StepUpPopupWindow {
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+// The popup's checked ready beacon: right origin, right source.
+function sendReady(fixture: ReturnType<typeof browserFixture>, popup: object) {
+  fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
+    data: { t: 'remote-step-up-ready' }, origin: 'https://remote.example',
+    source: popup as unknown as Window,
+  }));
+}
+
 const ticket = 'tk_' + 'R'.repeat(19);
 const recoveryChallengeId = 'rc_' + 'R'.repeat(19);
 
@@ -125,6 +133,7 @@ function harness(options: HarnessOptions = {}) {
   }) as typeof fetch;
   const stepUp = createBrowserStepUpClient({
     baseHref: 'https://remote.example/',
+    messageTarget: fixture.window as unknown as MessageTarget,
     openPopup(url) {
       const popup = new FakePopup(url);
       popups.push(popup);
@@ -239,6 +248,8 @@ test('should run the recovery-required 2FA path end to end on the frozen reactiv
   assert.deepEqual(recoverFrames, [{ t: 'ctl.recover', ch: 0, op: 'resume-after-unclean' }]);
 
   socket.emit(recoverState('resume-after-unclean'));
+  assert.equal(h.popups[0].posted.length, 0, 'no handoff before the checked beacon');
+  sendReady(h.fixture, h.popups[0]);
   assert.deepEqual(h.popups[0].posted, [{
     message: { t: STEP_UP_START_MESSAGE, startTicket: ticket }, targetOrigin: 'https://remote.example',
   }], 'the ticket is handed to the popup exactly once');
@@ -272,6 +283,7 @@ test('should execute unquarantine on the frozen quarantine endpoint', async (t) 
   assert.deepEqual(socket.sent.filter((record: BrowserRecord) => record.t === 'ctl.recover'),
     [{ t: 'ctl.recover', ch: 0, op: 'unquarantine' }]);
   socket.emit(recoverState('unquarantine'));
+  sendReady(h.fixture, h.popups[0]);
   h.bus.done();
   await flush();
   await flush();
@@ -316,6 +328,7 @@ test('should clear a pending recovery ceremony when a restrictive latch lands on
   button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
   assert.equal(h.popups.length, 1);
   socket.emit(recoverState('resume-after-unclean'));
+  sendReady(h.fixture, h.popups[0]);
   assert.equal(h.popups[0].posted.length, 1);
   const callsBefore = h.calls.length;
 

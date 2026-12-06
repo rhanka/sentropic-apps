@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { ControlState } from '../src/broker/protocol.ts';
 import { mountRemote } from '../src/ui/catalogue/index.ts';
 import { createBrowserStepUpClient } from '../src/ui/step-up/client.ts';
-import type { StepUpSchedule } from '../src/ui/step-up/client.ts';
+import type { MessageTarget, StepUpSchedule } from '../src/ui/step-up/client.ts';
 import {
   STEP_UP_BLANK_PATH,
   STEP_UP_CONTINUE_LABEL,
@@ -120,6 +120,14 @@ function makeFetch(): { fetchImpl: typeof fetch; calls: RecordedFetch[] } {
 
 const flushMicrotasks = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+// The popup's checked ready beacon: right origin, right source.
+function sendReady(fixture: ReturnType<typeof browserFixture>, popup: object) {
+  fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
+    data: { t: 'remote-step-up-ready' }, origin: 'https://remote.example',
+    source: popup as unknown as Window,
+  }));
+}
+
 // Single-use 22-character base64url tickets, exactly what the broker puts on the wire.
 const ticketA = 'tk_' + 'A'.repeat(19);
 const ticketB = 'tk_' + 'B'.repeat(19);
@@ -160,6 +168,7 @@ function harness(options: { autoReconnect?: boolean; popupOpens?: boolean } = {}
   let allowPopup = options.popupOpens !== false;
   const stepUp = createBrowserStepUpClient({
     baseHref: 'https://remote.example/',
+    messageTarget: fixture.window as unknown as MessageTarget,
     openPopup(url, name) {
       if (!allowPopup) return null;
       sentAtPopupOpen.push(fixture.sockets[0]?.sent.filter((r) => r.t === 'term.ctl').length ?? -1);
@@ -197,10 +206,7 @@ test('should keep the ticket from the acquire on this connection and open the bl
   challenge(socket, 'ch_AAAAAAAAAAAAAAAAAAA', ticketA);
 
   assert.match(fixture.root.textContent!, new RegExp(STEP_UP_PROMPT_COPY));
-  // The ticket is handed over exactly once, to our origin, with nothing else in the message.
-  assert.deepEqual(popups[0].posted, [{
-    message: { t: STEP_UP_START_MESSAGE, startTicket: ticketA }, targetOrigin: 'https://remote.example',
-  }]);
+  assert.equal(popups[0].posted.length, 0, 'no handoff before the checked beacon');
   assert.equal(calls.length, 0);
   assert.equal(acquireFrames(socket).length, 1, 'no retry before the wake-up');
 
@@ -211,7 +217,14 @@ test('should keep the ticket from the acquire on this connection and open the bl
   fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
     data: { t: 'remote-step-up-ready' }, origin: 'https://evil.example', source: popups[0] as unknown as Window,
   }));
-  assert.equal(popups[0].posted.length, 1, 'a foreign beacon never adds a second handoff');
+  assert.equal(popups[0].posted.length, 0, 'a foreign beacon never triggers the handoff');
+  sendReady(fixture, popups[0]);
+  assert.deepEqual(popups[0].posted, [{
+    message: { t: STEP_UP_START_MESSAGE, startTicket: ticketA },
+    targetOrigin: 'https://remote.example',
+  }], 'the ticket is handed over exactly once, to our own origin, with nothing else');
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1, 'a repeated beacon never adds a second handoff');
 
   bus.complete();
   await flushMicrotasks();
@@ -251,6 +264,7 @@ test('should drop the challenge when the socket reconnects and never retry a sta
   button(fixture.root, 'Take control').click();
   challenge(first, 'ch_CCCCCCCCCCCCCCCCCCC', ticketB);
   assert.equal(popups.length, 1);
+  sendReady(fixture, popups[0]);
   assert.equal(popups[0].posted.length, 1);
   const postsBeforeReconnect = calls.length;
 
@@ -279,6 +293,7 @@ test('should drop the challenge when the socket reconnects and never retry a sta
   button(fixture.root, 'Take control').click();
   assert.equal(popups.length, 2, 'the new click opened a new popup');
   challenge(second, 'ch_DDDDDDDDDDDDDDDDDDD', ticketC);
+  sendReady(fixture, popups[1]);
   assert.deepEqual(popups[1].posted, [{
     message: { t: STEP_UP_START_MESSAGE, startTicket: ticketC }, targetOrigin: 'https://remote.example',
   }]);
@@ -360,6 +375,7 @@ test('should clear the pending ceremony and acquire challenge when a restrictive
   button(fixture.root, 'Take control').click();
   challenge(socket, 'ch_EEEEEEEEEEEEEEEEEEE', ticketA);
   assert.equal(popups.length, 1);
+  sendReady(fixture, popups[0]);
   assert.equal(popups[0].posted.length, 1, 'ticket handed to the popup');
   const acquiresBefore = acquireFrames(socket).length;
 

@@ -25,6 +25,7 @@ const result = await build({
     app: 'src/ui/shell/app.ts',
     'step-up-return': 'src/ui/step-up/return.ts',
     'step-up-popup': 'src/ui/step-up/popup.ts',
+    'step-up-done': 'src/ui/step-up/done.ts',
   },
   outdir: 'dist/ui/assets',
   bundle: true,
@@ -38,6 +39,7 @@ await Promise.all([
   writeAtomic(new URL('./dist/ui/index.html', import.meta.url), await readFile(new URL('./src/ui/shell/index.html', import.meta.url))),
   writeAtomic(new URL('./dist/ui/step-up-return.html', import.meta.url), await readFile(new URL('./src/ui/step-up/return.html', import.meta.url))),
   writeAtomic(new URL('./dist/ui/auth/step-up/blank.html', import.meta.url), await readFile(new URL('./src/ui/step-up/blank.html', import.meta.url))),
+  writeAtomic(new URL('./dist/ui/auth/step-up/done.html', import.meta.url), await readFile(new URL('./src/ui/step-up/done.html', import.meta.url))),
   writeAtomic(new URL('./dist/ui/assets/remote.css', import.meta.url), await readFile(new URL('./src/ui/catalogue/remote.css', import.meta.url))),
   writeAtomic(new URL('./dist/ui/assets/xterm.css', import.meta.url), await readFile(require.resolve('@xterm/xterm/css/xterm.css'))),
 ]);

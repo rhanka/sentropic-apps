@@ -8,7 +8,7 @@ import { mountRemote } from '../src/ui/catalogue/index.ts';
 import { bootstrapRemoteShell } from '../src/ui/shell/app.ts';
 import type { RemoteShellSessionInfo } from '../src/ui/shell/app.ts';
 import { createBrowserStepUpClient } from '../src/ui/step-up/client.ts';
-import type { StepUpSchedule } from '../src/ui/step-up/client.ts';
+import type { MessageTarget, StepUpSchedule } from '../src/ui/step-up/client.ts';
 import {
   STEP_UP_BLANK_PATH,
   STEP_UP_CANCEL_LABEL,
@@ -26,6 +26,8 @@ import {
 } from '../src/ui/step-up/port.ts';
 import type { StepUpBroadcastChannel, StepUpPopupWindow } from '../src/ui/step-up/port.ts';
 import { completeStepUpReturn } from '../src/ui/step-up/return.ts';
+import { startStepUpPopup } from '../src/ui/step-up/popup.ts';
+import { announceStepUpDone } from '../src/ui/step-up/done.ts';
 import {
   address, assertCspCleanHtml, assertNoDomHtmlSinks, browserFixture, button, opened, snapshotEnd, snapshotPart, work,
 } from './fixtures/ui/browser.ts';
@@ -178,6 +180,17 @@ function flushMicrotasks(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+// The popup's checked ready beacon: right origin, right source.
+function sendReady(
+  fixture: ReturnType<typeof browserFixture>,
+  popup: { posted: unknown[] } & object,
+) {
+  fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
+    data: { t: 'remote-step-up-ready' }, origin: 'https://remote.example',
+    source: popup as unknown as Window,
+  }));
+}
+
 // The opener never POSTs anything: no /auth/step-up, no launcher, nothing. Record every call.
 function makeRecordingFetch(): { fetchImpl: typeof fetch; calls: RecordedFetch[] } {
   const calls: RecordedFetch[] = [];
@@ -251,6 +264,7 @@ function stepUpHarness(
   let allowPopup = options.popupOpens !== false;
   const stepUp = createBrowserStepUpClient({
     baseHref: 'https://remote.example/',
+    messageTarget: fixture.window as unknown as MessageTarget,
     openPopup(url, name, features) {
       if (!allowPopup) return null;
       sentAtPopupOpen.push(fixture.sockets[0]?.sent.filter((r) => r.t === 'term.ctl').length ?? -1);
@@ -288,14 +302,33 @@ test('should open the blank popup synchronously on the take-control click, hand 
 
   emitStepUpChallenge(socket);
 
-  // The ticket is handed to the already-open popup exactly once, to our own origin.
+  // No handoff before the popup's checked ready beacon: only then is the ticket held on both sides.
+  assert.equal(popups[0].posted.length, 0, 'no handoff before the beacon');
+  assert.equal(calls.length, 0, 'the opener never POSTs: no /auth/step-up, no launcher');
+  assert.equal(acquireCount(socket), 1, 'no retry before the wake-up');
+  assert.doesNotMatch(popups[0].url, /[?&#]/, 'no ticket, challenge or target in any URL');
+
+  // A beacon from another window, another origin, or a start message is ignored.
+  fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
+    data: { t: 'remote-step-up-ready' }, origin: 'https://remote.example', source: {} as unknown as Window,
+  }));
+  fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
+    data: { t: 'remote-step-up-ready' }, origin: 'https://evil.example', source: popups[0] as unknown as Window,
+  }));
+  fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
+    data: { t: 'remote-step-up-start', startTicket: ticketB }, origin: 'https://remote.example',
+    source: popups[0] as unknown as Window,
+  }));
+  assert.equal(popups[0].posted.length, 0, 'foreign beacons never trigger the handoff');
+
+  // The checked beacon posts the ticket exactly once, to our own origin, with nothing else.
+  sendReady(fixture, popups[0]);
   assert.deepEqual(popups[0].posted, [{
     message: { t: STEP_UP_START_MESSAGE, startTicket: ticketA },
     targetOrigin: 'https://remote.example',
   }]);
-  assert.equal(calls.length, 0, 'the opener never POSTs: no /auth/step-up, no launcher');
-  assert.equal(acquireCount(socket), 1, 'no retry before the wake-up');
-  assert.doesNotMatch(popups[0].url, /[?&#]/, 'no ticket, challenge or target in any URL');
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1, 'the ticket is posted exactly once, then the local copy is erased');
 
   // Unrelated or malformed messages on the wake channel never retry.
   const noise = bus.create(STEP_UP_CHANNEL_NAME_R3);
@@ -337,6 +370,7 @@ test('should retry on the 2 s timer while the challenge is pending, then stop at
   const socket = openSessionInTerminal(fixture);
   button(fixture.root, 'Take control').click();
   emitStepUpChallenge(socket);
+  sendReady(fixture, popups[0]);
   assert.equal(popups[0].posted.length, 1);
 
   // §8.3: while the challenge is pending, the opener also retries the acquire every 2 s.
@@ -364,7 +398,7 @@ test('should retry on the 2 s timer while the challenge is pending, then stop at
   assert.equal(acquireCount(socket), countAtTimeout, 'no retry after the timeout');
 });
 
-test('should ignore a ready beacon from another window or another origin and never post the ticket twice', async (t) => {
+test('should accept the ready beacon only from our popup and our origin, and never post the ticket twice', async (t) => {
   const fixture = browserFixture();
   const { stepUp, bus, popups } = stepUpHarness(fixture);
   const app = mountRemote(fixture.root, { ...fixture, stepUp });
@@ -373,7 +407,7 @@ test('should ignore a ready beacon from another window or another origin and nev
   const socket = openSessionInTerminal(fixture);
   button(fixture.root, 'Take control').click();
   emitStepUpChallenge(socket);
-  assert.equal(popups[0].posted.length, 1, 'handed over immediately, without waiting for a beacon');
+  assert.equal(popups[0].posted.length, 0, 'waiting for the beacon');
 
   fixture.window.dispatchEvent(new fixture.window.MessageEvent('message', {
     data: { t: 'remote-step-up-ready' }, origin: 'https://remote.example', source: {} as unknown as Window,
@@ -385,7 +419,12 @@ test('should ignore a ready beacon from another window or another origin and nev
     data: { t: 'remote-step-up-start', startTicket: ticketB }, origin: 'https://remote.example',
     source: popups[0] as unknown as Window,
   }));
-  assert.equal(popups[0].posted.length, 1, 'no foreign message ever adds a handoff');
+  assert.equal(popups[0].posted.length, 0, 'no foreign message ever triggers the handoff');
+
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1, 'the checked beacon triggers the handoff');
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1, 'never posted twice');
 
   bus.done();
   await flushMicrotasks();
@@ -423,6 +462,7 @@ test('should prompt in French on step-up-expired and start a fresh ceremony on t
   button(fixture.root, 'Take control').click();
   assert.equal(popups.length, 2, 'a fresh click opens a fresh popup synchronously');
   emitStepUpChallenge(socket, { startTicket: ticketB });
+  sendReady(fixture, popups[1]);
   assert.deepEqual(popups[1].posted, [{
     message: { t: STEP_UP_START_MESSAGE, startTicket: ticketB }, targetOrigin: 'https://remote.example',
   }]);
@@ -493,6 +533,7 @@ test('should handle closed popup cleanly and preserve the wake-up during the clo
   // the wake-up arrives, inside the grace window.
   button(fixture.root, STEP_UP_CONTINUE_LABEL).click();
   assert.equal(popups.length, 2);
+  sendReady(fixture, popups[1]);
   assert.deepEqual(popups[1].posted, [{
     message: { t: STEP_UP_START_MESSAGE, startTicket: ticketA }, targetOrigin: 'https://remote.example',
   }]);
@@ -530,6 +571,7 @@ test('should offer the second gesture when the popup was blocked, and open it sy
   continueButton.click();
   assert.equal(popups.length, 1, 'the second gesture opened the popup synchronously, inside its click');
   assert.equal(popups[0].url, 'https://remote.example' + STEP_UP_BLANK_PATH);
+  sendReady(fixture, popups[0]);
   assert.deepEqual(popups[0].posted, [{
     message: { t: STEP_UP_START_MESSAGE, startTicket: ticketA }, targetOrigin: 'https://remote.example',
   }]);
@@ -570,6 +612,7 @@ test('should not open a popup when the hint says the grant is held, and open it 
   assert.equal(continueButton.disabled, false);
   continueButton.click();
   assert.equal(popups.length, 1, 'the second gesture opened the popup synchronously');
+  sendReady(fixture, popups[0]);
   assert.deepEqual(popups[0].posted, [{
     message: { t: STEP_UP_START_MESSAGE, startTicket: ticketA }, targetOrigin: 'https://remote.example',
   }]);
@@ -671,6 +714,8 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
   assert.equal(popups.length, 1, 'the shell-level click opened the popup synchronously');
   emitStepUpChallenge(socket);
   assert.equal(popups[0].url, 'https://remote.example' + STEP_UP_BLANK_PATH);
+  assert.equal(popups[0].posted.length, 0, 'waiting for the popup beacon');
+  sendReady(fixture, popups[0]);
   assert.equal(popups[0].posted.length, 1);
   assert.equal(calls.filter((call) => call.url === '/auth/step-up').length, 0, 'no POST /auth/step-up ever');
 
@@ -699,6 +744,8 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
   assert.ok(existsSync(distUi + 'assets/step-up-return.js'));
   assert.ok(existsSync(distUi + 'auth/step-up/blank.html'));
   assert.ok(existsSync(distUi + 'assets/step-up-popup.js'));
+  assert.ok(existsSync(distUi + 'auth/step-up/done.html'));
+  assert.ok(existsSync(distUi + 'assets/step-up-done.js'));
 
   await assertCspCleanHtml(readFileSync(distUi + 'step-up-return.html', 'utf8'), {
     scripts: ['/assets/step-up-return.js'],
@@ -713,7 +760,84 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
   const popupScript = readFileSync(distUi + 'assets/step-up-popup.js', 'utf8');
   assertNoDomHtmlSinks(popupScript);
   assert.doesNotMatch(popupScript, /\bstartTicket\s*[=+]/u, 'the popup never reads a ticket from a URL');
+  await assertCspCleanHtml(readFileSync(distUi + 'auth/step-up/done.html', 'utf8'), {
+    scripts: ['/assets/step-up-done.js'],
+    stylesheets: ['/assets/remote.css'],
+  });
+  const doneScript = readFileSync(distUi + 'assets/step-up-done.js', 'utf8');
+  assertNoDomHtmlSinks(doneScript);
+  assert.doesNotMatch(doneScript, /startTicket|acquireChallengeId|recoveryChallengeId/u, 'the done page carries no identifier');
   // The popup posts exactly one form, to /auth/step-up/start, with the single field startTicket.
   assert.match(popupScript, /\/auth\/step-up\/start/);
   assert.doesNotMatch(popupScript, /\/auth\/step-up["'`]/, 'the popup never targets /auth/step-up itself');
+});
+
+test('popup should accept exactly one checked start message, and be inert on any input or without an opener', async (t) => {
+  const fixture = browserFixture();
+  t.after(async () => { await fixture.window.happyDOM.close(); });
+  const g = globalThis as unknown as { window?: unknown; document?: unknown };
+  const prevWindow = g.window;
+  const prevDocument = g.document;
+  g.window = fixture.window;
+  g.document = fixture.window.document;
+  try {
+    // No opener: inert, nothing starts.
+    const noOpener = startStepUpPopup({ opener: null, submit: () => { throw new Error('must not submit'); } });
+    assert.deepEqual(noOpener, { started: false, reason: 'no-opener' });
+
+    // A query string or a fragment on the blank page: inert refusal, no ceremony.
+    for (const extra of [{ search: '?startTicket=' + ticketA }, { hash: '#startTicket=' + ticketA }]) {
+      const inert = startStepUpPopup({ opener: {}, submit: () => { throw new Error('must not submit'); }, ...extra });
+      assert.equal(inert.started, false);
+      assert.equal(inert.reason, 'unexpected-input');
+    }
+
+    // With an opener: exactly one message is accepted — right origin, right source, right
+    // type, 22-char base64url ticket. Everything else is ignored, and a second valid
+    // message after the first is refused.
+    const submissions: string[] = [];
+    const opener = {};
+    const started = startStepUpPopup({
+      opener,
+      origin: 'https://remote.example',
+      timeoutMs: 60_000,
+      submit: (value) => { submissions.push(value); },
+    });
+    assert.deepEqual(started, { started: true });
+    const fire = (data: unknown, origin: string, source: unknown) => fixture.window.dispatchEvent(
+      new fixture.window.MessageEvent('message', { data, origin, source: source as Window }),
+    );
+    fire({ t: 'remote-step-up-start', startTicket: ticketA }, 'https://evil.example', opener);
+    fire({ t: 'remote-step-up-start', startTicket: ticketA }, 'https://remote.example', {});
+    fire({ t: 'remote-step-up-start', startTicket: 'short' }, 'https://remote.example', opener);
+    fire({ t: 'remote-step-up-ready' }, 'https://remote.example', opener);
+    fire('not-an-object', 'https://remote.example', opener);
+    assert.equal(submissions.length, 0, 'nothing but the one valid message starts the ceremony');
+    fire({ t: 'remote-step-up-start', startTicket: ticketA }, 'https://remote.example', opener);
+    fire({ t: 'remote-step-up-start', startTicket: ticketB }, 'https://remote.example', opener);
+    assert.deepEqual(submissions, [ticketA], 'accepted exactly once');
+  } finally {
+    g.window = prevWindow;
+    g.document = prevDocument;
+  }
+});
+
+test('the done page should post the bare wake-up on remote-step-up and close itself', async (t) => {
+  const posted: unknown[] = [];
+  let closed = 0;
+  const channel = {
+    postMessage(message: unknown) { posted.push(message); },
+    close() { closed++; },
+  };
+  const status = { textContent: '' } as unknown as HTMLElement;
+  const message = announceStepUpDone({
+    createChannel: () => channel,
+    closeWindow: () => { closed++; },
+    statusElement: status,
+  });
+  assert.deepEqual(message, { type: STEP_UP_DONE_MESSAGE });
+  assert.deepEqual(Object.keys(message), ['type'], 'the wake-up carries no identifier and no trust');
+  assert.deepEqual(posted, [{ type: STEP_UP_DONE_MESSAGE }]);
+  assert.equal(closed, 2, 'channel closed and window closed');
+  assert.match(status.textContent!, /enregistrée/);
 });

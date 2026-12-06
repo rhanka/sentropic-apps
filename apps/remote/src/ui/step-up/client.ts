@@ -6,6 +6,7 @@ import {
   STEP_UP_POLL_MS,
   STEP_UP_POPUP_FEATURES,
   STEP_UP_POPUP_NAME,
+  STEP_UP_READY_MESSAGE,
   STEP_UP_RETRY_MS,
   STEP_UP_START_MESSAGE,
   STEP_UP_TICKET_TTL_MS,
@@ -28,6 +29,11 @@ type PopupWindow = Pick<Window, 'closed' | 'close' | 'postMessage'>;
 
 const START_TICKET = /^[A-Za-z0-9_-]{22}$/;
 
+export interface MessageTarget {
+  addEventListener(type: 'message', listener: (event: MessageEvent) => void): void;
+  removeEventListener(type: 'message', listener: (event: MessageEvent) => void): void;
+}
+
 export interface BrowserStepUpClientOptions {
   readonly blankPath?: string;
   readonly channelName?: string;
@@ -38,6 +44,8 @@ export interface BrowserStepUpClientOptions {
   readonly retryMs?: number;
   readonly ticketTtlMs?: number;
   readonly baseHref?: string;
+  /** The window whose `message` events are read: the page the popup talks back to. */
+  readonly messageTarget?: MessageTarget;
   readonly window?: Pick<Window, 'location' | 'open'> & {
     readonly BroadcastChannel?: typeof BroadcastChannel;
   };
@@ -106,6 +114,8 @@ export function createBrowserStepUpClient(
   const openPopup = options.openPopup ?? defaultOpenPopup(win);
   const createChannel = options.createChannel ?? defaultCreateChannel(win);
   const schedule = options.schedule ?? defaultSchedule;
+  const messageTarget = options.messageTarget ??
+    ((win ?? (typeof window === 'undefined' ? undefined : window)) as unknown as MessageTarget | undefined);
   const now = () => Date.now();
   const origin = () => {
     try { return new URL(baseHref).origin; } catch { return baseHref; }
@@ -133,7 +143,9 @@ export function createBrowserStepUpClient(
     let settled = false;
     let started = false;
     let posted = false;
+    let readyReceived = false;
     let wakeRetried = false;
+    let pendingTicket: string | undefined;
     let cancelTimeout: (() => void) | undefined;
     let cancelPoll: (() => void) | undefined;
     let cancelGrace: (() => void) | undefined;
@@ -154,9 +166,35 @@ export function createBrowserStepUpClient(
         detach(channel);
       }
       channels.length = 0;
+      messageTarget?.removeEventListener('message', onWindowMessage);
       signal.removeEventListener('abort', onAbort);
       flowOpen = false;
       if (closePopup) closeQuietly(popup);
+    }
+
+    // The ready beacon is accepted only from our own popup and our own origin; only then,
+    // once the ticket is also held, is the ticket posted — exactly once, and the local
+    // copy is erased immediately.
+    function onWindowMessage(event: MessageEvent) {
+      if (posted) return;
+      if (event.origin !== origin()) return;
+      if (event.source !== (popup as unknown)) return;
+      const data = event.data;
+      if (!data || typeof data !== 'object' || (data as { t?: unknown }).t !== STEP_UP_READY_MESSAGE) return;
+      readyReceived = true;
+      postTicketIfHeld();
+    }
+
+    function postTicketIfHeld() {
+      if (posted || !readyReceived || !pendingTicket || !popup) return;
+      const ticket = pendingTicket;
+      pendingTicket = undefined; // the ticket leaves this tab exactly once
+      posted = true;
+      try {
+        popup.postMessage({ t: STEP_UP_START_MESSAGE, startTicket: ticket }, origin());
+      } catch {
+        settle({ status: 'failed', reason: 'handoff-failed' }, false);
+      }
     }
 
     function settle(outcome: StepUpFlowOutcome, closePopup: boolean) {
@@ -225,6 +263,7 @@ export function createBrowserStepUpClient(
       }
     } else {
       signal.addEventListener('abort', onAbort, { once: true });
+      messageTarget?.addEventListener('message', onWindowMessage);
       // The closed-poll and the timeout run from the open: the popup may sit blank until
       // the ticket arrives over the socket.
       cancelTimeout = schedule(timeoutMs, () => {
@@ -262,14 +301,10 @@ export function createBrowserStepUpClient(
           }
         }
         armRetry();
-        // The ticket leaves this tab exactly once, to our own origin; it is never stored,
-        // never retried and never put in a URL.
-        posted = true;
-        try {
-          popup.postMessage({ t: STEP_UP_START_MESSAGE, startTicket: ticket }, origin());
-        } catch {
-          settle({ status: 'failed', reason: 'handoff-failed' }, false);
-        }
+        // The ticket is held in memory only until the protected handoff: it is posted to our
+        // popup exactly once, only after its checked ready beacon, and never put in a URL.
+        pendingTicket = ticket;
+        postTicketIfHeld();
       },
       done() { return donePromise; },
       cancel() { onAbort(); },
