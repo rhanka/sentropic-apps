@@ -3,23 +3,34 @@ import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import {
   computeKeyFingerprint,
+  controlStateRestrictSql,
   controlStateSchemaCheckSql,
   controlStateSelectSql,
-  controlStateUpsertSql,
   PgControlStateStore,
 } from '../src/server/control-state-store.ts';
-import type { ControlStatePool } from '../src/server/control-state-store.ts';
+import type { ControlStatePool, ControlStateRow } from '../src/server/control-state-store.ts';
 import { PgStepUpJtiStore, stepUpJtiSchemaCheckSql } from '../src/server/step-up.ts';
 import type { StepUpPool } from '../src/server/step-up.ts';
 
+/**
+ * §4.3.8 fake pool: the latch row plus the exact statement shapes the store
+ * issues (select, restrict, permissive CAS). Anything else throws, so the test
+ * fails if the store ever issues a statement outside the frozen contract.
+ */
 function createFakeControlPool() {
   let tableExists = false;
   let dbDown = false;
-  let row = {
-    state: 'active' as 'active' | 'killed' | 'quarantined',
-    reason: null as string | null,
-    simultaneous_custody_confirmed: false,
-    revoked_node_fingerprints: [] as string[],
+  let row: ControlStateRow = {
+    killed: false,
+    quarantined: false,
+    recovery_required: false,
+    overlap_observed: false,
+    revoked_node_fingerprints: [],
+    state_generation: 0,
+    broker_generation: 0,
+    boot_id: null,
+    run_state: 'clean',
+    heartbeat_at_ms: null,
     updated_at_ms: 1_700_000_000_000,
   };
   const pool: ControlStatePool = {
@@ -29,26 +40,36 @@ function createFakeControlPool() {
       if (sql === controlStateSchemaCheckSql) return { rows: [{ exists: tableExists }], rowCount: 1 };
       if (sql === controlStateSelectSql) {
         if (!tableExists) throw new Error('relation does not exist');
-        return { rows: [{ ...row, revoked_node_fingerprints: [...row.revoked_node_fingerprints] }], rowCount: 1 };
+        return { rows: [{ ...row, revoked_node_fingerprints: [...(row.revoked_node_fingerprints ?? [])] }], rowCount: 1 };
       }
-      if (sql === controlStateUpsertSql) {
+      if (sql === controlStateRestrictSql) {
         if (!tableExists) throw new Error('relation does not exist');
-        const [state, reason, confirmed, revoked, updatedAt] = values as [
-          'active' | 'killed' | 'quarantined',
-          string | null,
-          boolean,
-          string[],
-          string,
+        const [kill, quarantine, recovery, overlap, revoked, updatedAt] = values as [
+          boolean, boolean, boolean, boolean, string[], string,
         ];
-        const mergedRevoked = [...new Set([...row.revoked_node_fingerprints, ...revoked])].sort();
         row = {
-          state,
-          reason,
-          simultaneous_custody_confirmed: confirmed,
-          revoked_node_fingerprints: mergedRevoked,
+          ...row,
+          killed: row.killed || kill,
+          quarantined: row.quarantined || quarantine,
+          recovery_required: row.recovery_required || recovery,
+          overlap_observed: row.overlap_observed || overlap,
+          // Array union: a fingerprint is only ever added, never removed.
+          revoked_node_fingerprints: [...new Set([...(row.revoked_node_fingerprints ?? []), ...revoked])].sort(),
+          state_generation: Number(row.state_generation) + 1,
           updated_at_ms: Date.parse(updatedAt),
         };
         return { rows: [], rowCount: 1 };
+      }
+      if (sql.startsWith('update remote.v1_control_state set ') && sql.includes('= false')) {
+        if (!tableExists) throw new Error('relation does not exist');
+        // Permissive CAS: WHERE state_generation = $1 AND <latch> = true.
+        const [expectedGeneration] = values as [number];
+        const latch = (sql.match(/set (\w+) = false/u)?.[1] ?? '') as 'killed' | 'quarantined' | 'recovery_required';
+        if (Number(row.state_generation) === expectedGeneration && row[latch]) {
+          row = { ...row, [latch]: false, state_generation: Number(row.state_generation) + 1 };
+          return { rows: [{ state_generation: row.state_generation }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
       }
       throw new Error('Unexpected SQL: ' + sql);
     }) as ControlStatePool['query'],
@@ -75,13 +96,13 @@ test('should fail schemaCompatible when remote.step_up_jti is absent and pass on
   assert.equal(await store.schemaCompatible(), true);
 });
 
-test('should latch kill in 0 ms during DB outage, persist on recovery, and enforce revoked key & custody rules', async (t) => {
+test('should fence in 0 ms during a DB outage, persist on recovery, CAS per latch, and never un-revoke a fingerprint', async (t) => {
   const fake = createFakeControlPool();
   let now = 1_700_000_000_000;
   const keyA = computeKeyFingerprint(generateKeyPairSync('ed25519').publicKey);
   const keyB = computeKeyFingerprint(generateKeyPairSync('ed25519').publicKey);
   assert.notEqual(keyA, keyB);
-  assert.match(keyA, /^[0-9a-f]{64}$/);
+  assert.match(keyA, /^[0-9a-f]{64}$/u);
 
   const store = new PgControlStateStore({ pool: fake.pool, now: () => now, retryMs: 25 });
   t.after(() => store.close());
@@ -90,55 +111,73 @@ test('should latch kill in 0 ms during DB outage, persist on recovery, and enfor
   assert.equal(await store.schemaCompatible(), false);
   assert.equal(store.isOperational(), false);
 
-  // Schema present -> loads active state.
+  // Schema present -> loads the active row.
   fake.setTableExists(true);
+  assert.equal(await store.load(), true);
   assert.equal(await store.schemaCompatible(), true);
   assert.equal(store.isOperational(), true);
+  assert.equal(store.snapshot().mode, 'active');
+  const gen0 = store.snapshot().stateGeneration;
 
-  // DB outage during kill: 0 ms latch succeeds immediately and background-retries when DB returns.
+  // DB outage during kill: the local fence is 0 ms, persistence is pending.
   fake.setDbDown(true);
-  await store.kill({ reason: 'emergency', revokeKeyFingerprint: keyA });
+  const restricted = await store.restrict('killed', { reason: 'emergency', revokeKeyFingerprint: keyA });
+  assert.deepEqual(restricted, { fenced: true, persisted: false, stateGeneration: gen0 + 1 });
   assert.equal(store.isOperational(), false);
-  assert.equal(store.snapshot().state, 'killed');
+  assert.equal(store.snapshot().mode, 'killed');
+  assert.equal(store.snapshot().persisted, false);
+  assert.equal(store.pendingRestrictive(), true);
   assert.equal(store.isKeyRevoked(keyA), true);
+  // A permissive transition is refused while the restrictive one is unpersisted.
+  assert.deepEqual(await store.permit('reactivate', gen0 + 1, keyB), { ok: false, reason: 'recovery-unavailable' });
 
-  // DB recovers: retry commits killed + revoked fingerprint.
+  // DB recovers: the background retry commits the latch and the revocation.
   fake.setDbDown(false);
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.equal(fake.getRow().state, 'killed');
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(fake.getRow().killed, true);
   assert.deepEqual(fake.getRow().revoked_node_fingerprints, [keyA]);
+  assert.equal(store.pendingRestrictive(), false);
+  assert.equal(store.snapshot().persisted, true);
 
-  // Simulated restart loads persisted killed state + revoked key.
+  // Simulated restart: the persisted latch and revoked key load from the row.
   const restarted = new PgControlStateStore({ pool: fake.pool, now: () => now });
   t.after(() => restarted.close());
   assert.equal(await restarted.load(), true);
   assert.equal(restarted.isOperational(), false);
+  assert.equal(restarted.snapshot().mode, 'killed');
   assert.equal(restarted.isKeyRevoked(keyA), true);
+  const gen1 = restarted.snapshot().stateGeneration;
 
-  // Reactivation refuses revoked keyA, allows rotated keyB, and preserves keyA revocation.
-  assert.deepEqual(await restarted.recoverQuarantine(keyB), { ok: false, reason: 'invalid-state' });
-  assert.deepEqual(await restarted.reactivate(keyA), { ok: false, reason: 'public-key-revoked' });
-  assert.deepEqual(await restarted.reactivate(keyB), { ok: true });
+  // CAS: a stale generation is refused; the revoked key is refused; the right
+  // generation with a fresh key clears exactly the killed latch.
+  assert.deepEqual(await restarted.permit('reactivate', gen1 - 1, keyB), { ok: false, reason: 'refused-state-changed' });
+  assert.deepEqual(await restarted.permit('reactivate', gen1, keyA), { ok: false, reason: 'public-key-revoked' });
+  assert.deepEqual(await restarted.permit('reactivate', gen1, keyB), { ok: true, stateGeneration: gen1 + 1 });
   assert.equal(restarted.isOperational(), true);
   assert.equal(restarted.isKeyRevoked(keyA), true);
+  // The revoked fingerprint is never removed by any transition.
+  assert.deepEqual(restarted.snapshot().revokedNodeFingerprints, [keyA]);
 
-  // Duplicate quarantine with confirmed simultaneous custody burns keyB and blocks recovery on keyB.
+  // Quarantine with an answered probe: overlap observed, keyB burned.
   now += 5_000;
-  await restarted.quarantineDuplicate({
-    reason: 'duplicate-connection',
-    keyFingerprint: keyB,
-    simultaneousCustodyConfirmed: true,
+  const quarantined = await restarted.restrict('quarantined', {
+    reason: 'duplicate-overlap', overlapObserved: true, revokeKeyFingerprint: keyB,
   });
-  assert.equal(restarted.isOperational(), false);
-  assert.equal(restarted.snapshot().state, 'quarantined');
-  assert.equal(restarted.snapshot().simultaneousCustodyConfirmed, true);
+  assert.equal(quarantined.fenced, true);
+  assert.equal(restarted.snapshot().mode, 'quarantined');
+  assert.equal(restarted.snapshot().overlapObserved, true);
   assert.equal(restarted.isKeyRevoked(keyB), true);
-  assert.deepEqual(await restarted.recoverQuarantine(keyB), { ok: false, reason: 'key-rotation-required' });
-
+  const gen2 = restarted.snapshot().stateGeneration;
+  // Unquarantine on the burned key needs a rotation; on a fresh key it clears
+  // exactly the quarantined latch and leaves the revoked list untouched.
+  assert.deepEqual(await restarted.permit('unquarantine', gen2, keyB), { ok: false, reason: 'key-rotation-required' });
   const keyC = computeKeyFingerprint(generateKeyPairSync('ed25519').publicKey);
-  assert.deepEqual(await restarted.reactivate(keyC), { ok: false, reason: 'invalid-state' });
-  assert.equal(restarted.snapshot().state, 'quarantined');
-  assert.deepEqual(await restarted.recoverQuarantine(keyC), { ok: true });
+  assert.deepEqual(await restarted.permit('unquarantine', gen2, keyC), { ok: true, stateGeneration: gen2 + 1 });
   assert.equal(restarted.isOperational(), true);
-  assert.equal(restarted.isKeyRevoked(keyB), true);
+  assert.deepEqual(restarted.snapshot().revokedNodeFingerprints, [keyA, keyB].sort());
+  // Clearing one latch never clears another: kill again, then unquarantine is
+  // refused as invalid-state because the quarantined latch is already clear.
+  await restarted.restrict('killed', { reason: 'owner-kill' });
+  const gen3 = restarted.snapshot().stateGeneration;
+  assert.deepEqual(await restarted.permit('unquarantine', gen3, keyC), { ok: false, reason: 'invalid-state' });
 });

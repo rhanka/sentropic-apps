@@ -46,6 +46,9 @@ const appUrl = (): string => witness.urlFor(app);
  * this file's, and its comments dropped: prose may name a production role, the
  * statements may not. `audit_owner` stays literal: it is created by the DDL
  * itself and is the role the guard compares against.
+ *
+ * `remote_app` is also bound here: the DDL grants that role EXECUTE on the
+ * restricted reconciliation function, so the statements name it as well.
  */
 function bindRoles(source: string): string {
   // Whole-token substitution, the same shape the SQL uses: an unquoted DDL
@@ -182,12 +185,23 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   assert.match(schema, /revoke all on audit\.events from public/i);
   assert.match(schema, /grant usage on schema audit to remote_audit_writer/i);
   assert.match(schema, /grant insert on audit\.events to remote_audit_writer/i);
-  assert.match(schema, /revoke all on schema audit from remote_app/i);
+  // The application role reaches the audit trail only through the restricted
+  // reconciliation function: schema USAGE (PostgreSQL resolves the routine's
+  // schema before it checks EXECUTE) plus EXECUTE, never a table privilege.
+  assert.match(schema, /grant usage on schema audit to remote_app/i);
+  assert.match(schema,
+    /grant execute on function audit\.reconcile_unmatched_intents\(bigint\) to remote_app/i);
+  // Its only reach on the table itself is removed explicitly: no row grant, no
+  // sequence grant (checked by the guard below).
   assert.match(schema, /revoke all on audit\.events from remote_app/i);
   // An identity insert needs no sequence privilege, so the writer gets none.
   assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+sequence[^;]*remote_audit_writer/i);
   assert.doesNotMatch(schema, /grant\s+(?:select|update|delete|truncate|all)\s+on\s+audit\.events\s+to/i);
-  assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+(?:schema\s+)?audit(?:\.[a-z_]+)?\s+to\s+remote_app/i);
+  // The only thing remote_app may be granted on the audit table or its schema is
+  // USAGE (needed to resolve the function) — no SELECT, INSERT, UPDATE, DELETE or
+  // TRUNCATE, and nothing at all on the table.
+  assert.doesNotMatch(schema,
+    /grant\s+(?!usage\s+on\s+schema\s+audit\b)\w+\s+on\s+(?:schema\s+)?audit(?:\.[a-z_]+)?\s+to\s+remote_app/i);
   // Every statement that names a login role is guarded, so the DDL applies on a
   // cluster where that role does not exist yet. The grants to the writer are
   // inside its guard; nothing may reference remote_app unguarded.
@@ -366,6 +380,10 @@ test('the writer appends through the sink and cannot read, rewrite or erase', { 
       (error) => expectDenied(error, 'writer TRUNCATE'));
     await assert.rejects(connection.query('select id, event from audit.events'),
       (error) => expectDenied(error, 'writer SELECT'));
+    // The restricted reconciliation function also inserts as audit_owner, so the
+    // writer must not hold EXECUTE on it: that would be an indirect append.
+    await assert.rejects(connection.query('select audit.reconcile_unmatched_intents(1)'),
+      (error) => expectDenied(error, 'writer EXECUTE reconcile_unmatched_intents'));
   } finally {
     await connection.end();
   }
@@ -385,47 +403,62 @@ test('the application role has no privilege on the audit trail', { skip }, async
   const application = new pg.Client({ connectionString: appUrl() });
   await application.connect();
   try {
-    // The application role holds nothing on schema audit, so PostgreSQL refuses
-    // at the schema before the table. The witness therefore proves every denial
-    // twice: once as the deployed role, and once with a temporary schema USAGE
-    // grant that isolates the missing TABLE privilege.
-    for (const [capability, statement, schemaDenial] of [
-      ['remote_app INSERT', "insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)", true],
-      ['remote_app SELECT', 'select event from audit.events', true],
-      ['remote_app UPDATE', "update audit.events set event = 'forged'", true],
-      ['remote_app DELETE', 'delete from audit.events', true],
-      ['remote_app TRUNCATE', 'truncate audit.events', true],
+    // The application role holds no TABLE privilege on audit.events: it reaches
+    // the audit trail through EXECUTE on audit.reconcile_unmatched_intents, and
+    // PostgreSQL resolves that routine's schema before it checks EXECUTE, so the
+    // role does hold USAGE on schema audit. That USAGE buys no table privilege,
+    // so the witness proves twice that every direct statement fails on the table:
+    // once as deployed, and once with the USAGE grant removed, to show the denial
+    // does not depend on it.
+    for (const [capability, statement] of [
+      ['remote_app INSERT', "insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)"],
+      ['remote_app SELECT', 'select event from audit.events'],
+      ['remote_app UPDATE', "update audit.events set event = 'forged'"],
+      ['remote_app DELETE', 'delete from audit.events'],
+      ['remote_app TRUNCATE', 'truncate audit.events'],
     ] as const) {
       await assert.rejects(application.query(statement), (error) => {
         expectDenied(error, capability);
-        assert.match((error as Error).message, /permission denied for schema audit/);
-        return schemaDenial;
+        // The INSERT may report the sequence or the table: both are denials.
+        assert.match((error as Error).message, /permission denied for (?:table|sequence) events/);
+        return true;
       });
     }
 
     await inspect(async (client) => {
-      await client.query(`grant usage on schema audit to ${app}`);
+      await client.query(`revoke usage on schema audit from ${app}`);
     });
     try {
       for (const [capability, statement] of [
-        ['remote_app INSERT with schema usage', "insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)"],
-        ['remote_app SELECT with schema usage', 'select event from audit.events'],
-        ['remote_app UPDATE with schema usage', "update audit.events set event = 'forged'"],
-        ['remote_app DELETE with schema usage', 'delete from audit.events'],
-        ['remote_app TRUNCATE with schema usage', 'truncate audit.events'],
+        ['remote_app INSERT without schema usage', "insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)"],
+        ['remote_app SELECT without schema usage', 'select event from audit.events'],
+        ['remote_app UPDATE without schema usage', "update audit.events set event = 'forged'"],
+        ['remote_app DELETE without schema usage', 'delete from audit.events'],
+        ['remote_app TRUNCATE without schema usage', 'truncate audit.events'],
       ] as const) {
         await assert.rejects(application.query(statement), (error) => {
           expectDenied(error, capability);
-          // The INSERT may report the sequence or the table: both are denials.
-          assert.match((error as Error).message, /permission denied for (?:table|sequence) events/);
+          assert.match((error as Error).message, /permission denied for schema audit/);
           return true;
         });
       }
+      // The restricted function is unreachable without schema USAGE: EXECUTE
+      // alone is not enough, which is why the DDL grants the USAGE explicitly.
+      await assert.rejects(
+        application.query('select audit.reconcile_unmatched_intents(1)'),
+        (error) => expectDenied(error, 'remote_app reconcile without schema usage'),
+      );
     } finally {
       await inspect(async (client) => {
-        await client.query(`revoke usage on schema audit from ${app}`);
+        await client.query(`grant usage on schema audit to ${app}`);
       });
     }
+    // The restricted function is the one path the role holds, on the DDL's own grant.
+    assert.equal(
+      (await application.query<{ result: number }>('select audit.reconcile_unmatched_intents(1) as result')).rows[0].result,
+      0,
+      'reconciliation runs for remote_app with no orphan intent',
+    );
   } finally {
     await application.end();
   }

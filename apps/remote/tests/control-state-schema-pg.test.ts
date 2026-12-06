@@ -1,0 +1,673 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { after, before, test } from 'node:test';
+import pg from 'pg';
+import {
+  createWitnessDatabase,
+  dropWitnessDatabase,
+  password,
+  skip,
+  type WitnessDatabase,
+} from './fixtures/pg-database.ts';
+
+/**
+ * Live PostgreSQL 17 witness for the r3 control-state, step-up purge and audit
+ * reconciliation surface (MONDAY §4.3.5 / §4.3.8 / §4.3.9, SAT-13 / SAT-16 /
+ * SAT-17). Runs under `make test-remote-db`.
+ *
+ * The file owns a private database and creates both cluster roles under a
+ * per-database suffix, so it shares no role with `audit-pg.test.ts` or
+ * `step-up-pg.test.ts` and the three files run concurrently. The reviewed DDL of
+ * both schema files is applied with those names bound; nothing else changes.
+ */
+const stepUpSchemaUrl = new URL('../deploy/sql/step-up-schema.sql', import.meta.url);
+const auditSchemaUrl = new URL('../deploy/sql/audit-schema.sql', import.meta.url);
+const stepUpSchema = readFileSync(stepUpSchemaUrl, 'utf8');
+const auditSchema = readFileSync(auditSchemaUrl, 'utf8');
+
+/** Application role suffix: `remote_app`, the login the broker uses. */
+const appSuffix = 'app';
+/** Audit writer suffix: `remote_audit_writer`, INSERT-only. */
+const writerSuffix = 'audit_w';
+
+let witness: WitnessDatabase;
+let app: string;
+let writer: string;
+/** The two reviewed DDL files with this file's cluster role names. */
+let stepUpDdl: string;
+let auditDdl: string;
+
+/**
+ * Substitutes this file's role names for the production ones and drops the
+ * comments: prose may name a production role, a statement may not. The owner
+ * roles (`remote_owner`, `audit_owner`) and the schema names stay literal — the
+ * DDL creates each owner itself and the guards compare against those exact names.
+ * Both reviewed files name the application login role `remote_app`.
+ */
+function bindRoles(source: string): string {
+  const bound = source
+    .replaceAll('remote_audit_writer', writer)
+    .replaceAll('remote_app', app);
+  const statements = bound
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('--'))
+    .join('\n');
+  const production = new Set(['remote_app', 'remote_audit_writer']);
+  for (const identifier of statements.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []) {
+    assert.ok(!production.has(identifier),
+      `the DDL still names ${identifier} after binding this file's roles`);
+  }
+  return bound;
+}
+
+function expectDenied(error: unknown, capability: string): true {
+  const failure = error as { code?: string; message?: string };
+  assert.ok(failure instanceof Error);
+  // 42501 is insufficient_privilege. Any other code means the statement failed
+  // for an unrelated reason, which would not witness a denial.
+  assert.equal(failure.code, '42501', `${capability} failed with ${failure.code}: ${failure.message}`);
+  return true;
+}
+
+/** Applies both reviewed files, as the owner-applying migration role would. */
+async function applySchema(): Promise<void> {
+  await witness.inspect(async (client) => {
+    await client.query(auditDdl);
+    await client.query(stepUpDdl);
+  });
+}
+
+/**
+ * Empties both schemas and replays the DDL from scratch. The schemas are the two
+ * files' own, so dropping them never reaches the cluster's shared objects.
+ *
+ * Dropping a schema leaves the roles behind, and neither fixture helper is
+ * idempotent (`create role`, `create database`), so this file only ever runs it
+ * once, in `before`. Every later reset replays the DDL over the existing schemas,
+ * which is the idempotency property being proven anyway.
+ */
+async function resetSchema(): Promise<void> {
+  await applySchema();
+}
+
+/** Runs `run` as `role` on a fresh connection, closed afterwards. */
+async function asRole<T>(role: string, run: (client: pg.Client) => Promise<T>): Promise<T> {
+  const client = new pg.Client({ connectionString: witness.urlFor(role) });
+  await client.connect();
+  try {
+    return await run(client);
+  } finally {
+    await client.end();
+  }
+}
+
+/** Runs `run` as the superuser on this file's database, closed afterwards. */
+async function inspect<T>(run: (client: pg.Client) => Promise<T>): Promise<T> {
+  return witness.inspect(run);
+}
+
+interface ColumnRow {
+  readonly column_name: string;
+  readonly data_type: string;
+  readonly is_nullable: string;
+  readonly column_default: string | null;
+}
+
+async function columns(table: string): Promise<Map<string, ColumnRow>> {
+  const rows = await inspect(async (client) => {
+    const { rows } = await client.query<ColumnRow>(
+      `select column_name, data_type, is_nullable, column_default
+       from information_schema.columns
+       where table_schema = 'remote' and table_name = $1
+       order by ordinal_position`,
+      [table],
+    );
+    return rows;
+  });
+  return new Map(rows.map((row) => [row.column_name, row]));
+}
+
+before(async () => {
+  if (skip) return;
+  witness = await createWitnessDatabase('remote_ctl');
+  app = witness.role(appSuffix);
+  writer = witness.role(writerSuffix);
+  // Both files name the application login role `remote_app`.
+  stepUpDdl = bindRoles(stepUpSchema);
+  auditDdl = bindRoles(auditSchema);
+});
+
+after(async () => {
+  if (skip) return;
+  await dropWitnessDatabase(witness);
+});
+
+test('the reviewed DDL applies on an empty database and replays twice', { skip }, async () => {
+  // The login roles exist first on purpose: the DDL also has to work before they
+  // do, which the guarded blocks of both files guarantee and the next test proves.
+  await inspect(async (client) => {
+    await client.query('drop schema if exists audit cascade');
+    await client.query('drop schema if exists remote cascade');
+  });
+  await witness.ensureLoginRole(writer);
+  await witness.ensureLoginRole(app);
+  await applySchema();
+  await applySchema();
+
+  const shape = await inspect(async (client) => {
+    const { rows } = await client.query<{
+      control_rows: string; jti_rows: string; state_generation: string; broker_generation: string;
+    }>(
+      `select (select count(*)::text from remote.v1_control_state) as control_rows,
+              (select count(*)::text from remote.step_up_jti) as jti_rows,
+              (select state_generation::text from remote.v1_control_state) as state_generation,
+              (select broker_generation::text from remote.v1_control_state) as broker_generation`,
+    );
+    return rows[0];
+  });
+  // One singleton row, no data loss on replay, and no latch flipped by the DDL.
+  assert.deepEqual(shape, {
+    control_rows: '1', jti_rows: '0', state_generation: '0', broker_generation: '0',
+  });
+});
+
+test('the DDL applies before remote_app exists and grants on replay', { skip }, async () => {
+  // The grant blocks are guarded: a migration that runs before the application
+  // role is created must still complete, and a later replay must then grant. The
+  // role is dropped as a whole — reassigning its objects would hide a leak — so
+  // the schemas go first: their grants are dependencies of the role.
+  await inspect(async (client) => {
+    await client.query('drop schema if exists audit cascade');
+    await client.query('drop schema if exists remote cascade');
+  });
+  await witness.dropRole(app);
+  await applySchema();
+  const withoutApp = await inspect(async (client) => {
+    const { rows } = await client.query<{ present: boolean }>(
+      'select exists (select 1 from pg_roles where rolname = $1) as present', [app],
+    );
+    return rows[0].present;
+  });
+  assert.equal(withoutApp, false, 'the DDL must not create the application login role');
+
+  await witness.ensureLoginRole(app);
+  await applySchema();
+  const grants = await inspect(async (client) => {
+    const { rows } = await client.query<{ table_privilege: boolean; purge: boolean; reconcile: boolean }>(
+      `select exists (select 1 from information_schema.role_table_grants
+                       where table_schema = 'remote' and table_name = 'v1_control_state'
+                         and grantee = $1 and privilege_type = 'SELECT') as table_privilege,
+              has_function_privilege($1, 'remote.remote_purge_expired_stepup_jtis()', 'EXECUTE') as purge,
+              has_function_privilege($1, 'audit.reconcile_unmatched_intents(bigint)', 'EXECUTE') as reconcile`,
+      [app],
+    );
+    return rows[0];
+  });
+  assert.deepEqual(grants, { table_privilege: true, purge: true, reconcile: true });
+});
+
+test('remote.v1_control_state matches §4.3.8 column for column', { skip }, async () => {
+  await resetSchema();
+  const found = await columns('v1_control_state');
+  assert.deepEqual([...found.keys()], [
+    'singleton_id', 'killed', 'quarantined', 'recovery_required', 'overlap_observed',
+    'revoked_node_fingerprints', 'state_generation', 'broker_generation', 'boot_id',
+    'run_state', 'heartbeat_at', 'updated_at',
+  ], 'the r2 columns state/reason/simultaneous_custody_confirmed must be gone');
+
+  const expected: Array<[string, string, string]> = [
+    // A primary-key column is reported NOT NULL by PostgreSQL, which is what the
+    // §4.3.8 statement yields once the parser expands the PRIMARY KEY.
+    ['singleton_id', 'boolean', 'NO'],
+    ['killed', 'boolean', 'NO'],
+    ['quarantined', 'boolean', 'NO'],
+    ['recovery_required', 'boolean', 'NO'],
+    ['overlap_observed', 'boolean', 'NO'],
+    ['revoked_node_fingerprints', 'ARRAY', 'NO'],
+    ['state_generation', 'bigint', 'NO'],
+    ['broker_generation', 'bigint', 'NO'],
+    ['boot_id', 'text', 'YES'],
+    ['run_state', 'text', 'NO'],
+    ['heartbeat_at', 'timestamp with time zone', 'YES'],
+    ['updated_at', 'timestamp with time zone', 'NO'],
+  ];
+  for (const [name, dataType, nullable] of expected) {
+    const column = found.get(name);
+    assert.ok(column, `missing column ${name}`);
+    assert.equal(column.data_type, dataType, `${name} type`);
+    assert.equal(column.is_nullable, nullable, `${name} nullability`);
+  }
+
+  // Defaults, as PostgreSQL stores them. A missing default on a NOT NULL column
+  // without a value would make the singleton insert impossible.
+  const defaults: Array<[string, RegExp | null]> = [
+    ['singleton_id', /^true$/u],
+    ['killed', /^false$/u],
+    ['quarantined', /^false$/u],
+    ['recovery_required', /^false$/u],
+    ['overlap_observed', /^false$/u],
+    ['revoked_node_fingerprints', /^'\{\}'::text\[\]$/u],
+    ['state_generation', /^0$/u],
+    ['broker_generation', /^0$/u],
+    ['boot_id', null],
+    ['run_state', /^'clean'::text$/u],
+    ['heartbeat_at', null],
+    ['updated_at', /^now\(\)$/u],
+  ];
+  for (const [name, pattern] of defaults) {
+    const column = found.get(name);
+    assert.ok(column, `missing column ${name}`);
+    if (pattern === null) {
+      assert.equal(column.column_default, null, `${name} must have no default`);
+    } else {
+      assert.match(String(column.column_default), pattern, `${name} default`);
+    }
+  }
+
+  // The singleton predicate, the run_state domain and the primary key.
+  const constraints = await inspect(async (client) => {
+    const { rows } = await client.query<{ conname: string; definition: string }>(
+      `select conname, pg_get_constraintdef(oid) as definition
+       from pg_constraint where conrelid = 'remote.v1_control_state'::regclass
+       order by conname`,
+    );
+    return rows.map((row) => `${row.conname}: ${row.definition}`);
+  });
+  assert.deepEqual(constraints.sort(), [
+    'v1_control_state_pkey: PRIMARY KEY (singleton_id)',
+    'v1_control_state_run_state_check: CHECK ((run_state = ANY (ARRAY[\'running\'::text, \'clean\'::text])))',
+    'v1_control_state_singleton_id_check: CHECK (singleton_id)',
+  ]);
+});
+
+test('the broker-generation fencing statements of §4.3.9 behave on the shipped row', { skip }, async () => {
+  await resetSchema();
+  // Boot claim: increments the generation, records the boot, fences an unclean
+  // predecessor and normalizes the removal ordering.
+  const claim = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ broker_generation: string; boot_id: string; run_state: string; recovery_required: boolean; state_generation: string }>(
+      `update remote.v1_control_state
+       set broker_generation = broker_generation + 1,
+           boot_id = $1,
+           recovery_required = recovery_required or (run_state = 'running'),
+           run_state = 'running',
+           state_generation = state_generation + 1,
+           heartbeat_at = now()
+       returning broker_generation::text as broker_generation, boot_id, run_state,
+                 recovery_required, state_generation::text as state_generation`,
+      ['boot-a'],
+    );
+    return rows[0];
+  });
+  assert.deepEqual(claim, {
+    broker_generation: '1', boot_id: 'boot-a', run_state: 'running',
+    recovery_required: false, state_generation: '1',
+  });
+
+  // A second boot while the first still runs is fail-closed: recovery-required.
+  const replacement = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ broker_generation: string; recovery_required: boolean }>(
+      `update remote.v1_control_state
+       set broker_generation = broker_generation + 1,
+           boot_id = $1,
+           recovery_required = recovery_required or (run_state = 'running'),
+           run_state = 'running',
+           state_generation = state_generation + 1,
+           heartbeat_at = now()
+       returning broker_generation::text as broker_generation, recovery_required`,
+      ['boot-b'],
+    );
+    return rows[0];
+  });
+  assert.deepEqual(replacement, { broker_generation: '2', recovery_required: true });
+
+  // Heartbeat self-fence: a superseded broker's generation matches no row.
+  const superseded = await asRole(app, async (client) => {
+    const { rowCount } = await client.query(
+      'update remote.v1_control_state set heartbeat_at = now() where broker_generation = $1', [1],
+    );
+    return rowCount;
+  });
+  assert.equal(superseded, 0, 'a superseded broker must learn it is fenced');
+
+  const heartbeat = await asRole(app, async (client) => {
+    const { rowCount } = await client.query(
+      'update remote.v1_control_state set heartbeat_at = now() where broker_generation = $1', [2],
+    );
+    return rowCount;
+  });
+  assert.equal(heartbeat, 1, 'the live broker confirms its generation');
+
+  // A restrictive transition increments the generation and every permissive
+  // transition is a compare-and-swap on it.
+  const cleared = await asRole(app, async (client) => {
+    await client.query('update remote.v1_control_state set recovery_required = true, state_generation = state_generation + 1 where singleton_id = true');
+    const fresh = await client.query(
+      'update remote.v1_control_state set recovery_required = false, state_generation = state_generation + 1 ' +
+      "where state_generation = '3'::bigint and broker_generation = '2'::bigint and recovery_required = true",
+    );
+    const stale = await client.query(
+      'update remote.v1_control_state set recovery_required = false, state_generation = state_generation + 1 ' +
+      "where state_generation = '3'::bigint and broker_generation = '2'::bigint and recovery_required = true",
+    );
+    return { fresh: fresh.rowCount, stale: stale.rowCount };
+  });
+  assert.deepEqual(cleared, { fresh: 1, stale: 0 }, 'a stale state_generation must match no row');
+});
+
+test('remote_app cannot DELETE a step-up jti but can run the purge, which spares fresh rows', { skip }, async () => {
+  await resetSchema();
+  const oldJti = '11111111-1111-4111-8111-111111111111';
+  const freshJti = '22222222-2222-4222-8222-222222222222';
+  await asRole(app, async (client) => {
+    await client.query(
+      "insert into remote.step_up_jti (jti, expires_at) values ($1::uuid, now() - interval '2 hours'), " +
+      "($2::uuid, now() - interval '1 minute')",
+      [oldJti, freshJti],
+    );
+    // §3.5 D4: the table-level DELETE is gone, so expired rows can only be
+    // removed through the restricted function below.
+    await assert.rejects(
+      () => client.query('delete from remote.step_up_jti'),
+      (error) => expectDenied(error, 'remote_app DELETE step_up_jti'),
+    );
+    await assert.rejects(
+      () => client.query('delete from remote.step_up_jti where expires_at < now()'),
+      (error) => expectDenied(error, 'remote_app DELETE expired step_up_jti'),
+    );
+    const purged = await client.query<{ purged: number }>(
+      'select remote.remote_purge_expired_stepup_jtis() as purged',
+    );
+    assert.equal(purged.rows[0].purged, 1, 'only the row older than one hour is purged');
+    const { rows } = await client.query<{ jti: string }>('select jti::text as jti from remote.step_up_jti order by jti');
+    assert.deepEqual(rows.map((row) => row.jti), [freshJti], 'the fresh row survives the purge');
+  });
+
+  // A replay of the DDL must not hand the DELETE back.
+  await applySchema();
+  await asRole(app, async (client) => {
+    await assert.rejects(
+      () => client.query('delete from remote.step_up_jti'),
+      (error) => expectDenied(error, 'remote_app DELETE step_up_jti after replay'),
+    );
+  });
+});
+
+test('the purge function is restricted: pinned search_path, owner-owned, no other grantee', { skip }, async () => {
+  await resetSchema();
+  const routine = await inspect(async (client) => {
+    const { rows } = await client.query<{
+      owner: string; security_definer: boolean; config: string[] | null; proacl: string | null; body: string;
+    }>(
+      `select pg_get_userbyid(proowner) as owner, prosecdef as security_definer,
+              proconfig as config, proacl::text as proacl, prosrc as body
+       from pg_proc where oid = 'remote.remote_purge_expired_stepup_jtis()'::regprocedure`,
+    );
+    return rows[0];
+  });
+  assert.equal(routine.owner, 'remote_owner');
+  assert.equal(routine.security_definer, true);
+  assert.deepEqual(routine.config, ['search_path=pg_catalog, pg_temp']);
+  // The fixed predicate lives in the body; no dynamic SQL, no caller hook.
+  assert.match(routine.body, /expires_at < now\(\) - interval '1 hour'/u);
+  assert.doesNotMatch(routine.body, /execute/iu);
+
+  const grantees = await inspect(async (client) => {
+    // The owner keeps an implicit self-grant in pg_proc.proacl (re-stamped by
+    // ALTER FUNCTION ... OWNER TO), so it is skipped by OID like the shipped guard.
+    const { rows } = await client.query<{ grantee: string }>(
+      `select coalesce(r.rolname, 'PUBLIC') as grantee
+       from pg_proc p cross join lateral aclexplode(p.proacl) acl
+       left join pg_roles r on r.oid = acl.grantee
+       where p.oid = 'remote.remote_purge_expired_stepup_jtis()'::regprocedure
+         and acl.grantee <> p.proowner`,
+    );
+    return rows.map((row) => row.grantee).sort();
+  });
+  assert.deepEqual(grantees, [app], 'only the application role may execute the purge');
+
+  await asRole(writer, async (client) => {
+    await assert.rejects(
+      () => client.query('select remote.remote_purge_expired_stepup_jtis()'),
+      (error) => expectDenied(error, 'remote_audit_writer EXECUTE purge'),
+    );
+  });
+});
+
+test('reconcile_unmatched_intents appends exactly one uncertain outcome for an orphan', { skip }, async () => {
+  await resetSchema();
+  const orphan = 'op-orphan-1';
+  const answered = 'op-answered-1';
+  await inspect(async (client) => {
+    // An intent from an earlier generation, an intent that already has its
+    // outcome, and a bare row without an op_id.
+    await client.query(
+      `insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+       values ('term.in', 1, '{"opId":"op-orphan-1"}'::jsonb, $1, 'intent', 1, 'boot-a'),
+              ('term.in', 1, '{"opId":"op-answered-1"}'::jsonb, $2, 'intent', 1, 'boot-a'),
+              ('term.in', 1, '{"opId":"op-answered-1"}'::jsonb, $2, 'outcome', 1, 'boot-a'),
+              ('trunk.connected', 1, '{}'::jsonb, null, null, null, null)`,
+      [orphan, answered],
+    );
+  });
+
+  const first = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ reconciled: number }>(
+      'select audit.reconcile_unmatched_intents($1::bigint) as reconciled', [2],
+    );
+    return rows[0].reconciled;
+  });
+  assert.equal(first, 1, 'exactly one orphan intent is reconciled');
+
+  const outcomes = await inspect(async (client) => {
+    const { rows } = await client.query<{ op_id: string; payload: Record<string, unknown> }>(
+      `select op_id, payload from audit.events where phase = 'outcome' order by op_id, id`,
+    );
+    return rows;
+  });
+  assert.equal(outcomes.length, 2, 'the answered intent keeps its single outcome');
+  const reconciled = outcomes.find((row) => row.op_id === orphan);
+  assert.ok(reconciled, 'the orphan gets an outcome row');
+  assert.deepEqual(
+    { ...reconciled.payload, brokerGeneration: String(reconciled.payload.brokerGeneration) },
+    {
+      opId: orphan,
+      operation: 'term.in',
+      outcome: 'uncertain',
+      reason: 'reconciled-no-outcome',
+      brokerGeneration: '1',
+      bootId: 'boot-a',
+    },
+  );
+  const answeredOutcomes = outcomes.filter((row) => row.op_id === answered);
+  assert.deepEqual(answeredOutcomes.map((row) => row.payload), [{ opId: 'op-answered-1' }],
+    'an intent that already has an outcome is untouched');
+
+  // Second run: idempotent, zero rows inserted.
+  const second = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ reconciled: number }>(
+      'select audit.reconcile_unmatched_intents($1::bigint) as reconciled', [2],
+    );
+    return rows[0].reconciled;
+  });
+  assert.equal(second, 0, 'a second run inserts nothing');
+  const total = await inspect(async (client) => {
+    const { rows } = await client.query<{ n: string }>('select count(*)::text as n from audit.events');
+    return Number(rows[0].n);
+  });
+  assert.equal(total, 5, 'reconciliation only appends the one missing outcome');
+
+  // A recent intent of the current generation with no outcome is left alone; the
+  // same intent becomes eligible once it is older than ten seconds.
+  await inspect(async (client) => {
+    await client.query(
+      `insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+       values ('term.in', 1, '{"opId":"op-live"}'::jsonb, 'op-live', 'intent', 2, 'boot-b')`,
+    );
+  });
+  const live = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ reconciled: number }>(
+      'select audit.reconcile_unmatched_intents(2) as reconciled',
+    );
+    return rows[0].reconciled;
+  });
+  assert.equal(live, 0, 'a live intent of the current generation is not reconciled');
+  await inspect(async (client) => {
+    await client.query(
+      `update audit.events set occurred_at = now() - interval '11 seconds' where op_id = 'op-live'`,
+    );
+  });
+  const aged = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ reconciled: number }>(
+      'select audit.reconcile_unmatched_intents(2) as reconciled',
+    );
+    return rows[0].reconciled;
+  });
+  assert.equal(aged, 1, 'an intent older than ten seconds is reconciled');
+});
+
+test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail', { skip }, async () => {
+  await resetSchema();
+  // A trigger-free oracle: two snapshot-restoring readers cannot see the
+  // function's statements, so the shipped body is read instead and the effect is
+  // proven twice over — rows outside the predicate keep their byte-identical
+  // payload, and the append-only table is never shortened.
+  const body = await inspect(async (client) => {
+    const { rows } = await client.query<{ body: string }>(
+      "select prosrc as body from pg_proc where oid = 'audit.reconcile_unmatched_intents(bigint)'::regprocedure",
+    );
+    return rows[0].body;
+  });
+  assert.doesNotMatch(body, /\bdelete\b/iu, 'the reconciler must not delete');
+  assert.doesNotMatch(body, /\bupdate\b/iu, 'the reconciler must not update');
+  assert.doesNotMatch(body, /\bexecute\b/iu, 'the reconciler must not use dynamic SQL');
+  assert.match(body, /insert into audit\.events/iu);
+  assert.match(body, /on conflict \(op_id, phase\)/iu);
+
+  await inspect(async (client) => {
+    await client.query(
+      `insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+       values ('term.resize', 1, '{"opId":"op-keep"}'::jsonb, 'op-keep', 'intent', 7, 'boot-c')`,
+    );
+  });
+  const fingerprint = async (): Promise<string> =>
+    inspect(async (client) => {
+      const { rows } = await client.query<{ digest: string }>(
+        `select md5(string_agg(id || ':' || coalesce(op_id, '-') || ':' || coalesce(phase, '-') ||
+                ':' || payload::text, '|' order by id)) as digest
+         from audit.events`,
+      );
+      return rows[0].digest;
+    });
+  const beforeDigest = await fingerprint();
+  const reconciled = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ reconciled: number }>(
+      'select audit.reconcile_unmatched_intents(8) as reconciled',
+    );
+    return rows[0].reconciled;
+  });
+  assert.equal(reconciled, 1);
+  const afterDigest = await fingerprint();
+  assert.notEqual(afterDigest, beforeDigest, 'the orphan intent gained its outcome row');
+
+  // Strip the appended outcome and the remaining rows are byte-identical.
+  const stripped = await inspect(async (client) => {
+    const { rows } = await client.query<{ digest: string }>(
+      `select md5(string_agg(id || ':' || coalesce(op_id, '-') || ':' || coalesce(phase, '-') ||
+              ':' || payload::text, '|' order by id)) as digest
+       from audit.events where not (op_id = 'op-keep' and phase = 'outcome')`,
+    );
+    return rows[0].digest;
+  });
+  assert.equal(stripped, beforeDigest, 'no existing audit row was rewritten or removed');
+});
+
+test('the audit writer still cannot SELECT, UPDATE or DELETE the audit table', { skip }, async () => {
+  await resetSchema();
+  await asRole(writer, async (client) => {
+    await client.query(
+      "insert into audit.events (event, count, payload) values ('link-connected', 1, '{}'::jsonb)",
+    );
+    for (const [capability, statement] of [
+      ['writer SELECT', 'select id, event from audit.events'],
+      ['writer UPDATE', "update audit.events set event = 'forged'"],
+      ['writer DELETE', 'delete from audit.events'],
+      ['writer TRUNCATE', 'truncate audit.events'],
+      ['writer EXECUTE reconcile', 'select audit.reconcile_unmatched_intents(1)'],
+    ] as const) {
+      await assert.rejects(() => client.query(statement), (error) => expectDenied(error, capability));
+    }
+  });
+  const kept = await inspect(async (client) => {
+    const { rows } = await client.query<{ n: string; event: string }>(
+      'select count(*)::text as n, min(event) as event from audit.events',
+    );
+    return rows[0];
+  });
+  assert.deepEqual(kept, { n: '1', event: 'link-connected' }, 'the writer appended and could not rewrite');
+});
+
+test('no statement this file ships removes a revoked node fingerprint', { skip }, async () => {
+  await resetSchema();
+  // Read the shipped SQL for a statement that could shrink the array. The
+  // transitions of §4.3.8 are unions and latch updates: nothing re-assigns the
+  // column from a caller-supplied list.
+  const statements = stepUpDdl
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('--'))
+    .join('\n');
+  assert.doesNotMatch(statements,
+    /revoked_node_fingerprints\s*=\s*(?!\(|array\()/iu,
+    'a plain assignment would let a caller replace the revoked list');
+
+  // Witness: every restrictive transition is a union, and the array never shrinks
+  // even when the shipped statements are replayed.
+  await asRole(app, async (client) => {
+    await client.query(
+      `update remote.v1_control_state
+       set killed = true,
+           revoked_node_fingerprints = (
+             select coalesce(array_agg(distinct fp order by fp), '{}'::text[])
+             from unnest(revoked_node_fingerprints || array['fp-a', 'fp-b']::text[]) as fp
+           ),
+           state_generation = state_generation + 1
+       where singleton_id = true`,
+    );
+    await client.query(
+      `update remote.v1_control_state
+       set quarantined = true,
+           revoked_node_fingerprints = (
+             select coalesce(array_agg(distinct fp order by fp), '{}'::text[])
+             from unnest(revoked_node_fingerprints || '{}'::text[]) as fp
+           ),
+           state_generation = state_generation + 1
+       where singleton_id = true`,
+    );
+    await client.query(
+      `update remote.v1_control_state
+       set killed = false,
+           revoked_node_fingerprints = (
+             select coalesce(array_agg(distinct fp order by fp), '{}'::text[])
+             from unnest(revoked_node_fingerprints || '{}'::text[]) as fp
+           ),
+           state_generation = state_generation + 1
+       where state_generation = '2'::bigint and killed = true`,
+    );
+  });
+  await applySchema();
+  const revoked = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ revoked_node_fingerprints: string[] }>(
+      'select revoked_node_fingerprints from remote.v1_control_state where singleton_id = true',
+    );
+    return rows[0].revoked_node_fingerprints;
+  });
+  assert.deepEqual([...revoked].sort(), ['fp-a', 'fp-b'],
+    'a revoked fingerprint is never reinstated, not even by a DDL replay');
+});
+
+test('the shipped DDL leaks no production credential', { skip }, async () => {
+  // The fixture password must never appear in a migration file.
+  for (const source of [stepUpSchema, auditSchema]) {
+    assert.ok(!source.includes(password), 'a schema file embeds the witness password');
+  }
+});

@@ -2,52 +2,108 @@ import { createHash } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import pg from 'pg';
 
-export type ControlStateMode = 'active' | 'killed' | 'quarantined';
+/**
+ * MONDAY.md r3 §4.3.8 — independent durable latches plus a monotonic
+ * `state_generation`.
+ *
+ * r2 stored one `state` enum with no transition rule, so a recovery racing a
+ * kill could overwrite it. r3 keeps one latch per ceremony:
+ *
+ * - restrictive transitions (`kill`, `quarantine`, `revoke key`,
+ *   `mark recovery-required`) are unconditional, commutative and idempotent;
+ *   they are applied in memory first (0 ms) and never refused;
+ * - permissive transitions (`reactivate`, `unquarantine`,
+ *   `resume-after-unclean`) are a compare-and-swap on `state_generation`, clear
+ *   exactly one latch, and refuse when a restrictive transition is still
+ *   unpersisted.
+ *
+ * No operation in this module ever removes an entry from
+ * `revoked_node_fingerprints`.
+ */
+
+export type ControlLatch = 'killed' | 'quarantined' | 'recovery_required';
+
+export type ControlMode = 'active' | ControlLatch;
+
+/** The effective control mode blocks every non-emergency operation. */
+export type RecoveryOp = 'reactivate' | 'resume-after-unclean' | 'unquarantine';
+
+export type ControlPermitRefusal =
+  | 'public-key-revoked'
+  | 'key-rotation-required'
+  | 'invalid-state'
+  | 'refused-state-changed'
+  | 'recovery-unavailable'
+  | 'store-unavailable';
 
 export interface ControlStateSnapshot {
-  readonly state: ControlStateMode;
-  readonly reason: string | null;
-  readonly simultaneousCustodyConfirmed: boolean;
+  readonly mode: ControlMode;
+  /** Monotonic, incremented by every transition. */
+  readonly stateGeneration: number;
+  readonly killed: boolean;
+  readonly quarantined: boolean;
+  readonly recoveryRequired: boolean;
+  /** Two authenticated links overlapped. Not a proof of key compromise (§4.3.6). */
+  readonly overlapObserved: boolean;
   readonly revokedNodeFingerprints: readonly string[];
+  /** `true` when every restrictive transition issued so far is persisted. */
+  readonly persisted: boolean;
   readonly updatedAtMs: number;
 }
 
-export type RecoveryResult =
-  | { readonly ok: true }
-  | {
-      readonly ok: false;
-      readonly reason: 'public-key-revoked' | 'key-rotation-required' | 'invalid-state' | 'store-unavailable';
-    };
+export type Permitted =
+  | { readonly ok: true; readonly stateGeneration: number }
+  | { readonly ok: false; readonly reason: ControlPermitRefusal };
+
+export interface RestrictOptions {
+  readonly reason?: string;
+  /** Adds a fingerprint to `revoked_node_fingerprints`; never removes one. */
+  readonly revokeKeyFingerprint?: string;
+  /** Records that two authenticated links overlapped (`overlap_observed`). */
+  readonly overlapObserved?: boolean;
+}
+
+export interface RestrictResult {
+  /** Always `true`: local fencing is 0 ms and unconditional. */
+  readonly fenced: true;
+  /** `true` only when the transition reached PostgreSQL. */
+  readonly persisted: boolean;
+  readonly stateGeneration: number;
+}
 
 export interface ControlStateStore {
-  /** Synchronous 0 ms read of the local latch/cache. */
+  /** Synchronous 0 ms read of the effective state (local latch OR durable latch). */
   snapshot(): ControlStateSnapshot;
+  /** `active` only when no latch is set and the store is confirmed healthy. */
   isOperational(): boolean;
   isKeyRevoked(fingerprint: string): boolean;
-  /** Loads durable state from PostgreSQL on startup (fail-closed if unavailable). */
+  /**
+   * Reads the durable row. `false` means PostgreSQL was unreachable, in which
+   * case the store contributes nothing and callers fail closed.
+   */
   load(): Promise<boolean>;
   /** Probes `to_regclass('remote.v1_control_state') is not null`. */
   schemaCompatible(): Promise<boolean>;
   isReady(): boolean | Promise<boolean>;
   /**
-   * 0 ms in-memory kill latch + durable persistence.
-   * Never throws or fails when PostgreSQL is transiently unavailable; retries
-   * persistence in the background until committed.
+   * Restrictive transition: unconditional, applied in memory first, then
+   * persisted (retried in the background while PostgreSQL is down).
    */
-  kill(options?: { readonly reason?: string; readonly revokeKeyFingerprint?: string }): Promise<void>;
+  restrict(latch: ControlLatch, options?: RestrictOptions): Promise<RestrictResult>;
   /**
-   * 0 ms in-memory duplicate-key quarantine latch + durable persistence.
-   * When `simultaneousCustodyConfirmed` is true, permanently revokes `keyFingerprint`.
+   * Permissive transition: compare-and-swap on `state_generation`, clears
+   * exactly one latch, refused while a restrictive transition is unpersisted.
    */
-  quarantineDuplicate(options: {
-    readonly reason: string;
-    readonly keyFingerprint?: string;
-    readonly simultaneousCustodyConfirmed: boolean;
-  }): Promise<void>;
-  /** Clears `killed` state after 2FA; refuses if current key is revoked or DB unavailable. */
-  reactivate(currentKeyFingerprint: string): Promise<RecoveryResult>;
-  /** Clears `quarantined` state after 2FA; refuses if custody was confirmed and key not rotated. */
-  recoverQuarantine(currentKeyFingerprint: string): Promise<RecoveryResult>;
+  permit(op: RecoveryOp, expectedStateGeneration: number, currentKeyFingerprint: string): Promise<Permitted>;
+  /**
+   * Reads the durable row again, so a latch set by another broker takes effect
+   * here. Never downgrades a latch that is still unpersisted locally.
+   */
+  refresh(): Promise<boolean>;
+  /** `true` while a restrictive transition has not reached PostgreSQL. */
+  pendingRestrictive(): boolean;
+  /** `true` once every pending restrictive transition has been persisted. */
+  flushPending(): Promise<boolean>;
   close?(): Promise<void>;
 }
 
@@ -57,49 +113,105 @@ export function computeKeyFingerprint(publicKey: KeyObject): string {
   return createHash('sha256').update(der).digest('hex');
 }
 
+/** The latch a recovery op clears, and the latch it requires to be set. */
+export const permitTarget: Readonly<Record<RecoveryOp, ControlLatch>> = Object.freeze({
+  reactivate: 'killed',
+  unquarantine: 'quarantined',
+  'resume-after-unclean': 'recovery_required',
+});
+
 export const controlStateSchemaCheckSql =
   "select to_regclass('remote.v1_control_state') is not null as exists";
 
+const latches = ['killed', 'quarantined', 'recovery_required'] as const;
+
 export const controlStateSelectSql =
-  'select state, reason, simultaneous_custody_confirmed, revoked_node_fingerprints, ' +
+  'select killed, quarantined, recovery_required, overlap_observed, ' +
+  'revoked_node_fingerprints, state_generation, broker_generation, boot_id, run_state, ' +
+  'extract(epoch from heartbeat_at) * 1000 as heartbeat_at_ms, ' +
   'extract(epoch from updated_at) * 1000 as updated_at_ms ' +
   'from remote.v1_control_state where singleton_id = true';
 
-export const controlStateUpsertSql =
-  'insert into remote.v1_control_state ' +
-  '(singleton_id, state, reason, simultaneous_custody_confirmed, revoked_node_fingerprints, updated_at) ' +
-  'values (true, $1, $2, $3, $4::text[], $5::timestamptz) ' +
-  'on conflict (singleton_id) do update set ' +
-  'state = excluded.state, ' +
-  'reason = excluded.reason, ' +
-  'simultaneous_custody_confirmed = excluded.simultaneous_custody_confirmed, ' +
-  'revoked_node_fingerprints = (' +
-  '  select coalesce(array_agg(distinct fp order by fp), \'{}\'::text[]) ' +
-  '  from unnest(remote.v1_control_state.revoked_node_fingerprints || excluded.revoked_node_fingerprints) as fp' +
-  '), ' +
-  'updated_at = excluded.updated_at';
+/**
+ * Restrictive transition. No condition on any generation, so it is commutative
+ * and idempotent, and an array union so a fingerprint is only ever added.
+ */
+export const controlStateRestrictSql =
+  'update remote.v1_control_state set ' +
+  'killed = killed or $1, ' +
+  'quarantined = quarantined or $2, ' +
+  'recovery_required = recovery_required or $3, ' +
+  'overlap_observed = overlap_observed or $4, ' +
+  "revoked_node_fingerprints = (select coalesce(array_agg(distinct fp order by fp), '{}'::text[]) " +
+  'from unnest(remote.v1_control_state.revoked_node_fingerprints || $5::text[]) as fp), ' +
+  'state_generation = state_generation + 1, ' +
+  'updated_at = $6::timestamptz ' +
+  'where singleton_id = true';
+
+/**
+ * Permissive transition. Compare-and-swap on the generation captured when the
+ * challenge was issued, one latch cleared, and refused while the target latch
+ * is not set. Zero rows means the state moved on.
+ */
+export function controlStatePermitSql(latch: ControlLatch): string {
+  return 'update remote.v1_control_state set ' +
+    latch + ' = false, ' +
+    'state_generation = state_generation + 1, ' +
+    'updated_at = $3::timestamptz ' +
+    'where singleton_id = true and state_generation = $1 and ' + latch + ' = true ' +
+    'returning state_generation';
+}
 
 export type ControlStatePool = Pick<pg.Pool, 'query'> & {
   end?(): Promise<void>;
   on?(event: 'error', listener: (error: Error) => void): unknown;
 };
 
-interface ControlStateRow {
-  state: ControlStateMode;
-  reason: string | null;
-  simultaneous_custody_confirmed: boolean;
+export interface ControlStateRow {
+  killed: boolean;
+  quarantined: boolean;
+  recovery_required: boolean;
+  overlap_observed: boolean;
   revoked_node_fingerprints: string[] | null;
-  updated_at_ms: number | string;
+  state_generation: number | string;
+  broker_generation: number | string;
+  boot_id: string | null;
+  run_state: 'running' | 'clean';
+  heartbeat_at_ms: number | string | null;
+  updated_at_ms: number | string | null;
 }
 
 const queryTimeoutMs = 5_000;
-const retryDelayMs = 2_000;
+const retryDelayMs = 250;
+const retryMaxMs = 5_000;
 
+function toNumber(value: number | string | null | undefined): number {
+  const parsed = Number(value ?? 0);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function modeOf(killed: boolean, quarantined: boolean, recoveryRequired: boolean): ControlMode {
+  if (killed) return 'killed';
+  if (quarantined) return 'quarantined';
+  if (recoveryRequired) return 'recovery_required';
+  return 'active';
+}
+
+function latchFlag(latchesSet: Readonly<Record<ControlLatch, boolean>>, latch: ControlLatch): boolean {
+  return latchesSet[latch];
+}
+
+/**
+ * In-memory store used by tests and by the static trunk adapter's default. It
+ * implements the same transition rules without PostgreSQL.
+ */
 export class InMemoryControlStateStore implements ControlStateStore {
-  #state: ControlStateMode = 'active';
-  #reason: string | null = null;
-  #simultaneousCustodyConfirmed = false;
+  readonly #latches: Record<ControlLatch, boolean> = {
+    killed: false, quarantined: false, recovery_required: false,
+  };
   readonly #revoked = new Set<string>();
+  #overlapObserved = false;
+  #stateGeneration: number;
   #updatedAtMs: number;
   readonly #now: () => number;
   #dbAvailable = true;
@@ -107,9 +219,11 @@ export class InMemoryControlStateStore implements ControlStateStore {
   constructor(options: { readonly now?: () => number; readonly initial?: Partial<ControlStateSnapshot> } = {}) {
     this.#now = options.now ?? Date.now;
     this.#updatedAtMs = options.initial?.updatedAtMs ?? this.#now();
-    if (options.initial?.state) this.#state = options.initial.state;
-    if (options.initial?.reason !== undefined) this.#reason = options.initial.reason;
-    if (options.initial?.simultaneousCustodyConfirmed) this.#simultaneousCustodyConfirmed = true;
+    this.#stateGeneration = options.initial?.stateGeneration ?? 0;
+    if (options.initial?.killed) this.#latches.killed = true;
+    if (options.initial?.quarantined) this.#latches.quarantined = true;
+    if (options.initial?.recoveryRequired) this.#latches.recovery_required = true;
+    if (options.initial?.overlapObserved) this.#overlapObserved = true;
     for (const fp of options.initial?.revokedNodeFingerprints ?? []) this.#revoked.add(fp);
   }
 
@@ -118,17 +232,23 @@ export class InMemoryControlStateStore implements ControlStateStore {
   }
 
   snapshot(): ControlStateSnapshot {
+    const { killed, quarantined, recovery_required: recoveryRequired } = this.#latches;
     return Object.freeze({
-      state: this.#state,
-      reason: this.#reason,
-      simultaneousCustodyConfirmed: this.#simultaneousCustodyConfirmed,
+      mode: modeOf(killed, quarantined, recoveryRequired),
+      stateGeneration: this.#stateGeneration,
+      killed,
+      quarantined,
+      recoveryRequired,
+      overlapObserved: this.#overlapObserved,
       revokedNodeFingerprints: Object.freeze([...this.#revoked].sort()),
+      persisted: this.#dbAvailable,
       updatedAtMs: this.#updatedAtMs,
     });
   }
 
   isOperational(): boolean {
-    return this.#state === 'active';
+    const { killed, quarantined, recovery_required: recoveryRequired } = this.#latches;
+    return !killed && !quarantined && !recoveryRequired && this.#dbAvailable;
   }
 
   isKeyRevoked(fingerprint: string): boolean {
@@ -147,51 +267,39 @@ export class InMemoryControlStateStore implements ControlStateStore {
     return this.#dbAvailable;
   }
 
-  async kill(options: { readonly reason?: string; readonly revokeKeyFingerprint?: string } = {}): Promise<void> {
-    this.#state = 'killed';
-    this.#reason = options.reason ?? 'killed';
+  async restrict(latch: ControlLatch, options: RestrictOptions = {}): Promise<RestrictResult> {
+    this.#latches[latch] = true;
     if (options.revokeKeyFingerprint) this.#revoked.add(options.revokeKeyFingerprint);
+    if (options.overlapObserved) this.#overlapObserved = true;
+    this.#stateGeneration += 1;
     this.#updatedAtMs = this.#now();
+    return { fenced: true, persisted: this.#dbAvailable, stateGeneration: this.#stateGeneration };
   }
 
-  async quarantineDuplicate(options: {
-    readonly reason: string;
-    readonly keyFingerprint?: string;
-    readonly simultaneousCustodyConfirmed: boolean;
-  }): Promise<void> {
-    this.#state = 'quarantined';
-    this.#reason = options.reason;
-    if (options.simultaneousCustodyConfirmed) {
-      this.#simultaneousCustodyConfirmed = true;
-      if (options.keyFingerprint) this.#revoked.add(options.keyFingerprint);
-    }
-    this.#updatedAtMs = this.#now();
-  }
-
-  async reactivate(currentKeyFingerprint: string): Promise<RecoveryResult> {
-    if (this.#revoked.has(currentKeyFingerprint)) return { ok: false, reason: 'public-key-revoked' };
-    if (this.#state !== 'killed') return { ok: false, reason: 'invalid-state' };
-    if (!this.#dbAvailable) return { ok: false, reason: 'store-unavailable' };
-    this.#state = 'active';
-    this.#reason = null;
-    this.#updatedAtMs = this.#now();
-    return { ok: true };
-  }
-
-  async recoverQuarantine(currentKeyFingerprint: string): Promise<RecoveryResult> {
+  async permit(op: RecoveryOp, expectedStateGeneration: number, currentKeyFingerprint: string): Promise<Permitted> {
     if (this.#revoked.has(currentKeyFingerprint)) {
-      return {
-        ok: false,
-        reason: this.#simultaneousCustodyConfirmed ? 'key-rotation-required' : 'public-key-revoked',
-      };
+      return { ok: false, reason: op === 'unquarantine' ? 'key-rotation-required' : 'public-key-revoked' };
     }
-    if (this.#state !== 'quarantined') return { ok: false, reason: 'invalid-state' };
     if (!this.#dbAvailable) return { ok: false, reason: 'store-unavailable' };
-    this.#state = 'active';
-    this.#reason = null;
-    this.#simultaneousCustodyConfirmed = false;
+    const target = permitTarget[op];
+    if (!latchFlag(this.#latches, target)) return { ok: false, reason: 'invalid-state' };
+    if (this.#stateGeneration !== expectedStateGeneration) return { ok: false, reason: 'refused-state-changed' };
+    this.#latches[target] = false;
+    this.#stateGeneration += 1;
     this.#updatedAtMs = this.#now();
-    return { ok: true };
+    return { ok: true, stateGeneration: this.#stateGeneration };
+  }
+
+  async refresh(): Promise<boolean> {
+    return this.#dbAvailable;
+  }
+
+  pendingRestrictive(): boolean {
+    return !this.#dbAvailable;
+  }
+
+  async flushPending(): Promise<boolean> {
+    return this.#dbAvailable;
   }
 }
 
@@ -200,22 +308,41 @@ export interface PgControlStateStoreOptions {
   readonly pool?: ControlStatePool;
   readonly now?: () => number;
   readonly log?: (message: string) => void;
+  /** First background retry delay; doubles up to `retryMaxMs`. */
   readonly retryMs?: number;
 }
 
+interface Binding {
+  kill: boolean;
+  quarantine: boolean;
+  recovery: boolean;
+  overlap: boolean;
+  revoked: string[];
+}
+
+/**
+ * PostgreSQL-backed latch store. A restrictive transition is applied to memory
+ * in the same tick (0 ms) and then persisted; while persistence is outstanding
+ * `pendingRestrictive()` is true, every permissive transition is refused, and a
+ * background retry keeps trying until it commits.
+ */
 export class PgControlStateStore implements ControlStateStore {
   readonly #pool: ControlStatePool;
   readonly #now: () => number;
   readonly #log: (message: string) => void;
   readonly #retryMs: number;
-  #state: ControlStateMode = 'active';
-  #localKillLatch = false;
-  #reason: string | null = null;
-  #simultaneousCustodyConfirmed = false;
+  readonly #latches: Record<ControlLatch, boolean> = {
+    killed: false, quarantined: false, recovery_required: false,
+  };
+  /** Restrictive transitions issued here and not yet committed, as a bitmap. */
+  #pending: Binding = { kill: false, quarantine: false, recovery: false, overlap: false, revoked: [] };
   readonly #revoked = new Set<string>();
+  #overlapObserved = false;
+  #stateGeneration = 0;
   #updatedAtMs = 0;
   #loaded = false;
-  #pendingPersist = false;
+  #dbReachable = true;
+  #retryDelayMs: number;
   #retryTimer: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
 
@@ -231,59 +358,61 @@ export class PgControlStateStore implements ControlStateStore {
     this.#pool.on?.('error', () => this.#log('Remote control-state pool error'));
     this.#now = options.now ?? Date.now;
     this.#retryMs = options.retryMs ?? retryDelayMs;
+    this.#retryDelayMs = this.#retryMs;
   }
 
   snapshot(): ControlStateSnapshot {
-    const effectiveState: ControlStateMode = this.#localKillLatch && this.#state === 'active'
-      ? 'killed'
-      : this.#state;
+    const killed = this.#latches.killed;
+    const quarantined = this.#latches.quarantined;
+    const recoveryRequired = this.#latches.recovery_required;
     return Object.freeze({
-      state: effectiveState,
-      reason: this.#reason,
-      simultaneousCustodyConfirmed: this.#simultaneousCustodyConfirmed,
+      mode: modeOf(killed, quarantined, recoveryRequired),
+      stateGeneration: this.#stateGeneration,
+      killed,
+      quarantined,
+      recoveryRequired,
+      overlapObserved: this.#overlapObserved,
       revokedNodeFingerprints: Object.freeze([...this.#revoked].sort()),
+      persisted: !this.pendingRestrictive(),
       updatedAtMs: this.#updatedAtMs,
     });
   }
 
   isOperational(): boolean {
-    return this.#loaded && !this.#localKillLatch && this.#state === 'active';
+    const killed = this.#latches.killed;
+    const quarantined = this.#latches.quarantined;
+    const recoveryRequired = this.#latches.recovery_required;
+    return this.#loaded && !killed && !quarantined && !recoveryRequired && !this.pendingRestrictive();
   }
 
   isKeyRevoked(fingerprint: string): boolean {
     return this.#revoked.has(fingerprint);
   }
 
+  pendingRestrictive(): boolean {
+    const pending = this.#pending;
+    return pending.kill || pending.quarantine || pending.recovery || pending.overlap || pending.revoked.length > 0;
+  }
+
   async load(): Promise<boolean> {
-    try {
-      const result = await this.#pool.query<ControlStateRow>(controlStateSelectSql);
-      const row = result.rows[0];
-      if (row) {
-        // Never let a stale DB read downgrade an active in-memory kill/quarantine latch.
-        if (!this.#localKillLatch) {
-          this.#state = row.state;
-          this.#reason = row.reason;
-        }
-        this.#simultaneousCustodyConfirmed ||= Boolean(row.simultaneous_custody_confirmed);
-        for (const fp of row.revoked_node_fingerprints ?? []) this.#revoked.add(fp);
-        this.#updatedAtMs = Number(row.updated_at_ms) || this.#now();
-      } else {
-        this.#updatedAtMs = this.#now();
-      }
-      this.#loaded = true;
-      return true;
-    } catch {
-      return false;
-    }
+    return this.#read();
+  }
+
+  async refresh(): Promise<boolean> {
+    const read = await this.#read();
+    if (read && this.pendingRestrictive()) void this.#flush();
+    return read;
   }
 
   async schemaCompatible(): Promise<boolean> {
     try {
       const result = await this.#pool.query<{ exists?: boolean }>(controlStateSchemaCheckSql);
       if (result.rows[0]?.exists !== true) return false;
-      if (!this.#loaded) return await this.load();
+      this.#dbReachable = true;
+      if (!this.#loaded) return await this.#read();
       return true;
     } catch {
+      this.#dbReachable = false;
       return false;
     }
   }
@@ -292,87 +421,71 @@ export class PgControlStateStore implements ControlStateStore {
     if (!this.#loaded) return await this.schemaCompatible();
     try {
       await this.#pool.query('select 1');
-      if (this.#pendingPersist) void this.#flushPending();
+      this.#dbReachable = true;
+      if (this.pendingRestrictive()) void this.#flush();
       return true;
     } catch {
+      this.#dbReachable = false;
       return false;
     }
   }
 
-  async kill(options: { readonly reason?: string; readonly revokeKeyFingerprint?: string } = {}): Promise<void> {
-    // 0 ms synchronous in-memory latch.
-    this.#localKillLatch = true;
-    this.#state = 'killed';
-    this.#reason = options.reason ?? 'killed';
-    if (options.revokeKeyFingerprint) this.#revoked.add(options.revokeKeyFingerprint);
+  async restrict(latch: ControlLatch, options: RestrictOptions = {}): Promise<RestrictResult> {
+    // 0 ms local fence, before any await: the latch is effective immediately.
+    this.#latches[latch] = true;
+    if (latch === 'quarantined' && options.overlapObserved) this.#overlapObserved = true;
+    const fingerprint = options.revokeKeyFingerprint;
+    if (fingerprint) this.#revoked.add(fingerprint);
+    this.#stateGeneration += 1;
     this.#updatedAtMs = this.#now();
-    this.#loaded = true;
-    await this.#persistBestEffort();
+    const generation = this.#stateGeneration;
+
+    const binding = this.#pending;
+    if (latch === 'killed') binding.kill = true;
+    if (latch === 'quarantined') binding.quarantine = true;
+    if (latch === 'recovery_required') binding.recovery = true;
+    if (latch === 'quarantined' && options.overlapObserved) binding.overlap = true;
+    if (fingerprint && !binding.revoked.includes(fingerprint)) binding.revoked.push(fingerprint);
+
+    const persisted = await this.#flush();
+    return { fenced: true, persisted, stateGeneration: generation };
   }
 
-  async quarantineDuplicate(options: {
-    readonly reason: string;
-    readonly keyFingerprint?: string;
-    readonly simultaneousCustodyConfirmed: boolean;
-  }): Promise<void> {
-    this.#localKillLatch = true;
-    this.#state = 'quarantined';
-    this.#reason = options.reason;
-    if (options.simultaneousCustodyConfirmed) {
-      this.#simultaneousCustodyConfirmed = true;
-      if (options.keyFingerprint) this.#revoked.add(options.keyFingerprint);
-    }
-    this.#updatedAtMs = this.#now();
-    this.#loaded = true;
-    await this.#persistBestEffort();
-  }
-
-  async reactivate(currentKeyFingerprint: string): Promise<RecoveryResult> {
-    if (this.#revoked.has(currentKeyFingerprint)) return { ok: false, reason: 'public-key-revoked' };
-    if (this.snapshot().state !== 'killed') return { ok: false, reason: 'invalid-state' };
-    const now = this.#now();
-    try {
-      await this.#pool.query(controlStateUpsertSql, [
-        'active', null, this.#simultaneousCustodyConfirmed, [...this.#revoked].sort(), new Date(now).toISOString(),
-      ]);
-      this.#localKillLatch = false;
-      this.#state = 'active';
-      this.#reason = null;
-      this.#updatedAtMs = now;
-      this.#pendingPersist = false;
-      this.#clearRetry();
-      this.#loaded = true;
-      return { ok: true };
-    } catch {
-      return { ok: false, reason: 'store-unavailable' };
-    }
-  }
-
-  async recoverQuarantine(currentKeyFingerprint: string): Promise<RecoveryResult> {
+  async permit(op: RecoveryOp, expectedStateGeneration: number, currentKeyFingerprint: string): Promise<Permitted> {
+    // A recovery needs a confirmed generation, a reachable database and no
+    // unpersisted restrictive transition (§4.3.8, §4.3.9).
+    if (this.pendingRestrictive()) return { ok: false, reason: 'recovery-unavailable' };
+    if (!this.#dbReachable || !this.#loaded) return { ok: false, reason: 'store-unavailable' };
+    const target = permitTarget[op];
     if (this.#revoked.has(currentKeyFingerprint)) {
-      return {
-        ok: false,
-        reason: this.#simultaneousCustodyConfirmed ? 'key-rotation-required' : 'public-key-revoked',
-      };
+      return { ok: false, reason: op === 'unquarantine' ? 'key-rotation-required' : 'public-key-revoked' };
     }
-    if (this.snapshot().state !== 'quarantined') return { ok: false, reason: 'invalid-state' };
-    const now = this.#now();
     try {
-      await this.#pool.query(controlStateUpsertSql, [
-        'active', null, false, [...this.#revoked].sort(), new Date(now).toISOString(),
-      ]);
-      this.#localKillLatch = false;
-      this.#state = 'active';
-      this.#reason = null;
-      this.#simultaneousCustodyConfirmed = false;
-      this.#updatedAtMs = now;
-      this.#pendingPersist = false;
-      this.#clearRetry();
-      this.#loaded = true;
-      return { ok: true };
+      const result = await this.#pool.query<{ state_generation: number | string }>(
+        controlStatePermitSql(target),
+        [expectedStateGeneration, this.#updatedAtMs, new Date(this.#now()).toISOString()],
+      );
+      const row = result.rows[0];
+      if (!row) {
+        // Zero rows: either the captured generation is stale (a restrictive
+        // transition moved it — the latch is still set) or the latch this
+        // ceremony clears is already clear.
+        const refreshed = await this.#read();
+        if (refreshed && this.#latches[target]) return { ok: false, reason: 'refused-state-changed' };
+        return { ok: false, reason: 'invalid-state' };
+      }
+      // Reload so the cleared latch and the new generation are both durable facts.
+      const refreshed = await this.#read();
+      if (!refreshed) return { ok: false, reason: 'store-unavailable' };
+      return { ok: true, stateGeneration: toNumber(row.state_generation) };
     } catch {
+      this.#dbReachable = false;
       return { ok: false, reason: 'store-unavailable' };
     }
+  }
+
+  async flushPending(): Promise<boolean> {
+    return this.#flush();
   }
 
   async close(): Promise<void> {
@@ -381,34 +494,80 @@ export class PgControlStateStore implements ControlStateStore {
     await this.#pool.end?.();
   }
 
-  async #persistBestEffort(): Promise<void> {
+  /**
+   * Reads the durable row and merges it with local latches. A latch is the
+   * union of the durable flag and the local one, so a latch that is still
+   * unpersisted is never cleared by a stale read, and a latch set by another
+   * broker is picked up here.
+   */
+  async #read(): Promise<boolean> {
     try {
-      await this.#pool.query(controlStateUpsertSql, [
-        this.#state,
-        this.#reason,
-        this.#simultaneousCustodyConfirmed,
-        [...this.#revoked].sort(),
-        new Date(this.#updatedAtMs).toISOString(),
-      ]);
-      this.#pendingPersist = false;
-      this.#clearRetry();
+      const result = await this.#pool.query<ControlStateRow>(controlStateSelectSql);
+      const row = result.rows[0];
+      this.#dbReachable = true;
+      if (row) {
+        const pending = this.#pending;
+        this.#latches.killed = Boolean(row.killed) || pending.kill;
+        this.#latches.quarantined = Boolean(row.quarantined) || pending.quarantine;
+        this.#latches.recovery_required = Boolean(row.recovery_required) || pending.recovery;
+        this.#overlapObserved = Boolean(row.overlap_observed) || pending.overlap;
+        for (const fp of row.revoked_node_fingerprints ?? []) this.#revoked.add(fp);
+        for (const fp of pending.revoked) this.#revoked.add(fp);
+        this.#stateGeneration = Math.max(this.#stateGeneration, toNumber(row.state_generation));
+        this.#updatedAtMs = toNumber(row.updated_at_ms) || this.#now();
+      } else {
+        this.#updatedAtMs = this.#now();
+      }
+      this.#loaded = true;
+      return true;
     } catch {
-      this.#pendingPersist = true;
-      this.#scheduleRetry();
+      this.#dbReachable = false;
+      return false;
     }
   }
 
-  async #flushPending(): Promise<void> {
-    if (!this.#pendingPersist || this.#closed) return;
-    await this.#persistBestEffort();
+  /** Persists every outstanding restrictive transition; `true` when none remain. */
+  async #flush(): Promise<boolean> {
+    if (this.#closed) return !this.pendingRestrictive();
+    if (!this.pendingRestrictive()) return true;
+    const pending = this.#pending;
+    try {
+      await this.#pool.query(controlStateRestrictSql, [
+        pending.kill,
+        pending.quarantine,
+        pending.recovery,
+        pending.overlap,
+        pending.revoked,
+        new Date(this.#updatedAtMs).toISOString(),
+      ]);
+      // Only clear the bindings this statement carried; a transition issued
+      // during the await keeps its own flag and is retried.
+      pending.kill = false;
+      pending.quarantine = false;
+      pending.recovery = false;
+      pending.overlap = false;
+      pending.revoked = [];
+      this.#dbReachable = true;
+      this.#retryDelayMs = this.#retryMs;
+      this.#clearRetry();
+      const stillPending = this.pendingRestrictive();
+      if (stillPending) this.#scheduleRetry();
+      return !stillPending;
+    } catch {
+      this.#dbReachable = false;
+      this.#scheduleRetry();
+      return false;
+    }
   }
 
   #scheduleRetry(): void {
     if (this.#closed || this.#retryTimer) return;
+    const delay = this.#retryDelayMs;
+    this.#retryDelayMs = Math.min(retryMaxMs, Math.max(this.#retryMs, delay * 2));
     this.#retryTimer = setTimeout(() => {
       this.#retryTimer = undefined;
-      void this.#flushPending();
-    }, this.#retryMs);
+      void this.#flush();
+    }, delay);
     this.#retryTimer.unref();
   }
 

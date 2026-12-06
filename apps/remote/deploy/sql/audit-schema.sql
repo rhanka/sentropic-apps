@@ -31,6 +31,41 @@ create table if not exists audit.events (
   payload jsonb not null
 );
 
+-- Write-ahead intent / outcome pairs (MONDAY §4.3.5). An intent row is committed
+-- before a mutating frame is forwarded; its outcome row carries the same `op_id`
+-- with phase `outcome`. `broker_generation` and `boot_id` fence reconciliation:
+-- an intent from an earlier generation is orphaned by definition.
+alter table audit.events add column if not exists op_id text;
+alter table audit.events add column if not exists phase text;
+alter table audit.events add column if not exists broker_generation bigint;
+alter table audit.events add column if not exists boot_id text;
+
+-- Constraint `if not exists` syntax.
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'audit.events'::regclass
+      and conname = 'events_phase_check'
+  ) then
+    alter table audit.events
+      add constraint events_phase_check check (phase is null or phase in ('intent', 'outcome'));
+  end if;
+end
+$$;
+
+-- A unique (op_id, phase) makes reconciliation idempotent: a second run
+-- conflicts instead of appending a duplicate outcome. The partial predicate keeps
+-- legacy rows without an `op_id` unconstrained.
+create unique index if not exists events_op_id_phase_key
+  on audit.events (op_id, phase)
+  where op_id is not null;
+
+-- Reconciliation lookup: orphan intents are found by phase.
+create index if not exists events_phase_occurred_at_idx
+  on audit.events (phase, occurred_at)
+  where phase = 'intent';
+
 alter table audit.events owner to audit_owner;
 alter schema audit owner to audit_owner;
 
@@ -51,6 +86,72 @@ revoke all on schema audit from public;
 revoke all on audit.events from public;
 revoke all on all sequences in schema audit from public;
 
+-- Reconciliation without replay (MONDAY §4.3.5 / SAT-16). A committed intent
+-- does not guarantee a recorded outcome: the broker or PostgreSQL may fail
+-- between the intent commit and the outcome append. This function appends the
+-- missing outcome rows and does nothing else.
+--
+-- Insert-only: no UPDATE, no DELETE, no dynamic SQL. Idempotent twice over: the
+-- `not exists` clause skips an intent that already holds an outcome, and the
+-- unique (op_id, phase) index rejects a race with a live writer. `ON CONFLICT DO
+-- NOTHING` turns that race into zero rows instead of an error.
+--
+-- Only a `phase = 'intent'` row can be orphaned. A `phase = 'outcome'` row
+-- without an intent is the writer's problem, not this function's.
+create or replace function audit.reconcile_unmatched_intents(p_current_generation bigint)
+returns integer
+language sql
+security definer
+set search_path = pg_catalog, pg_temp
+as $$
+  with orphans as (
+    select intents.op_id, intents.broker_generation, intents.boot_id, intents.event
+    from audit.events intents
+    where intents.phase = 'intent'
+      and intents.op_id is not null
+      and not exists (
+        select 1 from audit.events outcomes
+        where outcomes.op_id = intents.op_id
+          and outcomes.phase = 'outcome'
+      )
+      -- Either the intent belongs to an earlier broker generation, or it is old
+      -- enough that no live broker can still be waiting on it.
+      and (
+        intents.broker_generation is null
+        or intents.broker_generation < p_current_generation
+        or intents.occurred_at < now() - interval '10 seconds'
+      )
+  ),
+  inserted as (
+    insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+    select
+      'operation-outcome',
+      1,
+      jsonb_build_object(
+        'opId', orphans.op_id,
+        'operation', orphans.event,
+        'outcome', 'uncertain',
+        'reason', 'reconciled-no-outcome',
+        'brokerGeneration', orphans.broker_generation,
+        'bootId', orphans.boot_id
+      ),
+      orphans.op_id,
+      'outcome',
+      orphans.broker_generation,
+      orphans.boot_id
+    from orphans
+    on conflict (op_id, phase) where op_id is not null do nothing
+    returning 1
+  )
+  select count(*)::integer from inserted
+$$;
+
+alter function audit.reconcile_unmatched_intents(bigint) owner to audit_owner;
+
+-- A SECURITY DEFINER function is PUBLIC-executable by default and would run with
+-- the owner's privileges for every role. Strip that before granting.
+revoke all on function audit.reconcile_unmatched_intents(bigint) from public;
+
 -- The writer may append and nothing else: no SELECT, UPDATE, DELETE or TRUNCATE.
 -- Inserting into an identity column needs no privilege on its sequence, so the
 -- writer is granted nothing beyond the schema and the table. The login role is
@@ -64,19 +165,28 @@ begin
   if exists (select 1 from pg_roles where rolname = 'remote_audit_writer') then
     grant usage on schema audit to remote_audit_writer;
     grant insert on audit.events to remote_audit_writer;
+    -- No EXECUTE on the restricted reconciliation function: append-only means
+    -- append-only, and the function would let the writer insert as its owner.
+    revoke all on function audit.reconcile_unmatched_intents(bigint) from remote_audit_writer;
   end if;
 end
 $$;
 
--- The application role keeps no privilege on the audit schema at all. The
--- identity sequence also loses its PUBLIC grants so this role cannot use it.
--- Every statement is guarded: the DDL may run before remote_app exists.
+-- The application role keeps no privilege on any object of the audit trail: it
+-- reaches the restricted reconciliation function only, and PostgreSQL resolves a
+-- function's schema before it checks EXECUTE, so the role needs USAGE on schema
+-- audit for that call to work. USAGE on the schema grants no table privilege by
+-- itself, and the revokes below stay idempotent so a replay drops any table grant
+-- added by mistake. The identity sequence also loses its PUBLIC grants so this
+-- role cannot use it. Every statement is guarded: the DDL may run before
+-- remote_app exists.
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'remote_app') then
-    revoke all on schema audit from remote_app;
     revoke all on audit.events from remote_app;
     revoke all on all sequences in schema audit from remote_app;
+    grant usage on schema audit to remote_app;
+    grant execute on function audit.reconcile_unmatched_intents(bigint) to remote_app;
   end if;
 end
 $$;
@@ -93,6 +203,9 @@ declare
   platform_roles text[] := '{}';
   -- The only table privilege remote_audit_writer may hold.
   writer_privileges text[] := array['INSERT'];
+  -- The only routine privilege remote_app may hold in schema audit: the
+  -- restricted reconciliation function. Anything else is a direct-path leak.
+  app_routines text[] := array['reconcile_unmatched_intents'];
   leaking record;
 begin
   -- remote_audit_writer holds INSERT on audit.events and nothing else: no
@@ -128,7 +241,7 @@ begin
     cross join lateral aclexplode(sequences.relacl) acl
     left join pg_roles roles on roles.oid = acl.grantee
     where namespaces.nspname = 'audit' and sequences.relkind = 'S'
-      and coalesce(roles.rolname, 'PUBLIC') <> all (array['audit_owner', 'remote_audit_writer'] || platform_roles)
+      and coalesce(roles.rolname, 'PUBLIC') <> all (array['audit_owner', 'remote_audit_writer', 'remote_app'] || platform_roles)
     union all
     select distinct coalesce(roles.rolname, 'PUBLIC')
     from pg_class sequences
@@ -141,7 +254,7 @@ begin
     select distinct grantee
     from information_schema.role_usage_grants
     where object_schema = 'audit' and object_type = 'SEQUENCE'
-      and grantee <> all (array['audit_owner', 'remote_audit_writer'] || platform_roles)
+      and grantee <> all (array['audit_owner', 'remote_audit_writer', 'remote_app'] || platform_roles)
   loop
     raise exception 'unexpected sequence privilege on schema audit for %', leaking.grantee;
   end loop;
@@ -164,14 +277,38 @@ begin
     select distinct grantee, 'audit.events' as object
     from information_schema.role_table_grants
     where table_schema = 'audit' and table_name = 'events'
-      and grantee <> all (array['audit_owner', 'remote_audit_writer'] || platform_roles)
+      and grantee <> all (array['audit_owner', 'remote_audit_writer', 'remote_app'] || platform_roles)
     union all
     select distinct grantee, 'schema audit' as object
     from information_schema.role_usage_grants
     where object_schema = 'audit' and object_type = 'SCHEMA'
-      and grantee <> all (array['audit_owner', 'remote_audit_writer'] || platform_roles)
+      and grantee <> all (array['audit_owner', 'remote_audit_writer', 'remote_app'] || platform_roles)
   loop
     raise exception 'unexpected privilege on % for %', leaking.object, leaking.grantee;
+  end loop;
+
+  -- A SECURITY DEFINER function runs with its owner's privileges. Only
+  -- remote_app may hold EXECUTE on the reconciliation function: the writer must
+  -- not, and neither must PUBLIC or any other role.
+  --
+  -- ROUTINE ACL NOTE. Unlike information_schema.role_table_grants, which hides
+  -- the owner's implicit self-grant, pg_proc.proacl materializes the owner as a
+  -- grantee whose EXECUTE is the implicit ownership privilege re-stamped by
+  -- ALTER FUNCTION ... OWNER TO. The owner is therefore skipped by OID, not by
+  -- name: comparing it to the role name would test the wrong thing.
+  for leaking in
+    select distinct coalesce(roles.rolname, 'PUBLIC') as grantee
+    from pg_proc procedures
+    join pg_namespace namespaces on namespaces.oid = procedures.pronamespace
+    cross join lateral aclexplode(procedures.proacl) acl
+    left join pg_roles roles on roles.oid = acl.grantee
+    where namespaces.nspname = 'audit'
+      and procedures.proname = 'reconcile_unmatched_intents'
+      and acl.grantee <> procedures.proowner
+      and coalesce(roles.rolname, 'PUBLIC') <> all (array['remote_app'] || platform_roles)
+  loop
+    raise exception 'unexpected function EXECUTE on audit.reconcile_unmatched_intents for %',
+      leaking.grantee;
   end loop;
 end
 $$;

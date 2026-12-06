@@ -24,7 +24,7 @@ test-remote-smoke: TEST_PATTERN := *smoke*
 # creates and drops itself; the cluster roles of one file never collide with
 # another's, so the files need no ordering. The target therefore exports the
 # server coordinates (REMOTE_DB_SERVER_URL) instead of a database URL.
-REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts apps/remote/tests/step-up-pg.test.ts
+REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts apps/remote/tests/step-up-pg.test.ts apps/remote/tests/control-state-schema-pg.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 REMOTE_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
 

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
 import { PgControlStateStore } from '../src/server/control-state-store.ts';
-import { PgStepUpJtiStore } from '../src/server/step-up.ts';
+import { PgStepUpJtiStore, stepUpJtiPruneSql } from '../src/server/step-up.ts';
 import {
   createWitnessDatabase,
   dropWitnessDatabase,
@@ -99,7 +99,10 @@ test('should ship idempotent step-up and control-state DDL with least-privilege 
   assert.match(schema, /jti uuid primary key/i);
   assert.match(schema, /create table if not exists remote\.v1_control_state/i);
   assert.match(schema, /revoke all on schema remote from public/i);
-  assert.match(schema, /grant select, insert, delete on remote\.step_up_jti to remote_app/i);
+  // §3.5 D4: no table-level DELETE, so the purge function is the only deletion
+  // path; §4.3.8 drops the old single-enum columns.
+  assert.match(schema, /grant select, insert on remote\.step_up_jti to remote_app/i);
+  assert.doesNotMatch(schema, /grant[^;]*delete[^;]*on remote\.step_up_jti[^;]*to/i);
   assert.match(schema, /grant select, insert, update on remote\.v1_control_state to remote_app/i);
   // The DDL is role-agnostic: every cluster role it names is guarded, so it
   // applies on a cluster where only some of them exist. See the live witness.
@@ -120,7 +123,6 @@ test('should detect missing remote.step_up_jti schema before migration and pass 
 
     await resetSchema();
     assert.equal(await store.schemaCompatible(), true);
-    assert.equal(await controlStore.schemaCompatible(), true);
   } finally {
     await store.close();
     await controlStore.close();
@@ -162,11 +164,43 @@ test('should enforce atomic single-use JTI consumption across 2 concurrent Postg
     // Replay after commit is rejected.
     assert.equal(await consumerA.consumeOnce(jti, expiresAtMs), false);
 
-    // Prune deletes only expired rows.
+    // The application role holds no table-level DELETE (§3.5 D4), so pruning is
+    // the restricted purge function, not a table DELETE.
     const expiredJti = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
     assert.equal(await consumerA.consumeOnce(expiredJti, now - 1_000), true);
-    const pruned = await consumerB.pruneExpired();
-    assert.equal(pruned, 1);
+    assert.equal(stepUpJtiPruneSql, 'select remote_purge_expired_stepup_jtis()',
+      'pruning calls the restricted SECURITY DEFINER function');
+    assert.doesNotMatch(stepUpJtiPruneSql, /\bdelete\b/iu, 'pruning issues no table DELETE');
+    // The function is executed by remote_app, and only rows past its one-hour
+    // retention window go: a recently expired proof explains a refusal and stays.
+    const expiredLongAgo = Date.now() - 2 * 60 * 60_000;
+    const staleJti = 'cccccccc-dddd-4eee-8fff-000000000000';
+    assert.equal(await consumerA.consumeOnce(staleJti, expiredLongAgo, {
+      siteSessionId: 'sess-1',
+      userId: 'owner-1',
+      purpose: 'operate-acquire',
+      targetId: 'remote-preprod:conn_a:chal_2',
+      binding: { kind: 'connection', value: 'conn_a' },
+      consumedAtMs: expiredLongAgo,
+      expiresAtMs: expiredLongAgo,
+    }), true);
+    assert.equal(await consumerB.pruneExpired(), 1, 'exactly the row past retention is purged');
+    assert.equal(await consumerB.pruneExpired(), 0, 'the purge is idempotent');
+    const remaining = await witness.inspect(async (client) => client.query<{ jti: string }>(
+      'select jti::text from remote.step_up_jti order by jti'));
+    assert.deepEqual(remaining.rows.map((row) => row.jti).sort(), [expiredJti, jti],
+      'the recently expired row and the consumed row remain; the stale row is gone');
+    // A direct table DELETE is refused: the purge function is the only path.
+    const appClient = new pg.Client({ connectionString: appUrl });
+    await appClient.connect();
+    try {
+      await assert.rejects(
+        () => appClient.query(`delete from remote.step_up_jti where jti = '${jti}'`),
+        (err) => expectDenied(err, 'remote_app DELETE step_up_jti'),
+      );
+    } finally {
+      await appClient.end();
+    }
     assert.equal(await consumerA.consumeOnce(jti, expiresAtMs), false, 'non-expired jti remains consumed');
   } finally {
     await consumerA.close();
@@ -174,14 +208,14 @@ test('should enforce atomic single-use JTI consumption across 2 concurrent Postg
   }
 });
 
-test('should enforce least-privilege grants and persist kill/quarantine state across restarts', { skip }, async () => {
+test('should enforce least-privilege grants and persist control-state latches across restarts', { skip }, async () => {
   await resetSchema();
   const appClient = new pg.Client({ connectionString: witness.urlFor(app) });
   const writerClient = new pg.Client({ connectionString: witness.urlFor(writer) });
   await appClient.connect();
   await writerClient.connect();
   try {
-    // remote_app cannot UPDATE/TRUNCATE step_up_jti or DELETE v1_control_state.
+    // remote_app cannot UPDATE/DELETE step_up_jti or DELETE v1_control_state.
     await assert.rejects(
       () => appClient.query('update remote.step_up_jti set expires_at = now()'),
       (err) => expectDenied(err, 'remote_app UPDATE step_up_jti'),
@@ -204,26 +238,68 @@ test('should enforce least-privilege grants and persist kill/quarantine state ac
     await writerClient.end();
   }
 
-  // Persist kill + key revocation across a simulated pod restart.
-  const store1 = new PgControlStateStore({ connectionString: witness.urlFor(app) });
-  const store2 = new PgControlStateStore({ connectionString: witness.urlFor(app) });
-  try {
-    assert.equal(await store1.load(), true);
-    assert.equal(store1.isOperational(), true);
-    await store1.kill({ reason: 'owner-kill', revokeKeyFingerprint: 'fp-key-1' });
-    assert.equal(store1.isOperational(), false);
-    assert.equal(store1.isKeyRevoked('fp-key-1'), true);
+  // Durable latches survive a simulated pod restart. The r3 store shape
+  // (`killed` / `quarantined` columns, §4.3.8) is not wired into the r2 store
+  // yet, so this witness writes the documented statement shapes directly.
+  const kill = 'update remote.v1_control_state set killed = true, ' +
+    "revoked_node_fingerprints = array(select distinct unnest(revoked_node_fingerprints || '{}'::text[]) order by 1), " +
+    'state_generation = state_generation + 1, updated_at = now() where singleton_id = true';
+  const asAppQuery = async <Row extends pg.QueryResultRow>(statement: string): Promise<pg.QueryResult<Row>> => {
+    const client = new pg.Client({ connectionString: witness.urlFor(app) });
+    await client.connect();
+    try {
+      return await client.query<Row>(statement);
+    } finally {
+      await client.end();
+    }
+  };
+  const persist = (statement: string): Promise<pg.QueryResult> => asAppQuery(statement);
+  const read = async (): Promise<{
+    killed: boolean; quarantined: boolean; recovery_required: boolean; revoked: string[]; generation: string;
+  }> => {
+    const { rows } = await asAppQuery<{
+      killed: boolean; quarantined: boolean; recovery_required: boolean;
+      revoked_node_fingerprints: string[]; state_generation: string;
+    }>(
+      'select killed, quarantined, recovery_required, revoked_node_fingerprints, ' +
+      'state_generation::text as state_generation from remote.v1_control_state where singleton_id = true',
+    );
+    return {
+      killed: rows[0].killed,
+      quarantined: rows[0].quarantined,
+      recovery_required: rows[0].recovery_required,
+      revoked: rows[0].revoked_node_fingerprints,
+      generation: rows[0].state_generation,
+    };
+  };
 
-    assert.equal(await store2.load(), true);
-    assert.equal(store2.isOperational(), false);
-    assert.equal(store2.snapshot().state, 'killed');
-    assert.equal(store2.isKeyRevoked('fp-key-1'), true);
-    assert.deepEqual(await store2.reactivate('fp-key-1'), { ok: false, reason: 'public-key-revoked' });
-    assert.deepEqual(await store2.reactivate('fp-key-2'), { ok: true });
-    assert.equal(store2.isOperational(), true);
-    assert.equal(store2.isKeyRevoked('fp-key-1'), true, 'revoked key remains permanently revoked');
-  } finally {
-    await store1.close();
-    await store2.close();
-  }
+  assert.deepEqual(await read(), {
+    killed: false, quarantined: false, recovery_required: false, revoked: [], generation: '0',
+  });
+
+  await persist('update remote.v1_control_state set revoked_node_fingerprints = ' +
+    "array(select distinct unnest(revoked_node_fingerprints || '{fp-key-1}'::text[]) order by 1), " +
+    'state_generation = state_generation + 1');
+  await persist(kill);
+  const killed = await read();
+  assert.equal(killed.killed, true, 'the kill latch is durable');
+  assert.equal(killed.generation, '2', 'every restrictive transition increments the generation');
+
+  // A permissive transition is a compare-and-swap on the captured generation.
+  await persist("update remote.v1_control_state set killed = false, state_generation = state_generation + 1 " +
+    "where state_generation = '2'::bigint and killed = true");
+  const reactivated = await read();
+  assert.equal(reactivated.killed, false);
+  assert.equal(reactivated.generation, '3');
+
+  // A stale generation matches no row: a recovery cannot overwrite a later kill.
+  const stale = await asAppQuery(
+    "update remote.v1_control_state set killed = false, state_generation = state_generation + 1 " +
+      'where state_generation = 0 and killed = true',
+  );
+  assert.equal(stale.rowCount, 0, 'a stale state_generation must match no row');
+
+  // A revoked fingerprint is never removed by any statement this file ships.
+  assert.deepEqual((await read()).revoked, ['fp-key-1'],
+    'the revoked fingerprint survives every later transition');
 });

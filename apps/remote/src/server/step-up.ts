@@ -10,6 +10,7 @@ import type {
   StepUpGatePort,
   StepUpPurpose,
 } from '../ports/remote.ts';
+import { isPasskeyFreshAcr } from '../ports/remote.ts';
 
 /**
  * Schema DDL for single-use step-up proof consumption and durable control state.
@@ -34,8 +35,14 @@ export const stepUpJtiConsumeSql =
 export const stepUpJtiSchemaCheckSql =
   "select to_regclass('remote.step_up_jti') is not null as exists";
 
-export const stepUpJtiPruneSql =
-  'delete from remote.step_up_jti where expires_at <= $1::timestamptz';
+/**
+ * Pruning goes through the restricted `SECURITY DEFINER` function, never
+ * through a table `DELETE`: the application role holds `SELECT, INSERT` on
+ * `remote.step_up_jti` and no `DELETE` (BRIEF-stp-monday-stepup.md §PostgreSQL
+ * Schema). The function deletes only rows whose `expires_at` is past its own
+ * retention window; it takes no argument, so a caller cannot widen it.
+ */
+export const stepUpJtiPruneSql = 'select remote_purge_expired_stepup_jtis()';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const queryTimeoutMs = 5_000;
@@ -168,9 +175,19 @@ export class PgStepUpJtiStore implements StepUpJtiStore {
     return this.consumeOnce(jti, expiresAtMs, record);
   }
 
+  /**
+   * Deletes the rows the restricted `remote_purge_expired_stepup_jtis()` function
+   * considers expired, and returns how many it removed. Non-expired rows stay.
+   */
   async pruneExpired(): Promise<number> {
-    const result = await this.#pool.query(stepUpJtiPruneSql, [new Date(this.#now()).toISOString()]);
-    return result.rowCount ?? 0;
+    const result = await this.#pool.query(stepUpJtiPruneSql);
+    const row = (result.rows?.[0] ?? undefined) as unknown;
+    // A scalar `select` returns one unnamed column: read it positionally.
+    const value = row !== null && typeof row === 'object'
+      ? Object.values(row as Record<string, unknown>)[0]
+      : row;
+    const pruned = typeof value === 'number' ? value : Number(value);
+    return Number.isSafeInteger(pruned) && pruned > 0 ? pruned : 0;
   }
 
   async close(): Promise<void> {
@@ -209,9 +226,13 @@ function validBinding(binding: StepUpBinding | undefined): binding is StepUpBind
     binding.value.length > 0;
 }
 
+/**
+ * SAT-03 / §2.4: exactly one ACR wire value, compared by strict string
+ * equality. The bare word `passkey-fresh` is a prose nickname: a proof
+ * carrying it is refused like any other non-matching value.
+ */
 function isPasskeyFresh(proof: StepUpProof): boolean {
-  if (proof.acr !== undefined && proof.acr !== 'passkey-fresh' &&
-      proof.acr !== 'urn:sentropic:loa:passkey-fresh') {
+  if (!isPasskeyFreshAcr(proof.acr)) {
     return false;
   }
   if (proof.amr !== undefined) {
