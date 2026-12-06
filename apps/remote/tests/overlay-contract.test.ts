@@ -26,11 +26,18 @@ function stagedResources(tier: string, namespace: string) {
   const overlay = read('overlays/' + tier + '/kustomization.yaml');
   // The Node runner has no Docker access. Constrain the source check to a
   // resource list and namespace transform; the manifest target runs Kustomize.
-  assert.deepEqual(base, { ...kustomization, resources: ['deployment.yaml', 'service.yaml'] });
-  assert.deepEqual(overlay, { ...kustomization, namespace, resources: ['../../base', 'config.yaml'] });
+  assert.deepEqual(base, {
+    ...kustomization,
+    resources: ['deployment.yaml', 'service.yaml', 'ingress.yaml', 'middleware.yaml',
+      'networkpolicy.yaml', 'migration-job.yaml', '../../sql'],
+  });
+  assert.deepEqual(overlay, {
+    ...kustomization, namespace, resources: ['../../base', 'config.yaml'],
+    patches: [{ path: 'ingress-patch.yaml' }],
+  });
 
   const resources = [
-    ...base.resources.map((path: string) => read('base/' + path)),
+    ...base.resources.filter((path: string) => !path.startsWith('../')).map((path: string) => read('base/' + path)),
     read('overlays/' + tier + '/config.yaml'),
   ];
   for (const resource of resources) {
@@ -52,7 +59,7 @@ function workload(resources) {
     resources,
     deployment: resources.find(({ kind }) => kind === 'Deployment'),
     service: resources.find(({ kind }) => kind === 'Service'),
-    config: resources.find(({ kind }) => kind === 'ConfigMap'),
+    config: resources.find(({ kind, metadata }) => kind === 'ConfigMap' && metadata.name === 'remote-config-v1'),
   };
 }
 
@@ -123,7 +130,19 @@ function violations(resources, namespace: string): string[] {
 
 function checkOverlay(resources, tier: string, namespace: string, origin: string) {
   assert.deepEqual(violations(resources, namespace), []);
-  assert.deepEqual(resources.map(({ kind }) => kind).sort(), ['ConfigMap', 'Deployment', 'Service']);
+  // Monday adds the edge, the pod perimeter and the pre-deploy migration next
+  // to the workload. The shared SQL ConfigMap is generated from `deploy/sql`
+  // and only reaches the Job, never the app container, so it is absent from the
+  // source-graph pass that cannot walk a sibling kustomization.
+  const kinds = ['ConfigMap', 'Deployment', 'IngressRoute', 'Job', 'Middleware', 'NetworkPolicy', 'Service'];
+  // Kustomize appends a content hash to the generated name, so the Job rolls
+  // whenever a reviewed SQL file changes.
+  const hasSql = resources.some(({ kind, metadata }) => kind === 'ConfigMap' && /^remote-sql(?:-[a-z0-9]+)?$/u.test(metadata.name));
+  assert.deepEqual(resources.map(({ kind }) => kind).sort(),
+    (hasSql ? [...kinds, 'ConfigMap'] : kinds).sort());
+  for (const kind of ['IngressRoute', 'Middleware', 'NetworkPolicy']) {
+    assert.equal(resources.filter((resource) => resource.kind === kind).length, 1, 'one ' + kind);
+  }
   const { deployment, service, config } = workload(resources);
   const { spec: pod } = deployment.spec.template;
   assert.equal(pod.containers.length, 1);
