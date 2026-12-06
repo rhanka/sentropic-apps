@@ -1,4 +1,4 @@
-import { createHash, randomBytes, verify } from 'node:crypto';
+import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import type { BrokerAudit } from '../audit/broker.ts';
 import type { BrokerClock, BrokerSocket, TrunkFrame, TrunkRecord } from '../broker/protocol.ts';
@@ -82,6 +82,41 @@ const KILL_BYE_WAIT_MS = 1_500;
 const REFUSAL_SAMPLE_LIMIT = 5;
 const REFUSAL_WINDOW_MS = 10 * 60_000;
 const WS_POLICY_VIOLATION = 1008;
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function formatWet2Fingerprint(rawPublicKey: Uint8Array): string {
+  const first10 = createHash('sha256').update(rawPublicKey).digest().subarray(0, 10);
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of first10) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return `${out.slice(0, 4)}-${out.slice(4, 8)}-${out.slice(8, 12)}-${out.slice(12, 16)}`;
+}
+
+function parseRawEd25519PublicKey(b64: unknown): { readonly raw: Buffer; readonly key: KeyObject } | undefined {
+  if (typeof b64 !== 'string' || b64.length === 0) return undefined;
+  const raw = Buffer.from(b64, 'base64');
+  if (raw.byteLength !== 32 || raw.toString('base64') !== b64) return undefined;
+  try {
+    const key = createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, raw]),
+      format: 'der',
+      type: 'spki',
+    });
+    return { raw, key };
+  } catch {
+    return undefined;
+  }
+}
 
 /** Admission is link-wide, so one predicate fences every acquire and input on the link. */
 export function mayOperateBefore(
@@ -186,6 +221,7 @@ interface Link {
   usesStringGeneration: boolean;
   challenge?: IssuedChallenge;
   expectedImageSha256?: string;
+  bindNonce?: string;
   cancelPreAuth?: () => void;
   cancelPing?: () => void;
   cancelPong?: () => void;
@@ -510,6 +546,49 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       shutdown(link, 'disconnected', 1000);
       return true;
     }
+    if (t === 'instance.bind') {
+      if (!link.live || link.probing) {
+        refuse(link, 'protocol-error', 'unexpected-record-before-active');
+        return true;
+      }
+      const instanceId = record.instanceId;
+      const instancePublicKey = record.instancePublicKey;
+      const instanceFingerprint = record.instanceFingerprint;
+      const bindNonce = record.bindNonce;
+      const sig = record.sig;
+      if (typeof instanceId !== 'string' || instanceId.length === 0) {
+        refuse(link, 'protocol-error', 'invalid-record');
+        return true;
+      }
+      const expectedNonce = link.bindNonce;
+      const nextBindNonce = randomBytes(16).toString('base64url');
+      link.bindNonce = nextBindNonce;
+      const sigBytes = decodeSignature(sig);
+      const parsedKey = parseRawEd25519PublicKey(instancePublicKey);
+      let valid = false;
+      if (expectedNonce && bindNonce === expectedNonce && sigBytes && parsedKey &&
+          instanceFingerprint === formatWet2Fingerprint(parsedKey.raw)) {
+        const payload = canonicalBytes({
+          meshId: config.meshId,
+          endpoint: config.endpoint,
+          tenantId: config.tenantId,
+          enrolmentRef: config.enrolmentRef,
+          nodeId: config.nodeId,
+          instanceId,
+          instancePublicKey,
+          bindNonce,
+        });
+        try {
+          valid = verify(null, payload, parsedKey.key, sigBytes);
+        } catch {
+          valid = false;
+        }
+      }
+      emit(link, valid
+        ? { t: 'instance.bound', ch: 0, instanceId, status: 'live', bindNonce: nextBindNonce }
+        : { t: 'instance.bound', ch: 0, instanceId, status: 'refused', reason: 'bad-signature', bindNonce: nextBindNonce });
+      return true;
+    }
     return false;
   }
 
@@ -555,6 +634,7 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
     const gen = ++linkGeneration;
     const serverTime = new Date(clock.now()).toISOString();
     const bindNonce = randomBytes(16).toString('base64url');
+    link.bindNonce = bindNonce;
     emit(link, {
       t: 'ready',
       ch: 0,

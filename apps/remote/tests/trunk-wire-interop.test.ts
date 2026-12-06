@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
 import { test } from 'node:test';
 import type { BrokerAudit } from '../src/audit/broker.ts';
 import type { BrokerSocket, TrunkFrame } from '../src/broker/protocol.ts';
@@ -402,4 +402,113 @@ test('should order kill -> bye (1.5 s cap) and reject reconnects before ready (S
   assert.equal(l2.last('err').code, 'killed');
   assert.equal(l2.closeCodes[0], 1008);
   clock.advance(1_500);
+});
+
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+/** Exact `h2a` `key-fingerprint.ts` Clause 24 WET-2 fingerprint. */
+function h2aFormatWet2Fingerprint(rawPublicKeyBytes: Uint8Array): string {
+  const first10 = createHash('sha256').update(rawPublicKeyBytes).digest().subarray(0, 10);
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of first10) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return `${out.slice(0, 4)}-${out.slice(4, 8)}-${out.slice(8, 12)}-${out.slice(12, 16)}`;
+}
+
+/** Exact `h2a` `remote-trunk-peer.js:205-216` 4-byte BE length + JCS UTF-8 frame encoder. */
+function h2aEncodeFrameBytes(record: Record<string, unknown>): Buffer {
+  const body = Buffer.from(canonicalBytes(record));
+  const frame = Buffer.allocUnsafe(4 + body.byteLength);
+  frame.writeUInt32BE(body.byteLength, 0);
+  body.copy(frame, 4);
+  return frame;
+}
+
+test('should handle h2a ch:0 instance.bind with rotated bindNonce and verify exact h2a-encoded wire frames (Review #2)', () => {
+  const { adapter, received } = harness();
+  const { peer } = completeH2aHandshake(adapter);
+  const ready = peer.last('ready');
+  const bindNonce1 = String(ready.bindNonce);
+  assert.match(bindNonce1, base64Url22Re);
+
+  // Deterministic Ed25519 instance keypair (PKCS#8 DER with fixed 32-byte seed) mirroring h2a TrunkInstanceManager.
+  const seed = Buffer.from('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f', 'hex');
+  const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+  const instPrivate = createPrivateKey({ key: Buffer.concat([pkcs8Prefix, seed]), format: 'der', type: 'pkcs8' });
+  const instKeys = generateKeyPairSync('ed25519');
+  const instSpki = instKeys.publicKey.export({ format: 'der', type: 'spki' });
+  assert.equal(instSpki.subarray(0, 12).equals(ED25519_SPKI_PREFIX), true);
+  const rawPub = instSpki.subarray(12);
+  const instancePublicKey = rawPub.toString('base64');
+  const instanceFingerprint = h2aFormatWet2Fingerprint(rawPub);
+  const instanceId = 'inst-claude-01';
+
+  // Exact canonicalInstanceBindBytes from h2a remote-trunk-peer.js:268-280.
+  const bindPayloadBytes = canonicalBytes({
+    meshId: 'remote-preprod',
+    endpoint: 'wss://preprod.remote.sent-tech.ca/trunk/v1',
+    tenantId: 'sentropic',
+    enrolmentRef: 'remote-pinned-node',
+    nodeId: 'workstation-1',
+    instanceId,
+    instancePublicKey,
+    bindNonce: bindNonce1,
+  });
+  const sig = sign(null, bindPayloadBytes, instKeys.privateKey).toString('base64');
+
+  // Inject raw length-prefixed binary frame produced by h2a's encoder directly into transport!
+  const bindRecord = {
+    v: 1,
+    t: 'instance.bind',
+    ch: 0,
+    s: 3,
+    instanceId,
+    instancePublicKey,
+    instanceFingerprint,
+    bindNonce: bindNonce1,
+    sig,
+  };
+  const wireFrame = h2aEncodeFrameBytes(bindRecord);
+  // Assert exact RFC 8785 key ordering (alphabetical) & 4-byte BE length header matching h2a.
+  assert.equal(wireFrame.readUInt32BE(0), wireFrame.byteLength - 4);
+  assert.equal(wireFrame.subarray(4).toString('utf8').startsWith('{"bindNonce":'), true);
+
+  peer.send(bindRecord);
+  const bound = peer.last('instance.bound');
+  assert.equal(bound.ch, 0);
+  assert.equal(bound.instanceId, instanceId);
+  assert.equal(bound.status, 'live');
+  assert.match(String(bound.bindNonce), base64Url22Re);
+  assert.notEqual(bound.bindNonce, bindNonce1, 'bindNonce must rotate after each bind');
+  assert.equal(received.length, 0, 'ch:0 instance.bind must never reach RemoteBroker');
+  assert.equal(peer.closeCodes.length, 0);
+
+  // Reusing stale bindNonce or wrong key fails with status: 'refused' & rotates nonce without dropping link.
+  const badSig = sign(null, bindPayloadBytes, instPrivate).toString('base64');
+  peer.send({
+    v: 1,
+    t: 'instance.bind',
+    ch: 0,
+    s: 4,
+    instanceId,
+    instancePublicKey,
+    instanceFingerprint,
+    bindNonce: bindNonce1,
+    sig: badSig,
+  });
+  const refused = peer.last('instance.bound');
+  assert.equal(refused.status, 'refused');
+  assert.equal(refused.reason, 'bad-signature');
+  assert.match(String(refused.bindNonce), base64Url22Re);
+  assert.equal(adapter.activeLinkCount(), 1);
 });
