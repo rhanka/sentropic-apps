@@ -4,6 +4,9 @@ import { receiveWindow } from '../catalogue/transport.ts';
 import type { BrowserTransport } from '../catalogue/transport.ts';
 import { action, confirmation, controlMessages } from '../session-controls/view.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
+import { classifyStepUpRefusal, stepUpMessages } from '../step-up/port.ts';
+import type { StepUpClientPort, StepUpErrorCode, StepUpFlowOutcome } from '../step-up/port.ts';
+import { createStepUpPrompt } from '../step-up/prompt.ts';
 import { mountPromptBar } from './prompt-bar.ts';
 import type { MountTerminal } from './xterm.ts';
 
@@ -15,6 +18,7 @@ interface Options {
   send: BrowserTransport['send'];
   terminal: MountTerminal;
   stopIfIncarnation?: StopIfIncarnation;
+  stepUp?: StepUpClientPort;
   close(): void;
 }
 
@@ -26,7 +30,7 @@ function encode(bytes: Uint8Array): string {
 }
 
 export function openTerminal(parent: HTMLElement, options: Options) {
-  const { ch, nodeId, sid, send, stopIfIncarnation } = options;
+  const { ch, nodeId, sid, send, stopIfIncarnation, stepUp } = options;
   const doc = parent.ownerDocument;
   const view = doc.createElement('section');
   view.className = 'remote-terminal';
@@ -61,6 +65,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   let uncertain = false;
   let paste: Uint8Array | undefined;
   let stopRequest: AbortController | undefined;
+  let stepUpRequest: AbortController | undefined;
   let inSeq = 0;
   let ackThrough = 0;
   const pending = new Map<number, number>();
@@ -76,13 +81,24 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   }
 
   function refresh() {
-    take.disabled = !mapped || epoch !== undefined || waiting || syncing || ended;
+    take.disabled = !mapped || epoch !== undefined || waiting || syncing || ended || !!stepUpRequest;
     release.disabled = epoch === undefined || waiting || ended;
     stop.disabled = !stopIfIncarnation || !canType() || !!stopRequest;
     const enabled = canType();
     surface.setInputEnabled(enabled);
     promptBar.setEnabled(enabled);
     if (!enabled) clearConfirmations();
+  }
+
+  function clearStepUpError() {
+    delete status.dataset.stepUpError;
+  }
+
+  function cancelStepUp() {
+    const activeStepUp = stepUpRequest;
+    stepUpRequest = undefined;
+    activeStepUp?.abort();
+    stepUpPrompt.hide();
   }
 
   function clearConfirmations() {
@@ -128,6 +144,8 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   const take = action(controls, 'Take control', () => {
     const target = address();
     if (!target || take.disabled) return;
+    cancelStepUp();
+    clearStepUpError();
     waiting = true;
     status.textContent = 'Requesting control…';
     refresh();
@@ -160,6 +178,98 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     surface.focus();
   }, () => { paste = undefined; surface.focus(); });
   const stopPrompt = confirmation(view, 'Confirm stop', 'Keep running', () => { void confirmStop(); });
+  const stepUpPrompt = createStepUpPrompt(
+    view,
+    () => { void confirmStepUp(); },
+    () => {
+      cancelStepUp();
+      clearStepUpError();
+      if (!ended && epoch === undefined) status.textContent = controlMessages.released;
+      refresh();
+      take.focus();
+    },
+  );
+
+  function stepUpOutcomeMessage(
+    outcome: Exclude<StepUpFlowOutcome, { readonly status: 'completed' | 'cancelled' }>,
+  ): string {
+    switch (outcome.status) {
+      case 'popup-closed': return stepUpMessages.popupClosed;
+      case 'popup-blocked': return stepUpMessages.popupBlocked;
+      case 'timeout': return stepUpMessages.timeout;
+      case 'failed':
+        switch (outcome.reason) {
+          case 'channel-error': return stepUpMessages.channelError;
+          case 'unavailable': return stepUpMessages.unavailable;
+          case 'missing-target':
+          case 'request-failed':
+          case 'invalid-redirect':
+            return stepUpMessages.requestFailed;
+        }
+    }
+  }
+
+  function handleStepUpRefusal(code: StepUpErrorCode) {
+    status.dataset.stepUpError = code;
+    status.textContent = stepUpMessages[code];
+    if (code === 'step-up-required' || code === 'step-up-expired') {
+      stepUpPrompt.show(stepUpMessages[code]);
+    } else {
+      stepUpPrompt.hide();
+    }
+    refresh();
+  }
+
+  async function confirmStepUp() {
+    if (disposed || ended || !mapped || epoch !== undefined || waiting || stepUpRequest) return;
+    if (!stepUp) {
+      status.dataset.stepUpError = 'unavailable';
+      status.textContent = stepUpMessages.unavailable;
+      stepUpPrompt.setError(stepUpMessages.unavailable);
+      return;
+    }
+    const request = new AbortController();
+    stepUpRequest = request;
+    clearStepUpError();
+    status.textContent = stepUpMessages.inProgress;
+    stepUpPrompt.setBusy(true);
+    refresh();
+    let outcome: StepUpFlowOutcome;
+    try {
+      outcome = await stepUp.begin(request.signal);
+    } catch {
+      outcome = { status: 'failed', reason: 'request-failed' };
+    }
+    if (stepUpRequest === request) stepUpRequest = undefined;
+    if (disposed || ended || request.signal.aborted) return;
+
+    if (outcome.status === 'completed') {
+      stepUpPrompt.hide();
+      const target = address();
+      if (!target || !mapped || epoch !== undefined) {
+        refresh();
+        return;
+      }
+      waiting = true;
+      status.textContent = stepUpMessages.retrying;
+      refresh();
+      send({ ...target, t: 'term.ctl', action: 'acquire' });
+      return;
+    }
+
+    if (outcome.status === 'cancelled') {
+      stepUpPrompt.hide();
+      status.textContent = controlMessages.released;
+      refresh();
+      return;
+    }
+
+    const message = stepUpOutcomeMessage(outcome);
+    status.dataset.stepUpError = outcome.status === 'failed' ? outcome.reason : outcome.status;
+    status.textContent = message;
+    stepUpPrompt.setError(message);
+    refresh();
+  }
 
   async function confirmStop() {
     const target = address();
@@ -206,6 +316,8 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       delivery.textContent = '';
       inSeq = ackThrough = 0;
       epoch = frame.epoch;
+      cancelStepUp();
+      clearStepUpError();
     } else if (frame.epoch !== undefined) {
       if (epoch !== frame.epoch) return;
       clearPending();
@@ -214,6 +326,15 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       stopRequest?.abort();
     } else if (!waiting || epoch !== undefined) {
       return;
+    } else {
+      const stepUpCode = classifyStepUpRefusal(frame);
+      if (stepUpCode) {
+        waiting = false;
+        handleStepUpRefusal(stepUpCode);
+        return;
+      }
+      clearStepUpError();
+      stepUpPrompt.hide();
     }
     waiting = false;
     status.textContent = controlMessages[frame.state];
@@ -224,6 +345,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   function finish(message: string) {
     ended = true;
     clearPending();
+    cancelStepUp();
     status.textContent = message;
     stopRequest?.abort();
     refresh();
@@ -249,7 +371,9 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           opened = frame;
           mapped = true;
           if (frame.gap) outputStatus.textContent = 'Some earlier output is unavailable.';
-          if (epoch === undefined && !waiting) status.textContent = 'Viewing only';
+          if (epoch === undefined && !waiting && !stepUpRequest && !stepUpPrompt.isVisible()) {
+            status.textContent = 'Viewing only';
+          }
           refresh();
           if (firstOpen) credit.grant();
           return;
@@ -297,6 +421,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           return;
         case 'term.gap':
           mapped = false;
+          cancelStepUp();
           outputStatus.textContent = 'Some terminal output was lost.';
           surface.reset();
           refresh();
@@ -312,6 +437,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     dispose() {
       disposed = true;
       clearConfirmations();
+      cancelStepUp();
       stopRequest?.abort();
       promptBar.dispose();
       surface.dispose();

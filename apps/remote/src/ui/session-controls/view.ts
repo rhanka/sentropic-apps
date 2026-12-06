@@ -1,3 +1,5 @@
+import { STEP_UP_PROMPT_COPY } from '../step-up/port.ts';
+
 export interface StoppableTerminal {
   ch: number;
   sid: string;
@@ -16,7 +18,7 @@ export const controlMessages = {
   'idle-released': 'Control released after inactivity',
   'refused-held': 'Another connection holds control',
   'refused-recent-human': 'Someone recently used this terminal locally',
-  'refused-step-up-required': 'Verification required to take control',
+  'refused-step-up-required': STEP_UP_PROMPT_COPY,
 };
 
 export function action(parent: HTMLElement, label: string, run: () => void): HTMLButtonElement {

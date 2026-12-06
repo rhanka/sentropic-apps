@@ -3,6 +3,8 @@ import type { ConnectionState } from '../catalogue/index.ts';
 import type { ConnectBrowser } from '../catalogue/transport.ts';
 import { action, confirmation } from '../session-controls/view.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
+import { createBrowserStepUpClient } from '../step-up/client.ts';
+import type { StepUpClientPort } from '../step-up/port.ts';
 import type { MountTerminal } from '../terminal/xterm.ts';
 
 export interface RemoteShellSessionInfo {
@@ -10,6 +12,7 @@ export interface RemoteShellSessionInfo {
   readonly email: string;
   readonly tenantId: string;
   readonly expiresAt: number;
+  readonly siteSessionId?: string;
 }
 
 export interface BootstrapRemoteShellOptions {
@@ -17,6 +20,7 @@ export interface BootstrapRemoteShellOptions {
   readonly connect?: ConnectBrowser;
   readonly terminal?: MountTerminal;
   readonly stopIfIncarnation?: StopIfIncarnation;
+  readonly stepUp?: StepUpClientPort;
   readonly schedule?: (delayMs: number, callback: () => void) => () => void;
 }
 
@@ -28,7 +32,8 @@ function isSessionInfo(value: unknown): value is RemoteShellSessionInfo {
   if (!value || typeof value !== 'object') return false;
   const item = value as Record<string, unknown>;
   return typeof item.userId === 'string' && typeof item.email === 'string' &&
-    typeof item.tenantId === 'string' && typeof item.expiresAt === 'number';
+    typeof item.tenantId === 'string' && typeof item.expiresAt === 'number' &&
+    (item.siteSessionId === undefined || typeof item.siteSessionId === 'string');
 }
 
 function renderSignIn(root: HTMLElement) {
@@ -106,9 +111,15 @@ export async function bootstrapRemoteShell(
   });
   container.append(status, workspace);
 
+  const stepUp = options.stepUp ?? createBrowserStepUpClient({
+    fetchImpl: fetchFn,
+    targetId: session.siteSessionId,
+    schedule: options.schedule,
+    window: doc.defaultView ?? undefined,
+  });
   remote = mountRemote(workspace, {
     connect: options.connect, terminal: options.terminal, stopIfIncarnation: options.stopIfIncarnation,
-    autoReconnect: true, schedule: options.schedule,
+    stepUp, autoReconnect: true, schedule: options.schedule,
     onConnectionState(next) { pulse.textContent = stateLabels[next]; },
   });
   return {

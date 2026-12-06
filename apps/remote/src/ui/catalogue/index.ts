@@ -1,6 +1,7 @@
 import type { CatalogueRow } from '../../catalogue/read-model.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
 import { action } from '../session-controls/view.ts';
+import type { StepUpClientPort } from '../step-up/port.ts';
 import { openTerminal } from '../terminal/view.ts';
 import { createXterm } from '../terminal/xterm.ts';
 import type { MountTerminal } from '../terminal/xterm.ts';
@@ -15,6 +16,7 @@ export interface RemoteOptions {
   connect?: ConnectBrowser;
   terminal?: MountTerminal;
   stopIfIncarnation?: StopIfIncarnation;
+  stepUp?: StepUpClientPort;
   autoReconnect?: boolean;
   schedule?: (delayMs: number, callback: () => void) => () => void;
   onConnectionState?: (state: ConnectionState) => void;
@@ -83,7 +85,7 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
     active = openTerminal(detail, {
       ch, nodeId, sid: row.sid, title: row.name || 'Unnamed session', send,
       terminal: options.terminal ?? createXterm, stopIfIncarnation: options.stopIfIncarnation,
-      close: closeTerminal,
+      stepUp: options.stepUp, close: closeTerminal,
     });
     syncPane();
     detail.querySelector('button')?.focus();
