@@ -103,11 +103,11 @@
   <main class="landing">
     <Card class="landing-card" aria-labelledby="landing-title">
       <h1 id="landing-title">Pages</h1>
-      <p>{$translate('Publiez des pages et des dossiers de décision, partagez-les nommément, et lisez-les sur mobile.', 'Publish pages and decision dossiers, share them with specific people, and read them on mobile.')}</p>
+      <p>{$translate('Publiez des pages et des dossiers de décision, partagez-les, et lisez-les sur mobile.', 'Publish pages and decision dossiers, share them, and read them on mobile.')}</p>
       {#if error}<Alert tone="error" title={error} />{/if}
       {#if loaded}
         <Link class="signin-link" href={loginUrl()}>{$translate('Se connecter', 'Sign in')}</Link>
-        <p class="field-hint">{$translate("Avec ton compte Sentropic : la même connexion qu'immo.", 'Use your Sentropic account, just as you do for immo.')}</p>
+        <p class="field-hint">{$translate('Connexion avec votre compte Sentropic.', 'Sign in with your Sentropic account.')}</p>
       {/if}
     </Card>
   </main>
