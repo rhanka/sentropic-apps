@@ -63,7 +63,7 @@ Use authorization code with PKCE S256, token authentication `none`, scopes
 `https://pages.sent-tech.ca/auth/oauth/callback` and
 `https://pages.sent-tech.ca/auth/logout/done`.
 
-For preprod, add `pages.sent-tech.ca` to the identity sync job's preprod host map
+For preprod, add `pages.sent-tech.ca` to the prod-to-preprod identity sync job's preprod host map
 and `pages` to `ALLOWED_CLIENTS`. The job creates the public client on
 `https://preprod.auth.sent-tech.ca` with
 `https://preprod.pages.sent-tech.ca/auth/oauth/callback` and
