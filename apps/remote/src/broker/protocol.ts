@@ -109,13 +109,23 @@ interface InputSynced extends ChannelAddress {
   evicted: boolean;
 }
 export type Control = TerminalAddress & { t: 'term.ctl' } & (
-  { action: 'acquire' } | { action: 'release'; epoch: number }
+  { action: 'acquire'; acquireChallengeId?: string } | { action: 'release'; epoch: number }
 );
 export type Loss = 'taken-back' | 'lost-link' | 'idle-released' | 'released';
+// The first acquire on a browser connection answers 'refused-step-up-required' with the single-use
+// challenge minted on that connection; both ids die with the connection that received them.
+export type StepUpChallenge = {
+  state: 'refused-step-up-required';
+  epoch?: never;
+  acquireChallengeId?: string;
+  stepUpTargetId?: string;
+  expiresAtMs?: number;
+};
 export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
   { state: 'granted'; epoch: number } |
   { state: Loss; epoch: number } |
-  { state: 'refused-recent-human' | 'refused-held' | 'refused-step-up-required'; epoch?: never }
+  StepUpChallenge |
+  { state: 'refused-recent-human' | 'refused-held'; epoch?: never }
 );
 interface Close extends ChannelAddress {
   t: 'term.close';
