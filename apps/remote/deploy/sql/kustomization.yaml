@@ -1,0 +1,13 @@
+# The reviewed SQL is the only copy: the migration Job mounts this ConfigMap
+# instead of carrying an inlined script that could drift from the files.
+#
+# Kustomize only loads files below its own kustomization directory, so the
+# generator lives here rather than in `k8s/base`. `make render-remote-manifests`
+# builds this directory too, and the overlay consumes it as a resource.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+configMapGenerator:
+  - name: remote-sql
+    files:
+      - audit-schema.sql
+      - step-up-schema.sql
