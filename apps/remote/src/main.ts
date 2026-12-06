@@ -575,9 +575,17 @@ export function createMondayRemoteRuntime(
       } else {
         if (claim.claim.recoveryRequired) audit.record('recovery-required');
         brokerGeneration.start();
-        // §4.3.5: reconcile at boot, right after the generation claim, then every 30 s.
-        void reconciler.runOnce(claim.claim.brokerGeneration).catch(() => 0);
-        reconciler.start(() => brokerGeneration.state().brokerGeneration ?? undefined);
+        // §4.3.5 r4: reconcile only after the predecessor barrier completed and
+        // the watermark committed, then every 30 s — never as a substitute for
+        // fencing. The caller is the (generation, boot) pair.
+        const caller = () => {
+          const st = brokerGeneration.state();
+          return st.brokerGeneration !== null && st.bootId !== null && brokerGeneration.barrierComplete()
+            ? { brokerGeneration: st.brokerGeneration, bootId: st.bootId }
+            : undefined;
+        };
+        void reconciler.runOnce(claim.claim.brokerGeneration, claim.claim.bootId).catch(() => 0);
+        reconciler.start(caller);
       }
       // Load persisted latch / revoked-key state before opening listeners.
       await controlState.load().catch(() => false);

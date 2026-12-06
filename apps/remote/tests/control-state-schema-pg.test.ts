@@ -198,7 +198,7 @@ test('the DDL applies before remote_app exists and grants on replay', { skip }, 
                        where table_schema = 'remote' and table_name = 'v1_control_state'
                          and grantee = $1 and privilege_type = 'SELECT') as table_privilege,
               has_function_privilege($1, 'remote.remote_purge_expired_stepup_jtis()', 'EXECUTE') as purge,
-              has_function_privilege($1, 'audit.reconcile_unmatched_intents(bigint)', 'EXECUTE') as reconcile`,
+              has_function_privilege($1, 'audit.reconcile_unmatched_intents(bigint, text)', 'EXECUTE') as reconcile`,
       [app],
     );
     return rows[0];
@@ -211,8 +211,8 @@ test('remote.v1_control_state matches §4.3.8 column for column', { skip }, asyn
   const found = await columns('v1_control_state');
   assert.deepEqual([...found.keys()], [
     'singleton_id', 'killed', 'quarantined', 'recovery_required', 'overlap_observed',
-    'revoked_node_fingerprints', 'state_generation', 'broker_generation', 'boot_id',
-    'run_state', 'heartbeat_at', 'updated_at',
+    'revoked_node_fingerprints', 'state_generation', 'broker_generation', 'fenced_through_generation',
+    'boot_id', 'run_state', 'heartbeat_at', 'updated_at',
   ], 'the r2 columns state/reason/simultaneous_custody_confirmed must be gone');
 
   const expected: Array<[string, string, string]> = [
@@ -226,6 +226,7 @@ test('remote.v1_control_state matches §4.3.8 column for column', { skip }, asyn
     ['revoked_node_fingerprints', 'ARRAY', 'NO'],
     ['state_generation', 'bigint', 'NO'],
     ['broker_generation', 'bigint', 'NO'],
+    ['fenced_through_generation', 'bigint', 'NO'],
     ['boot_id', 'text', 'YES'],
     ['run_state', 'text', 'NO'],
     ['heartbeat_at', 'timestamp with time zone', 'YES'],
@@ -249,6 +250,7 @@ test('remote.v1_control_state matches §4.3.8 column for column', { skip }, asyn
     ['revoked_node_fingerprints', /^'\{\}'::text\[\]$/u],
     ['state_generation', /^0$/u],
     ['broker_generation', /^0$/u],
+    ['fenced_through_generation', /^0$/u],
     ['boot_id', null],
     ['run_state', /^'clean'::text$/u],
     ['heartbeat_at', null],
@@ -274,9 +276,13 @@ test('remote.v1_control_state matches §4.3.8 column for column', { skip }, asyn
     return rows.map((row) => `${row.conname}: ${row.definition}`);
   });
   assert.deepEqual(constraints.sort(), [
+    'v1_control_state_broker_generation_check: CHECK ((broker_generation >= 0))',
+    'v1_control_state_fenced_through_generation_check: CHECK ((fenced_through_generation >= 0))',
+    'v1_control_state_fenced_through_le_broker_check: CHECK ((fenced_through_generation <= broker_generation))',
     'v1_control_state_pkey: PRIMARY KEY (singleton_id)',
     'v1_control_state_run_state_check: CHECK ((run_state = ANY (ARRAY[\'running\'::text, \'clean\'::text])))',
     'v1_control_state_singleton_id_check: CHECK (singleton_id)',
+    'v1_control_state_state_generation_check: CHECK ((state_generation >= 0))',
   ]);
 });
 
@@ -434,8 +440,23 @@ test('the purge function is restricted: pinned search_path, owner-owned, no othe
   });
 });
 
+/** Claims generation `gen` for `boot` and advances the watermark, as the broker does after the barrier. */
+async function claimGeneration(gen: number, boot: string): Promise<void> {
+  await asRole(app, async (client) => {
+    await client.query(
+      `update remote.v1_control_state
+       set broker_generation = $1::bigint, boot_id = $2, run_state = 'running',
+           fenced_through_generation = greatest(fenced_through_generation, $1::bigint - 1),
+           state_generation = state_generation + 1, updated_at = now()
+       where singleton_id = true`,
+      [gen, boot],
+    );
+  });
+}
+
 test('reconcile_unmatched_intents appends exactly one uncertain outcome for an orphan', { skip }, async () => {
   await resetSchema();
+  await claimGeneration(2, 'boot-b'); // watermark now covers generation 1
   const orphan = 'op-orphan-1';
   const answered = 'op-answered-1';
   await inspect(async (client) => {
@@ -453,7 +474,7 @@ test('reconcile_unmatched_intents appends exactly one uncertain outcome for an o
 
   const first = await asRole(app, async (client) => {
     const { rows } = await client.query<{ reconciled: number }>(
-      'select audit.reconcile_unmatched_intents($1::bigint) as reconciled', [2],
+      'select audit.reconcile_unmatched_intents($1::bigint, $2::text) as reconciled', [2, 'boot-b'],
     );
     return rows[0].reconciled;
   });
@@ -486,7 +507,7 @@ test('reconcile_unmatched_intents appends exactly one uncertain outcome for an o
   // Second run: idempotent, zero rows inserted.
   const second = await asRole(app, async (client) => {
     const { rows } = await client.query<{ reconciled: number }>(
-      'select audit.reconcile_unmatched_intents($1::bigint) as reconciled', [2],
+      'select audit.reconcile_unmatched_intents($1::bigint, $2::text) as reconciled', [2, 'boot-b'],
     );
     return rows[0].reconciled;
   });
@@ -497,8 +518,8 @@ test('reconcile_unmatched_intents appends exactly one uncertain outcome for an o
   });
   assert.equal(total, 5, 'reconciliation only appends the one missing outcome');
 
-  // A recent intent of the current generation with no outcome is left alone; the
-  // same intent becomes eligible once it is older than ten seconds.
+  // r4 M6: a live intent of the current generation is never reconciled — there
+  // is no age rule any more, so aging it past ten seconds changes nothing.
   await inspect(async (client) => {
     await client.query(
       `insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
@@ -507,7 +528,7 @@ test('reconcile_unmatched_intents appends exactly one uncertain outcome for an o
   });
   const live = await asRole(app, async (client) => {
     const { rows } = await client.query<{ reconciled: number }>(
-      'select audit.reconcile_unmatched_intents(2) as reconciled',
+      'select audit.reconcile_unmatched_intents(2::bigint, \'boot-b\') as reconciled',
     );
     return rows[0].reconciled;
   });
@@ -519,11 +540,34 @@ test('reconcile_unmatched_intents appends exactly one uncertain outcome for an o
   });
   const aged = await asRole(app, async (client) => {
     const { rows } = await client.query<{ reconciled: number }>(
-      'select audit.reconcile_unmatched_intents(2) as reconciled',
+      'select audit.reconcile_unmatched_intents(2::bigint, \'boot-b\') as reconciled',
     );
     return rows[0].reconciled;
   });
-  assert.equal(aged, 1, 'an intent older than ten seconds is reconciled');
+  assert.equal(aged, 0, 'r4: an aged current-generation intent is STILL not reconciled');
+
+  // r4 barrier guard: a stale caller generation, a foreign boot identity and a
+  // watermark that does not cover the caller are all rejected.
+  await asRole(app, async (client) => {
+    await assert.rejects(
+      () => client.query('select audit.reconcile_unmatched_intents(1::bigint, \'boot-b\')'),
+      (error) => { assert.match((error as Error).message, /reconciliation caller rejected/u); return true; },
+      'a stale generation is rejected',
+    );
+    await assert.rejects(
+      () => client.query('select audit.reconcile_unmatched_intents(2::bigint, \'boot-x\')'),
+      (error) => { assert.match((error as Error).message, /reconciliation caller rejected/u); return true; },
+      'a foreign boot identity is rejected',
+    );
+    await client.query(
+      `update remote.v1_control_state set fenced_through_generation = 0 where singleton_id = true`,
+    );
+    await assert.rejects(
+      () => client.query('select audit.reconcile_unmatched_intents(2::bigint, \'boot-b\')'),
+      (error) => { assert.match((error as Error).message, /reconciliation caller rejected/u); return true; },
+      'watermark 0 < 2 - 1: rejected before the barrier completes',
+    );
+  });
 });
 
 test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail', { skip }, async () => {
@@ -532,9 +576,10 @@ test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail'
   // function's statements, so the shipped body is read instead and the effect is
   // proven twice over — rows outside the predicate keep their byte-identical
   // payload, and the append-only table is never shortened.
+  await claimGeneration(8, 'boot-c'); // watermark covers generation 7
   const body = await inspect(async (client) => {
     const { rows } = await client.query<{ body: string }>(
-      "select prosrc as body from pg_proc where oid = 'audit.reconcile_unmatched_intents(bigint)'::regprocedure",
+      "select prosrc as body from pg_proc where oid = 'audit.reconcile_unmatched_intents(bigint, text)'::regprocedure",
     );
     return rows[0].body;
   });
@@ -543,6 +588,9 @@ test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail'
   assert.doesNotMatch(body, /\bexecute\b/iu, 'the reconciler must not use dynamic SQL');
   assert.match(body, /insert into audit\.events/iu);
   assert.match(body, /on conflict \(op_id, phase\)/iu);
+  // r4 M6: the guard reads the control row and the watermark; no age predicate.
+  assert.match(body, /fenced_through_generation >= p_current_generation - 1/iu);
+  assert.doesNotMatch(body, /interval '10 seconds'/iu, 'the age-based rule is gone');
 
   await inspect(async (client) => {
     await client.query(
@@ -562,7 +610,7 @@ test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail'
   const beforeDigest = await fingerprint();
   const reconciled = await asRole(app, async (client) => {
     const { rows } = await client.query<{ reconciled: number }>(
-      'select audit.reconcile_unmatched_intents(8) as reconciled',
+      'select audit.reconcile_unmatched_intents(8::bigint, \'boot-c\') as reconciled',
     );
     return rows[0].reconciled;
   });
@@ -593,7 +641,7 @@ test('the audit writer still cannot SELECT, UPDATE or DELETE the audit table', {
       ['writer UPDATE', "update audit.events set event = 'forged'"],
       ['writer DELETE', 'delete from audit.events'],
       ['writer TRUNCATE', 'truncate audit.events'],
-      ['writer EXECUTE reconcile', 'select audit.reconcile_unmatched_intents(1)'],
+      ['writer EXECUTE reconcile', "select audit.reconcile_unmatched_intents(1::bigint, 'boot-x')"],
     ] as const) {
       await assert.rejects(() => client.query(statement), (error) => expectDenied(error, capability));
     }
@@ -663,6 +711,47 @@ test('no statement this file ships removes a revoked node fingerprint', { skip }
   });
   assert.deepEqual([...revoked].sort(), ['fp-a', 'fp-b'],
     'a revoked fingerprint is never reinstated, not even by a DDL replay');
+});
+
+test('r4 privileges: remote_app holds SELECT/UPDATE only on the control row, and PUBLIC holds no EXECUTE on either maintenance function', { skip }, async () => {
+  await resetSchema();
+  await asRole(app, async (client) => {
+    await assert.rejects(
+      () => client.query('insert into remote.v1_control_state (singleton_id) values (false)'),
+      (error) => expectDenied(error, 'remote_app INSERT control state'),
+    );
+    await assert.rejects(
+      () => client.query('delete from remote.v1_control_state'),
+      (error) => expectDenied(error, 'remote_app DELETE control state'),
+    );
+    // The permitted pair still works.
+    await client.query('select state_generation from remote.v1_control_state where singleton_id = true');
+    await client.query("update remote.v1_control_state set heartbeat_at = now() where singleton_id = true");
+  });
+  const acl = await inspect(async (client) => {
+    const { rows } = await client.query<{ purge_public: boolean; reconcile_public: boolean; purge_app: boolean; reconcile_app: boolean }>(
+      `select has_function_privilege('public', 'remote.remote_purge_expired_stepup_jtis()', 'EXECUTE') as purge_public,
+              has_function_privilege('public', 'audit.reconcile_unmatched_intents(bigint, text)', 'EXECUTE') as reconcile_public,
+              has_function_privilege($1, 'remote.remote_purge_expired_stepup_jtis()', 'EXECUTE') as purge_app,
+              has_function_privilege($1, 'audit.reconcile_unmatched_intents(bigint, text)', 'EXECUTE') as reconcile_app`,
+      [app],
+    );
+    return rows[0];
+  });
+  assert.deepEqual(acl, {
+    purge_public: false, reconcile_public: false,
+    purge_app: true, reconcile_app: true,
+  }, 'REVOKE EXECUTE FROM PUBLIC on both; EXECUTE only for remote_app');
+  // The one-argument overload is gone.
+  const overload = await inspect(async (client) => {
+    const { rows } = await client.query<{ present: boolean }>(
+      `select exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                      where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents'
+                        and pg_get_function_identity_arguments(p.oid) = 'bigint') as present`,
+    );
+    return rows[0].present;
+  });
+  assert.equal(overload, false, 'the obsolete one-argument overload is dropped');
 });
 
 test('the shipped DDL leaks no production credential', { skip }, async () => {

@@ -48,10 +48,15 @@ create table if not exists remote.v1_control_state (
   revoked_node_fingerprints text[] not null default '{}',
   state_generation bigint not null default 0,
   broker_generation bigint not null default 0,
+  fenced_through_generation bigint not null default 0,
   boot_id text,
   run_state text not null default 'clean' check (run_state in ('running', 'clean')),
   heartbeat_at timestamptz,
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  check (state_generation >= 0),
+  check (broker_generation >= 0),
+  check (fenced_through_generation >= 0),
+  check (fenced_through_generation <= broker_generation)
 );
 
 -- The r2 single-enum shape is gone. Dropped before the singleton row is
@@ -59,6 +64,29 @@ create table if not exists remote.v1_control_state (
 alter table remote.v1_control_state drop column if exists state;
 alter table remote.v1_control_state drop column if exists reason;
 alter table remote.v1_control_state drop column if exists simultaneous_custody_confirmed;
+
+-- r4 corrective migration (MONDAY §4.3.8 / §4.3.9): the durable fencing
+-- watermark. Additive only — an r3 schema that already ran keeps its rows and
+-- its defaults; existing rows must not be reset.
+alter table remote.v1_control_state
+  add column if not exists fenced_through_generation bigint not null default 0;
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_state_generation_check') then
+    alter table remote.v1_control_state add constraint v1_control_state_state_generation_check check (state_generation >= 0);
+  end if;
+  if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_broker_generation_check') then
+    alter table remote.v1_control_state add constraint v1_control_state_broker_generation_check check (broker_generation >= 0);
+  end if;
+  if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_fenced_through_generation_check') then
+    alter table remote.v1_control_state add constraint v1_control_state_fenced_through_generation_check check (fenced_through_generation >= 0);
+  end if;
+  if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_fenced_through_le_broker_check') then
+    alter table remote.v1_control_state add constraint v1_control_state_fenced_through_le_broker_check check (fenced_through_generation <= broker_generation);
+  end if;
+end
+$$;
 
 -- Exactly one control row. Column defaults already carry the initial values.
 insert into remote.v1_control_state (singleton_id)
@@ -107,18 +135,30 @@ begin
   if exists (select 1 from pg_roles where rolname = 'remote_app') then
     grant usage on schema remote to remote_app;
     grant select, insert on remote.step_up_jti to remote_app;
-    grant select, insert, update on remote.v1_control_state to remote_app;
+    -- §3.5 D4 r4: remote_app holds SELECT, UPDATE on the seeded singleton
+    -- control row and nothing else — no INSERT (the seed is the migration's)
+    -- and no DELETE.
+    grant select, update on remote.v1_control_state to remote_app;
     grant execute on function remote.remote_purge_expired_stepup_jtis() to remote_app;
+  end if;
+  -- The SECURITY DEFINER reconciliation function (audit schema) reads the
+  -- control row to validate its caller and obtain the fencing watermark; it
+  -- needs SELECT and nothing else. Granted here when audit_owner already exists;
+  -- audit-schema.sql holds the mirrored grant for the opposite apply order.
+  if exists (select 1 from pg_roles where rolname = 'audit_owner') then
+    grant select on remote.v1_control_state to audit_owner;
   end if;
 end
 $$;
 
 -- Replay safety: an earlier revision of this file granted the table-level
--- DELETE, so drop it unconditionally rather than rely on the grant above.
+-- DELETE (and control-state INSERT/DELETE), so drop them unconditionally
+-- rather than rely on the grants above.
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'remote_app') then
     revoke delete on remote.step_up_jti from remote_app;
+    revoke insert, delete on remote.v1_control_state from remote_app;
   end if;
 end
 $$;
@@ -140,7 +180,7 @@ do $$
 declare
   platform_roles text[] := '{}';
   jti_privileges text[] := array['SELECT', 'INSERT'];
-  ctl_privileges text[] := array['SELECT', 'INSERT', 'UPDATE'];
+  ctl_privileges text[] := array['SELECT', 'UPDATE'];
   leaking record;
 begin
   for leaking in
@@ -202,6 +242,10 @@ begin
     where table_schema = 'remote'
       and table_name in ('step_up_jti', 'v1_control_state')
       and grantee <> all (array['remote_owner', 'remote_app'] || platform_roles)
+      -- audit_owner holds exactly one SELECT on the control row: the SECURITY
+      -- DEFINER reconciler reads the caller guard and the fencing watermark
+      -- from it. Anything more is a leak.
+      and not (grantee = 'audit_owner' and table_name = 'v1_control_state' and privilege_type = 'SELECT')
     union all
     select distinct grantee, 'schema remote' as object
     from information_schema.role_usage_grants
@@ -209,6 +253,16 @@ begin
       and grantee <> all (array['remote_owner', 'remote_app'] || platform_roles)
   loop
     raise exception 'unexpected privilege on % for %', leaking.object, leaking.grantee;
+  end loop;
+
+  -- audit_owner may hold only that one SELECT, never more.
+  for leaking in
+    select distinct privilege_type, table_name
+    from information_schema.role_table_grants
+    where table_schema = 'remote' and grantee = 'audit_owner'
+      and not (table_name = 'v1_control_state' and privilege_type = 'SELECT')
+  loop
+    raise exception 'unexpected privilege % on remote.% for audit_owner', leaking.privilege_type, leaking.table_name;
   end loop;
 end
 $$;

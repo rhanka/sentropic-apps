@@ -86,11 +86,23 @@ revoke all on schema audit from public;
 revoke all on audit.events from public;
 revoke all on all sequences in schema audit from public;
 
--- Reconciliation without replay (MONDAY §4.3.5 / SAT-16). A committed intent
--- does not guarantee a recorded outcome: the broker or PostgreSQL may fail
--- between the intent commit and the outcome append. This function appends the
--- missing outcome rows and does nothing else.
+-- Reconciliation without replay (MONDAY r4 §4.3.5 M6 / SAT-18). A committed
+-- intent does not guarantee a recorded outcome: the broker or PostgreSQL may
+-- fail between the intent commit and the outcome append. This function appends
+-- the missing outcome rows and does nothing else.
 --
+-- r4 M6 — prior generations only, never age-based: the reconciler finalizes an
+-- unmatched intent only when the caller is the current claimed generation and
+-- boot identity, the intent belongs to a strictly earlier generation, and that
+-- generation is covered by the durable `fenced_through_generation` watermark
+-- read from the control row (never from a caller-supplied watermark). There is
+-- no "older than 10 s" condition: a legitimate current-generation operation may
+-- stay pending indefinitely.
+--
+-- The obsolete one-argument overload is removed, including any remaining
+-- grants; the two-argument signature below is the only one.
+drop function if exists audit.reconcile_unmatched_intents(bigint);
+
 -- Insert-only: no UPDATE, no DELETE, no dynamic SQL. Idempotent twice over: the
 -- `not exists` clause skips an intent that already holds an outcome, and the
 -- unique (op_id, phase) index rejects a race with a live writer. `ON CONFLICT DO
@@ -98,28 +110,52 @@ revoke all on all sequences in schema audit from public;
 --
 -- Only a `phase = 'intent'` row can be orphaned. A `phase = 'outcome'` row
 -- without an intent is the writer's problem, not this function's.
-create or replace function audit.reconcile_unmatched_intents(p_current_generation bigint)
+create or replace function audit.reconcile_unmatched_intents(p_current_generation bigint, p_boot_id text)
 returns integer
-language sql
+language plpgsql
 security definer
 set search_path = pg_catalog, pg_temp
+set lock_timeout = '5s'
+set statement_timeout = '5s'
 as $$
+declare
+  v_lock integer;
+  v_fenced_through bigint;
+  v_count integer;
+begin
+  -- Reconciliation barrier guard (MONDAY r4 §4.3.5/§4.3.9; stepup §R4 item 18):
+  -- run_state = 'running' AND broker_generation = p_current_generation AND
+  -- boot_id = p_boot_id AND fenced_through_generation >= p_current_generation - 1.
+  -- The singleton control row is read and locked FOR UPDATE for the duration of
+  -- this bounded transaction, so the watermark cannot move under the pass.
+  select 1 into v_lock
+  from remote.v1_control_state
+  where singleton_id = true
+    and run_state = 'running'
+    and broker_generation = p_current_generation
+    and boot_id = p_boot_id
+    and fenced_through_generation >= p_current_generation - 1
+  for update;
+  if not found then
+    raise exception 'reconciliation caller rejected: generation or boot identity mismatch';
+  end if;
+
+  select fenced_through_generation into v_fenced_through
+  from remote.v1_control_state
+  where singleton_id = true;
+
   with orphans as (
     select intents.op_id, intents.broker_generation, intents.boot_id, intents.event
     from audit.events intents
     where intents.phase = 'intent'
       and intents.op_id is not null
+      and intents.broker_generation is not null
+      and intents.broker_generation < p_current_generation
+      and intents.broker_generation <= v_fenced_through
       and not exists (
         select 1 from audit.events outcomes
         where outcomes.op_id = intents.op_id
           and outcomes.phase = 'outcome'
-      )
-      -- Either the intent belongs to an earlier broker generation, or it is old
-      -- enough that no live broker can still be waiting on it.
-      and (
-        intents.broker_generation is null
-        or intents.broker_generation < p_current_generation
-        or intents.occurred_at < now() - interval '10 seconds'
       )
   ),
   inserted as (
@@ -143,14 +179,31 @@ as $$
     on conflict (op_id, phase) where op_id is not null do nothing
     returning 1
   )
-  select count(*)::integer from inserted
+  select count(*)::integer into v_count from inserted;
+  return v_count;
+end
 $$;
 
-alter function audit.reconcile_unmatched_intents(bigint) owner to audit_owner;
+alter function audit.reconcile_unmatched_intents(bigint, text) owner to audit_owner;
 
 -- A SECURITY DEFINER function is PUBLIC-executable by default and would run with
--- the owner's privileges for every role. Strip that before granting.
-revoke all on function audit.reconcile_unmatched_intents(bigint) from public;
+-- the owner's privileges for every role. Strip that before granting: no PUBLIC
+-- execution, ever (§4.3.8 r4: REVOKE EXECUTE FROM PUBLIC on both maintenance
+-- functions; execution goes to remote_app only).
+revoke all on function audit.reconcile_unmatched_intents(bigint, text) from public;
+revoke execute on function audit.reconcile_unmatched_intents(bigint, text) from public;
+
+-- The SECURITY DEFINER body reads the control row as its owner; the grant is
+-- mirrored here (audit_owner is created above) for the apply order where the
+-- remote schema already exists. step-up-schema.sql holds the mirrored grant.
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'remote_owner')
+     and to_regclass('remote.v1_control_state') is not null then
+    grant select on remote.v1_control_state to audit_owner;
+  end if;
+end
+$$;
 
 -- The writer may append and nothing else: no SELECT, UPDATE, DELETE or TRUNCATE.
 -- Inserting into an identity column needs no privilege on its sequence, so the
@@ -167,7 +220,7 @@ begin
     grant insert on audit.events to remote_audit_writer;
     -- No EXECUTE on the restricted reconciliation function: append-only means
     -- append-only, and the function would let the writer insert as its owner.
-    revoke all on function audit.reconcile_unmatched_intents(bigint) from remote_audit_writer;
+    revoke all on function audit.reconcile_unmatched_intents(bigint, text) from remote_audit_writer;
   end if;
 end
 $$;
@@ -186,7 +239,7 @@ begin
     revoke all on audit.events from remote_app;
     revoke all on all sequences in schema audit from remote_app;
     grant usage on schema audit to remote_app;
-    grant execute on function audit.reconcile_unmatched_intents(bigint) to remote_app;
+    grant execute on function audit.reconcile_unmatched_intents(bigint, text) to remote_app;
   end if;
 end
 $$;
@@ -310,6 +363,18 @@ begin
     raise exception 'unexpected function EXECUTE on audit.reconcile_unmatched_intents for %',
       leaking.grantee;
   end loop;
+
+  -- The obsolete one-argument overload must be gone, including any remaining
+  -- grants: only the two-argument (generation, boot) signature may exist.
+  if exists (
+    select 1 from pg_proc procedures
+    join pg_namespace namespaces on namespaces.oid = procedures.pronamespace
+    where namespaces.nspname = 'audit'
+      and procedures.proname = 'reconcile_unmatched_intents'
+      and pg_get_function_identity_arguments(procedures.oid) = 'bigint'
+  ) then
+    raise exception 'the one-argument reconcile_unmatched_intents(bigint) overload still exists';
+  end if;
 end
 $$;
 

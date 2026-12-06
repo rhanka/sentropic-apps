@@ -59,6 +59,17 @@ interface RecordedQuery {
 class FakeAuditDatabase {
   readonly queries: RecordedQuery[] = [];
   readonly rows: FakeRow[] = [];
+  /**
+   * The singleton control row the restricted function validates against
+   * (r4 barrier guard): caller generation/boot, run_state and the durable
+   * fencing watermark.
+   */
+  control = {
+    broker_generation: 8,
+    boot_id: 'boot-b',
+    run_state: 'running',
+    fenced_through_generation: 7,
+  };
 
   /** Commits an intent the way the write-ahead gate does. */
   commitIntent(input: {
@@ -78,13 +89,25 @@ class FakeAuditDatabase {
     });
   }
 
-  /** The restricted function: insert-only, idempotent, generation-bounded. */
-  reconcile(pCurrentGeneration: number): number {
+  /**
+   * The restricted function, r4 M6: the barrier guard first (caller must be the
+   * current claimed generation and boot identity, run_state running, and the
+   * watermark covering the own generation), then only strictly earlier fenced
+   * generations are reconciled. No age rule exists any more.
+   */
+  reconcile(pCurrentGeneration: number, pBootId: string): number {
+    const c = this.control;
+    if (c.run_state !== 'running' || c.broker_generation !== pCurrentGeneration ||
+        c.boot_id !== pBootId || c.fenced_through_generation < pCurrentGeneration - 1) {
+      throw new Error('reconciliation caller rejected');
+    }
     const orphans = this.rows.filter((row) =>
       row.phase === 'intent' &&
       row.opId !== null &&
-      !this.rows.some((other) => other.opId === row.opId && other.phase === 'outcome') &&
-      (row.brokerGeneration === null || row.brokerGeneration < pCurrentGeneration));
+      row.brokerGeneration !== null &&
+      row.brokerGeneration < pCurrentGeneration &&
+      row.brokerGeneration <= c.fenced_through_generation &&
+      !this.rows.some((other) => other.opId === row.opId && other.phase === 'outcome'));
     let inserted = 0;
     for (const orphan of orphans) {
       // A second run finds the outcome row it just inserted and skips it.
@@ -117,7 +140,8 @@ class FakeAuditDatabase {
       this.queries.push({ text, values: values ?? [] });
       if (text === reconcileSql) {
         const generation = Number(values?.[0]);
-        const inserted = this.reconcile(generation);
+        const bootId = String(values?.[1]);
+        const inserted = this.reconcile(generation, bootId);
         return { rows: [{ reconcile_unmatched_intents: inserted }], rowCount: 1 };
       }
       // Anything else is a frame this module must never issue.
@@ -147,7 +171,7 @@ test('should insert exactly one uncertain outcome for an intent of an earlier ge
   database.commitIntent({ event: 'term-in-intent', opId: 'op-live-2', brokerGeneration: 8, bootId: 'boot-b' });
 
   const reconciler = createAuditReconciler({ pool: database.pool, log: () => {} });
-  const first = await reconciler.runOnce(8);
+  const first = await reconciler.runOnce(8, 'boot-b');
   assert.equal(first, 1, 'one orphan intent means one reconciliation row');
 
   const outcomes = database.outcomes(crashed.opId);
@@ -168,7 +192,7 @@ test('should insert exactly one uncertain outcome for an intent of an earlier ge
   assert.deepEqual(database.outcomes('op-live-2'), []);
 
   // Second run: the unique (op_id, phase) index turns the race into zero rows.
-  const second = await reconciler.runOnce(8);
+  const second = await reconciler.runOnce(8, 'boot-b');
   assert.equal(second, 0, 'a second reconciliation run inserts nothing');
   assert.equal(database.outcomes(crashed.opId).length, 1, 'and never duplicates the outcome');
   assert.equal(database.rows.length, 3, 'the trail holds the two intents and the one outcome');
@@ -178,17 +202,49 @@ test('should insert exactly one uncertain outcome for an intent of an earlier ge
 
 test('should replay zero mutating frames: every statement is the restricted reconcile call (SAT-18)', async () => {
   const database = new FakeAuditDatabase();
+  database.control = { broker_generation: 4, boot_id: 'boot-a', run_state: 'running', fenced_through_generation: 3 };
   database.commitIntent({ event: 'term-in-intent', opId: 'op-1', brokerGeneration: 3, bootId: 'boot-a' });
   const reconciler = createAuditReconciler({ pool: database.pool, log: () => {} });
-  await reconciler.runOnce(4);
-  await reconciler.runOnce(4);
+  await reconciler.runOnce(4, 'boot-a');
+  await reconciler.runOnce(4, 'boot-a');
 
   assert.equal(database.queries.length, 2, 'one statement per pass and nothing else');
   assert.deepEqual(database.nonReconcileQueries(), [], 'no frame, no retry, no update, no delete');
   for (const query of database.queries) {
     assert.equal(query.text, reconcileSql);
-    assert.deepEqual(query.values, [4], 'the generation is bound as a parameter, never interpolated');
+    assert.deepEqual(query.values, [4, 'boot-a'], 'generation and boot are bound as parameters, never interpolated');
   }
+  await reconciler.close();
+});
+
+test('r4 M6: a stale caller, an uncovered watermark and an aged live intent are all left untouched', async () => {
+  const database = new FakeAuditDatabase();
+  // Current claimed generation 8, boot-b, watermark 7 (generation 7 fenced).
+  database.commitIntent({ event: 'term-in-intent', opId: 'op-fenced-7', brokerGeneration: 7, bootId: 'boot-a' });
+  database.commitIntent({ event: 'term-in-intent', opId: 'op-unfenced-6', brokerGeneration: 6, bootId: 'boot-a' });
+  database.commitIntent({ event: 'term-in-intent', opId: 'op-live-8', brokerGeneration: 8, bootId: 'boot-b' });
+  const reconciler = createAuditReconciler({ pool: database.pool, log: () => {} });
+
+  // Stale caller: another generation, or the right generation with the wrong boot.
+  assert.equal(await reconciler.runOnce(7, 'boot-b'), 0, 'a stale generation is rejected');
+  assert.equal(await reconciler.runOnce(8, 'boot-x'), 0, 'a wrong boot identity is rejected');
+  assert.deepEqual(database.outcomes('op-fenced-7'), [], 'a rejected caller reconciles nothing');
+
+  // The watermark 7 covers every strictly earlier generation: both gen 7 and
+  // gen 6 are reconciled; the current-generation intent is not.
+  assert.equal(await reconciler.runOnce(8, 'boot-b'), 2, 'all fenced earlier generations are reconciled');
+  assert.equal(database.outcomes('op-fenced-7').length, 1);
+  assert.equal(database.outcomes('op-unfenced-6').length, 1);
+
+  // No age rule: the live current-generation intent stays pending however old.
+  assert.equal(await reconciler.runOnce(8, 'boot-b'), 0, 'idempotent second pass');
+  assert.deepEqual(database.outcomes('op-live-8'), [], 'a current-generation intent is never reconciled, at any age');
+
+  // The barrier guard: run_state not running or watermark behind own generation.
+  database.control = { ...database.control, run_state: 'clean' };
+  assert.equal(await reconciler.runOnce(8, 'boot-b'), 0, 'not running: rejected');
+  database.control = { broker_generation: 9, boot_id: 'boot-b', run_state: 'running', fenced_through_generation: 7 };
+  assert.equal(await reconciler.runOnce(9, 'boot-b'), 0, 'watermark 7 < 9 - 1: rejected before the barrier completes');
   await reconciler.close();
 });
 
@@ -201,12 +257,12 @@ test('should swallow pool errors, invalid generations and readiness probes witho
   });
   // A database outage during reconciliation is best effort: the caller's
   // fail-closed decisions are its own, and this must not become another throw.
-  assert.equal(await failing.runOnce(2), 0);
-  assert.equal(await failing.runOnce(2), 0);
+  assert.equal(await failing.runOnce(2, 'boot'), 0);
+  assert.equal(await failing.runOnce(2, 'boot'), 0);
   // A generation the broker cannot name is not reconciled at all.
-  assert.equal(await failing.runOnce(-1), 0);
-  assert.equal(await failing.runOnce(1.5), 0);
-  assert.equal(await failing.runOnce(Number.NaN), 0);
+  assert.equal(await failing.runOnce(-1, 'boot'), 0);
+  assert.equal(await failing.runOnce(1.5, 'boot'), 0);
+  assert.equal(await failing.runOnce(Number.NaN, 'boot'), 0);
   await failing.close();
 
   // An empty result set, an unnamed scalar column and a text payload all read as
@@ -222,7 +278,7 @@ test('should swallow pool errors, invalid generations and readiness probes witho
       pool: { query: async () => ({ rows, rowCount: rows.length }) } as unknown as ReconcilerPool,
       log: () => {},
     });
-    assert.equal(await reconciler.runOnce(1), expected);
+    assert.equal(await reconciler.runOnce(1, 'boot'), expected);
     await reconciler.close();
   }
 });
@@ -247,7 +303,7 @@ test('should arm and clear an unref\'d 30 s timer and skip a pass it cannot attr
   // The counts are compared to each other and never to a fixed number, so the
   // test does not depend on which timers `node:test` itself holds.
   resetActiveTimers();
-  reconciler.start(() => 5);
+  reconciler.start(() => ({ brokerGeneration: 5, bootId: 'boot-5' }));
   const armedAt = process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
   assert.equal(armedAt, unrefAt,
     'the armed 30 s interval is unref\'d, exactly like a timer that cannot hold the loop open');
@@ -273,7 +329,7 @@ test('should arm and clear an unref\'d 30 s timer and skip a pass it cannot attr
   assert.deepEqual(queries, [], 'a throwing getter is skipped, not propagated');
 
   // One manual pass still works after a stop.
-  assert.equal(await reconciler.runOnce(5), 0);
+  assert.equal(await reconciler.runOnce(5, 'boot-5'), 0);
   assert.deepEqual(queries.map((query) => query.text), [reconcileSql]);
   await reconciler.close();
 });

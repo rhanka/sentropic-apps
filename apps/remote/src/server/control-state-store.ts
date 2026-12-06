@@ -49,6 +49,20 @@ export interface ControlStateSnapshot {
   /** `true` when every restrictive transition issued so far is persisted. */
   readonly persisted: boolean;
   readonly updatedAtMs: number;
+  /** r4 §4.3.8/§4.3.9: the durable fencing watermark of the last merged row. */
+  readonly fencedThroughGeneration: number;
+  /** r4: the currently claimed broker generation of the last merged row. */
+  readonly brokerGeneration: number;
+  /** r4: the boot identity of the last merged row. */
+  readonly bootId: string | null;
+  /** r4: `run_state` of the last merged row. */
+  readonly runState: string | null;
+}
+
+/** The caller identity a permissive CAS is armed with (r4 §4.3.8). */
+export interface ControlCaller {
+  readonly brokerGeneration: number;
+  readonly bootId: string;
 }
 
 export type Permitted =
@@ -93,8 +107,17 @@ export interface ControlStateStore {
   /**
    * Permissive transition: compare-and-swap on `state_generation`, clears
    * exactly one latch, refused while a restrictive transition is unpersisted.
+   * r4: the CAS is also generation-conditional — expected state generation,
+   * current broker generation, boot identity, `run_state = 'running'`, the
+   * fencing watermark covering the own generation, the targeted latch set and
+   * pinned-key eligibility are all SQL predicates.
    */
-  permit(op: RecoveryOp, expectedStateGeneration: number, currentKeyFingerprint: string): Promise<Permitted>;
+  permit(
+    op: RecoveryOp,
+    expectedStateGeneration: number,
+    currentKeyFingerprint: string,
+    caller?: ControlCaller,
+  ): Promise<Permitted>;
   /**
    * Reads the durable row again, so a latch set by another broker takes effect
    * here. Never downgrades a latch that is still unpersisted locally.
@@ -127,7 +150,8 @@ const latches = ['killed', 'quarantined', 'recovery_required'] as const;
 
 export const controlStateSelectSql =
   'select killed, quarantined, recovery_required, overlap_observed, ' +
-  'revoked_node_fingerprints, state_generation, broker_generation, boot_id, run_state, ' +
+  'revoked_node_fingerprints, state_generation, broker_generation, fenced_through_generation, ' +
+  'boot_id, run_state, ' +
   'extract(epoch from heartbeat_at) * 1000 as heartbeat_at_ms, ' +
   'extract(epoch from updated_at) * 1000 as updated_at_ms ' +
   'from remote.v1_control_state where singleton_id = true';
@@ -149,16 +173,39 @@ export const controlStateRestrictSql =
   'where singleton_id = true';
 
 /**
- * Permissive transition. Compare-and-swap on the generation captured when the
- * challenge was issued, one latch cleared, and refused while the target latch
- * is not set. Zero rows means the state moved on.
+ * r4 §4.3.8 permissive transition. The SQL predicate is necessary but not
+ * sufficient (local completion validation is also mandatory):
+ *
+ * ```sql
+ * update remote.v1_control_state
+ * set <latch> = false, state_generation = state_generation + 1, updated_at = $5
+ * where singleton_id = true
+ *   and state_generation = $1          -- CAS on the captured generation
+ *   and broker_generation = $2         -- the current claimed generation
+ *   and boot_id = $3                   -- this boot identity
+ *   and run_state = 'running'
+ *   and fenced_through_generation >= $2 - 1   -- predecessor barrier committed
+ *   and <latch> = true                 -- the targeted latch is set
+ *   and not (revoked_node_fingerprints @> array[$4::text])  -- pinned-key eligibility
+ * returning state_generation;
+ * ```
+ *
+ * Zero rows means `refused-state-changed`; the proof is spent and no local
+ * authorization is restored. No operation ever removes a revoked fingerprint.
  */
 export function controlStatePermitSql(latch: ControlLatch): string {
   return 'update remote.v1_control_state set ' +
     latch + ' = false, ' +
     'state_generation = state_generation + 1, ' +
-    'updated_at = $3::timestamptz ' +
-    'where singleton_id = true and state_generation = $1 and ' + latch + ' = true ' +
+    'updated_at = $5::timestamptz ' +
+    'where singleton_id = true ' +
+    'and state_generation = $1 ' +
+    'and broker_generation = $2 ' +
+    'and boot_id = $3 ' +
+    "and run_state = 'running' " +
+    'and fenced_through_generation >= $2 - 1 ' +
+    'and ' + latch + ' = true ' +
+    'and not (revoked_node_fingerprints @> array[$4::text]) ' +
     'returning state_generation';
 }
 
@@ -175,6 +222,7 @@ export interface ControlStateRow {
   revoked_node_fingerprints: string[] | null;
   state_generation: number | string;
   broker_generation: number | string;
+  fenced_through_generation: number | string;
   boot_id: string | null;
   run_state: 'running' | 'clean';
   heartbeat_at_ms: number | string | null;
@@ -212,6 +260,10 @@ export class InMemoryControlStateStore implements ControlStateStore {
   readonly #revoked = new Set<string>();
   #overlapObserved = false;
   #stateGeneration: number;
+  #fencedThroughGeneration: number;
+  #brokerGeneration: number;
+  #bootId: string | null;
+  #runState: string | null;
   #updatedAtMs: number;
   readonly #now: () => number;
   #dbAvailable = true;
@@ -220,6 +272,10 @@ export class InMemoryControlStateStore implements ControlStateStore {
     this.#now = options.now ?? Date.now;
     this.#updatedAtMs = options.initial?.updatedAtMs ?? this.#now();
     this.#stateGeneration = options.initial?.stateGeneration ?? 0;
+    this.#fencedThroughGeneration = options.initial?.fencedThroughGeneration ?? 0;
+    this.#brokerGeneration = options.initial?.brokerGeneration ?? 0;
+    this.#bootId = options.initial?.bootId ?? null;
+    this.#runState = options.initial?.runState ?? null;
     if (options.initial?.killed) this.#latches.killed = true;
     if (options.initial?.quarantined) this.#latches.quarantined = true;
     if (options.initial?.recoveryRequired) this.#latches.recovery_required = true;
@@ -243,6 +299,10 @@ export class InMemoryControlStateStore implements ControlStateStore {
       revokedNodeFingerprints: Object.freeze([...this.#revoked].sort()),
       persisted: this.#dbAvailable,
       updatedAtMs: this.#updatedAtMs,
+      fencedThroughGeneration: this.#fencedThroughGeneration,
+      brokerGeneration: this.#brokerGeneration,
+      bootId: this.#bootId,
+      runState: this.#runState,
     });
   }
 
@@ -276,11 +336,26 @@ export class InMemoryControlStateStore implements ControlStateStore {
     return { fenced: true, persisted: this.#dbAvailable, stateGeneration: this.#stateGeneration };
   }
 
-  async permit(op: RecoveryOp, expectedStateGeneration: number, currentKeyFingerprint: string): Promise<Permitted> {
+  async permit(
+    op: RecoveryOp,
+    expectedStateGeneration: number,
+    currentKeyFingerprint: string,
+    caller?: ControlCaller,
+  ): Promise<Permitted> {
     if (this.#revoked.has(currentKeyFingerprint)) {
       return { ok: false, reason: op === 'unquarantine' ? 'key-rotation-required' : 'public-key-revoked' };
     }
     if (!this.#dbAvailable) return { ok: false, reason: 'store-unavailable' };
+    // r4: the permissive CAS is generation-conditional in memory too.
+    if (caller !== undefined) {
+      if (this.#brokerGeneration !== caller.brokerGeneration || this.#bootId !== caller.bootId) {
+        return { ok: false, reason: 'refused-state-changed' };
+      }
+      if (this.#runState !== 'running') return { ok: false, reason: 'refused-state-changed' };
+      if (this.#fencedThroughGeneration < caller.brokerGeneration - 1) {
+        return { ok: false, reason: 'recovery-unavailable' };
+      }
+    }
     const target = permitTarget[op];
     if (!latchFlag(this.#latches, target)) return { ok: false, reason: 'invalid-state' };
     if (this.#stateGeneration !== expectedStateGeneration) return { ok: false, reason: 'refused-state-changed' };
@@ -339,6 +414,10 @@ export class PgControlStateStore implements ControlStateStore {
   readonly #revoked = new Set<string>();
   #overlapObserved = false;
   #stateGeneration = 0;
+  #fencedThroughGeneration = 0;
+  #brokerGeneration = 0;
+  #bootId: string | null = null;
+  #runState: 'running' | 'clean' | null = null;
   #updatedAtMs = 0;
   #loaded = false;
   #dbReachable = true;
@@ -375,6 +454,10 @@ export class PgControlStateStore implements ControlStateStore {
       revokedNodeFingerprints: Object.freeze([...this.#revoked].sort()),
       persisted: !this.pendingRestrictive(),
       updatedAtMs: this.#updatedAtMs,
+      fencedThroughGeneration: this.#fencedThroughGeneration,
+      brokerGeneration: this.#brokerGeneration,
+      bootId: this.#bootId,
+      runState: this.#runState,
     });
   }
 
@@ -451,11 +534,18 @@ export class PgControlStateStore implements ControlStateStore {
     return { fenced: true, persisted, stateGeneration: generation };
   }
 
-  async permit(op: RecoveryOp, expectedStateGeneration: number, currentKeyFingerprint: string): Promise<Permitted> {
+  async permit(
+    op: RecoveryOp,
+    expectedStateGeneration: number,
+    currentKeyFingerprint: string,
+    caller?: ControlCaller,
+  ): Promise<Permitted> {
     // A recovery needs a confirmed generation, a reachable database and no
-    // unpersisted restrictive transition (§4.3.8, §4.3.9).
+    // unpersisted restrictive transition (§4.3.8, §4.3.9). r4: without the
+    // caller's generation/boot identity the CAS cannot be armed at all.
     if (this.pendingRestrictive()) return { ok: false, reason: 'recovery-unavailable' };
     if (!this.#dbReachable || !this.#loaded) return { ok: false, reason: 'store-unavailable' };
+    if (caller === undefined) return { ok: false, reason: 'recovery-unavailable' };
     const target = permitTarget[op];
     if (this.#revoked.has(currentKeyFingerprint)) {
       return { ok: false, reason: op === 'unquarantine' ? 'key-rotation-required' : 'public-key-revoked' };
@@ -463,13 +553,19 @@ export class PgControlStateStore implements ControlStateStore {
     try {
       const result = await this.#pool.query<{ state_generation: number | string }>(
         controlStatePermitSql(target),
-        [expectedStateGeneration, this.#updatedAtMs, new Date(this.#now()).toISOString()],
+        [
+          expectedStateGeneration,
+          caller.brokerGeneration,
+          caller.bootId,
+          currentKeyFingerprint,
+          new Date(this.#now()).toISOString(),
+        ],
       );
       const row = result.rows[0];
       if (!row) {
-        // Zero rows: either the captured generation is stale (a restrictive
-        // transition moved it — the latch is still set) or the latch this
-        // ceremony clears is already clear.
+        // Zero rows: the captured generation, the caller generation/boot, the
+        // run state, the watermark, the latch or the key eligibility failed.
+        // A restrictive transition moved the state: refused-state-changed.
         const refreshed = await this.#read();
         if (refreshed && this.#latches[target]) return { ok: false, reason: 'refused-state-changed' };
         return { ok: false, reason: 'invalid-state' };
@@ -514,6 +610,10 @@ export class PgControlStateStore implements ControlStateStore {
         for (const fp of row.revoked_node_fingerprints ?? []) this.#revoked.add(fp);
         for (const fp of pending.revoked) this.#revoked.add(fp);
         this.#stateGeneration = Math.max(this.#stateGeneration, toNumber(row.state_generation));
+        this.#fencedThroughGeneration = Math.max(this.#fencedThroughGeneration, toNumber(row.fenced_through_generation));
+        this.#brokerGeneration = Math.max(this.#brokerGeneration, toNumber(row.broker_generation));
+        this.#bootId = row.boot_id ?? this.#bootId;
+        this.#runState = row.run_state ?? this.#runState;
         this.#updatedAtMs = toNumber(row.updated_at_ms) || this.#now();
       } else {
         this.#updatedAtMs = this.#now();

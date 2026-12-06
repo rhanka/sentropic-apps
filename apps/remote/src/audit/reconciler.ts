@@ -15,7 +15,13 @@ import pg from 'pg';
  * mutating frame. A crashed operation stays unknown to the browser, and any new
  * attempt is a new user action under a new `opId`.
  */
-export const reconcileSql = 'select audit.reconcile_unmatched_intents($1)';
+/**
+ * r4 M6: the frozen two-argument signature. The function validates the caller
+ * against the current generation/boot row, obtains the fencing watermark from
+ * that row and reconciles only strictly earlier fenced generations. There is no
+ * age-based live-generation reconciliation.
+ */
+export const reconcileSql = 'select audit.reconcile_unmatched_intents($1, $2)';
 
 /** How often the boot claim is followed by a reconciliation pass. */
 const defaultIntervalMs = 30_000;
@@ -43,20 +49,27 @@ export interface AuditReconcilerOptions {
   readonly intervalMs?: number;
 }
 
+/** The caller identity a reconciliation pass is attributed to (r4 M6). */
+export interface ReconcilerCaller {
+  readonly brokerGeneration: number;
+  readonly bootId: string;
+}
+
 export interface AuditReconciler {
   /**
-   * Runs one reconciliation pass for `brokerGeneration` and returns the number
-   * of outcome rows the restricted function inserted. Never throws: an
-   * unreachable database, a missing function or a bad generation returns `0`,
+   * Runs one reconciliation pass for `(brokerGeneration, bootId)` and returns
+   * the number of outcome rows the restricted function inserted. Never throws:
+   * an unreachable database, a rejected caller or a bad identity returns `0`,
    * and the caller's fail-closed decisions stay its own.
    */
-  runOnce(brokerGeneration: number): Promise<number>;
+  runOnce(brokerGeneration: number, bootId: string): Promise<number>;
   /**
    * Arms the reconciliation timer. The timer is `unref`'d, so it never keeps the
    * process alive on its own. A pass is skipped while the broker cannot name its
-   * generation: reconciliation for an unknown generation would be meaningless.
+   * generation and boot identity: reconciliation for an unknown caller would be
+   * meaningless (and the function would reject it anyway).
    */
-  start(getBrokerGeneration: () => number | undefined): void;
+  start(getCaller: () => ReconcilerCaller | undefined): void;
   /** Clears the timer. Idempotent. */
   stop(): void;
   /** Stops the timer and releases the pool. Idempotent. */
@@ -103,22 +116,27 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
   // the load on a database that is already struggling.
   let running: Promise<number> | undefined;
 
-  async function reconcile(brokerGeneration: number): Promise<number> {
-    if (!Number.isSafeInteger(brokerGeneration) || brokerGeneration < 0) return 0;
+  async function reconcile(caller: ReconcilerCaller): Promise<number> {
+    if (!Number.isSafeInteger(caller.brokerGeneration) || caller.brokerGeneration < 0) return 0;
+    if (typeof caller.bootId !== 'string' || caller.bootId.length === 0) return 0;
     try {
-      const result = await pool.query(reconcileSql, [brokerGeneration]);
+      const result = await pool.query(reconcileSql, [caller.brokerGeneration, caller.bootId]);
       return insertedCount(result ?? { rows: [] });
     } catch {
-      // Audit-only and best-effort: a failed pass is retried by the next tick,
-      // and nothing is forwarded, replayed or un-fenced by this failure.
+      // Audit-only and best-effort: a failed or rejected pass is retried by the
+      // next tick, and nothing is forwarded, replayed or un-fenced by it.
       return 0;
     }
   }
 
-  function currentGeneration(getBrokerGeneration: () => number | undefined): number | undefined {
+  function currentCaller(getCaller: () => ReconcilerCaller | undefined): ReconcilerCaller | undefined {
     try {
-      const value = getBrokerGeneration();
-      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+      const value = getCaller();
+      if (value === undefined) return undefined;
+      if (typeof value.brokerGeneration === 'number' && Number.isSafeInteger(value.brokerGeneration) &&
+          value.brokerGeneration >= 0 && typeof value.bootId === 'string' && value.bootId.length > 0) {
+        return value;
+      }
       return undefined;
     } catch {
       return undefined;
@@ -126,22 +144,22 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
   }
 
   return {
-    runOnce(brokerGeneration: number): Promise<number> {
-      const pass = reconcile(brokerGeneration);
+    runOnce(brokerGeneration: number, bootId: string): Promise<number> {
+      const pass = reconcile({ brokerGeneration, bootId });
       running = pass;
       return pass.finally(() => {
         if (running === pass) running = undefined;
       });
     },
 
-    start(getBrokerGeneration: () => number | undefined): void {
+    start(getCaller: () => ReconcilerCaller | undefined): void {
       if (timer || closed) return;
       timer = setInterval(() => {
         // Never a mutating frame: the pass only executes the restricted,
         // insert-only reconciliation function.
-        const generation = currentGeneration(getBrokerGeneration);
-        if (generation === undefined) return;
-        void reconcile(generation);
+        const caller = currentCaller(getCaller);
+        if (caller === undefined) return;
+        void reconcile(caller);
       }, intervalMs);
       // Reconciliation must not keep the process alive on its own.
       timer.unref();

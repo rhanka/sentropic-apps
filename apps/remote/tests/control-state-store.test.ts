@@ -27,9 +27,10 @@ function createFakeControlPool() {
     overlap_observed: false,
     revoked_node_fingerprints: [],
     state_generation: 0,
-    broker_generation: 0,
-    boot_id: null,
-    run_state: 'clean',
+    broker_generation: 1,
+    fenced_through_generation: 1,
+    boot_id: 'boot-1',
+    run_state: 'running',
     heartbeat_at_ms: null,
     updated_at_ms: 1_700_000_000_000,
   };
@@ -62,10 +63,21 @@ function createFakeControlPool() {
       }
       if (sql.startsWith('update remote.v1_control_state set ') && sql.includes('= false')) {
         if (!tableExists) throw new Error('relation does not exist');
-        // Permissive CAS: WHERE state_generation = $1 AND <latch> = true.
-        const [expectedGeneration] = values as [number];
+        // r4 permissive CAS: $1 expected state generation, $2 caller broker
+        // generation, $3 caller boot id, $4 pinned fingerprint, $5 updated_at.
+        // Every predicate of controlStatePermitSql is enforced here.
+        const [expectedGeneration, callerGeneration, callerBootId, pinnedKey] = values as [
+          number, number, string, string,
+        ];
         const latch = (sql.match(/set (\w+) = false/u)?.[1] ?? '') as 'killed' | 'quarantined' | 'recovery_required';
-        if (Number(row.state_generation) === expectedGeneration && row[latch]) {
+        const keyRevoked = (row.revoked_node_fingerprints ?? []).includes(pinnedKey);
+        if (Number(row.state_generation) === expectedGeneration &&
+            Number(row.broker_generation) === callerGeneration &&
+            row.boot_id === callerBootId &&
+            row.run_state === 'running' &&
+            Number(row.fenced_through_generation) >= callerGeneration - 1 &&
+            row[latch] === true &&
+            !keyRevoked) {
           row = { ...row, [latch]: false, state_generation: Number(row.state_generation) + 1 };
           return { rows: [{ state_generation: row.state_generation }], rowCount: 1 };
         }
@@ -106,6 +118,8 @@ test('should fence in 0 ms during a DB outage, persist on recovery, CAS per latc
 
   const store = new PgControlStateStore({ pool: fake.pool, now: () => now, retryMs: 25 });
   t.after(() => store.close());
+  // r4: the permissive CAS is armed with the caller's (generation, boot) pair.
+  const caller = { brokerGeneration: 1, bootId: 'boot-1' };
 
   // Schema missing -> fails closed.
   assert.equal(await store.schemaCompatible(), false);
@@ -129,7 +143,7 @@ test('should fence in 0 ms during a DB outage, persist on recovery, CAS per latc
   assert.equal(store.pendingRestrictive(), true);
   assert.equal(store.isKeyRevoked(keyA), true);
   // A permissive transition is refused while the restrictive one is unpersisted.
-  assert.deepEqual(await store.permit('reactivate', gen0 + 1, keyB), { ok: false, reason: 'recovery-unavailable' });
+  assert.deepEqual(await store.permit('reactivate', gen0 + 1, keyB, caller), { ok: false, reason: 'recovery-unavailable' });
 
   // DB recovers: the background retry commits the latch and the revocation.
   fake.setDbDown(false);
@@ -150,9 +164,29 @@ test('should fence in 0 ms during a DB outage, persist on recovery, CAS per latc
 
   // CAS: a stale generation is refused; the revoked key is refused; the right
   // generation with a fresh key clears exactly the killed latch.
-  assert.deepEqual(await restarted.permit('reactivate', gen1 - 1, keyB), { ok: false, reason: 'refused-state-changed' });
-  assert.deepEqual(await restarted.permit('reactivate', gen1, keyA), { ok: false, reason: 'public-key-revoked' });
-  assert.deepEqual(await restarted.permit('reactivate', gen1, keyB), { ok: true, stateGeneration: gen1 + 1 });
+  assert.deepEqual(await restarted.permit('reactivate', gen1 - 1, keyB, caller), { ok: false, reason: 'refused-state-changed' });
+  assert.deepEqual(await restarted.permit('reactivate', gen1, keyA, caller), { ok: false, reason: 'public-key-revoked' });
+  assert.deepEqual(await restarted.permit('reactivate', gen1, keyB, caller), { ok: true, stateGeneration: gen1 + 1 });
+  // r4: the CAS is generation-conditional — a wrong caller generation or boot
+  // identity matches no row even with the right state generation and latch.
+  await restarted.restrict('killed', { reason: 'owner-kill' });
+  const genSt = restarted.snapshot().stateGeneration;
+  assert.deepEqual(
+    await restarted.permit('reactivate', genSt, keyB, { brokerGeneration: 99, bootId: 'boot-1' }),
+    { ok: false, reason: 'refused-state-changed' }, 'a superseded caller generation is refused');
+  assert.deepEqual(
+    await restarted.permit('reactivate', genSt, keyB, { brokerGeneration: 1, bootId: 'boot-other' }),
+    { ok: false, reason: 'refused-state-changed' }, 'a foreign boot identity is refused');
+  assert.deepEqual(
+    await restarted.permit('reactivate', genSt, keyB, { brokerGeneration: 1, bootId: 'boot-1' }),
+    { ok: true, stateGeneration: genSt + 1 }, 'the current caller clears exactly the killed latch');
+  // Without a caller identity the CAS cannot be armed at all.
+  await restarted.restrict('killed', { reason: 'owner-kill' });
+  const genNoCaller = restarted.snapshot().stateGeneration;
+  assert.deepEqual(
+    await restarted.permit('reactivate', genNoCaller, keyB),
+    { ok: false, reason: 'recovery-unavailable' }, 'no caller identity: no permissive transition');
+  await restarted.permit('reactivate', genNoCaller, keyB, caller);
   assert.equal(restarted.isOperational(), true);
   assert.equal(restarted.isKeyRevoked(keyA), true);
   // The revoked fingerprint is never removed by any transition.
@@ -170,14 +204,14 @@ test('should fence in 0 ms during a DB outage, persist on recovery, CAS per latc
   const gen2 = restarted.snapshot().stateGeneration;
   // Unquarantine on the burned key needs a rotation; on a fresh key it clears
   // exactly the quarantined latch and leaves the revoked list untouched.
-  assert.deepEqual(await restarted.permit('unquarantine', gen2, keyB), { ok: false, reason: 'key-rotation-required' });
+  assert.deepEqual(await restarted.permit('unquarantine', gen2, keyB, caller), { ok: false, reason: 'key-rotation-required' });
   const keyC = computeKeyFingerprint(generateKeyPairSync('ed25519').publicKey);
-  assert.deepEqual(await restarted.permit('unquarantine', gen2, keyC), { ok: true, stateGeneration: gen2 + 1 });
+  assert.deepEqual(await restarted.permit('unquarantine', gen2, keyC, caller), { ok: true, stateGeneration: gen2 + 1 });
   assert.equal(restarted.isOperational(), true);
   assert.deepEqual(restarted.snapshot().revokedNodeFingerprints, [keyA, keyB].sort());
   // Clearing one latch never clears another: kill again, then unquarantine is
   // refused as invalid-state because the quarantined latch is already clear.
   await restarted.restrict('killed', { reason: 'owner-kill' });
   const gen3 = restarted.snapshot().stateGeneration;
-  assert.deepEqual(await restarted.permit('unquarantine', gen3, keyC), { ok: false, reason: 'invalid-state' });
+  assert.deepEqual(await restarted.permit('unquarantine', gen3, keyC, caller), { ok: false, reason: 'invalid-state' });
 });
