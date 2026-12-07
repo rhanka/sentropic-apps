@@ -1,7 +1,22 @@
 // CP3a: fail-closed assembly of LST1/LST2 head records into thread rows (D12 §4.5).
-import { isDeepStrictEqual } from 'node:util';
+// No node builtins: the shell bundles this module for the browser (CP3b's list()).
 import type { CanonicalChainRecord } from '@sentropic/comments';
 import { pageResource, type D12Ctx } from './validate-d12.ts';
+
+// Same semantics as node:util isDeepStrictEqual for the plain JSON-shaped
+// resource/scope values compared here (primitives, arrays, plain objects).
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((value, index) => deepEqual(value, b[index]));
+  }
+  const aKeys = Object.keys(a).sort();
+  const bKeys = Object.keys(b).sort();
+  return aKeys.length === bKeys.length && aKeys.every((key, index) =>
+    key === bKeys[index] && deepEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
+}
 
 export type CommentsHead = CanonicalChainRecord;
 
@@ -44,7 +59,7 @@ function sectionOf(annotation: AnnotationHead | null, ownPage: ReturnType<typeof
   if (!annotation || !Array.isArray(annotation.secondary) || annotation.secondary.length !== 0) return null;
   if (!Array.isArray(annotation.visualAnchors) || annotation.visualAnchors.length !== 1) return null;
   const anchor = annotation.visualAnchors[0]?.anchor;
-  if (!anchor || anchor.kind !== 'ui' || typeof anchor.surfaceKey !== 'string' || !isDeepStrictEqual(anchor.resource, ownPage)) return null;
+  if (!anchor || anchor.kind !== 'ui' || typeof anchor.surfaceKey !== 'string' || !deepEqual(anchor.resource, ownPage)) return null;
   return anchor.surfaceKey;
 }
 
