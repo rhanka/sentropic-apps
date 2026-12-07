@@ -57,6 +57,22 @@ Edge TLS uses one certificate Secret per tier, referenced by name only:
 `remote-preprod-tls` for the preprod host and `remote-prod-tls` for the prod
 host, both issued by cert-manager with `letsencrypt-prod` DNS-01.
 
+- Server-lot configuration (site-login and the verified clock bound). Each
+  overlay stages `REMOTE_AUTH_ALLOWED_USER_IDS` (the tier owner) and
+  `REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS` (`/auth/step-up/done`); the
+  startup contract requires the allowlist to contain the tier owner and the
+  return paths to contain the done page. `REMOTE_OIDC_REDIRECT_URI` stays
+  `${REMOTE_PUBLIC_ORIGIN}/auth/callback` per tier, as the site-login wiring
+  requires. The secret files for `REMOTE_OIDC_CLIENT_SECRET_REF` and
+  `REMOTE_SESSION_KEY_REF` are the inventoried `remote-oidc` and
+  `remote-session` Secrets (names only, never values). No rotation is
+  staged: `REMOTE_PREVIOUS_SESSION_KEY_REF` is unset and no previous-key
+  Secret exists; a rotation adds both together and the receipt names them.
+- `REMOTE_UTC_ERROR_BOUND_MS` is intentionally unset: no synchronization
+  source is verified for either tier yet, and the server refuses to boot
+  without a whole-millisecond bound in 1..250. The deploy therefore fails closed until the platform confirms, per tier, the bound value and the synchronization source it was verified against. The receipt must confirm
+  both before the workload is treated as bootable.
+
 - The pre-install migration Job runs with no service-account token
   (`automountServiceAccountToken: false`) and authenticates to PostgreSQL as
   the migration identity named by `remote-db-migration`. The receipt must

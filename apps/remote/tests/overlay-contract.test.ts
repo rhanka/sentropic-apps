@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -105,6 +105,20 @@ function violations(resources, namespace: string): string[] {
     problems.push('the schema-owning migration credential must not be mounted on the app pod');
   }
 
+  // Server-lot site-login wiring: the login allowlist must contain the tier
+  // owner and the step-up return paths must contain the done page; the
+  // redirect must stay the tier origin callback the wiring requires.
+  const owner = config?.data?.REMOTE_OWNER_USER_ID;
+  if (!(config?.data?.REMOTE_AUTH_ALLOWED_USER_IDS ?? '').split(',').includes(owner)) {
+    problems.push('the site-login allowlist must include the tier owner');
+  }
+  if (!(config?.data?.REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS ?? '').split(',').includes('/auth/step-up/done')) {
+    problems.push('the step-up return paths must include the done page');
+  }
+  if (config?.data?.REMOTE_OIDC_REDIRECT_URI !== (config?.data?.REMOTE_PUBLIC_ORIGIN ?? '') + '/auth/callback') {
+    problems.push('the OIDC redirect must equal the tier origin callback');
+  }
+
   if (!Number.isInteger(pod?.terminationGracePeriodSeconds) ||
       pod.terminationGracePeriodSeconds < 1 || pod.terminationGracePeriodSeconds > 30) {
     problems.push('termination grace must be between 1 and 30 seconds');
@@ -185,6 +199,22 @@ function checkOverlay(resources, tier: string, namespace: string, origin: string
     }
   }
   const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]));
+  // Server-lot site-login wiring and the verified clock bound. The overlays
+  // stage the allowlists explicitly; the bound stays unset until the
+  // platform documents its synchronization source, and the server refuses
+  // to boot without it — so the deploy fails closed by construction. No
+  // rotation is staged either.
+  const merged: Record<string, string | undefined> = { ...config.data, ...env };
+  assert.deepEqual(merged.REMOTE_AUTH_ALLOWED_USER_IDS?.split(','), [merged.REMOTE_OWNER_USER_ID],
+    'the login allowlist stages the tier owner');
+  assert.deepEqual(merged.REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS?.split(','), ['/auth/step-up/done'],
+    'the step-up return paths stage the done page');
+  assert.equal(merged.REMOTE_OIDC_REDIRECT_URI, origin + '/auth/callback',
+    'the redirect stays the tier origin callback the site-login wiring requires');
+  assert.ok(!('REMOTE_UTC_ERROR_BOUND_MS' in merged),
+    'the clock bound stays unset until the platform documents its sync source');
+  assert.ok(!('REMOTE_PREVIOUS_SESSION_KEY_REF' in merged),
+    'no rotation is staged');
   // The pre-deploy Job keeps the schema-owning credential: only the app pod is
   // forbidden from mounting it.
   const job = resources.find(({ kind }) => kind === 'Job');
@@ -206,6 +236,9 @@ function checkOverlay(resources, tier: string, namespace: string, origin: string
   assert.equal(startup.meshId, 'remote-' + tier);
   assert.equal(startup.publicOrigin, origin);
   assert.equal(startup.oidcRedirectUri, origin + '/auth/callback');
+  assert.deepEqual(startup.authAllowedUserIds, [startup.ownerUserId]);
+  assert.deepEqual(startup.authAllowedStepUpReturnPaths, ['/auth/step-up/done']);
+  assert.equal(startup.utcErrorBoundMs, undefined);
 }
 
 for (const [tier, origin] of Object.entries(tiers)) {
@@ -231,3 +264,21 @@ for (const { change, violation } of negativeFixtures) {
     assert.deepEqual(violations(resources, namespace), [violation]);
   });
 }
+
+test('the platform request stages the server-lot configuration and the open clock-bound item', () => {
+  const requestDir = new URL('../deploy/requests/', import.meta.url);
+  const names = readdirSync(requestDir);
+  assert.equal(names.length, 1, 'exactly one platform request is staged');
+  const request = readFileSync(new URL(names[0], requestDir), 'utf8');
+  for (const key of ['REMOTE_AUTH_ALLOWED_USER_IDS', 'REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS',
+    'REMOTE_OIDC_REDIRECT_URI', 'REMOTE_OIDC_CLIENT_SECRET_REF', 'REMOTE_SESSION_KEY_REF',
+    'REMOTE_PREVIOUS_SESSION_KEY_REF', 'REMOTE_UTC_ERROR_BOUND_MS']) {
+    assert.ok(request.includes('`' + key + '`'), 'the request must stage ' + key);
+  }
+  // The bound is the open item: unset in the overlays, documented here with
+  // the evidence the receipt must confirm before the workload can boot.
+  for (const marker of ['synchronization source', 'fails closed', 'receipt must confirm',
+    '1..250', 'never values']) {
+    assert.ok(request.includes(marker), 'the request must carry the open bound item: ' + marker);
+  }
+});

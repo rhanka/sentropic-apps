@@ -24,6 +24,18 @@ export const negativeFixtures = [
     change: ({ service }) => { service.spec.ports.push({ name: 'admin', port: 80, targetPort: 'health' }); },
   },
   {
+    violation: 'the site-login allowlist must include the tier owner',
+    change: ({ config }) => { config.data.REMOTE_AUTH_ALLOWED_USER_IDS = 'someone-else'; },
+  },
+  {
+    violation: 'the step-up return paths must include the done page',
+    change: ({ config }) => { config.data.REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS = '/elsewhere'; },
+  },
+  {
+    violation: 'the OIDC redirect must equal the tier origin callback',
+    change: ({ config }) => { config.data.REMOTE_OIDC_REDIRECT_URI = 'https://remote.sent-tech.ca/auth/callback'; },
+  },
+  {
     violation: 'MMDB is forbidden',
     change: ({ config }) => { config.data.REMOTE_GEOIP_FILE = '/opt/remote/asn.mmdb'; },
   },

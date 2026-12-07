@@ -13,6 +13,8 @@ const secretReferenceKeys = [
   'REMOTE_PINNED_NODE_PUBLIC_KEY_REF',
 ] as const;
 
+const optionalSecretReferenceKeys = ['REMOTE_PREVIOUS_SESSION_KEY_REF'] as const;
+
 const configKeys = new Set([
   'REMOTE_PUBLIC_ORIGIN',
   'REMOTE_MESH_ID',
@@ -27,7 +29,11 @@ const configKeys = new Set([
   'REMOTE_MAX_STEP_UP_PROOF_AGE',
   'REMOTE_EDGE_CLIENT_IP_MODE',
   'REMOTE_AUDIT_BACKEND',
+  'REMOTE_AUTH_ALLOWED_USER_IDS',
+  'REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS',
+  'REMOTE_UTC_ERROR_BOUND_MS',
   ...secretReferenceKeys,
+  ...optionalSecretReferenceKeys,
 ]);
 
 /**
@@ -35,7 +41,10 @@ const configKeys = new Set([
  * references stay optional and are ignored when supplied, so a deployment can
  * carry both without the inactive one failing startup.
  */
-type SecretReferences = Readonly<Partial<Record<(typeof secretReferenceKeys)[number], string>>>;
+type SecretReferences = Readonly<Partial<Record<
+  (typeof secretReferenceKeys)[number] | (typeof optionalSecretReferenceKeys)[number],
+  string
+>>>;
 
 /** The deployment uses PostgreSQL; the code supports both append transports. */
 export type AuditBackend = 'postgres' | 'http';
@@ -87,6 +96,20 @@ export interface RemoteConfig extends RemoteAuthorityBinding {
   readonly edgeClientIpMode: 'unavailable';
   readonly audit: AuditBinding;
   readonly secretRefs: SecretReferences;
+  /**
+   * Server-lot site-login wiring: the login allowlist (always containing
+   * the owner) and the accepted step-up `returnTo` paths (always containing
+   * the done page). Defaults mirror the server branch composition root.
+   */
+  readonly authAllowedUserIds: readonly string[];
+  readonly authAllowedStepUpReturnPaths: readonly string[];
+  /**
+   * Operator-verified UTC error bound in milliseconds. Unset here means the
+   * platform has not confirmed a synchronization source yet: the server
+   * branch composition root refuses to boot without a bound in 1..250, so
+   * the deploy fails closed until the platform provides one per tier.
+   */
+  readonly utcErrorBoundMs: number | undefined;
 }
 
 const secretReferenceName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
@@ -184,6 +207,67 @@ function readMaxStepUpProofAge(env: Environment): number {
 }
 
 /**
+ * The step-up ceremony done page. Server-owned: the server branch owns the
+ * ceremony entry point and requires the allowlist to contain this path.
+ */
+const stepUpDonePath = '/auth/step-up/done';
+
+function readCsvList(env: Environment, key: string): string[] | undefined {
+  const raw = env[key];
+  if (raw === undefined) return undefined;
+  const items = raw.split(',').map((part) => part.trim()).filter((part) => part.length > 0);
+  if (items.length === 0 || items.some((item) => /[\s\x00-\x1f\x7f]/u.test(item))) {
+    invalid(key, 'must be a nonempty comma-separated list without whitespace');
+  }
+  return items;
+}
+
+/**
+ * Server-lot site-login allowlists. Both are optional and default to the
+ * server branch values (the owner alone; the done page alone), but when
+ * staged they must still contain the owner and the done page.
+ */
+function readSiteLoginAllowlists(env: Environment, ownerUserId: string): {
+  allowedUserIds: readonly string[];
+  allowedStepUpReturnPaths: readonly string[];
+} {
+  const allowedUserIds = readCsvList(env, 'REMOTE_AUTH_ALLOWED_USER_IDS') ?? [ownerUserId];
+  if (!allowedUserIds.includes(ownerUserId)) {
+    invalid('REMOTE_AUTH_ALLOWED_USER_IDS', 'must include REMOTE_OWNER_USER_ID');
+  }
+  const allowedStepUpReturnPaths =
+    readCsvList(env, 'REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS') ?? [stepUpDonePath];
+  for (const path of allowedStepUpReturnPaths) {
+    if (!path.startsWith('/')) invalid('REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS', 'must be exact pathnames');
+  }
+  if (!allowedStepUpReturnPaths.includes(stepUpDonePath)) {
+    invalid('REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS', 'must include ' + stepUpDonePath);
+  }
+  return {
+    allowedUserIds: Object.freeze([...allowedUserIds]),
+    allowedStepUpReturnPaths: Object.freeze([...allowedStepUpReturnPaths]),
+  };
+}
+
+/**
+ * Operator-verified UTC error bound in whole milliseconds, 1..250. Absent
+ * until the platform confirms a synchronization source per tier; the
+ * server branch refuses to boot without it, so absence fails closed.
+ */
+function readUtcErrorBoundMs(env: Environment): number | undefined {
+  const raw = env.REMOTE_UTC_ERROR_BOUND_MS;
+  if (raw === undefined) return undefined;
+  if (!/^[0-9]+$/u.test(raw)) {
+    invalid('REMOTE_UTC_ERROR_BOUND_MS', 'must be a whole number of milliseconds from 1 to 250');
+  }
+  const boundMs = Number(raw);
+  if (!Number.isSafeInteger(boundMs) || boundMs < 1 || boundMs > 250) {
+    invalid('REMOTE_UTC_ERROR_BOUND_MS', 'must be a whole number of milliseconds from 1 to 250');
+  }
+  return boundMs;
+}
+
+/**
  * The single owner allowlist and the pinned node the lot is scoped to. Both are
  * configuration, never credentials: the public key itself stays a secret file.
  */
@@ -277,7 +361,7 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
   const ownKeys = audit.backend === 'postgres'
     ? new Set<string>(['REMOTE_AUDIT_DB_URL_REF'])
     : new Set<string>(['REMOTE_AUDIT_APPEND_URL_REF', 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF']);
-  const secretRefs: Partial<Record<(typeof secretReferenceKeys)[number], string>> = {};
+  const secretRefs: SecretReferences = {};
   for (const key of secretReferenceKeys) {
     if (auditBackendKeys.has(key) && !ownKeys.has(key)) {
       // The inactive backend's refs are optional and enter no binding.
@@ -289,6 +373,19 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
     }
     secretRefs[key] = requiredName(env, key);
   }
+  // Rotation only: the previous session-key reference is optional, accepted
+  // only as a lowercase reference name, and enters no binding unless staged.
+  const previousSessionKeyRef = env.REMOTE_PREVIOUS_SESSION_KEY_REF;
+  if (previousSessionKeyRef !== undefined) {
+    if (!secretReferenceName.test(previousSessionKeyRef)) {
+      invalid('REMOTE_PREVIOUS_SESSION_KEY_REF', 'must be a lowercase secret reference name when supplied');
+    }
+    secretRefs.REMOTE_PREVIOUS_SESSION_KEY_REF = previousSessionKeyRef;
+  }
+
+  // Server-lot site-login wiring and verified clock bound.
+  const { allowedUserIds, allowedStepUpReturnPaths } = readSiteLoginAllowlists(env, ownerUserId);
+  const utcErrorBoundMs = readUtcErrorBoundMs(env);
 
   return Object.freeze({
     serviceId: 'remote',
@@ -308,5 +405,8 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
     edgeClientIpMode,
     audit,
     secretRefs: Object.freeze(secretRefs),
+    authAllowedUserIds: allowedUserIds,
+    authAllowedStepUpReturnPaths: allowedStepUpReturnPaths,
+    utcErrorBoundMs,
   });
 }

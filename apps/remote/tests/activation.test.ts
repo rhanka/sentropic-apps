@@ -34,6 +34,52 @@ test('should reject removed scoring and salt keys even when empty', () => {
   }
 });
 
+test('should default the server-lot site-login allowlists and leave the clock bound unset', () => {
+  const config = readRemoteConfig(preprodConfig);
+  assert.deepEqual(config.authAllowedUserIds, ['owner']);
+  assert.deepEqual(config.authAllowedStepUpReturnPaths, ['/auth/step-up/done']);
+  assert.equal(config.utcErrorBoundMs, undefined);
+  assert.equal(config.secretRefs.REMOTE_PREVIOUS_SESSION_KEY_REF, undefined);
+});
+
+test('should accept staged server-lot allowlists, rotation ref and bound', () => {
+  const config = readRemoteConfig({
+    ...preprodConfig,
+    REMOTE_AUTH_ALLOWED_USER_IDS: 'owner,owner-2',
+    REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS: '/auth/step-up/done,/auth/other',
+    REMOTE_PREVIOUS_SESSION_KEY_REF: 'preprod-session-previous',
+    REMOTE_UTC_ERROR_BOUND_MS: '250',
+  });
+  assert.deepEqual(config.authAllowedUserIds, ['owner', 'owner-2']);
+  assert.deepEqual(config.authAllowedStepUpReturnPaths, ['/auth/step-up/done', '/auth/other']);
+  assert.equal(config.secretRefs.REMOTE_PREVIOUS_SESSION_KEY_REF, 'preprod-session-previous');
+  assert.equal(config.utcErrorBoundMs, 250);
+});
+
+test('should reject server-lot allowlists that drop the owner or the done page', () => {
+  for (const [key, value] of [
+    ['REMOTE_AUTH_ALLOWED_USER_IDS', 'someone-else'],
+    ['REMOTE_AUTH_ALLOWED_USER_IDS', ''],
+    ['REMOTE_AUTH_ALLOWED_USER_IDS', 'own er'],
+    ['REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS', '/elsewhere'],
+    ['REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS', 'auth/step-up/done'],
+    ['REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS', ''],
+  ] as const) {
+    assert.throws(() => readRemoteConfig({ ...preprodConfig, [key]: value }), new RegExp(key));
+  }
+});
+
+test('should reject a malformed clock bound or rotation ref', () => {
+  for (const value of ['0', '251', '', '250.0', ' 250', '+250']) {
+    assert.throws(() => readRemoteConfig({ ...preprodConfig, REMOTE_UTC_ERROR_BOUND_MS: value }),
+      /REMOTE_UTC_ERROR_BOUND_MS/);
+  }
+  for (const value of ['Preprod-Session-Previous', 'preprod_session', '']) {
+    assert.throws(() => readRemoteConfig({ ...preprodConfig, REMOTE_PREVIOUS_SESSION_KEY_REF: value }),
+      /REMOTE_PREVIOUS_SESSION_KEY_REF/);
+  }
+});
+
 test('should require compatible tier and OIDC bindings and keep the trusted-proxy mode gated', () => {
   for (const [key, value] of [
     ['REMOTE_MESH_ID', 'remote-prod'],
