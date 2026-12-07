@@ -210,6 +210,7 @@ test('two pods opening an unhealed v1 database at once both heal it exactly once
     const second = openPagesComments(witnessEnv(databaseUrl), witnessPorts, { clock: { now: () => 1717000000123 } });
     try {
       const [one, two] = await Promise.all([first.opened, second.opened]);
+      assert.ok(one && two);
       assert.ok(one.storageRoot && two.storageRoot);
     } finally { await first.close(); await second.close(); }
 
@@ -267,14 +268,16 @@ test('a runtime role without CREATE fails the heal clearly and writes nothing',
     const scope = { tenantId: 'pages-preprod', workspaceId: `personal:${principalId}` };
     const page = {
       scope, resource: { scope, namespace: 'artifacts', kind: 'artifact', id: artifactId },
-      principal: principalId, consented: true, canComment: true, pageId: artifactId,
+      principal: principalId, consented: true, canComment: true, pageId: artifactId, releaseId: randomUUID(),
       withContext: async <T>(run: () => Promise<T>) => run(),
     };
     const authority = { open: async () => page, labels: async () => ({}) };
     const comments = openPagesComments(witnessEnv(limitedUrl.href), witnessPorts,
       { clock: { now: () => 1717000000123 }, authority });
     t.after(comments.close);
-    await assert.rejects(comments.opened, (error: unknown) => (error as { code?: string }).code === '42501');
+    const opened = comments.opened;
+    assert.ok(opened, 'enabled comments must retain the opened runtime');
+    await assert.rejects(opened, (error: unknown) => (error as { code?: string }).code === '42501');
 
     // Through the mount, the failure is a 503 carrying the specific cause and
     // a structured log line — never a message, body or token.
@@ -312,7 +315,9 @@ test('a read-only runtime never heals and serves from a pre-healed database',
     t.after(readOnly.close);
     // The storage open reads the missing receipts table (42P01, wrapped by
     // the storage layer with its sqlState preserved).
-    await assert.rejects(readOnly.opened, (error: unknown) => {
+    const readonlyOpened = readOnly.opened;
+    assert.ok(readonlyOpened, 'enabled comments must retain the opened runtime');
+    await assert.rejects(readonlyOpened, (error: unknown) => {
       const failure = error as { code?: string; sqlState?: string };
       return failure.code === '42P01' || failure.sqlState === '42P01';
     });
@@ -324,5 +329,6 @@ test('a read-only runtime never heals and serves from a pre-healed database',
       { readOnly: true, clock: { now: () => 1717000000123 } });
     t.after(again.close);
     const runtime = await again.opened;
+    assert.ok(runtime);
     assert.ok(runtime.storageRoot);
   });
