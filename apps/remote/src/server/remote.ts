@@ -118,8 +118,11 @@ export function createRemoteServer<Router>(options: Options<Router>) {
     /** §4.3.9: re-read durable state and republish `conn.state`; closes the trunk on a latch. */
     refreshConnState: () => broker.refreshConnState(),
     closeTrunk: () => broker.closeTrunk(),
-    /** §2.4 phase 1/3: the recovery challenge exchange lives on the broker. */
-    takeRecoveryChallenge: (id: string): RecoveryChallenge | undefined => broker.takeRecoveryChallenge(id),
+    /** §2.4 phase 1/3 r4: the recovery challenge reservation exchange lives on the broker. */
+    reserveRecoveryChallenge: (id: string): RecoveryChallenge | undefined => broker.reserveRecoveryChallenge(id),
+    releaseRecoveryChallenge: (id: string): void => broker.releaseRecoveryChallenge(id),
+    completeRecoveryChallenge: (id: string, outcome: 'consumed' | 'cancelled'): void =>
+      broker.completeRecoveryChallenge(id, outcome),
     isConnectionLive: (connectionId: string, siteSessionId: string): boolean =>
       broker.isConnectionLive(connectionId, siteSessionId),
     redeemStartTicket: (ticket: unknown): RedeemResult => broker.redeemStartTicket(ticket),

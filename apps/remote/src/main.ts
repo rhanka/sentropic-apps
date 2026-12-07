@@ -511,11 +511,20 @@ export function createMondayRemoteRuntime(
     stepUpGate,
     stepUpCeremony,
     recovery: {
-      takeRecoveryChallenge: (id) => server.takeRecoveryChallenge(id),
+      reserveRecoveryChallenge: (id) => server.reserveRecoveryChallenge(id),
+      releaseRecoveryChallenge: (id) => server.releaseRecoveryChallenge(id),
+      completeRecoveryChallenge: (id, outcome) => server.completeRecoveryChallenge(id, outcome),
       isConnectionLive: (connectionId, siteSessionId) => server.isConnectionLive(connectionId, siteSessionId),
       redeemStartTicket: (ticket) => server.redeemStartTicket(ticket),
     },
     isGenerationConfirmed: () => generationConfirmed(),
+    barrierComplete: () => brokerGeneration.barrierComplete(),
+    brokerCaller: () => {
+      const st = brokerGeneration.state();
+      return st.brokerGeneration !== null && st.bootId !== null
+        ? { brokerGeneration: st.brokerGeneration, bootId: st.bootId }
+        : undefined;
+    },
     verifyOwnerSession: (request) => siteLogin.verifyOwnerSession(request),
     clock,
     auditTimeoutMs: deps.auditTimeoutMs,

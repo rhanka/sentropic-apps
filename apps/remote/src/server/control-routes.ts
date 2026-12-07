@@ -36,8 +36,16 @@ export interface RecoveryChallengeView {
 }
 
 export interface RecoveryRouteDeps {
-  /** Pops a single-use challenge; `undefined` when unknown, used or expired. */
-  takeRecoveryChallenge(id: string): RecoveryChallengeView | undefined;
+  /**
+   * r4 M2: reserves the challenge for ONE consumption attempt (`checking`)
+   * without removing it; `undefined` when unknown, expired, already reserved,
+   * consumed, cancelled or captured under an invalidated fence.
+   */
+  reserveRecoveryChallenge(id: string): RecoveryChallengeView | undefined;
+  /** Abandons a reservation without consuming anything (back to `started`). */
+  releaseRecoveryChallenge(id: string): void;
+  /** Definitive outcome: the challenge is spent and leaves the registry. */
+  completeRecoveryChallenge(id: string, outcome: 'consumed' | 'cancelled'): void;
   /** `true` while the requesting connection is still open and bound. */
   isConnectionLive(connectionId: string, siteSessionId: string): boolean;
   /** Burns a `startTicket` and answers the server-derived ceremony identity. */
@@ -72,6 +80,10 @@ export interface ControlRoutesOptions {
   readonly verifyOwnerSession: (request: Request) => Promise<BrowserSession | null>;
   /** §4.3.9: `false` while the broker generation is unconfirmed. */
   readonly isGenerationConfirmed?: () => boolean;
+  /** r4 §4.3.9: `false` until the predecessor barrier completed and the watermark committed. */
+  readonly barrierComplete?: () => boolean;
+  /** r4 §4.3.8: the (brokerGeneration, bootId) pair the permissive CAS is armed with. */
+  readonly brokerCaller?: () => { readonly brokerGeneration: number; readonly bootId: string } | undefined;
   readonly clock?: BrokerClock;
   readonly auditTimeoutMs?: number;
 }
@@ -140,14 +152,17 @@ export function mountControlRoutes(app: Hono, options: ControlRoutesOptions): vo
     return options.isGenerationConfirmed === undefined || options.isGenerationConfirmed();
   }
 
+  function barrierComplete(): boolean {
+    return options.barrierComplete === undefined || options.barrierComplete();
+  }
+
   /**
-   * Phase 3, steps 1–2: exact `Origin`, owner session, then pop the single-use
-   * challenge. A challenge is popped whatever happens after, so a refused or
-   * failed execute can never be retried with the same one.
+   * r4 §2.4 phase 3, steps 1–2: exact `Origin`, owner session, then resolve the
+   * challenge to its still-open owning connection. The op always comes from
+   * the stored challenge, never from the request body.
    */
-  async function popChallenge(
+  async function resolveChallenge(
     request: Request,
-    kind: 'reactivate' | 'unquarantine',
     allowedOps: readonly RecoveryChallengeView['op'][],
   ): Promise<Response | RecoveryChallengeView> {
     if (request.headers.get('origin') !== options.origin) {
@@ -173,10 +188,9 @@ export function mountControlRoutes(app: Hono, options: ControlRoutesOptions): vo
     }
     if (!challengeId) return jsonResponse({ ok: false, code: 'step-up-required' }, 428);
 
-    const challenge = options.recovery.takeRecoveryChallenge(challengeId);
-    // The challenge must belong to this session's open connection, and the
-    // route only accepts the ops it owns: `reactivate` also covers
+    // The route only accepts the ops it owns: `reactivate` also covers
     // `resume-after-unclean`, `quarantine/recover` only covers `unquarantine`.
+    const challenge = options.recovery.reserveRecoveryChallenge(challengeId);
     if (
       !challenge ||
       challenge.siteSessionId !== session.siteSessionId ||
@@ -184,40 +198,69 @@ export function mountControlRoutes(app: Hono, options: ControlRoutesOptions): vo
       !allowedOps.includes(challenge.op) ||
       !options.recovery.isConnectionLive(challenge.connectionId, challenge.siteSessionId)
     ) {
+      if (challenge) options.recovery.releaseRecoveryChallenge(challengeId);
       return jsonResponse({ ok: false, code: 'step-up-target-mismatch' }, 403);
     }
     return challenge;
   }
 
+  /**
+   * r4 §2.4 frozen recovery execution sequence: resolve → re-evaluate
+   * `recover-init` (including the predecessor barrier) → reserve → consume
+   * intent → consume proof (202 pending keeps the challenge) → recovery intent
+   * → fence recheck → generation-conditional CAS → apply under the
+   * asynchronous-completion rules. Recovery never attaches a grant.
+   */
   async function handleRecovery(
     request: Request,
     kind: 'reactivate' | 'unquarantine',
   ): Promise<Response> {
-    const popped = await popChallenge(
+    const resolved = await resolveChallenge(
       request,
-      kind,
       kind === 'reactivate' ? ['reactivate', 'resume-after-unclean'] : ['unquarantine'],
     );
-    if (popped instanceof Response) return popped;
-    const challenge = popped;
+    if (resolved instanceof Response) return resolved;
+    const challenge = resolved;
     const op = challenge.op;
     // The proof keys off the connection, never a route-local label.
     const auditEvent = kind === 'reactivate' ? 'site-reactivate' : 'quarantine-recovered';
+    const fail = (response: Response, outcome: 'consumed' | 'cancelled' | 'release') => {
+      if (outcome === 'release') options.recovery.releaseRecoveryChallenge(challenge.recoveryChallengeId);
+      else options.recovery.completeRecoveryChallenge(challenge.recoveryChallengeId, outcome);
+      return response;
+    };
 
-    // Step 3: recovery needs PostgreSQL, a confirmed generation and no
-    // unpersisted restrictive transition. Refuse *before* consuming the proof,
-    // so a 503 here leaves the owner able to retry with the same ceremony.
+    // Step 3: re-evaluate `recover-init` — confirmed generation, completed
+    // predecessor barrier, reachable database, no unpersisted restrictive
+    // transition. Refuse BEFORE consuming the proof so a 503 leaves the
+    // challenge pending for a retry.
     if (
       !generationConfirmed() ||
+      !barrierComplete() ||
       options.controlState.pendingRestrictive() ||
       !(await options.controlState.load()) ||
       !(await options.controlState.refresh())
     ) {
-      return jsonResponse({ ok: false, code: 'recovery-unavailable' }, 503);
+      return fail(jsonResponse({ ok: false, code: 'recovery-unavailable' }, 503), 'release');
     }
 
-    // Step 4: consume the proof. `targetId` and `purpose` come from the stored
-    // challenge; the binding is the connection that asked.
+    // Step 4: the consumption intent is committed BEFORE the durable JTI
+    // consumption; a pending check records only its own metadata.
+    const consumeOpId = randomUUID();
+    const consumeAudited = await options.audit.recordDurable(
+      'step-up-consume-intent',
+      { opId: consumeOpId, phase: 'intent', connectionId: challenge.connectionId },
+      { timeoutMs: options.auditTimeoutMs ?? 500 },
+    );
+    if (!consumeAudited) {
+      options.audit.record('step-up-consume-outcome', 1, {
+        opId: consumeOpId, phase: 'outcome', outcome: 'refused', reason: 'audit-unavailable',
+      });
+      return fail(jsonResponse({ ok: false, code: 'audit-unavailable' }, 503), 'cancelled');
+    }
+
+    // Step 5: consume the exact matching proof. `targetId` and `purpose` come
+    // from the stored challenge; the binding is the connection that asked.
     const stepUp = await options.stepUpGate.consumeStepUpProof({
       siteSessionId: challenge.siteSessionId,
       userId: challenge.userId,
@@ -228,33 +271,78 @@ export function mountControlRoutes(app: Hono, options: ControlRoutesOptions): vo
       tenantId: options.tenantId,
     });
     if (!stepUp.ok) {
+      options.audit.record('step-up-consume-outcome', 1, {
+        opId: consumeOpId, phase: 'outcome', outcome: 'refused',
+        reason: stepUp.reason === 'step-up-required' ? 'step-up-pending' : stepUp.reason,
+      });
+      if (stepUp.reason === 'step-up-required') {
+        // Pending: the challenge is NOT consumed and stays retryable.
+        options.recovery.releaseRecoveryChallenge(challenge.recoveryChallengeId);
+        return jsonResponse({ ok: false, code: 'step-up-pending', retryAfterMs: 2_000 }, 202);
+      }
+      // Store unavailable / ambiguous commit: terminal fail-closed.
       const status = stepUp.reason === 'step-up-store-unavailable' ? 503 : 403;
-      return jsonResponse({ ok: false, code: stepUp.reason }, status);
+      return fail(jsonResponse({ ok: false, code: stepUp.reason }, status), 'cancelled');
     }
 
-    // Step 5: durable `.intent` — required, never best effort.
+    // Step 6: durable recovery-operation intent — required, never best effort.
     const opId = randomUUID();
     const audited = await options.audit.recordDurable(
       auditEvent,
       { opId, phase: 'intent', jti: stepUp.jti },
       { timeoutMs: options.auditTimeoutMs ?? 500 },
     );
-    if (!audited) return jsonResponse({ ok: false, code: 'audit-unavailable' }, 503);
+    if (!audited) {
+      return fail(jsonResponse({ ok: false, code: 'audit-unavailable' }, 503), 'cancelled');
+    }
 
-    // Step 6: compare-and-swap on `state_generation`. A kill, a quarantine or
-    // any other transition in between makes this match no row: the proof is
+    // Step 7: recheck every captured fence after the audit wait.
+    if (!generationConfirmed() || !barrierComplete() || options.controlState.pendingRestrictive()) {
+      options.audit.record(auditEvent, 1, { opId, phase: 'outcome', outcome: 'refused', reason: 'recovery-unavailable' });
+      return fail(jsonResponse({ ok: false, code: 'recovery-unavailable' }, 503), 'cancelled');
+    }
+    const snap = options.controlState.snapshot();
+    if (snap.stateGeneration !== challenge.stateGeneration) {
+      options.audit.record(auditEvent, 1, { opId, phase: 'outcome', outcome: 'refused', reason: 'refused-state-changed' });
+      return fail(jsonResponse({ ok: false, code: 'refused-state-changed' }, 409), 'cancelled');
+    }
+
+    // Step 8: the generation-conditional CAS of §4.3.8. A kill, a quarantine
+    // or any other transition in between makes this match no row: the proof is
     // spent and nothing is reinstated.
-    const result = await options.controlState.permit(op, challenge.stateGeneration, options.keyFingerprint);
+    const caller = options.brokerCaller?.();
+    const result = await options.controlState.permit(
+      op, challenge.stateGeneration, options.keyFingerprint, caller,
+    );
     if (!result.ok) {
       options.audit.record(auditEvent, 1, { opId, phase: 'outcome', outcome: 'refused', reason: result.reason });
-      const status = result.reason === 'store-unavailable' ? 503 : 409;
-      return jsonResponse({ ok: false, code: result.reason }, status);
+      const status = result.reason === 'store-unavailable' || result.reason === 'recovery-unavailable' ? 503 : 409;
+      return fail(jsonResponse({ ok: false, code: result.reason }, status), 'cancelled');
     }
-    // Step 7: `.outcome`.
+    // Step 9: apply the outcome only under the asynchronous-completion rules:
+    // the reservation, the fence and the state must still be current.
+    const after = options.controlState.snapshot();
+    if (after.stateGeneration !== result.stateGeneration || options.controlState.pendingRestrictive()) {
+      options.audit.record(auditEvent, 1, { opId, phase: 'outcome', outcome: 'refused', reason: 'refused-state-changed' });
+      return fail(jsonResponse({ ok: false, code: 'refused-state-changed' }, 409), 'cancelled');
+    }
+    options.recovery.completeRecoveryChallenge(challenge.recoveryChallengeId, 'consumed');
     options.audit.record(auditEvent, 1, {
       opId, phase: 'outcome', outcome: 'applied', jti: stepUp.jti, reason: op,
     });
-    return jsonResponse({ ok: true, control: 'active', stateGeneration: result.stateGeneration }, 200);
+    // Success: `{ control, latches, stateGeneration }` — decimal string.
+    const latches: string[] = [
+      ...(after.killed ? ['killed'] : []),
+      ...(after.quarantined ? ['quarantined'] : []),
+      ...(after.recoveryRequired ? ['recovery-required'] : []),
+    ];
+    const control = after.killed ? 'killed' : after.quarantined ? 'quarantined' : after.recoveryRequired ? 'recovery-required' : 'active';
+    return jsonResponse({
+      ok: true,
+      control,
+      latches,
+      stateGeneration: String(result.stateGeneration),
+    }, 200);
   }
 
   app.get(stepUpBlankPath, async () => {

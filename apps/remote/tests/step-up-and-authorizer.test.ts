@@ -491,7 +491,10 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated recovery over the live socket, revokeKe
   const jtiStore = createFakeJtiStore(clock);
   const proofSource = new MemoryProofSource();
   const stepUpGate = createStepUpGate({ proofSource, jtiStore, clock });
-  const controlState = new InMemoryControlStateStore({ now: () => clock.now() });
+  const controlState = new InMemoryControlStateStore({
+    now: () => clock.now(),
+    initial: { brokerGeneration: 1, bootId: 'boot-test', runState: 'running', fencedThroughGeneration: 1 },
+  });
   const auditRows: BrokerReceipt[] = [];
   const audit = new BrokerAudit({
     log: () => {},
@@ -560,11 +563,15 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated recovery over the live socket, revokeKe
     stepUpGate,
     stepUpCeremony: createStubStepUpCeremonyBackend(),
     recovery: {
-      takeRecoveryChallenge: (id) => broker.takeRecoveryChallenge(id),
+      reserveRecoveryChallenge: (id) => broker.reserveRecoveryChallenge(id),
+      releaseRecoveryChallenge: (id) => broker.releaseRecoveryChallenge(id),
+      completeRecoveryChallenge: (id, outcome) => broker.completeRecoveryChallenge(id, outcome),
       isConnectionLive: (connectionId, siteSessionId) => broker.isConnectionLive(connectionId, siteSessionId),
       redeemStartTicket: (ticket) => broker.redeemStartTicket(ticket),
     },
     isGenerationConfirmed: () => true,
+    barrierComplete: () => true,
+    brokerCaller: () => ({ brokerGeneration: 1, bootId: 'boot-test' }),
     verifyOwnerSession: (req) => siteLogin.verifyOwnerSession(req),
     clock,
   });
