@@ -1,21 +1,24 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Alert, Button, CommentLayer, type CommentLayerFrameSource } from '@sentropic/design-system-svelte';
+  import { Alert, Button, CommentLayer, type CommentLayerCreatePayload, type CommentLayerFrameSource } from '@sentropic/design-system-svelte';
   import type { ReviewComment } from '@sentropic/design-system-review-core';
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
   import { controlReaderBridge } from './reader-bridge.ts';
+  import { CommentsRequestError, fetchCommentsContext, openReaderComments, type ReaderComments } from './reader-comments.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
-  let { gate = $bindable(), accountReady, onLegacyAccount, comments = [] }: {
+  let { gate = $bindable(), accountReady, onLegacyAccount }: {
     gate?: ReaderGate;
     onLegacyAccount: (account: Account) => void;
     accountReady: ReturnType<typeof siteLogin.siteAccount>;
-    comments?: readonly ReviewComment[];
   } = $props();
   let anchorSource = $state.raw<CommentLayerFrameSource | null>(null);
   let reviewAccess = $state<{ principal: string; canComment: boolean }>();
+  let comments = $state<ReviewComment[]>([]);
+  let commentsClient = $state<ReaderComments>();
+  let commentError = $state('');
   let stopReview: (() => void) | undefined;
   let bridge = $state<HTMLIFrameElement>();
   let reading = $state(false);
@@ -98,6 +101,71 @@
     stopReview = undefined;
     anchorSource = null;
     reviewAccess = undefined;
+    commentsClient = undefined;
+    comments = [];
+    commentError = '';
+  }
+
+  async function reloadComments() {
+    const client = commentsClient;
+    if (!client || disposed) return;
+    try {
+      comments = await client.list();
+    } catch (cause) {
+      if (!disposed) commentError = commentsLoadError(cause);
+    }
+  }
+
+  function commentsLoadError(cause: unknown): string {
+    if (cause instanceof CommentsRequestError && cause.status === 401) {
+      return artifactId ? 'Reconnectez-vous pour voir les commentaires.' : 'Sign in to view comments.';
+    }
+    return artifactId ? 'Les commentaires ne sont pas disponibles.' : 'Comments are unavailable.';
+  }
+
+  function commentsWriteError(cause: unknown): string {
+    if (!(cause instanceof CommentsRequestError)) {
+      return artifactId ? 'Le commentaire n’a pas pu être publié.' : 'The comment could not be posted.';
+    }
+    if (cause.status === 401) return artifactId ? 'Reconnectez-vous pour publier un commentaire.' : 'Sign in to post a comment.';
+    if (cause.status === 403) return artifactId ? 'Votre accord est nécessaire pour publier un commentaire.' : 'Your consent is required to post a comment.';
+    if (cause.status === 413) return artifactId ? 'Le commentaire dépasse la limite de 64 Kio.' : 'The comment exceeds the 64 KiB limit.';
+    if (cause.status === 400) return artifactId ? 'La demande de commentaire est invalide.' : 'The comment request is invalid.';
+    return artifactId ? 'Le commentaire n’a pas pu être publié.' : 'The comment could not be posted.';
+  }
+
+  async function writeComment(run: () => Promise<void>) {
+    commentError = '';
+    try {
+      await run();
+      await reloadComments();
+    } catch (cause) {
+      if (!disposed) commentError = commentsWriteError(cause);
+    }
+  }
+
+  function createComment(payload: CommentLayerCreatePayload) {
+    const client = commentsClient;
+    if (!client) return;
+    return writeComment(() => client.create(payload));
+  }
+
+  function replyComment(threadId: string, body: string) {
+    const client = commentsClient;
+    if (!client) return;
+    return writeComment(() => client.reply(threadId, body));
+  }
+
+  function closeThread(threadId: string) {
+    const client = commentsClient;
+    if (!client) return;
+    return writeComment(() => client.setClosed(threadId, true));
+  }
+
+  function reopenThread(threadId: string) {
+    const client = commentsClient;
+    if (!client) return;
+    return writeComment(() => client.setClosed(threadId, false));
   }
 
   async function reviewLoaded(event: Event) {
@@ -109,10 +177,12 @@
     if (!close) return;
     stopReview = close;
     try {
-      const response = await fetch(`/api/comments/${id}/context`, { headers: { 'x-pages-release': access.releaseId } });
-      if (!response.ok) return;
-      const context = await response.json();
-      if (stopReview === close && context.releaseId === access.releaseId) reviewAccess = context;
+      const context = await fetchCommentsContext(id, access.releaseId);
+      if (stopReview === close && context.releaseId === access.releaseId) {
+        reviewAccess = { principal: context.principal, canComment: context.canComment };
+        commentsClient = openReaderComments(id, access.releaseId, context);
+        void reloadComments();
+      }
     } catch { /* Reader access is independent of the review context. */ }
   }
 
@@ -190,11 +260,12 @@
         <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={targetOrigin + '/index.html'} {sandbox} allow="clipboard-write" onload={reviewLoaded}></iframe>
       {/snippet}
       {#if gate.commentsEnabled}
+        {#if commentError}<Alert class="reader-error" tone="error" title={commentError} />{/if}
         <CommentLayer class="reader-review" mode="review" {frame} {anchorSource} {comments}
           target={{ kind: 'artifact', id: gate.artifactId ?? artifactId ?? '' }} artifactVersion={gate.releaseId}
           currentUser={{ actorId: reviewAccess?.principal ?? '', kind: 'human', displayLabel: $translate('Vous', 'You'), color: '#64748b' }}
           canComment={!!anchorSource && reviewAccess?.canComment === true} panelOpen={comments.length > 0}
-          onCreate={() => { throw new Error($translate('L’envoi de commentaires est indisponible.', 'Comment submission is unavailable.')); }} />
+          onCreate={createComment} onReply={replyComment} onResolve={closeThread} onReopen={reopenThread} />
       {:else}
         {@render frame()}
       {/if}
