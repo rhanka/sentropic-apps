@@ -33,6 +33,53 @@ Recovery check (any operator, human or agent): `kubectl -n sentropic-preprod exe
 then a connection from a Pages pod with `DATABASE_URL` (`select 1`) must succeed; the `.env` values must match
 the Secrets (compare digests, never print values).
 
+## Runtime grant contract (comments self-heal)
+
+The `DATABASE_URL` role is the role that heals. At every comments open it
+re-executes the ledger bootstrap, journals `pages_app` `0002_receipts.sql` and
+`0003_comments_layout.sql`, then applies the cluster-mesh comment assets and
+becomes the owner of every table and index it creates in `cluster_mesh`.
+
+The runtime role must own the database, or hold all of:
+
+- `CREATE` on the database (for `CREATE SCHEMA cluster_mesh` /
+  `cluster_mesh_outbox` and `CREATE SCHEMA IF NOT EXISTS pages_app`);
+- `CREATE` and `USAGE` on schema `pages_app` (for `pages_app.migration_receipts`
+  and, if absent, `pages_app.schema_migrations`);
+- `SELECT, INSERT` on `pages_app.schema_migrations` and
+  `pages_app.migration_receipts`;
+- `CREATE` and `USAGE` on schema `cluster_mesh`.
+
+Preprod: the bootstrap role in `Secret/pages-postgres-auth` owns the database,
+so the contract holds by ownership. Any other tier must be verified before an
+image swap, connected as the `DATABASE_URL` role:
+
+```sql
+SELECT nspname, pg_get_userbyid(nspowner) AS owner FROM pg_namespace
+ WHERE nspname IN ('pages_app','cluster_mesh','cluster_mesh_outbox');
+SELECT has_database_privilege(current_user, current_database(), 'CREATE'),
+       has_schema_privilege(current_user, 'pages_app', 'CREATE'),
+       has_table_privilege(current_user, 'pages_app.schema_migrations', 'SELECT,INSERT');
+```
+
+All three privilege checks must return true, or the role must own the database
+and the `pages_app` schema. Without `CREATE` the first open fails with `42501`,
+rolls back atomically (no partial state) and every comments route answers 503
+`comments_unavailable` with the SQLSTATE as the logged and response `cause`;
+non-comments traffic is unaffected.
+
+Notes for operators:
+
+- `0001_ledger.sql` is an unjournaled bootstrap re-executed at every open, so
+  the ledger deliberately has no `0001` row; a missing `0001` row in a ledger
+  audit is not corruption.
+- Read-only instances (`PAGES_ARTIFACTS=readonly` or `off`) never heal: they
+  serve from a pre-healed database and answer 503 on an unhealed one. Never
+  point a read-only instance at a database that must stay untouched.
+- Do not run a `pages_app` migration job concurrently with the image swap: it
+  contends on the same advisory-lock key, and objects created by the heal are
+  owned by the runtime role (record the owner at swap time).
+
 ## Backups
 
 Preprod holds disposable test comments only: no backup. The schema is recreated by the module migrations.
