@@ -352,7 +352,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     stepUpPrompt.setBusy(true);
     const active = startCeremony();
     refresh();
-    if (active?.popup) active.start(current.startTicket, current.ticketExpiresAtMs);
+    if (active?.popup) active.start(current.startTicket, current.ticketExpiresAtMs, current.expiresAtMs);
   }
 
   async function confirmStop() {
@@ -458,7 +458,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
           if (ceremony && ceremony.popup && !ceremony.started) {
             // The popup opened synchronously on the take-control click; the ticket arrives now:
             // hand it over once. A polling refusal while it is already started must not re-hand it.
-            ceremony.start(issued.startTicket, issued.ticketExpiresAtMs);
+            ceremony.start(issued.startTicket, issued.ticketExpiresAtMs, issued.expiresAtMs);
           }
         } else {
           // A refusal that mints no ticket consumes the held challenge and settles the

@@ -370,7 +370,8 @@ test('should retry on the 2 s timer while the challenge is pending, then stop at
 
   const socket = openSessionInTerminal(fixture);
   button(fixture.root, 'Take control').click();
-  emitStepUpChallenge(socket);
+  // A challenge that expires at the 60 s mark: the ceremony bound is the challenge expiry.
+  emitStepUpChallenge(socket, { expiresAtMs: Date.now() + STEP_UP_TIMEOUT_MS });
   sendReady(fixture, popups[0]);
   assert.equal(popups[0].posted.length, 1);
 
@@ -411,6 +412,31 @@ test('should retry on the 2 s timer while the challenge is pending, then stop at
   scheduler.advance(10_000);
   await flushMicrotasks();
   assert.equal(acquireCount(socket), countAtTimeout, 'no retry after the timeout');
+});
+
+test('should bound the ceremony by the challenge expiry, not by the 60 s ticket wait', async (t) => {
+  const fixture = browserFixture();
+  const { stepUp, scheduler, bus, popups } = stepUpHarness(fixture);
+  const app = mountRemote(fixture.root, { ...fixture, stepUp });
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSessionInTerminal(fixture);
+  button(fixture.root, 'Take control').click();
+  // A challenge living 120 s: the popup must survive past the old 60 s ceremony bound.
+  emitStepUpChallenge(socket, { expiresAtMs: Date.now() + 120_000 });
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1);
+
+  scheduler.advance(STEP_UP_TIMEOUT_MS + 1_000);
+  await flushMicrotasks();
+  assert.equal(popups[0].closed, false, 'the popup is still open past 60 s while the challenge lives');
+  assert.ok(scheduler.pendingCount > 0, 'the ceremony is still armed');
+
+  scheduler.advance(60_000);
+  await flushMicrotasks();
+  assert.equal(popups[0].closed, true, 'the ceremony stops at the challenge expiry');
+  assert.equal(scheduler.pendingCount, 0, 'all timers are released with the ceremony');
+  assert.equal(bus.closedCount, bus.openedCount);
 });
 
 test('should accept the ready beacon only from our popup and our origin, and never post the ticket twice', async (t) => {

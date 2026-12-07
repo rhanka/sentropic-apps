@@ -9,6 +9,9 @@ export const STEP_UP_START_PATH = '/auth/step-up/start' as const;
 export const STEP_UP_POPUP_NAME = 'remote-step-up' as const;
 export const STEP_UP_POPUP_FEATURES = 'popup=yes,width=480,height=640' as const;
 export const STEP_UP_TIMEOUT_MS = 60_000;
+// r4 §2.4: the acquire/recovery challenge lives 300 s; the 60 s bound above only covers
+// waiting for the single-use ticket handoff.
+export const STEP_UP_CHALLENGE_TTL_MS = 300_000;
 export const STEP_UP_POLL_MS = 250;
 export const STEP_UP_CLOSED_GRACE_MS = 250;
 // §8.3: while a challenge is pending the opener also retries the acquire on a 2 s timer,
@@ -178,7 +181,7 @@ export interface StepUpCeremony {
   /** True once the single-use ticket has been handed to the popup. */
   readonly started: boolean;
   /** Hands the ticket over exactly once, then erases the opener's copy. */
-  start(ticket: string, ticketExpiresAtMs?: number): void;
+  start(ticket: string, ticketExpiresAtMs?: number, challengeExpiresAtMs?: number): void;
   /** Resolves when the ceremony completes, fails, times out, or is cancelled. */
   done(): Promise<StepUpFlowOutcome>;
   cancel(): void;

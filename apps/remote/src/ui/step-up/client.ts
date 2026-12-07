@@ -9,6 +9,7 @@ import {
   STEP_UP_RETRY_MS,
   STEP_UP_START_MESSAGE,
   STEP_UP_TICKET_TTL_MS,
+  STEP_UP_CHALLENGE_TTL_MS,
   STEP_UP_TIMEOUT_MS,
   isStepUpDoneMessage,
 } from './port.ts';
@@ -272,7 +273,7 @@ export function createBrowserStepUpClient(
     return {
       popup,
       get started() { return started; },
-      start(ticket: string, ticketExpiresAtMs?: number) {
+      start(ticket: string, ticketExpiresAtMs?: number, challengeExpiresAtMs?: number) {
         if (settled || blocked || posted) return;
         if (typeof ticket !== 'string' || !START_TICKET.test(ticket)) {
           settle({ status: 'failed', reason: 'missing-challenge' }, true);
@@ -292,6 +293,15 @@ export function createBrowserStepUpClient(
         }
         channels.push(wake);
         wake.addEventListener('message', onChannelMessage);
+        // r4 (M2): the 60 s bound armed at open only covers waiting for the ticket handoff.
+        // Once the challenge is held, the ceremony is bounded by the challenge expiry
+        // (fallback: the 300 s challenge TTL) — never closed inside the challenge lifetime.
+        cancelTimeout?.();
+        const deadlineMs = challengeExpiresAtMs ?? now() + STEP_UP_CHALLENGE_TTL_MS;
+        cancelTimeout = schedule(Math.max(0, deadlineMs - now()), () => {
+          cancelTimeout = undefined;
+          settle({ status: 'timeout' }, true);
+        });
         armRetry();
         // The ticket is held in memory only until the protected handoff: it is posted to our
         // popup exactly once, only after its checked ready beacon, and never put in a URL.
