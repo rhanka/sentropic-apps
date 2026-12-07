@@ -105,6 +105,10 @@ interface HarnessOptions {
   reactivateSequence?: { status: number; body?: unknown }[];
   quarantineSequence?: { status: number; body?: unknown }[];
   popupOpens?: boolean;
+  // When true, the fake fetch binds each response body to `init.signal` like a platform
+  // fetch: reading the body after the signal aborted rejects instead of resolving. The
+  // default fake ignores the signal, which is the blind spot that hid R2-MAJOR-1.
+  signalAwareBodies?: boolean;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -134,9 +138,22 @@ function harness(options: HarnessOptions = {}) {
     if (!route) return new Response(null, { status: 404 });
     // A sequence is consumed one response per call; the last one repeats.
     const next = Array.isArray(route) ? (route.length > 1 ? route.shift()! : route[0]) : route;
-    return new Response(next.body === undefined ? null : JSON.stringify(next.body), {
+    const res = new Response(next.body === undefined ? null : JSON.stringify(next.body), {
       status: next.status, headers: { 'content-type': 'application/json' },
     });
+    if (options.signalAwareBodies) {
+      const signal = init?.signal as AbortSignal | null | undefined;
+      const readJson = res.json.bind(res);
+      res.json = async () => {
+        if (signal?.aborted) {
+          const aborted = new Error('The operation was aborted.');
+          aborted.name = 'AbortError';
+          throw aborted;
+        }
+        return readJson();
+      };
+    }
+    return res;
   }) as typeof fetch;
   const stepUp = createBrowserStepUpClient({
     baseHref: 'https://remote.example/',
@@ -700,4 +717,147 @@ test('should post keep-stopped and revoke-key from the recovery-required dialog'
   killCalls = h.calls.filter((call) => call.url === '/api/v1/kill');
   assert.equal(killCalls.length, 2);
   assert.deepEqual(killCalls[1].body, { revokeKey: true });
+});
+
+test('should lift the latch when the terminal 200 body is bound to the fetch signal', async (t) => {
+  // R2-MAJOR-1: the platform rejects a body read after its signal aborts. The terminal
+  // body must be read before `finishRecovery` aborts the signal — this fake binds the
+  // body to `init.signal` so the old abort-first ordering fails here instead of passing.
+  const h = harness({ signalAwareBodies: true });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+
+  socket.emit(connState(recoveryRequired));
+  button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
+  socket.emit(recoverState('resume-after-unclean'));
+  sendReady(h.fixture, h.popups[0]);
+  await flush();
+  await flush();
+
+  assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 1);
+  assert.match(h.fixture.root.textContent!, /Verrou levé/,
+    'the 200 read before the abort lifts the latch instead of reporting failure');
+  assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0);
+});
+
+test('should settle popup-closed when the user closes the popup after the handoff with no wake-up', async (t) => {
+  // R2-MAJOR-2 (recovery twin): handing the ticket over and closing the popup before the
+  // passkey completes must settle after the grace — not pin the ceremony until expiry.
+  const h = harness();
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+  const esc = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  socket.emit(connState(recoveryRequired));
+  button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
+  assert.equal(h.popups.length, 1);
+  socket.emit(recoverState('resume-after-unclean'));
+  sendReady(h.fixture, h.popups[0]);
+  assert.equal(h.popups[0].posted.length, 1, 'the ticket was handed over');
+
+  // No wake-up: the person closed the popup (back gesture, wrong account, cold feet).
+  h.popups[0].closed = true;
+  h.scheduler.advance(1_000);
+  await flush();
+  await flush();
+  assert.match(h.fixture.root.textContent!, new RegExp(esc(stepUpMessages.popupClosed)),
+    'the close after handoff with no wake-up settles instead of dead-ending');
+
+  // The ceremony settled, so a fresh recovery starts instead of returning silently.
+  button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
+  assert.equal(h.popups.length, 2, 'a fresh recovery starts after popup-closed');
+  assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'ctl.recover').length, 2,
+    'a fresh challenge is minted for the retry');
+});
+
+test('should pace the recovery poll on retryAfterMs instead of the 2 s acquire tick', async (t) => {
+  // R2-MINOR-1: the endpoint answers 202 with `retryAfterMs: 30_000`. The 2 s retry tick
+  // is acquire-only and must not POST; only the scheduled poll — or a genuine wake-up —
+  // fires the next execution.
+  const h = harness({
+    reactivateSequence: [
+      { status: 202, body: { code: 'step-up-pending', retryAfterMs: 30_000 } },
+      { status: 200, body: { control: 'active', latches: [], stateGeneration: '43' } },
+    ],
+  });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+  const reactivateCalls = () => h.calls.filter((call) => call.url === '/api/v1/reactivate');
+
+  socket.emit(connState(recoveryRequired));
+  button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
+  socket.emit(recoverState('resume-after-unclean'));
+  sendReady(h.fixture, h.popups[0]);
+  await flush();
+  await flush();
+  assert.equal(reactivateCalls().length, 1, 'first execution attempt');
+  assert.match(h.fixture.root.textContent!, /en cours de vérification/);
+
+  // No wake-up anywhere in this test: the ticks must stay quiet for the whole window.
+  h.scheduler.advance(2_000);
+  await flush();
+  await flush();
+  assert.equal(reactivateCalls().length, 1, 'no POST on the 2 s tick while retryAfterMs runs');
+  h.scheduler.advance(2_000);
+  await flush();
+  await flush();
+  assert.equal(reactivateCalls().length, 1, 'still no POST on the next tick');
+
+  // A genuine wake-up accelerates one immediate execution POST.
+  h.bus.done();
+  await flush();
+  await flush();
+  assert.equal(reactivateCalls().length, 2, 'the wake-up fires one immediate execution');
+  assert.match(h.fixture.root.textContent!, /Verrou levé/);
+});
+
+test('should run a second recovery poll to 200 after a timed-out first one, with no wake-up', async (t) => {
+  // R2-MINOR-2: ceremony endings must reset the poll chain, or the next attempt's own
+  // poll never starts. No wake-up anywhere: both attempts poll on their own schedule.
+  const h = harness({
+    reactivateSequence: [
+      { status: 202, body: { code: 'step-up-pending', retryAfterMs: 5_000 } },
+      { status: 200, body: { control: 'active', latches: [], stateGeneration: '43' } },
+    ],
+  });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+  const reactivateCalls = () => h.calls.filter((call) => call.url === '/api/v1/reactivate');
+
+  socket.emit(connState(recoveryRequired));
+  button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
+  assert.equal(h.popups.length, 1);
+  // A short-lived first challenge: the ceremony is bounded by its expiry.
+  socket.emit(recoverState('resume-after-unclean', { expiresAtMs: Date.now() + 1_500 }));
+  sendReady(h.fixture, h.popups[0]);
+  await flush();
+  await flush();
+  assert.equal(reactivateCalls().length, 1, 'the first attempt polls once, then waits');
+  assert.match(h.fixture.root.textContent!, /en cours de vérification/);
+
+  // The proof never arrives: the timeout settles and must release the poll chain.
+  h.scheduler.advance(2_000);
+  await flush();
+  await flush();
+  assert.match(h.fixture.root.textContent!, /La confirmation passkey a expiré\. Réessaie\./);
+  assert.equal(reactivateCalls().length, 1, 'no stray poll after the timeout');
+
+  // The operator retries: the second attempt's own poll reaches the 200 on its own.
+  button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
+  assert.equal(h.popups.length, 2, 'a fresh popup for the second attempt');
+  socket.emit(recoverState('resume-after-unclean'));
+  sendReady(h.fixture, h.popups[1]);
+  assert.equal(h.popups[1].posted.length, 1, 'the fresh ticket was handed over');
+  await flush();
+  await flush();
+  assert.equal(reactivateCalls().length, 2, 'the second attempt polls on its own, with no wake-up');
+  assert.deepEqual(reactivateCalls()[1].body, { recoveryChallengeId },
+    'only the challenge id crosses the request');
+  assert.match(h.fixture.root.textContent!, /Verrou levé/);
+  assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0,
+    'recovery never sends an acquire');
 });

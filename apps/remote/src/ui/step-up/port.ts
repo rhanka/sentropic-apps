@@ -168,11 +168,18 @@ export type StepUpFlowOutcome =
 
 export interface StepUpCeremonyHandlers {
   /**
-   * §8.3: called on the BroadcastChannel wake-up and on every 2 s tick while the challenge
-   * is pending, so the caller re-sends the plain acquire. A recovery ceremony passes none:
-   * recovery never retries an acquire and never restores a control grant.
+   * §8.3: called on every 2 s tick while the challenge is pending, so the caller re-sends
+   * the plain acquire. A recovery ceremony passes no `onRetry`: its frozen endpoint is
+   * paced by the server's `retryAfterMs`, never by the acquire ticker.
    */
   readonly onRetry?: () => void;
+  /**
+   * Called on the genuine done-page wake-up (BroadcastChannel), at most once per ceremony.
+   * Recovery passes this to fire one immediate execution POST once the challenge is held;
+   * the `retryAfterMs` timer stays the only other POST path. When absent, the wake-up
+   * falls back to `onRetry` (the acquire behaviour: the wake-up re-sends the held retry).
+   */
+  readonly onWake?: () => void;
 }
 
 export interface StepUpCeremony {

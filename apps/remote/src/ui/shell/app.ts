@@ -306,28 +306,45 @@ export async function bootstrapRemoteShell(
     });
   }
 
+  // One place resetting the poll chain for every recovery ending: a stale flag, timer
+  // or in-flight mark must never leak into the next attempt (R2-MINOR-2). Only the
+  // current (or no) request owns the chain: a late answer for a superseded request must
+  // not touch the new attempt's state.
+  function resetRecoveryPoll(request: AbortController) {
+    if (recoveryRequest !== undefined && recoveryRequest !== request) return;
+    recoveryPollCancel?.();
+    recoveryPollCancel = undefined;
+    recoveryPollStarted = false;
+    recoveryFetchInFlight = false;
+  }
+
   function cancelRecovery() {
     const request = recoveryRequest;
     recoveryRequest = undefined;
     recoveryCeremony = undefined;
     recoveryChallenge = undefined;
-    recoveryPollStarted = false;
     recoveryFallback.hidden = true;
-    recoveryPollCancel?.();
-    recoveryPollCancel = undefined;
+    if (request) resetRecoveryPoll(request);
+    else {
+      recoveryPollCancel?.();
+      recoveryPollCancel = undefined;
+      recoveryPollStarted = false;
+      recoveryFetchInFlight = false;
+    }
     request?.abort();
   }
 
   function finishRecovery(request: AbortController) {
-    recoveryPollCancel?.();
-    recoveryPollCancel = undefined;
-    recoveryPollStarted = false;
-    recoveryFetchInFlight = false;
-    recoveryFallback.hidden = true;
-    if (recoveryRequest === request) {
-      recoveryRequest = undefined;
-      recoveryChallenge = undefined;
-      recoveryCeremony = undefined;
+    // A late answer for a superseded request must not touch the new attempt's poll
+    // chain or fallback: only aborting the old signal below is always safe.
+    if (recoveryRequest === undefined || recoveryRequest === request) {
+      resetRecoveryPoll(request);
+      recoveryFallback.hidden = true;
+      if (recoveryRequest === request) {
+        recoveryRequest = undefined;
+        recoveryChallenge = undefined;
+        recoveryCeremony = undefined;
+      }
     }
     // Release the ceremony timers now that the endpoint has answered terminally: the
     // abort settles the client ceremony as cancelled, which `onRecoveryCeremonyDone`
@@ -345,6 +362,13 @@ export async function bootstrapRemoteShell(
       status.textContent = latchBannerCopy.recoveryUnavailable;
       return;
     }
+    // A previous ceremony ending may have left a stale poll flag behind: reset the
+    // chain so this attempt's own poll starts (R2-MINOR-2). No attempt is running here —
+    // `recoveryRequest` is unset per the guard above — so the reset cannot clobber one.
+    recoveryPollCancel?.();
+    recoveryPollCancel = undefined;
+    recoveryPollStarted = false;
+    recoveryFetchInFlight = false;
     const request = new AbortController();
     recoveryRequest = request;
     currentRecoveryOp = op;
@@ -352,10 +376,11 @@ export async function bootstrapRemoteShell(
     recoveryFallback.hidden = true;
     status.textContent = stepUpMessages.inProgress;
     // The blank popup opens synchronously inside this click, before any await and before
-    // ctl.recover leaves the tab. The wake-up is an execution accelerator (same as the
-    // acquire `onRetry`): an immediate execution POST once the challenge is held.
+    // ctl.recover leaves the tab. The wake-up is an execution accelerator: an immediate
+    // execution POST once the challenge is held. The 2 s acquire tick never drives
+    // recovery, so the endpoint's `retryAfterMs` paces the poll (R2-MINOR-1).
     recoveryCeremony = stepUp.openCeremony(request.signal, {
-      onRetry: () => accelerateRecoveryPoll(request),
+      onWake: () => accelerateRecoveryPoll(request),
     });
     const ceremony = recoveryCeremony;
     void ceremony.done().then((outcome) => onRecoveryCeremonyDone(request, ceremony, op, outcome));
@@ -385,7 +410,7 @@ export async function bootstrapRemoteShell(
     status.textContent = stepUpMessages.inProgress;
     // A fresh blank popup, opened synchronously inside this second click gesture.
     const ceremony = stepUp.openCeremony(request.signal, {
-      onRetry: () => accelerateRecoveryPoll(request),
+      onWake: () => accelerateRecoveryPoll(request),
     });
     recoveryCeremony = ceremony;
     void ceremony.done().then((outcome) => onRecoveryCeremonyDone(request, ceremony, currentRecoveryOp ?? 'reactivate', outcome));
@@ -453,6 +478,12 @@ export async function bootstrapRemoteShell(
       recoveryFallback.hidden = true;
     }
     if (recoveryRequest === request) recoveryRequest = undefined;
+    // Every ceremony ending (timeout, close, handoff failure, terminal refusal) resets
+    // the poll chain in the same place the request is cleared — otherwise a stuck
+    // `recoveryPollStarted` or a leaked `retryAfterMs` timer breaks the next attempt's
+    // own poll (R2-MINOR-2). A scheduled poll firing into the new attempt can no longer
+    // erase its cancel handle either.
+    resetRecoveryPoll(request);
     if (disposed || signedOut || request.signal.aborted) return;
     if (outcome.status === 'cancelled') {
       recoveryChallenge = undefined;
@@ -484,7 +515,9 @@ export async function bootstrapRemoteShell(
       recoveryPollCancel = undefined;
       if (!stillPending()) return;
       // Single-flight with the wake-up accelerator: a wake-up racing an in-flight POST
-      // is dropped here, and the flag is released as soon as this POST answers.
+      // is dropped here. The flag stays held through the body read and the scheduling
+      // decision below — releasing it as soon as the POST answers lets a racing call
+      // start a second POST whose chain overwrites this one's cancel handle.
       if (recoveryFetchInFlight) return;
       recoveryFetchInFlight = true;
       let res: Response;
@@ -497,20 +530,25 @@ export async function bootstrapRemoteShell(
           signal: request.signal,
         });
       } catch {
+        // A superseded request already had its chain reset by whoever cleared it: only
+        // state that is still ours may be touched here.
+        if (recoveryRequest !== request) return;
         recoveryFetchInFlight = false;
         // r4: a network failure is reported independently of finishing the request — the
         // status must not stay on the pending text forever.
-        if (stillPending()) status.textContent = recoveryErrorCopy.generic;
+        status.textContent = recoveryErrorCopy.generic;
         finishRecovery(request);
         return;
       }
-      recoveryFetchInFlight = false;
       if (!stillPending()) return;
       if (res.status === 202) {
         // Non-terminal only as `202 { code: 'step-up-pending', retryAfterMs }`: any other body
         // is not a pending reply. The delay is clamped to a sane floor and the loop stops at
         // the challenge expiry — every call is a consumption attempt.
         const payload: unknown = await res.json().catch(() => null);
+        // The request may have been superseded while the body was read: only the
+        // current attempt may schedule the next poll.
+        if (recoveryRequest !== request) return;
         const code = payload && typeof payload === 'object' ? (payload as { code?: unknown }).code : undefined;
         if (code !== 'step-up-pending') {
           status.textContent = recoveryErrorCopy.generic;
@@ -528,14 +566,24 @@ export async function bootstrapRemoteShell(
           : RECOVERY_RETRY_DEFAULT_MS;
         status.textContent = stepUpMessages.pending;
         recoveryPollCancel = schedule(Math.max(RECOVERY_RETRY_FLOOR_MS, retryAfterMs), () => { void poll(); });
+        // Released only once the next poll is scheduled: the wake-up accelerator stays
+        // dropped until then instead of doubling the POST.
+        recoveryFetchInFlight = false;
         return;
       }
-      finishRecovery(request);
+      // Terminal answers: the body is read and validated BEFORE `finishRecovery` aborts
+      // the fetch signal (R2-MAJOR-1). A response body stays bound to its signal, so
+      // aborting first rejects the read and turns every success into generic failure —
+      // including every distinct terminal copy below.
       if (res.status === 200) {
         // 200 { control, latches, stateGeneration }: exactly one latch cleared; conn.state will follow.
         // The previous control grant is never restored: taking control needs its own ceremony.
         // The body uses the r4 latch array; an unparseable body is not a confirmed success.
         const success = readRecoverySuccessBody(await res.json().catch(() => null));
+        // A superseded request must neither report nor reset the new attempt's state.
+        if (recoveryRequest !== request) return;
+        // `finishRecovery` releases the single-flight flag and aborts the signal only now.
+        finishRecovery(request);
         if (!success) {
           status.textContent = recoveryErrorCopy.generic;
           return;
@@ -544,6 +592,9 @@ export async function bootstrapRemoteShell(
         return;
       }
       const payload: unknown = await res.json().catch(() => null);
+      if (recoveryRequest !== request) return;
+      // `finishRecovery` aborts the signal only after the error body was read above.
+      finishRecovery(request);
       const code = payload && typeof payload === 'object' ? (payload as { code?: unknown }).code : undefined;
       status.textContent = recoveryErrorCopy[code as keyof typeof recoveryErrorCopy] ?? recoveryErrorCopy.generic;
     };

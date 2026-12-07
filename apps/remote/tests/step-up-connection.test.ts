@@ -681,3 +681,78 @@ test('should fence writes when the grant lease lapses with no fresh hint', async
   assert.match(fixture.root.textContent!, /Autorisation de contrôle révoquée/);
   assert.equal(socket.sent.filter((record) => record.t === 'term.in').length, 0, 'no mutation is sent past expiry');
 });
+
+test('should settle popup-closed when the user closes the popup after the handoff with no wake-up', async (t) => {
+  // R2-MAJOR-2 (acquire twin): handing the ticket over and closing the popup before the
+  // passkey completes must settle after the grace — not pin the ceremony (and the
+  // disabled « Take control ») until the challenge expires.
+  const { fixture, scheduler, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  challenge(socket, 'ch_FFFFFFFFFFFFFFFFFFF', ticketA);
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1, 'the ticket was handed over');
+
+  // No wake-up: the person closed the popup (back gesture, wrong account, cold feet).
+  popups[0].closed = true;
+  scheduler.advance(1_000);
+  await flushMicrotasks();
+
+  assert.match(fixture.root.textContent!, /fermée avant la fin/,
+    'the close after handoff with no wake-up settles instead of dead-ending');
+  assert.equal(fixture.root.querySelector<HTMLElement>('[data-step-up-error]')!.dataset.stepUpError, 'popup-closed');
+
+  // The ceremony settled, so the gesture is usable again for a fresh attempt.
+  assert.equal(button(fixture.root, 'Take control').disabled, false, 'Take control is usable again');
+  button(fixture.root, 'Take control').click();
+  assert.equal(popups.length, 2, 'a fresh click opens a fresh popup synchronously');
+  assert.deepEqual(acquireFrames(socket).at(-1), { ...address, t: 'term.ctl', action: 'acquire' },
+    'a fresh bare acquire went out');
+});
+
+test('should not let a wake-up seen before any handoff suppress the close settle', async (t) => {
+  // A `{ type: 'remote-step-up-done' }` broadcast from another same-origin tab carries no
+  // identity, so a wake-up that arrived before this ceremony handed anything over is
+  // untrusted: a later close must still settle instead of pinning the ceremony.
+  const { fixture, scheduler, bus, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  bus.complete();
+  await flushMicrotasks();
+  assert.equal(acquireFrames(socket).length, 1, 'a wake-up with no held challenge retries nothing');
+
+  challenge(socket, 'ch_FFFFFFFFFFFFFFFFFFF', ticketA);
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1, 'the ticket was handed over after the stray wake-up');
+  popups[0].closed = true;
+  scheduler.advance(1_000);
+  await flushMicrotasks();
+
+  assert.match(fixture.root.textContent!, /fermée avant la fin/,
+    'only a wake-up seen while handed off suppresses the close settle');
+});
+
+test('should settle popup-closed instead of posting to a popup closed before the handoff', async (t) => {
+  // The popup closed in the window between its ready beacon and the ticket post:
+  // `postMessage` to a closed window is silently dropped, so no phantom handoff may be
+  // recorded — settle while the never-posted ticket stays re-handable.
+  const { fixture, scheduler, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  challenge(socket, 'ch_FFFFFFFFFFFFFFFFFFF', ticketA);
+  popups[0].closed = true;
+  sendReady(fixture, popups[0]);
+
+  assert.equal(popups[0].posted.length, 0, 'nothing is posted to a closed popup');
+  scheduler.advance(1_000);
+  await flushMicrotasks();
+  assert.match(fixture.root.textContent!, /fermée avant la fin/);
+  assert.equal(button(fixture.root, STEP_UP_CONTINUE_LABEL).disabled, false,
+    'the never-posted ticket stays re-handable through the fallback gesture');
+});
