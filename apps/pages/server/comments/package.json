@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@sentropic/cluster-mesh": "0.28.0",
-    "@sentropic/comments": "0.3.3",
+    "@sentropic/cluster-mesh": "0.28.4",
+    "@sentropic/comments": "0.4.0",
     "pg": "8.23.1"
   },
   "devDependencies": {

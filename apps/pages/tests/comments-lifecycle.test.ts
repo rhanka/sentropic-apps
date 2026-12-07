@@ -156,9 +156,14 @@ test('thread lifecycle open/close/reopen and per-block anchoring on the v1 mount
     // Malformed lifecycle envelopes are rejected before the runtime.
     assert.equal((await lifecycle(owner, { scope, objectKind: 'thread', objectId: threadId, action: 'archive' })).status, 400);
 
-    // Documented gaps: thread reads through the v1 mount stay on the 0.4.0 runtime.
-    for (const tail of ['/threads/by-resource', `/threads/${threadId}`, `/threads/${threadId}/comments`]) {
+    // Thread reads through the v1 mount are served by the 0.4.0 runtime (CP3a listings).
+    const byResource = `?namespace=artifacts&kind=artifact&id=${artifactId}`;
+    const listed = await call(`${mount}/threads/by-resource${byResource}`, { headers: { Cookie: owner } });
+    assert.equal(listed.status, 200, listed.body);
+    assert.ok((JSON.parse(listed.body) as { records: unknown[] }).records.some((r) => (r as { kind: string }).kind === 'thread-structure-revision'));
+    assert.equal((await call(`${mount}/threads/by-resource`, { headers: { Cookie: owner } })).status, 400);
+    for (const tail of [`/threads/${threadId}`, `/threads/${threadId}/comments`]) {
       const response = await call(mount + tail, { headers: { Cookie: owner } });
-      assert.deepEqual([response.status, response.body], [501, '{"code":"thread_read_unavailable"}'], tail);
+      assert.equal(response.status, 200, response.body);
     }
   });
