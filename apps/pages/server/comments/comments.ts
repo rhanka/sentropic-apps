@@ -223,7 +223,10 @@ export function openPagesComments<Actor>(
           }
           const chain = await module.services.read({ scope,
             selection: { kind: 'lifecycle-events', objectKind: 'thread', objectId: threadId }, page: chainPage });
-          if (chain === null) return commentsMissing();
+          // A thread with no lifecycle events yet has no chain: report it as
+          // an empty page (open, no head) so list() can render its pin. Only
+          // a missing page itself stays 404 above via authority.open.
+          if (chain === null) return Response.json({ records: [], nextCursor: null });
           return Response.json(chain);
         }))) ?? Response.json({ code: 'denied' }, { status: 403 });
       }
