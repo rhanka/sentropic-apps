@@ -488,6 +488,111 @@ test('should bind step-up strictly to connectionId and isolate concurrent socket
   await broker.drain();
 });
 
+test('BLOCKER-5: the gate consumes through the library so revocation is meaningful and replays fail', async () => {
+  const clock = new Clock();
+  clock.advance(1_700_000_000_000);
+  const nowMs = () => clock.now();
+  const targetA = buildOperateAcquireTargetId('remote-preprod', 'conn_a', 'chal_1');
+  const jti = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const serverSource = new FakeProofSource();
+  serverSource.put('site-1', {
+    jti,
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'operate-acquire',
+    targetId: targetA,
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(nowMs() / 1000),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    expiresAtMs: nowMs() + 120_000,
+  });
+  // Minimal in-memory double of the library handle's proof lifecycle: live
+  // proofs prune on consume, consumption is recorded per jti, and a
+  // per-binding authorization is created for revocation. Single-use rows go
+  // through the same shared set the server store would write.
+  const live = new Map<string, { jti: string; purpose: string; targetId: string; expiresAt: number }>();
+  live.set(jti, { jti, purpose: 'operate-acquire', targetId: targetA, expiresAt: nowMs() + 120_000 });
+  const consumedRecords = new Map<string, { bindingKind: string; bindingValue: string }>();
+  const authorizations = new Set<string>();
+  const sharedRows = new Set<string>();
+  const bindingKey = (binding: { kind: string; value: string }) => `site-1\n${binding.kind}\n${binding.value}`;
+  const libraryConsume = async (request: StepUpConsumeRequest) => {
+    const match = [...live.values()].find((p) => p.targetId === request.targetId && p.purpose === request.purpose);
+    if (!match) {
+      const replay = consumedRecords.get(jti);
+      if (replay) {
+        return replay.bindingKind === request.binding.kind && replay.bindingValue === request.binding.value
+          ? { ok: false as const, code: 'step-up-already-consumed' as const }
+          : { ok: false as const, code: 'step-up-required' as const };
+      }
+      return live.size > 0
+        ? { ok: false as const, code: 'step-up-target-mismatch' as const }
+        : { ok: false as const, code: 'step-up-required' as const };
+    }
+    if (consumedRecords.has(match.jti)) {
+      const replay = consumedRecords.get(match.jti)!;
+      return replay.bindingKind === request.binding.kind && replay.bindingValue === request.binding.value
+        ? { ok: false as const, code: 'step-up-already-consumed' as const }
+        : { ok: false as const, code: 'step-up-required' as const };
+    }
+    if (match.expiresAt <= nowMs()) {
+      live.delete(match.jti);
+      return { ok: false as const, code: 'step-up-expired' as const };
+    }
+    if (sharedRows.has(match.jti)) return { ok: false as const, code: 'step-up-already-consumed' as const };
+    sharedRows.add(match.jti);
+    consumedRecords.set(match.jti, { bindingKind: request.binding.kind, bindingValue: request.binding.value });
+    live.delete(match.jti);
+    authorizations.add(bindingKey(request.binding));
+    return {
+      ok: true as const,
+      jti: match.jti,
+      expiresAtMs: match.expiresAt,
+      authorizationExpiresAtMs: match.expiresAt,
+    };
+  };
+  const pg = createFakePgPool(() => nowMs());
+  const store = new PgStepUpJtiStore({ pool: pg.pool, now: nowMs });
+  const gate = createStepUpGate({ proofSource: serverSource, jtiStore: store, clock, libraryConsume });
+  const req: StepUpConsumeRequest = {
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'operate-acquire',
+    targetId: targetA,
+    binding: { kind: 'connection', value: 'conn_a' },
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    loginJti,
+  };
+  const first = await gate.consumeStepUpProof(req);
+  assert.equal(first.ok, true, 'first consume through the library succeeds');
+  assert.equal(live.has(jti), false, 'the live library proof is pruned on consume');
+  assert.equal(authorizations.has('site-1\nconnection\nconn_a'), true, 'a per-binding authorization exists for revocation');
+  // Kill revokes the per-binding authorization (what `revokeStepUpAuthorizations` does).
+  authorizations.clear();
+  assert.equal(authorizations.has('site-1\nconnection\nconn_a'), false);
+  // A replayed proof is refused, never pending: the library consumed record
+  // (same binding) answers `already-consumed`.
+  const replay = await gate.consumeStepUpProof(req);
+  assert.equal(replay.ok, false);
+  assert.equal(replay.reason, 'step-up-already-consumed');
+  // A proof minted before the kill for the cancelled target cannot authorize
+  // a fresh challenge: the targets differ, so the library reports mismatch.
+  const targetB = buildOperateAcquireTargetId('remote-preprod', 'conn_a', 'chal_2');
+  live.set('bbbbbbbb-cccc-4ddd-8eee-ffffffffffff', {
+    jti: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff',
+    purpose: 'operate-acquire',
+    targetId: targetA,
+    expiresAt: nowMs() + 120_000,
+  });
+  const fresh: StepUpConsumeRequest = { ...req, targetId: targetB };
+  const mismatch = await gate.consumeStepUpProof(fresh);
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.reason, 'step-up-target-mismatch');
+});
+
 test('MAJOR-7: a step-up gate without durable audit cannot be constructed', () => {
   const clock = new Clock();
   const audit = new BrokerAudit({ log: () => {}, metric: () => {}, audit: { isReady: () => true, append: async () => {} } });

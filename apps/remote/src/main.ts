@@ -522,6 +522,29 @@ export function createMondayRemoteRuntime(
     proofSource: deps.stepUpProofSource ?? liveAuth?.proofSource ?? createUnavailableStepUpProofSource(),
     jtiStore,
     clock,
+    // BLOCKER-5: the gate consumes through the library handle so the live
+    // proof is pruned, consumption is recorded and `revokeStepUpAuthorizations`
+    // on kill actually drops the per-binding authorization. The shared row
+    // behind `markConsumed` is the same `jtiStore` the gate falls back to
+    // without a live stack.
+    ...(liveAuth ? {
+      libraryConsume: async (request) => {
+        const consumed = await liveAuth.handle.consumeStepUpProof({
+          siteSessionId: request.siteSessionId,
+          userId: request.userId,
+          purpose: request.purpose,
+          targetId: request.targetId,
+          binding: { kind: request.binding.kind, value: request.binding.value },
+        });
+        if (!consumed.ok) return { ok: false, code: consumed.code };
+        return {
+          ok: true,
+          jti: consumed.proof.jti,
+          expiresAtMs: consumed.proof.expiresAt,
+          authorizationExpiresAtMs: consumed.authorization.expiresAt,
+        };
+      },
+    } : {}),
   });
   const stepUpCeremony = deps.stepUpCeremony ?? liveAuth?.ceremony ?? createStubStepUpCeremonyBackend();
 

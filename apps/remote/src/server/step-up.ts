@@ -8,6 +8,7 @@ import type {
   StepUpConsumeRequest,
   StepUpConsumeResult,
   StepUpGatePort,
+  StepUpProofErrorCode,
   StepUpPurpose,
 } from '../ports/remote.ts';
 import { isPasskeyFreshAcr } from '../ports/remote.ts';
@@ -213,10 +214,29 @@ export function createUnavailableStepUpProofSource(): StepUpProofSource {
   };
 }
 
+export interface LibraryStepUpConsumeOk {
+  readonly ok: true;
+  readonly jti: string;
+  readonly expiresAtMs: number;
+  readonly authorizationExpiresAtMs: number;
+}
+
+export type LibraryStepUpConsumeResult =
+  | LibraryStepUpConsumeOk
+  | { readonly ok: false; readonly code: StepUpProofErrorCode };
+
 export interface StepUpGateOptions {
   readonly proofSource: StepUpProofSource;
   readonly jtiStore: StepUpJtiStore;
   readonly clock?: BrokerClock;
+  /**
+   * BLOCKER-5: when present, single-use consumption goes through the
+   * library's `consumeStepUpProof` (prunes the live proof, records
+   * consumption, creates the per-binding authorization so revocation is
+   * meaningful). The shared `jtiStore` stays the single-use row behind the
+   * library's `markConsumed`; the gate never inserts a second time.
+   */
+  readonly libraryConsume?: (request: StepUpConsumeRequest) => Promise<LibraryStepUpConsumeResult>;
 }
 
 function validBinding(binding: StepUpBinding | undefined): binding is StepUpBinding {
@@ -287,6 +307,38 @@ export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
         return { ok: false, reason: 'step-up-store-unavailable' };
       }
       if (!proof || !uuidPattern.test(proof.jti)) {
+        // BLOCKER-5: with library consumption wired, distinguish a replayed
+        // (already-consumed) proof from "no proof yet" through the library's
+        // own consumed record. With no live matching proof this never grants,
+        // except when a proof for the same target was minted between the peek
+        // and this call (or an older matching proof the peek missed): the
+        // library verified its mint and consume, so the grant is safe with
+        // the server-derived binding.
+        if (options.libraryConsume) {
+          try {
+            const lib = await options.libraryConsume(request);
+            if (!lib.ok) return { ok: false, reason: lib.code };
+            const jti = lib.jti.toLowerCase();
+            if (!uuidPattern.test(jti)) return { ok: false, reason: 'step-up-required' };
+            const loginJtiNull = request.loginJti;
+            if (loginJtiNull && jti === loginJtiNull.toLowerCase()) {
+              return { ok: false, reason: 'step-up-already-consumed' };
+            }
+            return {
+              ok: true,
+              jti,
+              binding: effectiveBinding,
+              expiresAtMs: lib.authorizationExpiresAtMs,
+              authorization: {
+                jti,
+                binding: effectiveBinding,
+                expiresAt: lib.authorizationExpiresAtMs,
+              },
+            };
+          } catch {
+            return { ok: false, reason: 'step-up-store-unavailable' };
+          }
+        }
         return { ok: false, reason: 'step-up-required' };
       }
       const normalizedJti = proof.jti.toLowerCase();
@@ -330,6 +382,35 @@ export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
           if (proof.authTime < issuedSec - authTimeClockSlackSec) {
             return { ok: false, reason: 'step-up-expired' };
           }
+        }
+      }
+      // BLOCKER-5: consume through the library so the live proof is pruned,
+      // consumption is recorded and the per-binding authorization exists for
+      // revocation. The library's `markConsumed` writes the same shared row.
+      if (options.libraryConsume) {
+        try {
+          const lib = await options.libraryConsume(request);
+          if (!lib.ok) return { ok: false, reason: lib.code };
+          if (lib.jti.toLowerCase() !== normalizedJti) {
+            return { ok: false, reason: 'step-up-target-mismatch' };
+          }
+          const grantExpiresAt = Math.min(
+            lib.authorizationExpiresAtMs,
+            proof.authorizationExpiresAtMs ?? proof.expiresAtMs,
+          );
+          return {
+            ok: true,
+            jti: normalizedJti,
+            binding: effectiveBinding,
+            expiresAtMs: grantExpiresAt,
+            authorization: {
+              jti: normalizedJti,
+              binding: effectiveBinding,
+              expiresAt: grantExpiresAt,
+            },
+          };
+        } catch {
+          return { ok: false, reason: 'step-up-store-unavailable' };
         }
       }
       const record: ConsumedStepUpJtiRecord = {
