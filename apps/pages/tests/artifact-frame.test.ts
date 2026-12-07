@@ -33,7 +33,7 @@ const id = 'b0000000-0000-4000-8000-000000000001';
 const raw = `https://${id}.${rawBase}`;
 const attackerUrl = `${raw}/attacker.html`;
 
-async function openReviewPage(t: TestContext, inlineScript = '', head = '') {
+async function openReviewPage(t: TestContext, inlineScript = '', head = '', reloadHead?: string) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -41,6 +41,8 @@ async function openReviewPage(t: TestContext, inlineScript = '', head = '') {
   const shell = createShell(site, rawBase, 'v0');
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
   let releaseId = id;
+  let pageLoads = 0;
+  let bridgeLoads = 0;
   const commentWrites: string[] = [];
   await page.route('**/*', async (route) => {
     const request = route.request();
@@ -53,15 +55,23 @@ async function openReviewPage(t: TestContext, inlineScript = '', head = '') {
     if (pathname === '/reader-gate') return route.fulfill({ json: { releaseId, targetOrigin: raw, consentRequired: false, commentsEnabled: true } });
     if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
     if (pathname.endsWith('/context')) return route.fulfill({ json: { releaseId, principal: 'camille', canComment: true } });
-    if (origin === raw && pathname === '/_reader/bridge') return route.fulfill({ contentType: 'text/html', body: `<script>
+    if (origin === raw && pathname === '/_reader/bridge') {
+      bridgeLoads += 1;
+      return route.fulfill({ contentType: 'text/html', body: `<script>
       parent.postMessage({type:'reader-nonce',nonce:'${'A'.repeat(43)}'}, '${site}');
       onmessage = () => parent.postMessage({type:'reader-active'}, '${site}');</script>` });
+    }
     if (origin === raw && pathname === '/_reader/agent.js') return route.fulfill({ contentType: 'text/javascript', body: agent });
     if (request.url() === attackerUrl) return route.fulfill({ contentType: 'text/html',
       body: await readFile(new URL('./fixtures/review/attacker.html', import.meta.url)) });
-    if (origin === raw && pathname === '/index.html') return route.fulfill({ contentType: 'text/html', body:
-      `<head>${head}</head><h1 data-anchor-id="heading">Published page</h1>${inlineScript}<script defer src="/_reader/agent.js"></script>`,
+    if (origin === raw && pathname === '/index.html') {
+      // Later loads of the published frame can differ (e.g. a blocked first
+      // load retried clean), while the other tests keep one head for every load.
+      const slot = pageLoads++ === 0 ? head : (reloadHead ?? head);
+      return route.fulfill({ contentType: 'text/html', body:
+      `<head>${slot}</head><h1 data-anchor-id="heading">Published page</h1>${inlineScript}<script defer src="/_reader/agent.js"></script>`,
       headers: { 'Content-Security-Policy': rawCsp(site) } });
+    }
     const response = await shell.render(pathname, id);
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
   });
@@ -73,6 +83,8 @@ async function openReviewPage(t: TestContext, inlineScript = '', head = '') {
     heading: page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }),
     composer: page.getByRole('dialog', { name: 'Add comment' }),
     changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; },
+    frameLoads: () => pageLoads,
+    bridgeLoads: () => bridgeLoads,
   };
 }
 
@@ -90,7 +102,7 @@ test('the visible review frame opens a composer and rebinds after navigation', {
   changeRelease();
   await Promise.all([page.waitForResponse(raw + '/index.html'), page.clock.fastForward(40_000)]);
   await pick();
-  assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture.').count(), 0);
+  assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').count(), 0);
 });
 
 test('a page whose meta CSP blocks the agent shows the comments-unavailable message', { timeout: 60_000 }, async (t) => {
@@ -100,7 +112,7 @@ test('a page whose meta CSP blocks the agent shows the comments-unavailable mess
   await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
   const before = await frame.boundingBox();
   await page.clock.fastForward(5_000);
-  await page.getByText('Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture.').waitFor();
+  await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').waitFor();
   const banner = page.locator('.reader-agent-missing');
   assert.equal(await banner.count(), 1);
   // The wrapper must win the cascade so the banner overlays the reader
@@ -136,6 +148,37 @@ test('a page whose meta CSP blocks the agent shows the comments-unavailable mess
   });
   assert.ok(Math.abs(phoneFrame.height - (phoneReader.height - reserved)) <= 8,
     `published frame should fill the reader minus the comment layer's reserved space (${phoneFrame.height}px vs ${phoneReader.height}px - ${reserved}px)`);
+});
+
+test('dismissing the comments-unavailable banner hides it for the page view', { timeout: 60_000 }, async (t) => {
+  const { page } = await openReviewPage(t, '',
+    `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`);
+  await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
+  await page.clock.fastForward(5_000);
+  const banner = page.getByText('Les commentaires ne sont pas disponibles sur cette page.');
+  await banner.waitFor();
+  await page.getByRole('button', { name: 'Fermer' }).click();
+  assert.equal(await banner.count(), 0);
+  // No re-arm happens in the same view, so a further wait must not re-show it.
+  await page.clock.fastForward(10_000);
+  assert.equal(await banner.count(), 0);
+});
+
+test('reloading the frame re-arms the wait and a handshake clears the banner', { timeout: 60_000 }, async (t) => {
+  const { page, frameLoads, bridgeLoads } = await openReviewPage(t, '',
+    `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`, '');
+  await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
+  await page.clock.fastForward(5_000);
+  const banner = page.getByText('Les commentaires ne sont pas disponibles sur cette page.');
+  await banner.waitFor();
+  assert.equal(frameLoads(), 1);
+  assert.equal(bridgeLoads(), 1);
+  // The reload targets only the published frame: the bridge keeps its load.
+  await page.getByRole('button', { name: 'Recharger' }).click();
+  await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
+  await banner.waitFor({ state: 'detached' });
+  assert.equal(frameLoads(), 2);
+  assert.equal(bridgeLoads(), 1);
 });
 
 test('a same-realm ready and forged picks can only open an empty composer for an in-viewport anchor', { timeout: 60_000 }, async (t) => {
