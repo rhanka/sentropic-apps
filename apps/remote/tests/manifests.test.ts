@@ -198,6 +198,53 @@ test('base holds the host-neutral IngressRoute, middleware and workload sources'
   assert.deepEqual(read('base/middleware.yaml').spec?.headers?.customRequestHeaders, { 'Sec-WebSocket-Extensions': '' });
 });
 
+test('every projected credential and per-tier TLS name is inventoried in the platform request', () => {
+  // Provisioning exactly the request's inventory must satisfy every projected
+  // item: a missing Secret reference leaves the pod in container-creating.
+  const requestDir = new URL('../deploy/requests/', import.meta.url);
+  const requests = readdirSync(requestDir);
+  assert.equal(requests.length, 1, 'exactly one platform request is staged');
+  const request = readFileSync(new URL(requests[0], requestDir), 'utf8');
+  const inventory = new Map<string, Set<string>>();
+  for (const line of request.split('\n')) {
+    const row = /^\| `([^`]+)` \| (.+) \|$/u.exec(line);
+    if (!row) continue;
+    inventory.set(row[1], new Set([...row[2].matchAll(/`([^`]+)`/gu)].map((match) => match[1])));
+  }
+  assert.ok(inventory.size >= 8, 'the request inventories the Secret references');
+
+  for (const tier of Object.keys(tiers) as (keyof typeof tiers)[]) {
+    const namespace = 'sentropic-apps-remote-' + tier;
+    const docs = resources(tier, namespace);
+    const projected: { secret: string; key: string }[] = [];
+    for (const doc of docs) {
+      if (doc.kind !== 'Deployment' && doc.kind !== 'Job') continue;
+      for (const volume of (doc.spec?.template.spec.volumes ?? []) as { projected?: { sources?: { secret?: { name: string; items?: { key: string }[] } }[] } }[]) {
+        for (const source of volume.projected?.sources ?? []) {
+          for (const item of source.secret?.items ?? []) {
+            projected.push({ secret: source.secret.name, key: item.key });
+          }
+        }
+      }
+    }
+    assert.ok(projected.length > 0, 'the workload and the Job project credentials');
+    for (const { secret, key } of projected) {
+      assert.ok(inventory.get(secret)?.has(key),
+        secret + '/' + key + ' is projected by the manifests but missing from the platform request inventory');
+    }
+    const ingress = docs.find((doc) => doc.kind === 'IngressRoute');
+    const tlsName = ingress?.spec?.tls.secretName as string;
+    assert.ok(inventory.has(tlsName) || request.includes('`' + tlsName + '`'),
+      'the per-tier TLS Secret ' + tlsName + ' is missing from the request');
+  }
+  // The pinned workstation key and the audit DSN key are required keys, not
+  // optional extras.
+  assert.ok(inventory.get('remote-pinned-node')?.has('REMOTE_PINNED_NODE_PUBLIC_KEY'),
+    'the pinned workstation-key Secret must be requested');
+  assert.ok(inventory.get('remote-audit')?.has('REMOTE_AUDIT_DB_URL'),
+    'the audit database DSN key must be requested');
+});
+
 test('the platform request stages the complete required edge rule list for the k8s team', () => {
   // The IngressRoute itself is owned by the k8s team, so this lot stages the
   // required rules in the platform request instead of editing the route

@@ -33,14 +33,29 @@ Destination for conductor review `poc-k8s:requests/`. This draft is staged in
 | `remote-session` | `REMOTE_SESSION_KEY` |
 | `remote-refresh` | `REMOTE_REFRESH_NONCE_KEY` |
 | `remote-db-app` | `REMOTE_DB_URL` |
-| `remote-db-migration` | `REMOTE_DB_MIGRATION_URL` |
-| `remote-audit` | `REMOTE_AUDIT_APPEND_URL`, `REMOTE_AUDIT_APPEND_CREDENTIAL` |
+| `remote-db-migration` | `REMOTE_DB_MIGRATION_URL` — projected only by the pre-install migration Job, never by the app pod |
+| `remote-audit` | `REMOTE_AUDIT_APPEND_URL`, `REMOTE_AUDIT_APPEND_CREDENTIAL`, `REMOTE_AUDIT_DB_URL` |
+| `remote-pinned-node` | `REMOTE_PINNED_NODE_PUBLIC_KEY` |
 | `remote-image-pull` | Optional, if registry authentication is required |
+
+Edge TLS uses one certificate Secret per tier, referenced by name only:
+`remote-preprod-tls` for the preprod host and `remote-prod-tls` for the prod
+host, both issued by cert-manager with `letsencrypt-prod` DNS-01.
+
+- The pre-install migration Job runs with no service-account token
+  (`automountServiceAccountToken: false`) and authenticates to PostgreSQL as
+  the migration identity named by `remote-db-migration`. The receipt must
+  confirm database admission for that identity and for the Job pod.
+- Before the rehearsal wave, the receipt must state the database placement
+  (same-namespace pod or external), the database pod labels, and the admission
+  rules for the migration Job pod identity. The pod egress policy targets the
+  same-namespace postgres component label; align the selectors with this
+  answer before any apply.
 
 - Prepare exact-host Traefik `websecure` routing and cert-manager DNS-01 with a
   separate solver identity. Verify `letsencrypt-staging` first and require a
-  browser-trusted `letsencrypt-prod` certificate in `remote-ingress-tls` before
-  functional acceptance. The preprod route can target the named Service ahead of
+  browser-trusted `letsencrypt-prod` certificate per tier (`remote-preprod-tls`,
+  `remote-prod-tls`) before functional acceptance. The preprod route can target the named Service ahead of
   workload rollout. Keep the production route staged for RM-Q prod.
 - Required edge rules (the IngressRoute itself is owned by the k8s team; this
   lot stages the complete required rule list here): for each tier host, exact-host
