@@ -155,6 +155,32 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     assert.equal((await answer).status(), 200);
     await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
 
+    // Polish (b): after the reload above the anchored thread is attached, so
+    // the layer never announces it as unattached.
+    assert.ok(!/orphan/i.test((await page.locator('.st-review-layer__sr-live').textContent()) ?? ''),
+      'anchored thread announced as orphan after reload');
+
+    // Polish (c): resolve again and reload with the panel closed: the header
+    // button still reaches the closed thread and reopens it at desktop width.
+    // This context runs the shell in English (openPagesBrowser defaults to
+    // locale 'en'), so the header reads "Comments", not « Commentaires ».
+    answer = lifecycleAnswer('archive');
+    await page.getByRole('button', { name: 'Resolve', exact: true }).first().click();
+    assert.equal((await answer).status(), 200);
+    await page.getByRole('button', { name: 'Reopen', exact: true }).first().waitFor({ timeout: 15_000 });
+    await page.reload();
+    await heading.waitFor({ timeout: 30_000 });
+    await pin.waitFor({ timeout: 30_000 });
+    assert.ok(!/orphan/i.test((await page.locator('.st-review-layer__sr-live').textContent()) ?? ''),
+      'resolved thread announced as orphan after reload');
+    await page.getByRole('button', { name: /Comments/ }).click();
+    await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+    await page.locator('button.st-review-panel__thread-card').first().click();
+    answer = lifecycleAnswer('restore');
+    await page.getByRole('button', { name: 'Reopen', exact: true }).first().click();
+    assert.equal((await answer).status(), 200);
+    await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
+
     // Reply leg: the reply composer posts against the listing heads and the
     // reply renders from the mount.
     const replyBox = page.getByLabel('Reply to thread');
@@ -175,6 +201,13 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     assert.equal(await page.getByText('Second thought').count(), 0);
     await pin.click();
     await page.getByText('Second thought').waitFor({ timeout: 15_000 });
+    // Polish (d): the header button opens the same panel without a pin.
+    await page.getByRole('button', { name: 'Close comments panel' }).click();
+    assert.equal(await page.getByText('Second thought').count(), 0);
+    await page.getByRole('button', { name: /Comments/ }).click();
+    await page.getByText('Second thought').waitFor({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Close comments panel' }).click();
+    assert.equal(await page.getByText('Second thought').count(), 0);
 
     // B2 at 360 px: after a reload the panel never auto-opens as a modal
     // sheet; the reader opens it from the pin instead.
@@ -251,21 +284,23 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     assert.equal(await frPage.getByPlaceholder(/Add a comment/).count(), 1);
 
     // Framecheck evidence: create (3 posts), close and reopen (2 lifecycle
-    // posts), one reply (1 post), all 200, no 5xx on any of the three
-    // contexts (main, viewer, French locale).
+    // posts), the polish re-resolve and reopen (2 more lifecycle posts), one
+    // reply (1 post), all 200, no 5xx on any of the three contexts (main,
+    // viewer, French locale).
     assert.deepEqual(serverErrors, []);
     assert.deepEqual(viewerErrors, []);
     assert.deepEqual(frErrors, []);
     const tails = commentPosts.map(({ path }) => path.slice(`/api/comments/${artifactId}`.length)).sort();
     assert.deepEqual(tails, ['/', '/', '/annotations', '/threads', `/threads/${commentThreadOf(commentPosts)}/lifecycle`,
+      `/threads/${commentThreadOf(commentPosts)}/lifecycle`, `/threads/${commentThreadOf(commentPosts)}/lifecycle`,
       `/threads/${commentThreadOf(commentPosts)}/lifecycle`].sort());
-    assert.ok(commentPosts.length === 6 && commentPosts.every(({ status }) => status === 200),
+    assert.ok(commentPosts.length === 8 && commentPosts.every(({ status }) => status === 200),
       JSON.stringify(commentPosts));
-    // CPf3 witness, after two human submits: two comments, one pin, one thread, two lifecycle events.
+    // CPf3 witness, after two human submits: two comments, one pin, one thread, four lifecycle events.
     assert.equal(await payloadsOf('comment-revision'), 2);
     assert.equal(await payloadsOf('annotation-revision'), 1);
     assert.equal(await payloadsOf('thread-structure-revision'), 1);
-    assert.equal(await payloadsOf('lifecycle-event'), 2);
+    assert.equal(await payloadsOf('lifecycle-event'), 4);
 
     function commentThreadOf(posts: { path: string }[]): string {
       const lifecycle = posts.map(({ path }) => /^\/api\/comments\/[^/]+\/threads\/([^/]+)\/lifecycle$/.exec(path)?.[1]);
@@ -273,4 +308,76 @@ test('reader creates, displays, closes and reopens a thread on a published page 
       assert.ok(found, JSON.stringify(posts));
       return found;
     }
+  });
+
+test('reader composer on a block without data-anchor-id shows a human label, not a CSS selector',
+  { skip: !databaseUrl && 'Run test-pages-db', timeout: 240_000 }, async (t) => {
+    const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof pg;
+    const admin = new Pool({ connectionString: databaseUrl });
+    try {
+      await admin.query('DROP DATABASE IF EXISTS pages_comments_ui_polish');
+      await admin.query('CREATE DATABASE pages_comments_ui_polish');
+    } finally {
+      await admin.end();
+    }
+    const dbUrl = new URL('/pages_comments_ui_polish', databaseUrl).href;
+    const db = new Pool({ connectionString: dbUrl });
+    t.after(() => db.end());
+    const entries = ['0001_ledger.sql', '0002_receipts.sql', '0003_comments_layout.sql'].map((filename) =>
+      ({ filename, sql: readFileSync(new URL(`../server/v1/migrations/${filename}`, import.meta.url), 'utf8') }));
+    await db.query(entries[0].sql);
+    await db.query(buildInstallScript('pages_app', entries));
+    const { driver, close } = createCommentsPgDriver(dbUrl);
+    try { await applyCommentsMigrations(driver); } finally { await close(); }
+    const importEnv = await importEmptyPreprod(db);
+
+    const idp = await startFakeIdp(t, site);
+    const storage = await startStorage(t);
+    const server = createPagesServer({ env: {
+      PUBLIC_URL: site, PAGES_RAW_BASE: new URL(site).host, OIDC_ISSUER: idp.issuer,
+      S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
+      S3_WRITER_ACCESS_KEY: 'writer', S3_READER_ACCESS_KEY: 'reader', S3_WRITER_SECRET_KEY: 'writer-signing-test-value',
+      S3_READER_SECRET_KEY: 'reader-signing-test-value',
+      PAGES_V1_S3_ENDPOINT: storage.endpoint, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'pages',
+      PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_WRITER_SECRET_KEY: 'writer-secret',
+      PAGES_V1_S3_READER_ACCESS_KEY: 'reader', PAGES_V1_S3_READER_SECRET_KEY: 'reader-secret',
+      SESSION_ENCRYPTION_KEY: '01'.repeat(32), READER_TICKET_HMAC_KEY: '02'.repeat(32),
+      ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on',
+      DATABASE_URL: dbUrl, ...importEnv, COMMENTS_CURSOR_KEY: '03'.repeat(32),
+    } });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    }));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const call = client(address.port);
+    const sign = (sub: string) => signIn(call, (u) => idp.authorize(u, { claims: { sub, name: sub, email: `${sub}@example.test` } }));
+    const owner = await sign('owner');
+    const commenter = await sign('commenter');
+
+    // The paragraph carries no data-anchor-id, so its anchor is a raw CSS
+    // path (`p:nth-of-type(1)`): the composer must still read human.
+    const plainHtml = '<!doctype html><title>Anchor label</title>' +
+      '<h1 data-anchor-id="heading">Published page</h1><p>Plain block</p>';
+    const commentedHtml = plainHtml.replace('<!doctype html>', '<!doctype html>' + agentTag);
+    const { artifactId, post } = await publishAndRead(call, owner, plainHtml, commentedHtml);
+    assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'commenter@example.test', role: 'commenter' })).status, 204);
+    await readPublishedPage(call, commenter, artifactId, { grantConsent: true, expectedHtml: commentedHtml });
+
+    const page = await openPagesBrowser(t, address.port, commenter);
+    const frame = page.frameLocator('iframe.published-page');
+    await page.goto(`${site}/p/${artifactId}`);
+    await frame.getByRole('heading', { name: 'Published page' }).waitFor({ timeout: 30_000 });
+    await page.getByRole('button', { name: 'Add comment' }).waitFor({ timeout: 30_000 });
+    await page.getByRole('button', { name: 'Add comment' }).click();
+    await frame.getByText('Plain block').click();
+    const composer = page.getByRole('dialog', { name: 'Add comment' });
+    await composer.getByRole('textbox').waitFor({ timeout: 15_000 });
+    // English shell locale (openPagesBrowser defaults to 'en'): the neutral
+    // anchor label reads "Selected block", not « Bloc sélectionné ».
+    await composer.getByText('Selected block', { exact: true }).waitFor({ timeout: 15_000 });
+    assert.equal(await composer.getByText(/nth-of-type/).count(), 0);
   });

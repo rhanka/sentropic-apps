@@ -99,6 +99,10 @@ p { margin: 0; }
   gap: var(--st-spacing-2);
 }
 .pages-chrome .st-appChrome__burgerTrigger { display: none; }
+/* The header comments entry keeps the DS small-button budget: exempt it from
+   the shell-wide 2.75rem touch target so it matches the 2.25rem header
+   controls beside it. */
+.pages-chrome .st-appChrome__extraSelectors .st-button { min-height: 2.25rem; }
 .pages-chrome .st-appHeader__nav--center { max-width: calc(100% - 30rem); }
 .pages-chrome .st-appChrome__navLink {
   display: block;

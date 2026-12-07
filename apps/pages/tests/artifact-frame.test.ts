@@ -242,3 +242,192 @@ test('the DS wrong-origin frame is refused during a live capture', { timeout: 60
   await composer.getByText('#heading', { exact: true }).waitFor();
   assert.equal(await page.frameLocator(`iframe[src="${attackerUrl}"]`).locator('html').getAttribute('data-bound'), 'false');
 });
+
+// Pages comments polish: mock-backed listing for the reader CommentLayer.
+// The shell serves the real built bundle; only the comments mount is
+// stubbed (context, by-resource/thread listings, lifecycle, labels), with
+// mutable scenario state for resolve/reopen legs.
+const polishScope = { tenantId: 't1', workspaceId: 'w1' };
+const polishAnnotationId = '11111111-0000-4000-8000-000000000001';
+const polishThreadId = '22222222-0000-4000-8000-000000000001';
+const polishCommentId = '33333333-0000-4000-8000-000000000001';
+
+type PolishAnchor = 'aid' | 'sel';
+
+async function openCommentsProbe(t: TestContext, options: {
+  anchor: PolishAnchor;
+  lifecycle: 'open' | 'closed';
+  commentsEnabled?: boolean;
+  tall?: boolean;
+  viewport?: { width: number; height: number };
+}) {
+  const browser = await chromium.launch(await browserOptions(t));
+  t.after(() => browser.close());
+  const page = await browser.newPage(options.viewport ? { viewport: options.viewport } : {});
+  if (options.viewport) await page.setViewportSize(options.viewport);
+  page.setDefaultTimeout(8000);
+  const shell = createShell(site, rawBase, 'v0');
+  const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
+  const commentsEnabled = options.commentsEnabled ?? true;
+  let closed = options.lifecycle === 'closed';
+  const sectionKey = () => options.anchor === 'aid'
+    ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
+    : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
+  const resource = () => ({ scope: polishScope, namespace: 'artifacts', kind: 'artifact', id });
+  await page.route('**/*', async (route) => {
+    const request = route.request();
+    const { origin, pathname } = new URL(request.url());
+    if (pathname.endsWith('/context') && pathname.startsWith('/api/comments/')) {
+      return route.fulfill({ json: {
+        releaseId: id, principal: 'camille', canComment: true, lifecycle: true,
+        scope: polishScope, resource: resource(),
+        bodyCodec: { format: 'text', codecId: 'plain-v1', specDigest: 'd', extensions: [] },
+        attribution: { variant: 'authenticated-human', assertionClass: 'human', evidence: 'reader-consent' },
+      } });
+    }
+    if (pathname.endsWith('/threads/by-resource')) {
+      return route.fulfill({ json: { records: [
+        { kind: 'annotation-revision', annotationId: polishAnnotationId, secondary: [],
+          visualAnchors: [{ anchor: { kind: 'ui', resource: resource(), surfaceKey: sectionKey() } }], hash: 'ah1' },
+        { kind: 'thread-structure-revision', threadId: polishThreadId, annotationId: polishAnnotationId, hash: 'sh1' },
+      ], nextCursor: null } });
+    }
+    if (pathname.endsWith('/comments')) {
+      return route.fulfill({ json: { records: [
+        { kind: 'comment-revision', commentId: polishCommentId, threadId: polishThreadId, parentCommentId: null,
+          body: { text: 'Great heading' }, provenance: { registration: { principal: 'camille', registeredAt: Date.now() } }, hash: 'ch1' },
+      ], nextCursor: null } });
+    }
+    if (pathname.endsWith('/lifecycle') && request.method() === 'GET') {
+      return route.fulfill({ json: {
+        records: closed ? [{ kind: 'lifecycle-event', hash: 'lh1', action: 'archive' }] : [], nextCursor: null } });
+    }
+    if (pathname.endsWith('/lifecycle') && request.method() === 'POST') {
+      closed = (request.postDataJSON() as { action?: string } | null)?.action !== 'restore';
+      return route.fulfill({ json: { hash: 'lh9' } });
+    }
+    if (pathname.endsWith('/labels')) return route.fulfill({ json: { camille: 'Camille' } });
+    if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
+    if (pathname === '/reader-gate') {
+      return route.fulfill({ json: { releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled } });
+    }
+    if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
+    if (origin === raw && pathname === '/_reader/bridge') {
+      return route.fulfill({ contentType: 'text/html', body: `<script>
+      parent.postMessage({type:'reader-nonce',nonce:'${'A'.repeat(43)}'}, '${site}');
+      onmessage = () => parent.postMessage({type:'reader-active'}, '${site}');</script>` });
+    }
+    if (origin === raw && pathname === '/_reader/agent.js') return route.fulfill({ contentType: 'text/javascript', body: agent });
+    if (origin === raw && pathname === '/index.html') {
+      return route.fulfill({ contentType: 'text/html', body:
+      `<head></head>${options.tall ? '<div style="height:3000px">Spacer</div>' : ''}<h1 data-anchor-id="heading">Published page</h1><p>Intro paragraph</p><script defer src="/_reader/agent.js"></script>`,
+      headers: { 'Content-Security-Policy': rawCsp(site) } });
+    }
+    const response = await shell.render(pathname, id);
+    return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
+  });
+  await page.goto(`${site}/p/${id}`);
+  return { page };
+}
+
+async function liveText(page: import('playwright-core').Page): Promise<string> {
+  return (await page.locator('.st-review-layer__sr-live').textContent()) ?? '';
+}
+
+test('the composer on a block without data-anchor-id shows a human label, never a CSS selector', { timeout: 60_000 }, async (t) => {
+  const { page } = await openCommentsProbe(t, { anchor: 'sel', lifecycle: 'open' });
+  const paragraph = page.frameLocator('iframe.published-page').getByText('Intro paragraph');
+  await paragraph.waitFor({ timeout: 30_000 });
+  await page.getByRole('button', { name: 'Add comment' }).click();
+  await paragraph.click();
+  const composer = page.getByRole('dialog', { name: 'Add comment' });
+  await composer.getByRole('textbox').waitFor({ timeout: 15_000 });
+  // The aid-less element anchor carries only `p:nth-of-type(1)`: the reader
+  // sees the neutral label instead.
+  await composer.getByText('Bloc sélectionné', { exact: true }).waitFor({ timeout: 15_000 });
+  assert.equal(await composer.getByText(/nth-of-type/).count(), 0);
+  await composer.getByRole('button', { name: 'Cancel' }).click();
+  await composer.waitFor({ state: 'hidden' });
+});
+
+test('an anchored thread never announces as orphan after reload', { timeout: 60_000 }, async (t) => {
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open' });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  await page.waitForTimeout(1500);
+  assert.ok(!/orphan/i.test(await liveText(page)), `unexpected orphan announcement: ${await liveText(page)}`);
+  await page.reload();
+  await heading.waitFor({ timeout: 30_000 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  await page.waitForTimeout(1500);
+  assert.ok(!/orphan/i.test(await liveText(page)), `orphan announcement after reload: ${await liveText(page)}`);
+});
+
+test('a resolved thread stays reachable at desktop width after reload', { timeout: 90_000 }, async (t) => {
+  // Tall page: the anchored block is off-screen, so no pin renders and the
+  // header button is the only entry point — at every width.
+  const { page } = await openCommentsProbe(t, {
+    anchor: 'aid', lifecycle: 'closed', tall: true, viewport: { width: 1440, height: 900 } });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('button.st-review-pin').count(), 0);
+  await page.getByRole('button', { name: /Commentaires/ }).click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click();
+  const reopen = page.getByRole('button', { name: 'Reopen', exact: true }).first();
+  await reopen.waitFor({ timeout: 15_000 });
+  const answer = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === 'POST' && url.pathname.endsWith('/lifecycle');
+  });
+  await reopen.click();
+  assert.equal((await answer).status(), 200);
+  await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
+});
+
+test('a resolved thread stays reachable at phone width through the header button', { timeout: 90_000 }, async (t) => {
+  // 360 px witness for the header entry point: the anchored block is
+  // off-screen on a tall page, so no pin renders and the header button is
+  // the only entry point — the phone counterpart of the desktop leg above.
+  const { page } = await openCommentsProbe(t, {
+    anchor: 'aid', lifecycle: 'closed', tall: true, viewport: { width: 360, height: 800 } });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('button.st-review-pin').count(), 0);
+  await page.getByRole('button', { name: /Commentaires/ }).click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click();
+  const reopen = page.getByRole('button', { name: 'Reopen', exact: true }).first();
+  await reopen.waitFor({ timeout: 15_000 });
+  const answer = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === 'POST' && url.pathname.endsWith('/lifecycle');
+  });
+  await reopen.click();
+  assert.equal((await answer).status(), 200);
+  await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
+});
+
+test('the header Commentaires button opens the comments panel', { timeout: 60_000 }, async (t) => {
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open' });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+  // One open thread: the DS badge carries the count into the button name.
+  assert.match((await button.textContent()) ?? '', /1/);
+  assert.equal(await button.getAttribute('aria-expanded'), 'false');
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  assert.equal(await button.getAttribute('aria-expanded'), 'true');
+
+  const { page: plain } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', commentsEnabled: false });
+  await plain.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' })
+    .waitFor({ timeout: 30_000 });
+  await plain.waitForTimeout(1500);
+  assert.equal(await plain.getByRole('button', { name: /Commentaires/ }).count(), 0);
+});

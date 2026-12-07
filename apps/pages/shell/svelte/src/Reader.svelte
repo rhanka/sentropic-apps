@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { get } from 'svelte/store';
-  import { Alert, Button, CommentLayer, Notification, type CommentLayerCreatePayload, type CommentLayerFrameSource } from '@sentropic/design-system-svelte';
-  import type { ReviewComment } from '@sentropic/design-system-review-core';
+  import { Alert, Button, CommentComposer, CommentLayer, formatAnchorLabel, Notification, type CommentLayerComposerContext, type CommentLayerCreatePayload, type CommentLayerFrameSource, type ReviewMode } from '@sentropic/design-system-svelte';
+  import type { AnchorPayload, ReviewComment } from '@sentropic/design-system-review-core';
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
@@ -11,10 +11,16 @@
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
-  let { gate = $bindable(), accountReady, onLegacyAccount }: {
+  let { gate = $bindable(), accountReady, onLegacyAccount, panelOpen = $bindable(false), openThreadCount = $bindable(0) }: {
     gate?: ReaderGate;
     onLegacyAccount: (account: Account) => void;
     accountReady: ReturnType<typeof siteLogin.siteAccount>;
+    // Shell-held panel request (the header « Commentaires » button opens the
+    // panel through this binding; picking a thread or closing the panel
+    // writes back through it).
+    panelOpen?: boolean;
+    // Distinct open threads in the current listing, for the header badge.
+    openThreadCount?: number;
   } = $props();
   let anchorSource = $state.raw<CommentLayerFrameSource | null>(null);
   let reviewAccess = $state<{ principal: string; canComment: boolean; lifecycle: boolean }>();
@@ -23,17 +29,66 @@
   let commentError = $state('');
   let commentErrorSignIn = $state(false);
   // Reader-owned panel visibility (PR #53 B2): the layer never force-opens,
-  // on any viewport, until the reader picks a thread.
-  let panelOpen = $state(false);
+  // on any viewport, until the reader picks a thread. panelOpen is a shell
+  // binding so the header button can open it; the layer still closes it.
   // Generation guard so a list() still in flight across resetReview() cannot
   // repopulate the previous release's threads (PR #53 MINOR 4).
   let reviewGeneration = 0;
+  // First-listing gate for review mode: the layer judges attachment against
+  // the agent the moment it renders in review mode, so entering review before
+  // the frame is bound (or before the first listing settled) misjudges every
+  // anchored thread as orphan and announces it. reviewMode stays 'view'
+  // until the frame is bound and the context outcome is known — then the
+  // first list() too when a comments client exists. The flip is deferred a
+  // tick so the layer's watch join runs first.
+  let contextDone = $state(false);
+  let commentsSettled = $state(false);
+  let reviewMode = $state<ReviewMode>('view');
   // Write callbacks stay withheld unless the context grants them: read-only
   // readers see threads but no composer and no lifecycle buttons (PR #53 M1),
   // and Resolve/Reopen additionally require a mount that admits the lifecycle
   // tail (PR #53 M3).
   const canWrite = $derived(!!anchorSource && reviewAccess?.canComment === true);
   const canLifecycle = $derived(canWrite && reviewAccess?.lifecycle === true);
+  const currentUser = $derived({
+    actorId: reviewAccess?.principal ?? '', kind: 'human' as const,
+    displayLabel: $translate('Vous', 'You'), color: '#64748b',
+  });
+  // Keep the header badge on the distinct open threads of the listing.
+  $effect(() => {
+    const seen = new Set<string>();
+    for (const row of comments) {
+      if (row.state === 'open') seen.add(row.threadId);
+    }
+    if (seen.size !== openThreadCount) openThreadCount = seen.size;
+  });
+  // Deferred review-mode flip. The layer partitions the moment it renders
+  // in review mode, so the flip waits until the first review partition
+  // cannot meet stale handles: the frame bound (its watch join runs in the
+  // trigger flush, a tick before the flip), or no anchored thread present
+  // with a listing still able to arrive (no client once the context outcome
+  // is known; with a client, the first list() settled and empty). Later
+  // thread arrivals in review mode still meet the layer's own ordering —
+  // a design system gap filed separately.
+  $effect(() => {
+    if (reviewMode === 'review' || !contextDone) return;
+    if (commentsClient && !commentsSettled) return;
+    if (!anchorSource && comments.length > 0) return;
+    const generation = reviewGeneration;
+    void tick().then(() => {
+      if (disposed || generation !== reviewGeneration || reviewMode === 'review' || !contextDone) return;
+      if ((commentsClient && !commentsSettled) || (!anchorSource && comments.length > 0)) return;
+      reviewMode = 'review';
+    });
+  });
+  // Human anchor label for the composer quote: element anchors minted on a
+  // block without data-anchor-id carry only a CSS path (`p:nth-of-type(1)`),
+  // which must never reach the reader. Text quotes and `#aid` labels stay on
+  // the design system formatter; aid-less blocks read as a neutral label.
+  function composerAnchorLabel(anchor: AnchorPayload | null): string {
+    if (anchor?.t === 'element' && !anchor.aid) return get(translate)('Bloc sélectionné', 'Selected block');
+    return formatAnchorLabel(anchor, 140);
+  }
   let stopReview: (() => void) | undefined;
   let bridge = $state<HTMLIFrameElement>();
   let reading = $state(false);
@@ -129,6 +184,9 @@
     commentError = '';
     commentErrorSignIn = false;
     panelOpen = false;
+    contextDone = false;
+    commentsSettled = false;
+    reviewMode = 'view';
     reviewGeneration += 1;
     agentPresence.reset();
   }
@@ -145,6 +203,8 @@
         commentError = commentsLoadError(cause);
         commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
       }
+    } finally {
+      if (!disposed && generation === reviewGeneration) commentsSettled = true;
     }
   }
 
@@ -258,6 +318,9 @@
     if (!close) return;
     stopReview = close;
     agentPresence.arm();
+    // The context outcome unblocks review mode (with the first listing when
+    // a client exists); a failed context still unblocks it, without threads.
+    const markContextDone = () => { if (!disposed && stopReview === close) contextDone = true; };
     try {
       const context = await fetchCommentsContext(id, access.releaseId);
       if (stopReview === close && context.releaseId === access.releaseId) {
@@ -265,7 +328,9 @@
         commentsClient = openReaderComments(id, access.releaseId, context);
         void reloadComments();
       }
+      markContextDone();
     } catch (cause) {
+      markContextDone();
       // The published page stays usable, but a failed comments context must
       // say so instead of silently hiding threads and the composer (PR #53 B3).
       if (disposed || stopReview !== close) return;
@@ -383,10 +448,18 @@
             {/if}
           </Alert>
         {/if}
-        <CommentLayer class="reader-review" mode="review" {frame} {anchorSource} {comments}
+        {#snippet readerComposer(context: CommentLayerComposerContext)}
+          <CommentComposer
+            author={currentUser}
+            quotePreview={composerAnchorLabel(context.anchor)}
+            anchorError={context.error}
+            autofocus trapFocus
+            onSubmit={context.submit} onCancel={context.cancel} />
+        {/snippet}
+        <CommentLayer class="reader-review" mode={reviewMode} {frame} {anchorSource} {comments}
           target={{ kind: 'artifact', id: gate.artifactId ?? artifactId ?? '' }} artifactVersion={gate.releaseId}
-          currentUser={{ actorId: reviewAccess?.principal ?? '', kind: 'human', displayLabel: $translate('Vous', 'You'), color: '#64748b' }}
-          canComment={canWrite} {panelOpen}
+          {currentUser}
+          canComment={canWrite} {panelOpen} composer={readerComposer}
           onPanelClose={() => { panelOpen = false; }}
           onSelect={(threadId) => { if (threadId) panelOpen = true; }}
           onCreate={canWrite ? createComment : undefined} onReply={canWrite ? replyComment : undefined}

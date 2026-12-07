@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, AppChrome, IdentityMenu, Modal, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
+  import { Alert, AppChrome, Badge, Button, Icon, IdentityMenu, Modal, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
   import { entropicTheme } from '@sentropic/design-system-themes';
   import type { ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, artifactPublication, loginUrl, logout, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
@@ -16,6 +16,11 @@
   let account = $state<SiteAccount | null>(null);
   let gate = $state<ReaderGate>();
   let sharingOpen = $state(false);
+  // Reader comments entry point: opening the panel through the header button
+  // is the only way to reach threads whose block is off-screen (no pin) and
+  // resolved threads after a reload, at every width.
+  let commentsOpen = $state(false);
+  let openCommentCount = $state(0);
   let versionOpen = $state(false);
   let versionBusy = $state(false);
   let pageActionBusy = $state(false);
@@ -113,6 +118,17 @@
             />
           {/snippet}
           {#snippet extraSelectors()}
+            {#if reader && gate?.commentsEnabled}
+              <Button variant="secondary" size="sm" aria-expanded={commentsOpen} onclick={() => { commentsOpen = true; }}>
+                <Icon name="comment" />{$translate('Commentaires', 'Comments')}
+                {#if openCommentCount > 0}
+                  <Badge size="sm" tone="info" aria-hidden="true">{openCommentCount}</Badge>
+                  <span class="comments-count-label">{$translate(
+                    openCommentCount > 1 ? `${openCommentCount} fils ouverts` : `${openCommentCount} fil ouvert`,
+                    openCommentCount > 1 ? `${openCommentCount} open threads` : `${openCommentCount} open thread`)}</span>
+                {/if}
+              </Button>
+            {/if}
             {#if page}
               {#if gate?.canShare && !account?.readOnly}
                 <button type="button" class="st-appHeader__control" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
@@ -131,7 +147,7 @@
         </div>
       {/if}
 
-      {#if reader}<Reader bind:gate {accountReady} onLegacyAccount={(current) => { account = current; }} />{:else}<Upload {accountReady} />{/if}
+      {#if reader}<Reader bind:gate bind:panelOpen={commentsOpen} bind:openThreadCount={openCommentCount} {accountReady} onLegacyAccount={(current) => { account = current; }} />{:else}<Upload {accountReady} />{/if}
 
       {#if sharingOpen && managedArtifactId && page && gate?.owner}
         <Sharing pageId={managedArtifactId} title={page.title} author={page.author} owner={gate.owner}
@@ -150,3 +166,19 @@
     </div>
   {/snippet}
 </ThemeProvider>
+
+<style>
+  /* Count wording for the header comments button: announced as part of the
+     button's own accessible name while the badge glyph stays hidden. */
+  .comments-count-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+</style>
