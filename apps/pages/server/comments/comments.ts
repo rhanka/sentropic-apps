@@ -18,7 +18,11 @@ export const COMMENTS_CAPACITY: CapacityDescriptor = Object.freeze({
   pageRecords: { limit: 1024, unit: 'records' }, pageEncodedBytes: { limit: 4194304, unit: 'utf8-bytes' },
 });
 
-const commentsUnavailable = () => Response.json({ code: 'comments_unavailable' }, { status: 503 });
+// The 503 carries the structured SQLSTATE cause when there is one, so a
+// heal failure (e.g. 42501 on a role without CREATE) is diagnosable from the
+// response and the pod log without leaking messages or bodies.
+const commentsUnavailable = (cause: string | null = null) =>
+  Response.json({ code: 'comments_unavailable', cause }, { status: 503 });
 const commentsMissing = () => Response.json({ code: 'not_found' }, { status: 404 });
 
 function cursorSecret(value: string): string {
@@ -125,7 +129,10 @@ export function openPagesComments<Actor>(
       // The v1 deploy's migration job applies the pages_app journal but not the
       // cluster-mesh comments assets; apply them here (idempotent, advisory-
       // locked) so the storage open below never refuses on a fresh database.
-      await applyCommentsMigrations(driver);
+      // A read-only instance never heals: it serves from a pre-healed database,
+      // and the storage open below rejects (503 with the logged cause) on an
+      // unhealed one.
+      if (!readOnly) await applyCommentsMigrations(driver);
       const storageRoot = await createCommentsPostgresStorage({
         driver, layout: COMMENTS_LAYOUT, cursorSecret: secret, history: commentsHostHistory(), domainClock,
         services: { capacity: COMMENTS_CAPACITY, capabilities, resolver, decisions, clock },
@@ -248,7 +255,7 @@ export function openPagesComments<Actor>(
         // tokens or user data — so a 503 stays diagnosable from the pod logs.
         console.error(JSON.stringify({ event: 'comments_route_error', errorClass: error instanceof Error ? error.constructor.name : typeof error, errorCode: code ?? null }));
       }
-      return code === 'invalid-request' ? invalid() : commentsUnavailable();
+      return code === 'invalid-request' ? invalid() : commentsUnavailable(code ?? null);
     }
   }
 }

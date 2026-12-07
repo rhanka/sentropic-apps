@@ -310,7 +310,12 @@ test('a read-only runtime never heals and serves from a pre-healed database',
     const readOnly = openPagesComments(witnessEnv(databaseUrl), witnessPorts,
       { readOnly: true, clock: { now: () => 1717000000123 } });
     t.after(readOnly.close);
-    await assert.rejects(readOnly.opened, (error: unknown) => (error as { code?: string }).code === '42P01');
+    // The storage open reads the missing receipts table (42P01, wrapped by
+    // the storage layer with its sqlState preserved).
+    await assert.rejects(readOnly.opened, (error: unknown) => {
+      const failure = error as { code?: string; sqlState?: string };
+      return failure.code === '42P01' || failure.sqlState === '42P01';
+    });
     await assertUnhealedV1State(db);
 
     const { driver, close } = createCommentsPgDriver(databaseUrl);
