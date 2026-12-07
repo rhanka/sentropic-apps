@@ -166,4 +166,20 @@ test('thread lifecycle open/close/reopen and per-block anchoring on the v1 mount
       const response = await call(mount + tail, { headers: { Cookie: owner } });
       assert.equal(response.status, 200, response.body);
     }
+
+    // PR #53 B1: the lifecycle chain reads back per thread, so list() can
+    // reconstruct the closed flag and the head hash after a reload.
+    const chainOf = `${mount}/threads/${threadId}/lifecycle`;
+    const chain = await call(chainOf, { headers: { Cookie: owner } });
+    assert.equal(chain.status, 200, chain.body);
+    const events = JSON.parse(chain.body) as { records: Array<{ action: string; hash: string }> };
+    assert.deepEqual(events.records.map((event) => event.action), ['archive', 'restore', 'archive', 'restore']);
+    assert.ok(events.records.every((event) => typeof event.hash === 'string' && event.hash.length > 0));
+    // A consented viewer may read the chain; anonymous and outsiders may not.
+    assert.equal((await call(chainOf, { headers: { Cookie: plain } })).status, 200);
+    assert.equal((await call(chainOf)).status, 401);
+    assert.equal((await call(chainOf, { headers: { Cookie: outsider } })).status, 404);
+    // Non-paged query keys are refused at the mount.
+    assert.equal((await call(`${chainOf}?extra=1`, { headers: { Cookie: owner } })).status, 400);
+    assert.equal((await call(`${chainOf}?limit=nope`, { headers: { Cookie: owner } })).status, 400);
   });

@@ -43,6 +43,8 @@ const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const readPath = new RegExp(`^/(?:annotations/|threads/)?${uuid}(/revisions)?$`);
 const mountPath = new RegExp(`^/api/comments/(${uuid})(/.*)?$`);
 // Issue #1141: POST /threads/:id/lifecycle closes (archive) and reopens (restore) a thread.
+// GET /threads/:id/lifecycle reads the thread's lifecycle chain so readers can
+// reconstruct the closed flag and the lifecycle head after a reload (PR #53 B1).
 const lifecyclePath = new RegExp(`^/threads/(${uuid})/lifecycle$`);
 const creations = new Map<string, Creation>([['/annotations', 'annotation'], ['/threads', 'thread'], ['/', 'comment']]);
 const invalid = () => Response.json({ code: 'invalid-request' }, { status: 400 });
@@ -154,7 +156,7 @@ export function openPagesComments<Actor>(
     const { scope, resource, principal, canComment, releaseId } = page;
     if (req.method === 'GET' && tail === '/context') return query ? invalid() :
       Response.json({ scope, resource, principal, canComment: canComment && !readOnly,
-        releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
+        releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION, lifecycle: artifactAuthority });
     if (req.method === 'GET' && tail === '/labels') {
       const params = new URLSearchParams(query);
       if ([...params.keys()].some((key) => key !== 'principal')) return invalid();
@@ -165,11 +167,16 @@ export function openPagesComments<Actor>(
     // Issue #1141: thread lifecycle (close = archive, reopen = restore) is exposed
     // on the v1 artifact mount only; the canonical router owns the command itself.
     const lifecycle = artifactAuthority && req.method === 'POST' ? lifecyclePath.exec(tail) : null;
+    // PR #53 B1: the lifecycle chain read is admitted on every mount as a plain
+    // 'read' so list() can reconstruct closed state after a reload.
+    const lifecycleRead = req.method === 'GET' ? lifecyclePath.exec(tail) : null;
     const listing = req.method === 'GET' ? listingOf(tail, query, page) : null;
-    const admitted = read ? (read[1] ? 'paged' : 'head') : listing ? 'listing' : creation ? 'creation' : lifecycle ? 'lifecycle' : null;
+    const admitted = read ? (read[1] ? 'paged' : 'head') : listing ? 'listing' : creation ? 'creation'
+      : lifecycle ? 'lifecycle' : lifecycleRead ? 'lifecycle-read' : null;
     if (!admitted) return commentsMissing();
+    const pagedQuery = [...new URLSearchParams(query)].every(([key, value]) => key === 'cursor' || (key === 'limit' && /^\d+$/.test(value)));
     const queryValid = admitted === 'listing' ? listing === 'valid'
-      : !query || (admitted === 'paged' && [...new URLSearchParams(query)].every(([key, value]) => key === 'cursor' || (key === 'limit' && /^\d+$/.test(value))));
+      : !query || ((admitted === 'paged' || admitted === 'lifecycle-read') && pagedQuery);
     if (!queryValid) return invalid();
     type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive';
     const withGrant = async <T>(capability: 'read' | 'comment' | 'revise' | LifecycleCapability, run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
@@ -184,6 +191,30 @@ export function openPagesComments<Actor>(
       await runtime.storageRoot.bindNew(grant);
       return run(runtime, grant);
     };
+    if (lifecycleRead) {
+      const [, threadId] = lifecycleRead;
+      const params = new URLSearchParams(query);
+      const rawLimit = params.get('limit');
+      const chainPage = { limit: rawLimit === null ? 50 : Number(rawLimit), cursor: params.get('cursor') };
+      return (await withGrant('read', ({ module }, grant) => module.withContext(grant, async () => {
+        const chain = await module.services.read({ scope,
+          selection: { kind: 'lifecycle-events', objectKind: 'thread', objectId: threadId }, page: chainPage });
+        if (chain === null) return commentsMissing();
+        // Mirror the canonical router's target check: the thread must resolve
+        // to this page's resource, so a sibling page's lifecycle stays 403.
+        const targets = await module.services.targets({ scope,
+          selection: { kind: 'thread-structure-revisions', threadId }, capability: 'read' });
+        if (!targets.length || !(await capabilities.check(principal, 'read', targets))) {
+          return Response.json({ code: 'denied' }, { status: 403 });
+        }
+        for (const target of targets) {
+          if (!['exact', 'source-changed'].includes(await resolver.resolve(principal, target))) {
+            return Response.json({ code: 'denied' }, { status: 403 });
+          }
+        }
+        return Response.json(chain);
+      }))) ?? Response.json({ code: 'denied' }, { status: 403 });
+    }
     try {
       let body: Uint8Array<ArrayBuffer> | undefined;
       let capability: 'read' | 'comment' | 'revise' | LifecycleCapability = 'read';
