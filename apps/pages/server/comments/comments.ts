@@ -174,7 +174,12 @@ export function openPagesComments<Actor>(
     const admitted = read ? (read[1] ? 'paged' : 'head') : listing ? 'listing' : creation ? 'creation'
       : lifecycle ? 'lifecycle' : lifecycleRead ? 'lifecycle-read' : null;
     if (!admitted) return commentsMissing();
-    const pagedQuery = [...new URLSearchParams(query)].every(([key, value]) => key === 'cursor' || (key === 'limit' && /^\d+$/.test(value)));
+    // Paged tails (reads and the lifecycle chain read) admit only cursor/limit
+    // keys, each at most once — the same hygiene as the listing gate (R2-N4).
+    const tailParams = new URLSearchParams(query);
+    const tailKeys = [...tailParams.keys()];
+    const pagedQuery = tailKeys.length === new Set(tailKeys).size &&
+      tailKeys.every((key) => key === 'cursor' || (key === 'limit' && /^\d+$/.test(tailParams.get(key)!)));
     const queryValid = admitted === 'listing' ? listing === 'valid'
       : !query || ((admitted === 'paged' || admitted === 'lifecycle-read') && pagedQuery);
     if (!queryValid) return invalid();
@@ -191,31 +196,37 @@ export function openPagesComments<Actor>(
       await runtime.storageRoot.bindNew(grant);
       return run(runtime, grant);
     };
-    if (lifecycleRead) {
-      const [, threadId] = lifecycleRead;
-      const params = new URLSearchParams(query);
-      const rawLimit = params.get('limit');
-      const chainPage = { limit: rawLimit === null ? 50 : Number(rawLimit), cursor: params.get('cursor') };
-      return (await withGrant('read', ({ module }, grant) => module.withContext(grant, async () => {
-        const chain = await module.services.read({ scope,
-          selection: { kind: 'lifecycle-events', objectKind: 'thread', objectId: threadId }, page: chainPage });
-        if (chain === null) return commentsMissing();
-        // Mirror the canonical router's target check: the thread must resolve
-        // to this page's resource, so a sibling page's lifecycle stays 403.
-        const targets = await module.services.targets({ scope,
-          selection: { kind: 'thread-structure-revisions', threadId }, capability: 'read' });
-        if (!targets.length || !(await capabilities.check(principal, 'read', targets))) {
-          return Response.json({ code: 'denied' }, { status: 403 });
-        }
-        for (const target of targets) {
-          if (!['exact', 'source-changed'].includes(await resolver.resolve(principal, target))) {
+    try {
+      // PR #53 B1 / R2-M1: the lifecycle chain read runs inside the same
+      // fault contract as every other tail — `invalid-request` answers 400,
+      // anything else 503 with the structured log line — instead of leaking
+      // 500 `internal_error` through the app router on forged cursors, bad
+      // limits, or a storage outage mid-read.
+      if (lifecycleRead) {
+        const [, threadId] = lifecycleRead;
+        const params = new URLSearchParams(query);
+        const rawLimit = params.get('limit');
+        const chainPage = { limit: rawLimit === null ? 50 : Number(rawLimit), cursor: params.get('cursor') };
+        return (await withGrant('read', ({ module }, grant) => module.withContext(grant, async () => {
+          // Authorize before reading: the thread must resolve to this page's
+          // resource, so a sibling page's lifecycle stays 403 without paying
+          // for a chain read on a refused request (R2-N4).
+          const targets = await module.services.targets({ scope,
+            selection: { kind: 'thread-structure-revisions', threadId }, capability: 'read' });
+          if (!targets.length || !(await capabilities.check(principal, 'read', targets))) {
             return Response.json({ code: 'denied' }, { status: 403 });
           }
-        }
-        return Response.json(chain);
-      }))) ?? Response.json({ code: 'denied' }, { status: 403 });
-    }
-    try {
+          for (const target of targets) {
+            if (!['exact', 'source-changed'].includes(await resolver.resolve(principal, target))) {
+              return Response.json({ code: 'denied' }, { status: 403 });
+            }
+          }
+          const chain = await module.services.read({ scope,
+            selection: { kind: 'lifecycle-events', objectKind: 'thread', objectId: threadId }, page: chainPage });
+          if (chain === null) return commentsMissing();
+          return Response.json(chain);
+        }))) ?? Response.json({ code: 'denied' }, { status: 403 });
+      }
       let body: Uint8Array<ArrayBuffer> | undefined;
       let capability: 'read' | 'comment' | 'revise' | LifecycleCapability = 'read';
       if (creation || lifecycle) {

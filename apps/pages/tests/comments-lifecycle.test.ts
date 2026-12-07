@@ -182,4 +182,10 @@ test('thread lifecycle open/close/reopen and per-block anchoring on the v1 mount
     // Non-paged query keys are refused at the mount.
     assert.equal((await call(`${chainOf}?extra=1`, { headers: { Cookie: owner } })).status, 400);
     assert.equal((await call(`${chainOf}?limit=nope`, { headers: { Cookie: owner } })).status, 400);
+    // R2-M1: a forged cursor answers 400 invalid-request through the mount's
+    // fault contract, not 500 internal_error through the app router.
+    assert.equal((await call(`${chainOf}?cursor=forged`, { headers: { Cookie: owner } })).status, 400);
+    // R2-N4: duplicated paging keys are refused like on the listing gate.
+    assert.equal((await call(`${chainOf}?limit=100&limit=100`, { headers: { Cookie: owner } })).status, 400);
+    assert.equal((await call(`${chainOf}?cursor=a&cursor=b`, { headers: { Cookie: owner } })).status, 400);
   });
