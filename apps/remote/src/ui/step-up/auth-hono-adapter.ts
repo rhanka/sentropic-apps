@@ -77,7 +77,9 @@ export function createAuthHonoStub(options: AuthHonoStubOptions = {}): AuthHonoS
     async beginStepUp(_request: Request, input: BeginStepUpInput): Promise<Response> {
       if (typeof input.purpose !== 'string' || !input.purpose ||
         typeof input.targetId !== 'string' || !input.targetId ||
-        typeof input.returnTo !== 'string' || !input.returnTo.startsWith('/')) {
+        // The frozen contract allows exactly the single done path — nothing else,
+        // including protocol-relative shapes that merely start with '/'.
+        typeof input.returnTo !== 'string' || input.returnTo !== '/auth/step-up/done') {
         return new Response(JSON.stringify({ code: 'step-up-start-refused' }), {
           status: 400,
           headers: { 'content-type': 'application/json' },

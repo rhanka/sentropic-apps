@@ -78,6 +78,14 @@ test('should start the ceremony through beginStepUp with server-derived values o
   const bad = await stub.beginStepUp(request, { purpose: '', targetId: '', returnTo: 'https://evil.example' });
   assert.equal(bad.status, 400);
   assert.deepEqual(await bad.json(), { code: 'step-up-start-refused' });
+
+  // The return path allowlist is exactly the single done path: any other '/…' shape,
+  // including protocol-relative ones, is refused.
+  for (const returnTo of ['/step-up-return.html', '//evil.example/auth/step-up/done', '/auth/step-up/done/extra']) {
+    const refused = await stub.beginStepUp(request, { purpose: 'operate-acquire', targetId: 'remote-preprod:conn_AAAAAAAAAAAAAAAAAAAAAA:ch_AAAAAAAAAAAAAAAAAAA', returnTo });
+    assert.equal(refused.status, 400, `returnTo ${returnTo} is refused`);
+    assert.deepEqual(await refused.json(), { code: 'step-up-start-refused' });
+  }
 });
 
 test('should record revokeStepUpAuthorizations calls with the exact binding', async () => {
