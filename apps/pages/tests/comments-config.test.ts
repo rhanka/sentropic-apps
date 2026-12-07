@@ -190,10 +190,14 @@ test('comments admission runs before canonical storage and the page still render
   assert.equal((await post(mount, {})).status, 400);
   assert.equal((await post(`${mount}/${artifactId}/revisions`, {})).status, 404);
   assert.equal((await post(`${mount}/${artifactId}/lifecycle`, {})).status, 404);
-  for (const tail of ['/threads/by-resource', `/threads/${artifactId}/comments`]) {
-    const unavailable = await call(mount + tail, { headers });
-    assert.deepEqual([unavailable.status, unavailable.body], [501, '{"code":"thread_read_unavailable"}']);
-  }
+  const own = `?namespace=artifacts&kind=artifact&id=${artifactId}`;
+  // LST1 is admitted from CP3a on: a malformed target or an unknown key is still
+  // refused at the mount (400), while a well-formed one reaches storage (503 here,
+  // because this database carries no comments runtime).
+  assert.equal((await call(`${mount}/threads/by-resource?namespace=artifacts&kind=artifact&id=${artifactId}&extra=1`, { headers })).status, 400);
+  assert.equal((await call(`${mount}/threads/by-resource?namespace=artifacts&kind=artifact`, { headers })).status, 400);
+  assert.equal((await call(`${mount}/threads/by-resource${own}`, { headers })).status, 503);
+  assert.equal((await call(`${mount}/threads/${artifactId}/comments`, { headers })).status, 503);
   assert.equal((await call(`${head}?limit=1`, { headers })).status, 400);
   assert.equal((await call(head, { method: 'TRACE', headers })).status, 404);
   const large = await call(`${mount}/`, { method: 'POST', headers, body: [Buffer.alloc(65537)] });

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createCommentRevision, createThreadStructureRevision } from '../server/comments/node_modules/@sentropic/comments/dist/index.js';
 import { COMMENTS_CAPACITY } from '../server/comments/comments.ts';
-import { validateD1Creation, type D12PinReader } from '../server/comments/validate-d12.ts';
+import { ATTRIBUTION, BODY_CODEC, validateD1Creation, type D12PinReader } from '../server/comments/validate-d12.ts';
 const scope = { tenantId: 'pages-preprod', workspaceId: `personal:${'a'.repeat(64)}` };
 const id = (n: number) => `${String(n).padStart(8, '0')}-1111-4111-8111-111111111111`;
 const [pageId, siblingId, R1, R2, commentId, replyId] = [1, 2, 3, 4, 5, 6].map(id);
@@ -11,8 +11,8 @@ const primary = (sourceVersion = R1, page = pageId, evidence = 'reader-consent')
   resource: { scope, namespace: 'artifacts', kind: 'artifact', id: page }, source: { variant: 'observed', sourceVersion, evidence },
 });
 const reg = { principal: 'b'.repeat(64), registeredAt: 1717000000123 };
-const attribution = { variant: 'human', assertionClass: 'self-declared', evidence: 'user-account' };
-const codec = { format: 'plain', codecId: 'plain-v1', specDigest: 'plain-spec-digest-v1', extensions: [] };
+const attribution = { ...ATTRIBUTION };
+const codec = { ...BODY_CODEC, extensions: [...BODY_CODEC.extensions] };
 const body = { text: 'hello', codec };
 const pair = (n: number, target = primary()) => ({
   thread: { threadId: id(n), annotationId: id(n + 1), trigger: 'initial-registration', primary: target, provenance: { attribution } },

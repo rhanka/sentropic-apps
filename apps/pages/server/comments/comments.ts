@@ -78,6 +78,29 @@ export function pagesCommentsConfigured(env: Record<string, string | undefined>)
   return env.PAGES_COMMENTS === 'on' && !!env.DATABASE_URL && !!env.COMMENTS_CURSOR_KEY;
 }
 
+// LST1/LST2 (§3.3): the mount admits exactly two listing tails and nothing else.
+// LST1's target must deep-equal PAGE's own triple — a sibling page is refused at
+// the mount with 400 and never forwarded; LST2's id must be a lowercase UUID.
+function listingOf(tail: string, query: string, page: D12Ctx): 'valid' | 'invalid' | null {
+  const params = new URLSearchParams(query);
+  const keys = [...params.keys()];
+  const unique = new Set(keys).size === keys.length;
+  if (tail === '/threads/by-resource') {
+    if (!unique || keys.some((key) => !['namespace', 'kind', 'id', 'limit', 'cursor'].includes(key))) return 'invalid';
+    if (!params.get('namespace') || !params.get('kind') || !params.get('id')) return 'invalid';
+    if (params.has('limit') && !/^\d+$/.test(params.get('limit')!)) return 'invalid';
+    // Deliberately 400 (not canonical 403) for malformed or foreign targets (§3.3/r3:387): tighter at the mount, no leak.
+    const target = { namespace: params.get('namespace')!, kind: params.get('kind')!, id: params.get('id')! };
+    const own = pageResource(page);
+    return isDeepStrictEqual(target, { namespace: own.namespace, kind: own.kind, id: own.id }) ? 'valid' : 'invalid';
+  }
+  const byThread = new RegExp(`^/threads/(${uuid})/comments$`).exec(tail);
+  if (!byThread) return null;
+  if (!unique || keys.some((key) => !['limit', 'cursor'].includes(key))) return 'invalid';
+  if (params.has('limit') && !/^\d+$/.test(params.get('limit')!)) return 'invalid';
+  return 'valid';
+}
+
 export function openPagesComments<Actor>(
   env: Record<string, string | undefined>,
   ports: CommentsPorts,
@@ -133,18 +156,17 @@ export function openPagesComments<Actor>(
       if ([...params.keys()].some((key) => key !== 'principal')) return invalid();
       return Response.json(await authority.labels(page.pageId, new Set(params.getAll('principal'))));
     }
-    // CP3a: thread reads use the 0.4.0 runtime. CP2 internal head reads for
-    // validating writes continue to use the current runtime.
-    if (artifactAuthority && req.method === 'GET' && (tail === '/threads' || tail.startsWith('/threads/'))) {
-      return Response.json({ code: 'thread_read_unavailable' }, { status: 501 });
-    }
     const read = req.method === 'GET' ? readPath.exec(tail) : null;
     const creation = req.method === 'POST' ? creations.get(tail) : undefined;
     // Issue #1141: thread lifecycle (close = archive, reopen = restore) is exposed
     // on the v1 artifact mount only; the canonical router owns the command itself.
     const lifecycle = artifactAuthority && req.method === 'POST' ? lifecyclePath.exec(tail) : null;
-    if (!read && !creation && !lifecycle) return commentsMissing();
-    if (query && (!read?.[1] || [...new URLSearchParams(query)].some(([key, value]) => key !== 'cursor' && (key !== 'limit' || !/^\d+$/.test(value))))) return invalid();
+    const listing = req.method === 'GET' ? listingOf(tail, query, page) : null;
+    const admitted = read ? (read[1] ? 'paged' : 'head') : listing ? 'listing' : creation ? 'creation' : lifecycle ? 'lifecycle' : null;
+    if (!admitted) return commentsMissing();
+    const queryValid = admitted === 'listing' ? listing === 'valid'
+      : !query || (admitted === 'paged' && [...new URLSearchParams(query)].every(([key, value]) => key === 'cursor' || (key === 'limit' && /^\d+$/.test(value))));
+    if (!queryValid) return invalid();
     type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive';
     const withGrant = async <T>(capability: 'read' | 'comment' | 'revise' | LifecycleCapability, run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
       if (!await capabilities.check(principal, capability, [resource])) return null;
