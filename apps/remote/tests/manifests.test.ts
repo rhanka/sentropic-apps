@@ -380,8 +380,9 @@ test('the migration Job proves the r4 D4 privilege matrix and the reconciliation
   // a column, and a reused database may already hold reconciled outcomes, so
   // the Job snapshots the count before the refused invocations and asserts it
   // is unchanged after them — never a global zero.
-  assert.match(script, /expect_refused "\$\$app_url" "SELECT audit\.reconcile_unmatched_intents\(0, 'migration-probe'\)"/u);
-  assert.match(script, /expect_refused "\$\$app_url" "SELECT audit\.reconcile_unmatched_intents\(99, 'migration-probe'\)"/u);
+  assert.match(script, /expect_guard_refused "\$\$app_url" "SELECT audit\.reconcile_unmatched_intents\(0, 'migration-probe'\)" 'reconciliation caller rejected'/u);
+  assert.match(script, /expect_guard_refused "\$\$app_url" "SELECT audit\.reconcile_unmatched_intents\(99, 'migration-probe'\)" 'reconciliation caller rejected'/u);
+  assert.ok(!/expect_refused /u.test(script), 'the barrier probe must assert the specific guard error, not any refusal');
   assert.match(script, /payload->>'reason' = 'reconciled-no-outcome'/u);
   assert.match(script, /where phase = 'outcome' and payload->>'reason'/u);
   assert.ok(!/where phase = 'outcome' and reason = /u.test(script), 'the reason is a payload field, never a column');
