@@ -47,6 +47,8 @@ const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const readPath = new RegExp(`^/(?:annotations/|threads/)?${uuid}(/revisions)?$`);
 const mountPath = new RegExp(`^/api/comments/(${uuid})(/.*)?$`);
 // Issue #1141: POST /threads/:id/lifecycle closes (archive) and reopens (restore) a thread.
+// GET /threads/:id/lifecycle reads the thread's lifecycle chain so readers can
+// reconstruct the closed flag and the lifecycle head after a reload (PR #53 B1).
 const lifecyclePath = new RegExp(`^/threads/(${uuid})/lifecycle$`);
 const creations = new Map<string, Creation>([['/annotations', 'annotation'], ['/threads', 'thread'], ['/', 'comment']]);
 const invalid = () => Response.json({ code: 'invalid-request' }, { status: 400 });
@@ -167,7 +169,7 @@ export function openPagesComments<Actor>(
     const { scope, resource, principal, canComment, releaseId } = page;
     if (req.method === 'GET' && tail === '/context') return query ? invalid() :
       Response.json({ scope, resource, principal, canComment: canComment && !readOnly,
-        releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
+        releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION, lifecycle: artifactAuthority });
     if (req.method === 'GET' && tail === '/labels') {
       const params = new URLSearchParams(query);
       if ([...params.keys()].some((key) => key !== 'principal')) return invalid();
@@ -178,11 +180,21 @@ export function openPagesComments<Actor>(
     // Issue #1141: thread lifecycle (close = archive, reopen = restore) is exposed
     // on the v1 artifact mount only; the canonical router owns the command itself.
     const lifecycle = artifactAuthority && req.method === 'POST' ? lifecyclePath.exec(tail) : null;
+    // PR #53 B1: the lifecycle chain read is admitted on every mount as a plain
+    // 'read' so list() can reconstruct closed state after a reload.
+    const lifecycleRead = req.method === 'GET' ? lifecyclePath.exec(tail) : null;
     const listing = req.method === 'GET' ? listingOf(tail, query, page) : null;
-    const admitted = read ? (read[1] ? 'paged' : 'head') : listing ? 'listing' : creation ? 'creation' : lifecycle ? 'lifecycle' : null;
+    const admitted = read ? (read[1] ? 'paged' : 'head') : listing ? 'listing' : creation ? 'creation'
+      : lifecycle ? 'lifecycle' : lifecycleRead ? 'lifecycle-read' : null;
     if (!admitted) return commentsMissing();
+    // Paged tails (reads and the lifecycle chain read) admit only cursor/limit
+    // keys, each at most once — the same hygiene as the listing gate (R2-N4).
+    const tailParams = new URLSearchParams(query);
+    const tailKeys = [...tailParams.keys()];
+    const pagedQuery = tailKeys.length === new Set(tailKeys).size &&
+      tailKeys.every((key) => key === 'cursor' || (key === 'limit' && /^\d+$/.test(tailParams.get(key)!)));
     const queryValid = admitted === 'listing' ? listing === 'valid'
-      : !query || (admitted === 'paged' && [...new URLSearchParams(query)].every(([key, value]) => key === 'cursor' || (key === 'limit' && /^\d+$/.test(value))));
+      : !query || ((admitted === 'paged' || admitted === 'lifecycle-read') && pagedQuery);
     if (!queryValid) return invalid();
     type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive';
     const withGrant = async <T>(capability: 'read' | 'comment' | 'revise' | LifecycleCapability, run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
@@ -198,6 +210,39 @@ export function openPagesComments<Actor>(
       return run(runtime, grant);
     };
     try {
+      // PR #53 B1 / R2-M1 / R3-M1: the lifecycle chain read runs inside the
+      // same fault contract as every other tail — client faults answer
+      // 400/403, only genuine storage/grant outages 503 with the structured
+      // log line — instead of leaking 500 `internal_error` through the app
+      // router on forged cursors, bad limits, or a storage outage mid-read.
+      if (lifecycleRead) {
+        const [, threadId] = lifecycleRead;
+        const params = new URLSearchParams(query);
+        const rawLimit = params.get('limit');
+        const chainPage = { limit: rawLimit === null ? 50 : Number(rawLimit), cursor: params.get('cursor') };
+        return (await withGrant('read', ({ module }, grant) => module.withContext(grant, async () => {
+          // Authorize before reading: the thread must resolve to this page's
+          // resource, so a sibling page's lifecycle stays 403 without paying
+          // for a chain read on a refused request (R2-N4).
+          const targets = await module.services.targets({ scope,
+            selection: { kind: 'thread-structure-revisions', threadId }, capability: 'read' });
+          if (!targets.length || !(await capabilities.check(principal, 'read', targets))) {
+            return Response.json({ code: 'denied' }, { status: 403 });
+          }
+          for (const target of targets) {
+            if (!['exact', 'source-changed'].includes(await resolver.resolve(principal, target))) {
+              return Response.json({ code: 'denied' }, { status: 403 });
+            }
+          }
+          const chain = await module.services.read({ scope,
+            selection: { kind: 'lifecycle-events', objectKind: 'thread', objectId: threadId }, page: chainPage });
+          // A thread with no lifecycle events yet has no chain: report it as
+          // an empty page (open, no head) so list() can render its pin. Only
+          // a missing page itself stays 404 above via authority.open.
+          if (chain === null) return Response.json({ records: [], nextCursor: null });
+          return Response.json(chain);
+        }))) ?? Response.json({ code: 'denied' }, { status: 403 });
+      }
       let body: Uint8Array<ArrayBuffer> | undefined;
       let capability: 'read' | 'comment' | 'revise' | LifecycleCapability = 'read';
       if (creation || lifecycle) {
@@ -249,13 +294,29 @@ export function openPagesComments<Actor>(
       const request = new Request(origin + tail + query, { method: req.method, headers, body });
       return await withGrant(capability, (runtime, grant) => runtime.fetch(grant, request)) ?? Response.json({ code: 'denied' }, { status: 403 });
     } catch (error) {
+      // R3-M1: this tail calls module.services directly, bypassing the
+      // canonical router's HTTP boundary, so it mirrors that boundary's
+      // split here (comments/http-boundary.js): `invalid-command` — the
+      // code the storage page reader and the read bounds check actually
+      // throw (StorageInvalidCommandError re-thrown as
+      // CanonicalCommandError) — answers 400 like `invalid-request`, and
+      // `denied` — thrown by services.targets for a sibling page's thread
+      // before the handler's own 403 branches run — answers 403. Matched
+      // on the error code (and class for SyntaxError), never on message
+      // strings. Only real storage/grant outages reach 503, and only a
+      // 503 is logged, so hand-crafted requests can no longer mint
+      // `comments_route_error` lines at will.
       const code = (error as { code?: string } | null)?.code;
-      if (code !== 'invalid-request') {
-        // Structured cause only — error class and code, never messages, bodies,
-        // tokens or user data — so a 503 stays diagnosable from the pod logs.
-        console.error(JSON.stringify({ event: 'comments_route_error', errorClass: error instanceof Error ? error.constructor.name : typeof error, errorCode: code ?? null }));
+      if (code === 'denied') return Response.json({ code: 'denied' }, { status: 403 });
+      if (code === 'invalid-request' || code === 'invalid-command' || error instanceof SyntaxError ||
+        (typeof (error as { name?: unknown })?.name === 'string' &&
+          (error as { name: string }).name.endsWith('ValidationError'))) {
+        return invalid();
       }
-      return code === 'invalid-request' ? invalid() : commentsUnavailable(code ?? null);
+      // Structured cause only — error class and code, never messages, bodies,
+      // tokens or user data — so a 503 stays diagnosable from the pod logs.
+      console.error(JSON.stringify({ event: 'comments_route_error', errorClass: error instanceof Error ? error.constructor.name : typeof error, errorCode: code ?? null }));
+      return commentsUnavailable(code ?? null);
     }
   }
 }

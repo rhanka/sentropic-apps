@@ -80,7 +80,7 @@ test('CP2b issues scoped daily grants and frozen v0 rollback retains authorized 
   assert.equal((await call(labels)).status, 401);
   assert.equal((await call(`${mount}/context`, { headers: { Cookie: otherCookie } })).status, 404);
   assert.equal((await call(labels, { headers: { Cookie: viewerCookie } })).status, 403);
-  assert.deepEqual(JSON.parse((await read(`${mount}/context`)).body), { scope, resource, principal, canComment: true, releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
+  assert.deepEqual(JSON.parse((await read(`${mount}/context`)).body), { scope, resource, principal, canComment: true, releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION, lifecycle: false });
   assert.deepEqual(JSON.parse((await read(labels)).body), { [principal]: 'Page Owner', [viewer]: 'Page Viewer' });
   assert.deepEqual(await grants(), []);
   assert.equal((await post(`${mount}/annotations`, { ...envelope, decisionRef: '' })).status, 200);

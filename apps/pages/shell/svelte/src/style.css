@@ -177,6 +177,20 @@ p { margin: 0; }
   justify-self: center;
   z-index: 1;
 }
+/* The Alert's scoped `.st-alert` (specificity 0,2,0 with its Svelte hash) beats
+   a bare class, so qualify the reader Alert: like the banner wrapper above, it
+   must overlay the reader instead of entering the grid flow and shrinking the
+   published page. */
+main.reader .reader-error {
+  position: absolute;
+  /* The overlay must never block the published page beneath it: only real
+     actions (such as the sign-in button) stay clickable. */
+  pointer-events: none;
+}
+main.reader .reader-error button,
+main.reader .reader-error a {
+  pointer-events: auto;
+}
 .reader-error, .reader-agent-missing { top: var(--st-spacing-4); }
 .reader-surface .header-feedback { bottom: var(--st-spacing-4); }
 .header-feedback { z-index: 31; }
