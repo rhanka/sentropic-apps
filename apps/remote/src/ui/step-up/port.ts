@@ -71,6 +71,25 @@ function readMs(value: unknown): number | undefined | null {
   return value;
 }
 
+export interface StepUpPending {
+  readonly acquireChallengeId: string;
+  readonly expiresAtMs: number;
+}
+
+/**
+ * Reads a `step-up-pending` reply (§2.4 step 3): it must name a challenge and carry its expiry.
+ * A frame without either is not a pending reply for any challenge.
+ */
+export function readStepUpPending(frame: {
+  readonly acquireChallengeId?: unknown;
+  readonly expiresAtMs?: unknown;
+}): StepUpPending | null {
+  const acquireChallengeId = frame.acquireChallengeId;
+  if (typeof acquireChallengeId !== 'string' || !ACQUIRE_CHALLENGE_ID.test(acquireChallengeId)) return null;
+  if (typeof frame.expiresAtMs !== 'number' || !Number.isSafeInteger(frame.expiresAtMs)) return null;
+  return { acquireChallengeId, expiresAtMs: frame.expiresAtMs };
+}
+
 export interface RecoveryChallenge {
   readonly op: string;
   readonly recoveryChallengeId: string;

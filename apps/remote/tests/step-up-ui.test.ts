@@ -342,10 +342,10 @@ test('should open the blank popup synchronously on the take-control click, hand 
   bus.done();
   await flushMicrotasks();
 
-  // The retry carries no challenge id and no target: the server holds the challenge of this ticket.
+  // Every retry names the held challenge so the broker consumes the proof against it.
   assert.deepEqual(acquireFrames(socket), [
     { ...address, t: 'term.ctl', action: 'acquire' },
-    { ...address, t: 'term.ctl', action: 'acquire' },
+    { ...address, t: 'term.ctl', action: 'acquire', acquireChallengeId: fixtureChallengeId },
   ]);
   assert.equal(fixture.root.querySelector<HTMLElement>('.remote-step-up')!.hidden, true);
 
@@ -373,14 +373,28 @@ test('should retry on the 2 s timer while the challenge is pending, then stop at
   sendReady(fixture, popups[0]);
   assert.equal(popups[0].posted.length, 1);
 
-  // §8.3: while the challenge is pending, the opener also retries the acquire every 2 s.
-  scheduler.advance(30_000);
-  const retried = acquireFrames(socket).slice(1);
-  assert.equal(retried.length, 15, 'one plain acquire every 2 s while pending');
-  assert.ok(retried.every((frame) => !('acquireChallengeId' in frame)), 'retries carry no challenge id');
+  // r4 §2.4: one in-flight retry per pending challenge. The first 2 s tick retries once...
+  scheduler.advance(2_000);
+  assert.equal(acquireCount(socket), 2, 'one retry on the first 2 s tick');
+  assert.equal(
+    (acquireFrames(socket).at(-1) as { acquireChallengeId?: unknown }).acquireChallengeId,
+    fixtureChallengeId, 'the retry names the held challenge',
+  );
+  // ...and while it is unanswered, the timer sends nothing more.
+  scheduler.advance(28_000);
+  assert.equal(acquireCount(socket), 2, 'no overlapping retry while one is unanswered');
+
+  // A pending broker reply re-arms exactly one retry.
+  emitControlRefusal(socket, {
+    state: 'step-up-pending', acquireChallengeId: fixtureChallengeId, expiresAtMs: 1_900_000_300_000,
+  });
+  scheduler.advance(2_000);
+  assert.equal(acquireCount(socket), 3, 'the broker reply re-arms the timer');
+  scheduler.advance(2_000);
+  assert.equal(acquireCount(socket), 3, 'the re-armed retry also stays single in flight');
 
   // Just before 60 s the popup is still open; at 60 s the timeout fires and everything stops.
-  scheduler.advance(STEP_UP_TIMEOUT_MS - 30_000 - 1);
+  scheduler.advance(STEP_UP_TIMEOUT_MS - 34_000 - 1);
   assert.equal(popups[0].closed, false);
   scheduler.advance(1);
   await flushMicrotasks();
@@ -392,7 +406,7 @@ test('should retry on the 2 s timer while the challenge is pending, then stop at
   assert.equal(scheduler.pendingCount, 0);
   assert.equal(bus.closedCount, bus.openedCount);
   const countAtTimeout = acquireCount(socket);
-  assert.equal(countAtTimeout, 30, 'the 2 s polling stopped with the ceremony');
+  assert.equal(countAtTimeout, 3, 'the 2 s polling stopped with the ceremony');
   scheduler.advance(10_000);
   await flushMicrotasks();
   assert.equal(acquireCount(socket), countAtTimeout, 'no retry after the timeout');

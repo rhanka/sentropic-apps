@@ -5,7 +5,7 @@ import type { BrowserTransport } from '../catalogue/transport.ts';
 import { action, confirmation, controlMessages } from '../session-controls/view.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
 import { grantInvalidatedCopy, termClosedCopy } from '../catalogue/conn-state.ts';
-import { classifyStepUpRefusal, readStepUpChallenge, stepUpMessages } from '../step-up/port.ts';
+import { classifyStepUpRefusal, readStepUpChallenge, readStepUpPending, stepUpMessages } from '../step-up/port.ts';
 import type { StepUpCeremony, StepUpChallenge, StepUpClientPort, StepUpErrorCode, StepUpFlowOutcome } from '../step-up/port.ts';
 import { createStepUpPrompt } from '../step-up/prompt.ts';
 import { mountPromptBar } from './prompt-bar.ts';
@@ -127,17 +127,19 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     stepUpPrompt.hide();
   }
 
-  // §8.3 retry: a plain acquire — the server holds the challenge the ticket belongs to.
-  // r4 (M2): one pending ceremony record and one retry chain per live connection: each 2 s
-  // tick fires exactly one acquire, and each BroadcastChannel wake-up fires exactly one (the
-  // broker serializes the reservations; concurrent consumption is refused server-side).
+  // r4 §2.4 step 3 retry: the held `acquireChallengeId` is sent on every retry — the frozen
+  // consumption wire — so the broker treats it as the reservation/consumption attempt for the
+  // held challenge, never as a fresh initiation. A retry never initiates: without a held
+  // challenge there is nothing to retry. The initial acquire stays bare.
   function retryAcquire() {
     const target = address();
     if (!target || !mapped || epoch !== undefined || ended || disposed) return;
+    const held = challenge?.acquireChallengeId;
+    if (!held) return;
     waiting = true;
     status.textContent = stepUpMessages.retrying;
     refresh();
-    send({ ...target, t: 'term.ctl', action: 'acquire' });
+    send({ ...target, t: 'term.ctl', action: 'acquire', acquireChallengeId: held });
   }
 
   // Opens the blank popup synchronously inside the caller's click, before any await.
@@ -408,16 +410,37 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       epoch = undefined;
       syncing = false;
       stopRequest?.abort();
-    } else if (!waiting || epoch !== undefined) {
-      return;
     } else if (frame.state === 'step-up-pending') {
-      // r4 (M2): non-terminal. The same challenge and ceremony are preserved — no popup is
-      // reopened, no ticket is re-handed, nothing is consumed or discarded — and the 2 s poll
-      // keeps exactly one retry in flight until a terminal answer arrives.
+      // r4 (M2): non-terminal, but only when the frame names the held challenge and is
+      // unexpired. The same challenge and ceremony are preserved — no popup is reopened, no
+      // ticket is re-handed, nothing is consumed or discarded. A pending for an unknown or
+      // expired challenge fails closed while a challenge is held: it is dropped and only an
+      // explicit fresh gesture starts a new ceremony. Otherwise (nothing outstanding, or no
+      // held challenge at all) the frame is ignored.
+      const pending = readStepUpPending(frame);
+      const held = challenge?.acquireChallengeId;
+      const namesHeld = pending !== null && held !== undefined && pending.acquireChallengeId === held;
+      const live = pending !== null && pending.expiresAtMs > Date.now();
+      if (held !== undefined && (!namesHeld || !live)) {
+        challenge = undefined;
+        waiting = false;
+        const message = pending !== null && namesHeld
+          ? stepUpMessages['acquire-challenge-expired']
+          : stepUpMessages.noChallenge;
+        status.dataset.stepUpError = pending !== null && namesHeld ? 'acquire-challenge-expired' : 'no-challenge';
+        status.textContent = message;
+        stepUpPrompt.show(message);
+        stepUpPrompt.setBusy(true);
+        refresh();
+        return;
+      }
+      if (!waiting || epoch !== undefined || !namesHeld) return;
       waiting = false;
       clearStepUpError();
       status.textContent = stepUpMessages.pending;
       refresh();
+      return;
+    } else if (!waiting || epoch !== undefined) {
       return;
     } else {
       const stepUpCode = classifyStepUpRefusal(frame);

@@ -129,8 +129,9 @@ export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
   { state: Loss; epoch: number } |
   StepUpChallenge |
   // r4 (M2): a retry while the matching proof is not yet consumed. Non-terminal: the same
-  // challenge is retained, nothing is consumed and no popup is reopened.
-  { state: 'step-up-pending'; epoch?: never } |
+  // challenge is retained, nothing is consumed and no popup is reopened. The frame names the
+  // held challenge and its expiry; anything else is not our pending.
+  { state: 'step-up-pending'; epoch?: never; acquireChallengeId: string; expiresAtMs: number } |
   { state: 'refused-recent-human' | 'refused-held'; epoch?: never }
 );
 // Broker → browser only (r4, M7): the broker closed this channel itself, e.g. on a

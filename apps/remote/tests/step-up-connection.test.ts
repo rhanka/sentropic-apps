@@ -229,10 +229,10 @@ test('should keep the ticket from the acquire on this connection and open the bl
   bus.complete();
   await flushMicrotasks();
 
-  // The retry carries no target and no id: the server holds the challenge the ticket belongs to.
+  // Every retry names the held challenge: the server consumes the proof against it.
   assert.deepEqual(acquireFrames(socket), [
     { ...address, t: 'term.ctl', action: 'acquire' },
-    { ...address, t: 'term.ctl', action: 'acquire' },
+    { ...address, t: 'term.ctl', action: 'acquire', acquireChallengeId: 'ch_AAAAAAAAAAAAAAAAAAA' },
   ]);
 
   socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 7 });
@@ -253,7 +253,57 @@ test('should retry acquire only once per wake-up even when the broadcast repeats
   await flushMicrotasks();
 
   assert.equal(acquireFrames(socket).length, 2);
-  assert.equal('acquireChallengeId' in acquireFrames(socket)[1], false, 'the retry is a plain acquire');
+  // r4 §2.4 step 3: every retry names the held challenge — the frozen consumption wire.
+  assert.deepEqual(acquireFrames(socket)[1], {
+    ...address, t: 'term.ctl', action: 'acquire', acquireChallengeId: 'ch_BBBBBBBBBBBBBBBBBBB',
+  });
+});
+
+test('should drop a step-up-pending that names an unknown challenge instead of polling it', async (t) => {
+  const { fixture, bus, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  challenge(socket, 'ch_BBBBBBBBBBBBBBBBBBB', ticketA);
+  assert.equal(popups.length, 1);
+
+  // A pending for a challenge this connection never held: not ours, never polled.
+  socket.emit({
+    ...address, t: 'term.ctl.state', state: 'step-up-pending',
+    acquireChallengeId: 'ch_XXXXXXXXXXXXXXXXXXX', expiresAtMs: 1_900_000_300_000,
+  } as unknown as ControlState);
+  const pendingStatus = fixture.root.querySelector<HTMLElement>('[data-step-up-error]')!;
+  assert.match(pendingStatus.textContent!, /Aucun défi de confirmation/);
+  const acquiresBefore = acquireFrames(socket).length;
+
+  // A late wake-up from the cleared ceremony must not consume anything.
+  bus.complete();
+  await flushMicrotasks();
+  assert.equal(acquireFrames(socket).length, acquiresBefore, 'no retry after an unknown pending');
+
+  // The operator starts over explicitly with a fresh ceremony.
+  button(fixture.root, 'Take control').click();
+  assert.equal(popups.length, 2, 'a fresh click opens a new popup');
+});
+
+test('should drop an expired step-up-pending with the challenge-expired copy', async (t) => {
+  const { fixture, bus, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  challenge(socket, 'ch_BBBBBBBBBBBBBBBBBBB', ticketA);
+
+  socket.emit({
+    ...address, t: 'term.ctl.state', state: 'step-up-pending',
+    acquireChallengeId: 'ch_BBBBBBBBBBBBBBBBBBB', expiresAtMs: Date.now() - 1_000,
+  } as unknown as ControlState);
+  assert.match(fixture.root.textContent!, /Le délai de confirmation est dépassé/);
+  const acquiresBefore = acquireFrames(socket).length;
+  bus.complete();
+  await flushMicrotasks();
+  assert.equal(acquireFrames(socket).length, acquiresBefore, 'no retry after an expired pending');
 });
 
 test('should drop the challenge when the socket reconnects and never retry a stale one', async (t) => {
@@ -303,7 +353,7 @@ test('should drop the challenge when the socket reconnects and never retry a sta
   await flushMicrotasks();
   assert.deepEqual(acquireFrames(second), [
     { ...address, t: 'term.ctl', action: 'acquire' },
-    { ...address, t: 'term.ctl', action: 'acquire' },
+    { ...address, t: 'term.ctl', action: 'acquire', acquireChallengeId: 'ch_DDDDDDDDDDDDDDDDDDD' },
   ]);
 });
 
@@ -378,30 +428,40 @@ test('should preserve the same challenge across step-up-pending polls with one r
   assert.equal(popups[0].posted.length, 1);
   assert.equal(acquireFrames(socket).length, 1);
 
-  // Multiple polls before the callback: exactly one plain acquire per 2 s tick (one retry
-  // chain per pending challenge).
+  // r4 §2.4: one retry chain per pending challenge, one retry in flight. The first 2 s tick
+  // fires a single retry naming the held challenge...
   scheduler.advance(2_000);
   assert.equal(acquireFrames(socket).length, 2, 'the 2 s poll retries before the callback');
+  assert.deepEqual(acquireFrames(socket).at(-1), {
+    ...address, t: 'term.ctl', action: 'acquire', acquireChallengeId: 'ch_PPPPPPPPPPPPPPPPPPP',
+  });
+  // ...and while that retry is unanswered, further ticks send nothing.
   scheduler.advance(2_000);
-  assert.equal(acquireFrames(socket).length, 3, 'one retry per 2 s tick while pending');
+  scheduler.advance(2_000);
+  assert.equal(acquireFrames(socket).length, 2, 'no overlapping retry while one is unanswered');
 
-  // A pending reply is non-terminal: the same challenge survives, no popup reopens, no
-  // re-handoff, and the record is not discarded.
-  socket.emit({ ...address, t: 'term.ctl.state', state: 'step-up-pending' } as unknown as ControlState);
+  // A pending reply is non-terminal and re-arms the 2 s timer from the broker reply.
+  const pending = {
+    ...address, t: 'term.ctl.state', state: 'step-up-pending',
+    acquireChallengeId: 'ch_PPPPPPPPPPPPPPPPPPP', expiresAtMs: 1_900_000_300_000,
+  } as unknown as ControlState;
+  socket.emit(pending);
   assert.match(fixture.root.textContent!, /en cours de vérification/);
   assert.equal(popups.length, 1, 'no popup is reopened by a pending reply');
   assert.equal(popups[0].posted.length, 1, 'the ticket is never handed over twice');
-
-  // Polling continues while the challenge is pending...
-  socket.emit({ ...address, t: 'term.ctl.state', state: 'step-up-pending' } as unknown as ControlState);
   scheduler.advance(2_000);
-  assert.equal(acquireFrames(socket).length, 4, 'polling continues while the challenge is pending');
-  // ...and duplicate wake-ups add exactly one retry (one in-flight retry per wake-up).
-  socket.emit({ ...address, t: 'term.ctl.state', state: 'step-up-pending' } as unknown as ControlState);
+  assert.equal(acquireFrames(socket).length, 3, 'the broker reply re-arms exactly one retry');
+  scheduler.advance(2_000);
+  assert.equal(acquireFrames(socket).length, 3, 'the re-armed retry also stays single in flight');
+
+  // ...and duplicate wake-ups add exactly one retry while the reply stands.
+  socket.emit(pending);
   bus.complete();
   bus.complete();
   await flushMicrotasks();
-  assert.equal(acquireFrames(socket).length, 5, 'duplicate wake-ups trigger a single retry');
+  assert.equal(acquireFrames(socket).length, 4, 'duplicate wake-ups trigger a single retry');
+  scheduler.advance(10_000);
+  assert.equal(acquireFrames(socket).length, 4, 'no retry without a broker reply');
 
   socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 7 });
   assert.match(fixture.root.textContent!, /You have control/);
