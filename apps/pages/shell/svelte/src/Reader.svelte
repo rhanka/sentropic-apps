@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { get } from 'svelte/store';
   import { Alert, Button, CommentLayer, type CommentLayerCreatePayload, type CommentLayerFrameSource } from '@sentropic/design-system-svelte';
   import type { ReviewComment } from '@sentropic/design-system-review-core';
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
@@ -15,10 +16,23 @@
     accountReady: ReturnType<typeof siteLogin.siteAccount>;
   } = $props();
   let anchorSource = $state.raw<CommentLayerFrameSource | null>(null);
-  let reviewAccess = $state<{ principal: string; canComment: boolean }>();
+  let reviewAccess = $state<{ principal: string; canComment: boolean; lifecycle: boolean }>();
   let comments = $state<ReviewComment[]>([]);
   let commentsClient = $state<ReaderComments>();
   let commentError = $state('');
+  let commentErrorSignIn = $state(false);
+  // Reader-owned panel visibility (PR #53 B2): the layer never force-opens,
+  // on any viewport, until the reader picks a thread.
+  let panelOpen = $state(false);
+  // Generation guard so a list() still in flight across resetReview() cannot
+  // repopulate the previous release's threads (PR #53 MINOR 4).
+  let reviewGeneration = 0;
+  // Write callbacks stay withheld unless the context grants them: read-only
+  // readers see threads but no composer and no lifecycle buttons (PR #53 M1),
+  // and Resolve/Reopen additionally require a mount that admits the lifecycle
+  // tail (PR #53 M3).
+  const canWrite = $derived(!!anchorSource && reviewAccess?.canComment === true);
+  const canLifecycle = $derived(canWrite && reviewAccess?.lifecycle === true);
   let stopReview: (() => void) | undefined;
   let bridge = $state<HTMLIFrameElement>();
   let reading = $state(false);
@@ -104,68 +118,95 @@
     commentsClient = undefined;
     comments = [];
     commentError = '';
+    commentErrorSignIn = false;
+    panelOpen = false;
+    reviewGeneration += 1;
   }
 
   async function reloadComments() {
     const client = commentsClient;
     if (!client || disposed) return;
+    const generation = reviewGeneration;
     try {
-      comments = await client.list();
+      const rows = await client.list();
+      if (!disposed && generation === reviewGeneration) comments = rows;
     } catch (cause) {
-      if (!disposed) commentError = commentsLoadError(cause);
+      if (!disposed && generation === reviewGeneration) {
+        commentError = commentsLoadError(cause);
+        commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
+      }
     }
   }
 
   function commentsLoadError(cause: unknown): string {
+    const t = get(translate);
     if (cause instanceof CommentsRequestError && cause.status === 401) {
-      return artifactId ? 'Reconnectez-vous pour voir les commentaires.' : 'Sign in to view comments.';
+      return t('Reconnectez-vous pour voir les commentaires.', 'Sign in to view comments.');
     }
-    return artifactId ? 'Les commentaires ne sont pas disponibles.' : 'Comments are unavailable.';
+    return t('Les commentaires ne sont pas disponibles.', 'Comments are unavailable.');
   }
 
-  function commentsWriteError(cause: unknown): string {
+  function commentsWriteError(cause: unknown, kind: 'post' | 'resolve' | 'reopen' = 'post'): string {
+    const t = get(translate);
+    if (cause instanceof CommentsRequestError && cause.code === 'body_too_large') {
+      return t('Le commentaire dépasse la limite de 8 Kio.', 'The comment exceeds the 8 KiB limit.');
+    }
     if (!(cause instanceof CommentsRequestError)) {
-      return artifactId ? 'Le commentaire n’a pas pu être publié.' : 'The comment could not be posted.';
+      if (kind === 'resolve') return t('La résolution a échoué.', 'Resolving the thread failed.');
+      if (kind === 'reopen') return t('La réouverture a échoué.', 'Reopening the thread failed.');
+      return t('Le commentaire n’a pas pu être publié.', 'The comment could not be posted.');
     }
-    if (cause.status === 401) return artifactId ? 'Reconnectez-vous pour publier un commentaire.' : 'Sign in to post a comment.';
-    if (cause.status === 403) return artifactId ? 'Votre accord est nécessaire pour publier un commentaire.' : 'Your consent is required to post a comment.';
-    if (cause.status === 413) return artifactId ? 'Le commentaire dépasse la limite de 64 Kio.' : 'The comment exceeds the 64 KiB limit.';
-    if (cause.status === 400) return artifactId ? 'La demande de commentaire est invalide.' : 'The comment request is invalid.';
-    return artifactId ? 'Le commentaire n’a pas pu être publié.' : 'The comment could not be posted.';
+    if (cause.status === 401) return t('Reconnectez-vous pour publier un commentaire.', 'Sign in to post a comment.');
+    if (cause.status === 403) return t('Votre accord est nécessaire pour publier un commentaire.', 'Your consent is required to post a comment.');
+    if (cause.status === 413) return t('La requête dépasse la limite de 64 Kio.', 'The request exceeds the 64 KiB limit.');
+    if (cause.status === 400) return t('La demande de commentaire est invalide.', 'The comment request is invalid.');
+    if (kind === 'resolve') return t('La résolution a échoué.', 'Resolving the thread failed.');
+    if (kind === 'reopen') return t('La réouverture a échoué.', 'Reopening the thread failed.');
+    return t('Le commentaire n’a pas pu être publié.', 'The comment could not be posted.');
   }
 
-  async function writeComment(run: () => Promise<void>) {
+  // A failed write rejects with the localized message so the design system
+  // keeps the draft, shows its inline error, and never announces a success
+  // that did not happen (PR #53 M2). A failed relist after a successful write
+  // only records the listing error: the write itself must not read as failed.
+  async function writeComment(run: () => Promise<void>, kind: 'post' | 'resolve' | 'reopen' = 'post') {
     commentError = '';
+    commentErrorSignIn = false;
     try {
       await run();
-      await reloadComments();
     } catch (cause) {
-      if (!disposed) commentError = commentsWriteError(cause);
+      const message = commentsWriteError(cause, kind);
+      if (!disposed) {
+        commentError = message;
+        commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
+      }
+      throw new Error(message);
     }
+    await reloadComments();
   }
 
   function createComment(payload: CommentLayerCreatePayload) {
     const client = commentsClient;
     if (!client) return;
-    return writeComment(() => client.create(payload));
+    return writeComment(() => client.create(payload), 'post');
   }
 
   function replyComment(threadId: string, body: string) {
     const client = commentsClient;
     if (!client) return;
-    return writeComment(() => client.reply(threadId, body));
+    return writeComment(() => client.reply(threadId, body), 'post');
   }
 
   function closeThread(threadId: string) {
     const client = commentsClient;
     if (!client) return;
-    return writeComment(() => client.setClosed(threadId, true));
+    return writeComment(() => client.setClosed(threadId, true), 'resolve');
   }
 
   function reopenThread(threadId: string) {
     const client = commentsClient;
     if (!client) return;
-    return writeComment(() => client.setClosed(threadId, false));
+    return writeComment(() => client.setClosed(threadId, false), 'reopen');
   }
 
   async function reviewLoaded(event: Event) {
@@ -179,11 +220,17 @@
     try {
       const context = await fetchCommentsContext(id, access.releaseId);
       if (stopReview === close && context.releaseId === access.releaseId) {
-        reviewAccess = { principal: context.principal, canComment: context.canComment };
+        reviewAccess = { principal: context.principal, canComment: context.canComment, lifecycle: context.lifecycle === true };
         commentsClient = openReaderComments(id, access.releaseId, context);
         void reloadComments();
       }
-    } catch { /* Reader access is independent of the review context. */ }
+    } catch (cause) {
+      // The published page stays usable, but a failed comments context must
+      // say so instead of silently hiding threads and the composer (PR #53 B3).
+      if (disposed || stopReview !== close) return;
+      commentError = commentsLoadError(cause);
+      commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
+    }
   }
 
   async function load() {
@@ -260,12 +307,25 @@
         <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={targetOrigin + '/index.html'} {sandbox} allow="clipboard-write" onload={reviewLoaded}></iframe>
       {/snippet}
       {#if gate.commentsEnabled}
-        {#if commentError}<Alert class="reader-error" tone="error" title={commentError} />{/if}
+        {#if commentError}
+          <Alert class="reader-error" tone="error" title={commentError}>
+            {#if commentErrorSignIn}
+              {#snippet actions()}
+                <Button size="sm" onclick={() => location.assign(artifactId ? loginUrl() : '/_session/start')}>
+                  {$translate('Se reconnecter', 'Sign in again')}
+                </Button>
+              {/snippet}
+            {/if}
+          </Alert>
+        {/if}
         <CommentLayer class="reader-review" mode="review" {frame} {anchorSource} {comments}
           target={{ kind: 'artifact', id: gate.artifactId ?? artifactId ?? '' }} artifactVersion={gate.releaseId}
           currentUser={{ actorId: reviewAccess?.principal ?? '', kind: 'human', displayLabel: $translate('Vous', 'You'), color: '#64748b' }}
-          canComment={!!anchorSource && reviewAccess?.canComment === true} panelOpen={comments.length > 0}
-          onCreate={createComment} onReply={replyComment} onResolve={closeThread} onReopen={reopenThread} />
+          canComment={canWrite} {panelOpen}
+          onPanelClose={() => { panelOpen = false; }}
+          onSelect={(threadId) => { if (threadId) panelOpen = true; }}
+          onCreate={canWrite ? createComment : undefined} onReply={canWrite ? replyComment : undefined}
+          onResolve={canLifecycle ? closeThread : undefined} onReopen={canLifecycle ? reopenThread : undefined} />
       {:else}
         {@render frame()}
       {/if}
