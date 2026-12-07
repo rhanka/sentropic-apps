@@ -9,13 +9,13 @@
     "lint": "npm run typecheck"
   },
   "devDependencies": {
+    "@sentropic/auth-hono": "0.19.0",
     "@types/node": "22.19.17",
     "esbuild": "0.28.1",
     "happy-dom": "21.0.4",
     "typescript": "5.9.3"
   },
   "dependencies": {
-    "@sentropic/auth-hono": "^0.19.0",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0"
   }
