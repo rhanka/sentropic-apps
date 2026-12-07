@@ -17,8 +17,15 @@ Destination for conductor review `poc-k8s:requests/`. This draft is staged in
   and endpoint per tier. No persistent volume claim is requested.
 - Provision the named Secret bindings below. Return each reference name and
   immutable version through the platform receipt. The staged Deployment projects
-  only the application bindings as read-only files. The migration binding is
-  reserved for the future migration Job.
+  only the application bindings as read-only files; the migration binding is
+  projected only by the pre-install migration Job, never by the app pod.
+- First application of the reviewed migrations has one executable owner: the
+  pre-install migration Job (`remote-migration`). It applies both reviewed SQL
+  files in `deploy/sql` in dependency order — the step-up / control-state
+  migration, carried verbatim from the server branch, then the extended audit
+  schema — as the migration identity named by `remote-db-migration`, and fails
+  closed if any grant or barrier probe does not hold. No manual SQL application
+  with the owner credential is required or permitted.
 
 | Secret reference | Required keys |
 | --- | --- |

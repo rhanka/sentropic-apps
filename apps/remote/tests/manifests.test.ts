@@ -198,30 +198,42 @@ test('base holds the host-neutral IngressRoute, middleware and workload sources'
   assert.deepEqual(read('base/middleware.yaml').spec?.headers?.customRequestHeaders, { 'Sec-WebSocket-Extensions': '' });
 });
 
-test('the migration Job applies only the deploy-owned SQL and references the server branch migration', () => {
+test('the migration Job is the single executable owner of both reviewed SQL files', () => {
   const sql = new URL('../deploy/sql/', import.meta.url);
-  // The step-up / control-state SQL and stores belong to the server branch
-  // (feat/remote-monday-server); this branch must not carry a duplicate copy.
-  assert.ok(!existsSync(new URL('step-up-schema.sql', sql)), 'the duplicate step-up SQL must stay on the server branch');
+  // Both reviewed files are carried in deploy/sql: the step-up /
+  // control-state migration verbatim from the server branch (content stays
+  // server-owned) and this branch's audit schema, resolved to the extended
+  // r4 version.
+  assert.ok(existsSync(new URL('step-up-schema.sql', sql)), 'the step-up SQL is carried verbatim from the server branch');
+  const auditSchema = readFileSync(new URL('audit-schema.sql', sql), 'utf8');
+  // The audit file is resolved to the extended r4 version: write-ahead
+  // intent/outcome columns and the two-argument reconciler with the barrier
+  // guard, so the Job's phase-based probes filter on a real column.
+  assert.match(auditSchema, /add column if not exists phase text/u);
+  assert.match(auditSchema, /add column if not exists op_id text/u);
+  assert.match(auditSchema, /create or replace function audit\.reconcile_unmatched_intents\(p_current_generation bigint, p_boot_id text\)/u);
+  assert.match(auditSchema, /run_state = 'running'/u);
+  assert.match(auditSchema, /fenced_through_generation >= p_current_generation - 1/u);
 
-  // The generator carries every reviewed file this branch owns, keyed by its
-  // own name.
+  // The generator carries both reviewed files, keyed by their own names, in
+  // dependency order: the step-up migration creates remote.v1_control_state,
+  // which the audit reconciler reads.
   const generator = read('../sql/kustomization.yaml') as unknown as { configMapGenerator: unknown };
   assert.deepEqual(generator.configMapGenerator,
-    [{ name: 'remote-sql', files: ['audit-schema.sql'] }]);
+    [{ name: 'remote-sql', files: ['step-up-schema.sql', 'audit-schema.sql'] }]);
 
-  // The Job applies the mounted audit schema, names the server branch's
-  // migration as the owner of the step-up/control-state objects, and then
-  // probes the refusals, so a mis-provisioned database stops the rollout
-  // instead of failing in the app.
+  // The Job applies both mounted files in the same order and names the server
+  // branch as the content owner of the step-up file, so first provisioning
+  // needs no manual application with the owner credential.
   const job = read('base/migration-job.yaml');
   assert.equal(job.metadata.annotations?.['monday.sentropic/stepup-migration'],
-    'feat/remote-monday-server:apps/remote/deploy/sql/step-up-schema.sql');
+    'apps/remote/deploy/sql/step-up-schema.sql (verbatim from feat/remote-monday-server)');
   const script = (job.spec?.template.spec.containers[0].args[0] as string);
-  assert.ok(script.includes('/sql/audit-schema.sql'), 'the Job applies the mounted audit schema');
-  assert.ok(!/for script in [^\n]*step-up-schema\.sql/u.test(script), 'the Job must not apply the server branch file itself');
-  assert.match(script, /feat\/remote-monday-server/u);
-  // The Job fails closed when the server branch migration has not run.
+  assert.ok(script.includes('/sql/step-up-schema.sql'), 'the Job applies the step-up migration');
+  assert.ok(script.includes('/sql/audit-schema.sql'), 'the Job applies the audit schema');
+  assert.ok(script.indexOf('/sql/step-up-schema.sql') < script.indexOf('/sql/audit-schema.sql'),
+    'the step-up migration is applied before the audit schema');
+  // The Job fails closed when the server-side objects are missing.
   assert.match(script, /step_up_jti/u);
   assert.match(script, /v1_control_state/u);
   // remote_audit_writer stays INSERT-only: the forbidden statements are

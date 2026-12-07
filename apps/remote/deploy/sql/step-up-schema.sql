@@ -1,0 +1,270 @@
+-- Remote Monday Option B state: single-use step-up JTI store, durable latch
+-- control state and broker-generation fencing (schema, ownership, restricted
+-- functions and least-privilege grants).
+--
+-- Applied by a NON-application owner role (migration Job), never by remote_app.
+-- The file may run BEFORE the login roles exist, so every statement naming one
+-- of them is guarded. Idempotent: safe to replay on an existing database.
+
+begin;
+
+-- Owning role never logs in.
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'remote_owner') then
+    create role remote_owner nologin;
+  end if;
+end
+$$;
+
+create schema if not exists remote authorization remote_owner;
+
+-- Single-use step-up JTI table (S1 / SAT-01).
+create table if not exists remote.step_up_jti (
+  jti uuid primary key,
+  site_session_id text,
+  user_id text,
+  purpose text,
+  target_id text,
+  binding_kind text check (binding_kind is null or binding_kind in ('connection', 'pop-jkt')),
+  binding_value text,
+  consumed_at timestamptz not null default now(),
+  expires_at timestamptz not null
+);
+
+create index if not exists step_up_jti_expires_at_idx
+  on remote.step_up_jti (expires_at);
+
+-- Durable control state (MONDAY §4.3.8 / §4.3.9): one row of independent
+-- latches plus monotonic state and broker generations. The effective state is
+-- `active` only when no latch is set. The table shape is the authority document's
+-- and must not grow columns: transitions are statement shapes, not states.
+create table if not exists remote.v1_control_state (
+  singleton_id boolean primary key default true check (singleton_id),
+  killed boolean not null default false,
+  quarantined boolean not null default false,
+  recovery_required boolean not null default false,
+  overlap_observed boolean not null default false,
+  revoked_node_fingerprints text[] not null default '{}',
+  state_generation bigint not null default 0,
+  broker_generation bigint not null default 0,
+  fenced_through_generation bigint not null default 0,
+  boot_id text,
+  run_state text not null default 'clean' check (run_state in ('running', 'clean')),
+  heartbeat_at timestamptz,
+  updated_at timestamptz not null default now(),
+  check (state_generation >= 0),
+  check (broker_generation >= 0),
+  check (fenced_through_generation >= 0),
+  check (fenced_through_generation <= broker_generation)
+);
+
+-- The r2 single-enum shape is gone. Dropped before the singleton row is
+-- inserted so a replay of this file never depends on the old columns.
+alter table remote.v1_control_state drop column if exists state;
+alter table remote.v1_control_state drop column if exists reason;
+alter table remote.v1_control_state drop column if exists simultaneous_custody_confirmed;
+
+-- r4 corrective migration (MONDAY §4.3.8 / §4.3.9): the durable fencing
+-- watermark. Additive only — an r3 schema that already ran keeps its rows and
+-- its defaults; existing rows must not be reset.
+alter table remote.v1_control_state
+  add column if not exists fenced_through_generation bigint not null default 0;
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_state_generation_check') then
+    alter table remote.v1_control_state add constraint v1_control_state_state_generation_check check (state_generation >= 0);
+  end if;
+  if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_broker_generation_check') then
+    alter table remote.v1_control_state add constraint v1_control_state_broker_generation_check check (broker_generation >= 0);
+  end if;
+  if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_fenced_through_generation_check') then
+    alter table remote.v1_control_state add constraint v1_control_state_fenced_through_generation_check check (fenced_through_generation >= 0);
+  end if;
+  if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_fenced_through_le_broker_check') then
+    alter table remote.v1_control_state add constraint v1_control_state_fenced_through_le_broker_check check (fenced_through_generation <= broker_generation);
+  end if;
+end
+$$;
+
+-- Exactly one control row. Column defaults already carry the initial values.
+insert into remote.v1_control_state (singleton_id)
+values (true)
+on conflict (singleton_id) do nothing;
+
+alter table remote.step_up_jti owner to remote_owner;
+alter table remote.v1_control_state owner to remote_owner;
+alter schema remote owner to remote_owner;
+
+-- Retired rows are deleted by this function, never by a table privilege
+-- (§3.5 D4: a table-level DELETE cannot be limited to expired rows). The
+-- predicate is fixed here: one hour of grace keeps a recently expired
+-- single-use proof readable long enough to explain a refusal.
+create or replace function remote.remote_purge_expired_stepup_jtis()
+returns integer
+language sql
+security definer
+set search_path = pg_catalog, pg_temp
+as $$
+  with purged as (
+    delete from remote.step_up_jti
+    where expires_at < now() - interval '1 hour'
+    returning 1
+  )
+  select count(*)::integer from purged
+$$;
+
+alter function remote.remote_purge_expired_stepup_jtis() owner to remote_owner;
+
+-- A SECURITY DEFINER function is PUBLIC-executable by default and would run
+-- with the owner's privileges for any role. Strip that before granting.
+revoke all on function remote.remote_purge_expired_stepup_jtis() from public;
+
+-- Strip PUBLIC inheritance first.
+revoke all on schema remote from public;
+revoke all on remote.step_up_jti from public;
+revoke all on remote.v1_control_state from public;
+
+-- Least-privilege grants for remote_app. No DELETE on step_up_jti: the purge
+-- function above is the only deletion path the application role holds. Schema
+-- USAGE stays even though the schema owner changes later in this file: USAGE is
+-- an object grant, so it survives the ALTER SCHEMA ... OWNER TO.
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'remote_app') then
+    grant usage on schema remote to remote_app;
+    grant select, insert on remote.step_up_jti to remote_app;
+    -- §3.5 D4 r4: remote_app holds SELECT, UPDATE on the seeded singleton
+    -- control row and nothing else — no INSERT (the seed is the migration's)
+    -- and no DELETE.
+    grant select, update on remote.v1_control_state to remote_app;
+    grant execute on function remote.remote_purge_expired_stepup_jtis() to remote_app;
+  end if;
+  -- The SECURITY DEFINER reconciliation function (audit schema) reads the
+  -- control row to validate its caller and obtain the fencing watermark; it
+  -- needs SELECT and nothing else. Granted here when audit_owner already exists;
+  -- audit-schema.sql holds the mirrored grant for the opposite apply order.
+  if exists (select 1 from pg_roles where rolname = 'audit_owner') then
+    grant select on remote.v1_control_state to audit_owner;
+  end if;
+end
+$$;
+
+-- Replay safety: an earlier revision of this file granted the table-level
+-- DELETE (and control-state INSERT/DELETE), so drop them unconditionally
+-- rather than rely on the grants above.
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'remote_app') then
+    revoke delete on remote.step_up_jti from remote_app;
+    revoke insert, delete on remote.v1_control_state from remote_app;
+  end if;
+end
+$$;
+
+-- The append-only audit writer holds zero privileges on schema remote.
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'remote_audit_writer') then
+    revoke all on schema remote from remote_audit_writer;
+    revoke all on remote.step_up_jti from remote_audit_writer;
+    revoke all on remote.v1_control_state from remote_audit_writer;
+    revoke all on function remote.remote_purge_expired_stepup_jtis() from remote_audit_writer;
+  end if;
+end
+$$;
+
+-- Self-verification guard: fail closed if any unexpected privilege exists.
+do $$
+declare
+  platform_roles text[] := '{}';
+  jti_privileges text[] := array['SELECT', 'INSERT'];
+  ctl_privileges text[] := array['SELECT', 'UPDATE'];
+  leaking record;
+begin
+  for leaking in
+    select privilege_type as privilege, 'remote.step_up_jti' as object
+    from information_schema.role_table_grants
+    where table_schema = 'remote' and table_name = 'step_up_jti'
+      and grantee = 'remote_app'
+      and privilege_type <> all (jti_privileges)
+    union all
+    select privilege_type as privilege, 'remote.v1_control_state' as object
+    from information_schema.role_table_grants
+    where table_schema = 'remote' and table_name = 'v1_control_state'
+      and grantee = 'remote_app'
+      and privilege_type <> all (ctl_privileges)
+    union all
+    select 'GRANT OPTION' as privilege, table_schema || '.' || table_name as object
+    from information_schema.role_table_grants
+    where table_schema = 'remote'
+      and table_name in ('step_up_jti', 'v1_control_state')
+      and grantee = 'remote_app'
+      and is_grantable = 'YES'
+  loop
+    raise exception 'unexpected privilege % on % for remote_app', leaking.privilege, leaking.object;
+  end loop;
+
+  for leaking in
+    select distinct coalesce(roles.rolname, 'PUBLIC') as grantee
+    from pg_namespace namespaces,
+    lateral aclexplode(namespaces.nspacl) acl
+    left join pg_roles roles on roles.oid = acl.grantee
+    where namespaces.nspname = 'remote' and acl.privilege_type = 'CREATE'
+      and coalesce(roles.rolname, 'PUBLIC') <> 'remote_owner'
+  loop
+    raise exception 'unexpected schema CREATE on remote for %', leaking.grantee;
+  end loop;
+
+  -- Functions are not tables: their EXECUTE grant lives in the routine ACL.
+  -- Only remote_app may execute the purge. The ACL is read directly, so the
+  -- IMPLICIT owner grant (see the routine_acls note in audit-schema.sql) is
+  -- skipped: an ALTER FUNCTION ... OWNER TO materializes the role as a grantee,
+  -- and comparing it to the role name would be the wrong test.
+  for leaking in
+    select distinct coalesce(roles.rolname, 'PUBLIC') as grantee
+    from pg_proc procedures
+    join pg_namespace namespaces on namespaces.oid = procedures.pronamespace
+    cross join lateral aclexplode(procedures.proacl) acl
+    left join pg_roles roles on roles.oid = acl.grantee
+    where namespaces.nspname = 'remote'
+      and procedures.proname = 'remote_purge_expired_stepup_jtis'
+      and acl.grantee <> procedures.proowner
+      and coalesce(roles.rolname, 'PUBLIC') <> all (array['remote_app'] || platform_roles)
+  loop
+    raise exception 'unexpected function EXECUTE on remote.remote_purge_expired_stepup_jtis for %', leaking.grantee;
+  end loop;
+
+  for leaking in
+    select distinct grantee, table_schema || '.' || table_name as object
+    from information_schema.role_table_grants
+    where table_schema = 'remote'
+      and table_name in ('step_up_jti', 'v1_control_state')
+      and grantee <> all (array['remote_owner', 'remote_app'] || platform_roles)
+      -- audit_owner holds exactly one SELECT on the control row: the SECURITY
+      -- DEFINER reconciler reads the caller guard and the fencing watermark
+      -- from it. Anything more is a leak.
+      and not (grantee = 'audit_owner' and table_name = 'v1_control_state' and privilege_type = 'SELECT')
+    union all
+    select distinct grantee, 'schema remote' as object
+    from information_schema.role_usage_grants
+    where object_schema = 'remote' and object_type = 'SCHEMA'
+      and grantee <> all (array['remote_owner', 'remote_app'] || platform_roles)
+  loop
+    raise exception 'unexpected privilege on % for %', leaking.object, leaking.grantee;
+  end loop;
+
+  -- audit_owner may hold only that one SELECT, never more.
+  for leaking in
+    select distinct privilege_type, table_name
+    from information_schema.role_table_grants
+    where table_schema = 'remote' and grantee = 'audit_owner'
+      and not (table_name = 'v1_control_state' and privilege_type = 'SELECT')
+  loop
+    raise exception 'unexpected privilege % on remote.% for audit_owner', leaking.privilege_type, leaking.table_name;
+  end loop;
+end
+$$;
+
+commit;
