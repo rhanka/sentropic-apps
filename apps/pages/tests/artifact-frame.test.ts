@@ -260,6 +260,7 @@ async function openCommentsProbe(t: TestContext, options: {
   commentsEnabled?: boolean;
   tall?: boolean;
   viewport?: { width: number; height: number };
+  pageTitle?: string;
 }) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
@@ -309,7 +310,8 @@ async function openCommentsProbe(t: TestContext, options: {
     if (pathname.endsWith('/labels')) return route.fulfill({ json: { camille: 'Camille' } });
     if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
     if (pathname === '/reader-gate') {
-      return route.fulfill({ json: { releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled } });
+      return route.fulfill({ json: { releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled,
+        ...(options.pageTitle ? { page: { title: options.pageTitle, author: 'Camille', createdAt: '2026-01-01', canDelete: false } } : {}) } });
     }
     if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
     if (origin === raw && pathname === '/_reader/bridge') {
@@ -430,4 +432,51 @@ test('the header Commentaires button opens the comments panel', { timeout: 60_00
     .waitFor({ timeout: 30_000 });
   await plain.waitForTimeout(1500);
   assert.equal(await plain.getByRole('button', { name: /Commentaires/ }).count(), 0);
+});
+
+test('the header comments entry collapses to icon + badge on a phone viewport', { timeout: 90_000 }, async (t) => {
+  // 360x640 framecheck: the « Commentaires » entry must not wrap mid-word
+  // over several lines and squeeze the page title to one letter.
+  const title = 'A fairly long published page title for the header';
+  const { page } = await openCommentsProbe(t, {
+    anchor: 'aid', lifecycle: 'open', viewport: { width: 360, height: 640 }, pageTitle: title });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+
+  // Icon + badge only: the text label is hidden, the accessible name keeps
+  // the open-thread count, and the label never wraps mid-word.
+  assert.equal(await page.locator('.comments-button .comments-label').isVisible(), false);
+  const name = await button.getAttribute('aria-label');
+  assert.ok(name?.includes('Commentaires') && name?.includes('1'), `unexpected comments button name: ${name}`);
+  assert.equal(await button.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+
+  // Same height as the other icon header actions (the DS 2.25rem controls).
+  const buttonBox = await button.boundingBox();
+  const localeBox = await page.locator('.st-appChrome__localeWrap > button').boundingBox();
+  assert.ok(buttonBox && localeBox);
+  assert.ok(Math.abs(buttonBox.height - localeBox.height) <= 1,
+    `comments entry height ${buttonBox.height}px differs from the locale control ${localeBox.height}px`);
+
+  // The page title keeps its space and truncates with an ellipsis instead of
+  // collapsing to one letter. The icon + badge entry and the other DS-sized
+  // icon controls keep their width, so the bar share is measured, not full
+  // width: ~36% with the badge in a headed browser (was one letter « T »).
+  const titleLink = page.locator('.pages-chrome .st-appChrome__navLink').first();
+  await titleLink.waitFor();
+  const titleBox = await titleLink.boundingBox();
+  const barBox = await page.locator('.pages-chrome .st-appHeader__bar').boundingBox();
+  assert.ok(titleBox && barBox);
+  assert.ok(titleBox.width >= barBox.width * 0.3, `title too narrow: ${titleBox.width}px of ${barBox.width}px`);
+  assert.equal(await titleLink.evaluate((element) => getComputedStyle(element).textOverflow), 'ellipsis');
+  assert.ok(((await titleLink.textContent()) ?? '').includes(title));
+
+  // Desktop unchanged: the text label renders again at 1440 px and the entry
+  // still opens the panel.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  assert.equal(await page.locator('.comments-button .comments-label').isVisible(), true);
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
 });

@@ -28,6 +28,12 @@
   let copyStatus = $state('');
   const page = $derived(gate?.page);
   const managedArtifactId = $derived(gate?.artifactId ?? artifactId);
+  // Header comments entry name: the badge glyph stays hidden while the count
+  // wording below is the button's accessible name, at every width — including
+  // the narrow layout where the visible text label collapses to icon + badge.
+  const commentsName = $derived($translate(
+    `Commentaires, ${openCommentCount} ${openCommentCount > 1 ? 'fils ouverts' : 'fil ouvert'}`,
+    `Comments, ${openCommentCount} ${openCommentCount > 1 ? 'open threads' : 'open thread'}`));
   const nav = $derived(page ? [{ label: page.title, href: location.pathname, active: true }] : []);
 
   void accountReady.then((current) => { account = current; }, () => {});
@@ -119,13 +125,10 @@
           {/snippet}
           {#snippet extraSelectors()}
             {#if reader && gate?.commentsEnabled}
-              <Button variant="secondary" size="sm" aria-expanded={commentsOpen} onclick={() => { commentsOpen = true; }}>
-                <Icon name="comment" />{$translate('Commentaires', 'Comments')}
+              <Button variant="secondary" size="sm" class="comments-button" aria-label={commentsName} aria-expanded={commentsOpen} onclick={() => { commentsOpen = true; }}>
+                <Icon name="comment" /><span class="comments-label">{$translate('Commentaires', 'Comments')}</span>
                 {#if openCommentCount > 0}
                   <Badge size="sm" tone="info" aria-hidden="true">{openCommentCount}</Badge>
-                  <span class="comments-count-label">{$translate(
-                    openCommentCount > 1 ? `${openCommentCount} fils ouverts` : `${openCommentCount} fil ouvert`,
-                    openCommentCount > 1 ? `${openCommentCount} open threads` : `${openCommentCount} open thread`)}</span>
                 {/if}
               </Button>
             {/if}
@@ -166,19 +169,3 @@
     </div>
   {/snippet}
 </ThemeProvider>
-
-<style>
-  /* Count wording for the header comments button: announced as part of the
-     button's own accessible name while the badge glyph stays hidden. */
-  .comments-count-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-    border: 0;
-  }
-</style>

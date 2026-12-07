@@ -103,6 +103,12 @@ p { margin: 0; }
    the shell-wide 2.75rem touch target so it matches the 2.25rem header
    controls beside it. */
 .pages-chrome .st-appChrome__extraSelectors .st-button { min-height: 2.25rem; }
+/* Icon-first comments entry: the text label never wraps mid-word at any
+   width (the shell body allows anywhere-wrapping). */
+.pages-chrome .st-appChrome__extraSelectors .comments-button {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
 .pages-chrome .st-appHeader__nav--center { max-width: calc(100% - 30rem); }
 .pages-chrome .st-appChrome__navLink {
   display: block;
@@ -142,6 +148,10 @@ p { margin: 0; }
   .pages-chrome .st-appChrome__control > span { display: none; }
   .pages-chrome .st-appChrome__utilityNav,
   .pages-chrome .st-appChrome__extraSelectors { gap: var(--st-spacing-1); }
+  /* Narrow phones: the comments entry collapses to icon + badge like the
+     other header controls above, so the page title keeps its space. The
+     button keeps its height and its accessible name carries the count. */
+  .pages-chrome .comments-button .comments-label { display: none; }
 }
 
 .reader-surface {
