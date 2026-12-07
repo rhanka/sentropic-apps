@@ -9,7 +9,7 @@ import selfsigned from 'selfsigned';
 import { browserOptions } from '../static-page/browser.ts';
 import { rawBase, site } from './server-http.ts';
 
-export async function openPagesBrowser(t: TestContext, port: number, session: string, viewport?: { width: number; height: number }) {
+export async function openPagesBrowser(t: TestContext, port: number, session: string, viewport?: { width: number; height: number }, locale = 'en') {
   const cert = await selfsigned.generate([{ name: 'commonName', value: rawBase }], { keySize: 2048 });
   const proxy = createServer({ key: cert.private, cert: cert.cert }, (req, res) => {
     const upstream = request({ hostname: '127.0.0.1', port, path: req.url, method: req.method, headers: req.headers }, (response) => {
@@ -41,6 +41,6 @@ export async function openPagesBrowser(t: TestContext, port: number, session: st
   const [name, value] = session.split('=');
   await context.addCookies([{ name, value, url: site + '/', secure: true, httpOnly: true }]);
   const page = await context.newPage();
-  await page.addInitScript(() => localStorage.setItem('locale', 'en'));
+  await page.addInitScript((value) => localStorage.setItem('locale', value), locale);
   return page;
 }

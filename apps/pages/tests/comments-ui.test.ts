@@ -97,7 +97,9 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     });
     const frame = page.frameLocator('iframe.published-page');
     const heading = frame.getByRole('heading', { name: 'Published page' });
-    const pin = page.locator('button.st-review-pin').first();
+    // R2-N2: the full pin set (not .first()) so the count below can fail.
+    const pins = page.locator('button.st-review-pin');
+    const pin = pins.first();
 
     await page.goto(`${site}/p/${artifactId}`);
     await heading.waitFor({ timeout: 30_000 });
@@ -112,13 +114,19 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     await composer.getByRole('textbox').fill('Great heading');
     await composer.getByRole('button', { name: 'Comment', exact: true }).click();
     await pin.waitFor({ timeout: 30_000 });
-    // The thread pins exactly its heading block.
-    assert.equal(await pin.count(), 1);
+    // R2-N2: exactly one pin, and it sits on the heading block — the pin
+    // accessible name carries the anchor excerpt (`on '#heading'`), while
+    // nothing is pinned on the intro block.
+    assert.equal(await pins.count(), 1);
+    assert.equal(await page.getByRole('button', { name: /on '#heading'/ }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: /#intro/ }).count(), 0);
 
     // Display after a full reload: the thread is listed from the mount and pinned on its block.
     await page.reload();
     await heading.waitFor({ timeout: 30_000 });
     await pin.waitFor({ timeout: 30_000 });
+    assert.equal(await pins.count(), 1);
+    assert.equal(await page.getByRole('button', { name: /on '#heading'/ }).count(), 1);
 
     // Open the thread panel on the pin, then close (archive) it.
     // The buttons flip optimistically, so wait on the actual lifecycle POST answers.
@@ -154,6 +162,20 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     await page.getByRole('button', { name: 'Reply', exact: true }).click();
     await page.getByText('Second thought').waitFor({ timeout: 15_000 });
 
+    // R2-N3: desktop posture at an explicit 1440 px viewport — the panel is a
+    // non-modal aside that opens from the pin and closes through its close
+    // control, then reopens from the same pin.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.reload();
+    await heading.waitFor({ timeout: 30_000 });
+    await pin.waitFor({ timeout: 30_000 });
+    await pin.click();
+    await page.getByText('Second thought').waitFor({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Close comments panel' }).click();
+    assert.equal(await page.getByText('Second thought').count(), 0);
+    await pin.click();
+    await page.getByText('Second thought').waitFor({ timeout: 15_000 });
+
     // B2 at 360 px: after a reload the panel never auto-opens as a modal
     // sheet; the reader opens it from the pin instead.
     await page.setViewportSize({ width: 360, height: 800 });
@@ -165,6 +187,13 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     await page.getByText('Great heading').waitFor({ timeout: 15_000 });
     await page.getByText('Second thought').waitFor({ timeout: 15_000 });
 
+    // R2-N3: the <48rem bottom sheet dismisses through the Drawer close
+    // control and reopens from the same pin.
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    assert.equal(await page.getByText('Second thought').count(), 0);
+    await pin.click();
+    await page.getByText('Second thought').waitFor({ timeout: 15_000 });
+
     // Failure leg: an oversized reply never posts; the message names the real
     // 8 Kio limit and the draft is preserved.
     const postsBeforeOversize = commentPosts.length;
@@ -173,10 +202,18 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     await page.getByText('The comment exceeds the 8 KiB limit.').waitFor({ timeout: 15_000 });
     assert.equal(await replyBox.inputValue(), 'x'.repeat(9000));
     assert.equal(commentPosts.length, postsBeforeOversize);
+    // R2-N1: the write failure surfaces inline only — no top Alert duplicates
+    // it above the sheet.
+    assert.equal(await page.locator('.reader-error').count(), 0);
 
     // M1: a read-only viewer sees the threads but gets no composer and no
     // Resolve/Reopen/Reply actions.
     const viewerPage = await openPagesBrowser(t, address.port, viewer);
+    // R2-N3: the 5xx watch covers the viewer context too, not just the first.
+    const viewerErrors: { url: string; status: number }[] = [];
+    viewerPage.context().on('response', (response) => {
+      if (response.status() >= 500) viewerErrors.push({ url: response.url(), status: response.status() });
+    });
     const viewerHeading = viewerPage.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
     const viewerPin = viewerPage.locator('button.st-review-pin').first();
     await viewerPage.goto(`${site}/p/${artifactId}`);
@@ -190,9 +227,28 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     assert.equal(await viewerPage.getByRole('button', { name: 'Reopen', exact: true }).count(), 0);
     assert.equal(await viewerPage.getByLabel('Reply to thread').count(), 0);
 
+    // M4: with a French locale the shell chrome follows the locale — the
+    // composer carries the current-user label `Vous` — while the design
+    // system chrome stays English (DS gap: CommentLayer/ThreadPanel/
+    // CommentThread/CommentComposer expose no locale or label props for
+    // these strings in 0.58.0; only CommentComposer's own
+    // placeholder/submitLabel/cancelLabel/label are settable, and only
+    // through a custom composer snippet).
+    const frPage = await openPagesBrowser(t, address.port, commenter, undefined, 'fr');
+    const frHeading = frPage.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+    await frPage.goto(`${site}/p/${artifactId}`);
+    await frHeading.waitFor({ timeout: 30_000 });
+    await frPage.getByRole('button', { name: 'Add comment' }).click();
+    await frHeading.click();
+    await frPage.getByText('Vous', { exact: true }).waitFor({ timeout: 15_000 });
+    // DS-gap witness: the composer placeholder is still the DS English
+    // default even under a French locale.
+    assert.equal(await frPage.getByPlaceholder(/Add a comment/).count(), 1);
+
     // Framecheck evidence: create (3 posts), close and reopen (2 lifecycle
     // posts), one reply (1 post), all 200, no 5xx anywhere.
     assert.deepEqual(serverErrors, []);
+    assert.deepEqual(viewerErrors, []);
     const tails = commentPosts.map(({ path }) => path.slice(`/api/comments/${artifactId}`.length)).sort();
     assert.deepEqual(tails, ['/', '/', '/annotations', '/threads', `/threads/${commentThreadOf(commentPosts)}/lifecycle`,
       `/threads/${commentThreadOf(commentPosts)}/lifecycle`].sort());
