@@ -4,5 +4,6 @@ COPY --chown=node:node apps/remote/package.json apps/remote/package-lock.json ./
 USER node
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY apps/remote/src ./src
+COPY apps/remote/deploy/sql ./deploy/sql
 EXPOSE 8080
 CMD ["node", "--disable-warning=ExperimentalWarning", "src/main.ts"]

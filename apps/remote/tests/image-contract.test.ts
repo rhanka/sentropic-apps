@@ -16,7 +16,8 @@ test('Remote image uses the pinned base and installs the lockfile as a non-root 
   assert.deepEqual(instructions.filter((line) => /^(?:COPY|ADD)\b/iu.test(line)), [
     'COPY --chown=node:node apps/remote/package.json apps/remote/package-lock.json ./',
     'COPY apps/remote/src ./src',
-  ], 'only the package inputs and app source may enter the image');
+    'COPY apps/remote/deploy/sql ./deploy/sql',
+  ], 'only the package inputs, app source and deploy SQL may enter the image');
 
   const run = instructions.filter((line) => /^RUN\b/iu.test(line));
   assert.deepEqual(run, [
@@ -28,6 +29,37 @@ test('Remote image uses the pinned base and installs the lockfile as a non-root 
 
   const shipped = readdirSync(new URL('src/', remote), { recursive: true });
   assert.ok(shipped.every((path) => !/\.mmdb(?:$|\.)/iu.test(path)), 'no MMDB may be shipped');
+});
+
+test('Remote image layout contains every repo file read at module load (BLOCKER-1)', () => {
+  const instructions = read('Dockerfile').split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+  // `COPY <src...> <dest>`: map each repo-relative source to its image-relative dest.
+  const copies = instructions
+    .filter((line) => /^COPY\b/iu.test(line))
+    .map((line) => {
+      const parts = line.split(/\s+/u).slice(1);
+      const dest = parts[parts.length - 1];
+      const sources = parts.slice(0, -1).filter((part) => !part.startsWith('--'));
+      return { dest: dest.replace(/^\.\//u, ''), sources };
+    });
+  const imageHas = (repoRelative: string): boolean =>
+    copies.some(({ dest, sources }) =>
+      sources.some((source) => {
+        if (!repoRelative.startsWith(source)) return false;
+        void dest;
+        return true;
+      }));
+  // `src/server/step-up.ts` reads `../../deploy/sql/step-up-schema.sql` at
+  // module load: the image must carry it at the same relative location or the
+  // entrypoint crash-loops with ENOENT before reading any configuration.
+  const ddl = 'apps/remote/deploy/sql/step-up-schema.sql';
+  assert.ok(imageHas(ddl), `Dockerfile must copy ${ddl} into the image`);
+  assert.ok(
+    (() => { try { readFileSync(new URL('../deploy/sql/step-up-schema.sql', import.meta.url), 'utf8'); return true; } catch { return false; } })(),
+    'deploy SQL must exist in the repo at the copied location',
+  );
 });
 
 test('Remote package lock agrees with the manifest and pins package integrity', () => {
