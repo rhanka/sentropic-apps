@@ -584,7 +584,9 @@ test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail'
     return rows[0].body;
   });
   assert.doesNotMatch(body, /\bdelete\b/iu, 'the reconciler must not delete');
-  assert.doesNotMatch(body, /\bupdate\b/iu, 'the reconciler must not update');
+  // r4 §4.3.5 normatively locks the control row (`for update`), so the witness
+  // forbids UPDATE *statements* (`update <table> set ...`), not the lock clause.
+  assert.doesNotMatch(body, /\bupdate\s+\w[\w.]*\s+set\b/iu, 'the reconciler must not update');
   assert.doesNotMatch(body, /\bexecute\b/iu, 'the reconciler must not use dynamic SQL');
   assert.match(body, /insert into audit\.events/iu);
   assert.match(body, /on conflict \(op_id, phase\)/iu);
