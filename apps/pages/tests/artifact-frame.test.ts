@@ -126,8 +126,16 @@ test('a page whose meta CSP blocks the agent shows the comments-unavailable mess
   assert.ok(phoneReader && phoneBanner && phoneFrame);
   assert.ok(phoneBanner.y - phoneReader.y < 64,
     `banner should sit near the reader top on a phone viewport (offset ${phoneBanner.y - phoneReader.y}px)`);
-  assert.ok(Math.abs(phoneFrame.height - phoneReader.height) <= 8,
-    `published frame should fill the reader on a phone viewport (${phoneFrame.height}px vs ${phoneReader.height}px)`);
+  // The comment layer always reserves space below the frame for its flow row
+  // (empty on a blocked page, but its margin still sizes the grid `auto` row).
+  // Read that reservation from the DOM instead of hard-coding its size.
+  const reserved = await page.locator('.reader-review .st-review-layer__flow').evaluate((element) => {
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return rect.height + (Number.parseFloat(style.marginTop) || 0) + (Number.parseFloat(style.marginBottom) || 0);
+  });
+  assert.ok(Math.abs(phoneFrame.height - (phoneReader.height - reserved)) <= 8,
+    `published frame should fill the reader minus the comment layer's reserved space (${phoneFrame.height}px vs ${phoneReader.height}px - ${reserved}px)`);
 });
 
 test('a same-realm ready and forged picks can only open an empty composer for an in-viewport anchor', { timeout: 60_000 }, async (t) => {
