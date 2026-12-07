@@ -9,7 +9,10 @@ import {
 // harness itself: full fault coverage, deterministic logs and the
 // suspend-aware clock semantics the M5 clock qualification relies on.
 
-test('every SAT-01..SAT-19 case maps to harness fault points', () => {
+test('every fault-driven SAT case maps to harness fault points', () => {
+  // The harness provides fault points for the 11 fault-driven cases. The
+  // remaining cases (SAT-02, SAT-03, SAT-05, SAT-08, SAT-10, SAT-11, SAT-12,
+  // SAT-15) intentionally need no deploy-side fault point.
   const expected = [
     'SAT-01', 'SAT-04', 'SAT-06', 'SAT-07', 'SAT-09', 'SAT-13', 'SAT-14',
     'SAT-16', 'SAT-17', 'SAT-18', 'SAT-19',
