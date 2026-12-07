@@ -1,94 +1,179 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { userKeyFor } from '../server/adapters/s3.ts';
-import { createPagesServer } from '../server/app.ts';
+import pg from 'pg';
+import { openPagesComments } from '../server/comments/comments.ts';
+import { createCommentsPgDriver } from '../server/comments/driver.ts';
+import { applyCommentsMigrations } from '../server/comments/migrate.ts';
 import { ATTRIBUTION, BODY_CODEC } from '../server/comments/validate-d12.ts';
-import { buildInstallScript } from '../server/v1/migrations/runner.ts';
-import { importEmptyPreprod } from './fixtures/v0/empty-import.ts';
-import { startFakeIdp } from './fixtures/v0/oidc.ts';
-import { startStorage } from './fixtures/v0/storage-http.ts';
-import { client, publishAndRead, rawBase, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
+import { deleteConfirmationInstallScript } from '../server/v1/delete-confirmation.ts';
+import { applyPagesArtifactsMigrations } from '../server/v1/migrations/artifacts.ts';
+import { readReceipts, type HostSession } from '../server/v1/migrations/host-history.ts';
+import { buildInstallScript, sha256Hex } from '../server/v1/migrations/runner.ts';
+import { sharingReaderInstallScripts } from '../server/v1/migrations/sharing-reader.ts';
 
-// The v1 deploy migrates the database with the pages_app journal plus the
-// import job's install scripts — never the cluster-mesh comments assets.
-// The comments runtime must still open on such a database (it applies its
-// own asset migrations at open) instead of answering 503 comments_unavailable.
-test('comments mount self-migrates on a v1-deploy-migrated database (no pre-applied comments assets)',
-  { skip: !process.env.DATABASE_URL }, async (t) => {
+// A v1-deployed database (a restore of prod) never ran the comments host
+// migrations: the v1 deploy path journals pages_app 0004..0007 plus the
+// artifacts and artifact_host packages, but pages_app 0002_receipts and
+// 0003_comments_layout were never recorded or applied. There is no
+// migration_receipts table and no cluster_mesh schema, so the comments
+// runtime used to fail every route with 42P01 (comments_unavailable).
+// This witness builds exactly that state with the v1 migration modules and
+// then drives the comments runtime through the same routes the mount serves:
+// POST annotations, POST threads, GET threads, lifecycle close/reopen.
+test('comments runtime heals a v1-deployed database missing the host migrations',
+  { skip: process.env.DATABASE_URL ? false : 'needs DATABASE_URL' }, async (t) => {
     const url = process.env.DATABASE_URL!;
     const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('pg');
     const admin = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
-    try { await admin.query('DROP DATABASE IF EXISTS pages_deploy_migrations'); await admin.query('CREATE DATABASE pages_deploy_migrations'); }
+    try { await admin.query('DROP DATABASE IF EXISTS pages_comments_v1'); await admin.query('CREATE DATABASE pages_comments_v1'); }
     finally { await admin.end(); }
-    const databaseUrl = new URL('/pages_deploy_migrations', url).href;
-    const db = new Pool({ connectionString: databaseUrl, max: 2 });
-    let importEnv: Awaited<ReturnType<typeof importEmptyPreprod>>;
-    try {
-      // v1 deploy migration job: pages_app journal (0001-0003) + import prep.
-      // Deliberately NO applyCommentsMigrations here.
-      const entries = ['0001_ledger.sql', '0002_receipts.sql', '0003_comments_layout.sql'].map((filename) =>
-        ({ filename, sql: readFileSync(new URL(`../server/v1/migrations/${filename}`, import.meta.url), 'utf8') }));
-      await db.query(entries[0].sql);
-      await db.query(buildInstallScript('pages_app', entries));
-      const tables = await db.query(`SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema LIKE 'cluster_mesh%'`);
-      assert.equal(tables.rows[0].n, 0, 'comments assets must not be pre-applied in this witness');
-      importEnv = await importEmptyPreprod(db);
-    } finally { await db.end(); }
+    const databaseUrl = new URL('/pages_comments_v1', url).href;
+    const db = new pg.Pool({ connectionString: databaseUrl, max: 2, connectionTimeoutMillis: 2000 });
+    t.after(() => db.end());
 
-    const idp = await startFakeIdp(t, site);
-    const storage = await startStorage(t);
-    const server = createPagesServer({ env: { PUBLIC_URL: site, PAGES_RAW_BASE: rawBase, OIDC_ISSUER: idp.issuer,
-      S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
-      S3_WRITER_ACCESS_KEY: 'writer', S3_READER_ACCESS_KEY: 'reader', S3_WRITER_SECRET_KEY: 'writer-signing-test-value',
-      S3_READER_SECRET_KEY: 'reader-signing-test-value',
-      PAGES_V1_S3_ENDPOINT: storage.endpoint, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'pages',
-      PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_WRITER_SECRET_KEY: 'writer-secret',
-      PAGES_V1_S3_READER_ACCESS_KEY: 'reader', PAGES_V1_S3_READER_SECRET_KEY: 'reader-secret',
-      SESSION_ENCRYPTION_KEY: '01'.repeat(32), READER_TICKET_HMAC_KEY: '02'.repeat(32),
-      ADMIN_EMAILS: 'admin@example.test',
-      PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl,
-      COMMENTS_CURSOR_KEY: '03'.repeat(32), ...importEnv } });
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    t.after(() => new Promise<void>((resolve, reject) => {
-      server.close((error) => error ? reject(error) : resolve()); server.closeAllConnections();
-    }));
-    const address = server.address();
-    assert.ok(address && typeof address !== 'string');
-    const call = client(address.port);
-    const owner = await signIn(call, (u) => idp.authorize(u, { claims: { sub: 'owner', name: 'Page Owner', email: 'owner@example.test' } }));
-    const commentedHtml = testHtml.replace('<!doctype html>', '<!doctype html><script defer src="/_reader/agent.js"></script>');
-    const { artifactId, releaseId, post } = await publishAndRead(call, owner, testHtml, commentedHtml);
-    const mount = `/api/comments/${artifactId}`;
-    const principal = userKeyFor(idp.issuer, 'owner');
-    const scope = { tenantId: 'pages-preprod', workspaceId: `personal:${principal}` };
+    // v1 deploy migration path, pre-cutover: the v1 migrate job/runner pieces
+    // under apps/pages/server/v1/migrations (0008/0009 cutover excluded).
+    // Deliberately NO applyCommentsMigrations and no 0002/0003 journaling.
+    await applyPagesArtifactsMigrations(db);
+    {
+      const client = await db.connect();
+      try {
+        await client.query(deleteConfirmationInstallScript());
+        for (const script of sharingReaderInstallScripts()) await client.query(script);
+        const filename = '0007_v0_import.sql';
+        await client.query(buildInstallScript('pages_app', [{
+          filename,
+          sql: readFileSync(new URL(`../server/v1/migrations/${filename}`, import.meta.url), 'utf8'),
+        }]));
+      } finally { client.release(); }
+    }
+
+    // The ledger matches the preprod state: pages_app 0004..0007, artifacts
+    // 0001..0009 and 0014, artifact_host 0001. The host migrations 0001..0003
+    // were never recorded.
+    const ledger = await db.query<{ package: string; filename: string }>(
+      'SELECT package, filename FROM pages_app.schema_migrations ORDER BY package, filename');
+    assert.deepEqual(ledger.rows.map((row) => `${row.package}/${row.filename}`), [
+      'artifact_host/0001_activation.sql',
+      'artifacts/0001_artifacts.sql',
+      'artifacts/0002_lifecycle.sql',
+      'artifacts/0003_coordinator.sql',
+      'artifacts/0004_terminal_controls.sql',
+      'artifacts/0005_metadata.sql',
+      'artifacts/0006_sharing.sql',
+      'artifacts/0007_uploads.sql',
+      'artifacts/0008_reader_consent.sql',
+      'artifacts/0009_upload_pages.sql',
+      'artifacts/0014_db_blob_placement.sql',
+      'pages_app/0004_artifacts_policy.sql',
+      'pages_app/0005_delete_confirmations.sql',
+      'pages_app/0006_sharing_reader.sql',
+      'pages_app/0007_v0_import.sql',
+    ]);
+    const receiptsTable = await db.query<{ present: boolean }>(
+      "SELECT to_regclass('pages_app.migration_receipts') IS NOT NULL AS present");
+    assert.equal(receiptsTable.rows[0].present, false, 'v1 deploy never created the receipts table');
+    const meshSchemas = await db.query(
+      "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'cluster_mesh%'");
+    assert.equal(meshSchemas.rows.length, 0, 'v1 deploy never created the cluster_mesh schemas');
+
+    // Opening the comments runtime on that state used to reject with 42P01.
+    const ports = { capabilities: { check: async () => true }, resolver: { resolve: async () => 'exact' as const },
+      decisions: { resolve: async () => null } };
+    const env = { PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl, COMMENTS_CURSOR_KEY: '03'.repeat(32) };
+    const comments = openPagesComments(env, ports, { clock: { now: () => 1717000000123 } });
+    t.after(comments.close);
+    const opened = comments.opened;
+    assert.ok(opened, 'enabled comments must retain the opened runtime');
+    const runtime = await opened;
+    const principalId = 'a'.repeat(64);
+    const scope = { tenantId: 'pages-preprod', workspaceId: `personal:${principalId}` };
+    const artifactId = randomUUID();
+    const releaseId = randomUUID();
     const resource = { scope, namespace: 'artifacts', kind: 'artifact', id: artifactId };
     const source = { variant: 'observed', sourceVersion: releaseId, evidence: 'reader-consent' };
-    const provenance = { attribution: ATTRIBUTION };
+    const grant = { token: `pages:test:${artifactId}`, moduleId: 'comments', scope, principalId,
+      operations: ['read', 'write'], issuer: 'pages', authorityRevision: '1', policyRevision: '1',
+      moduleAuthority: null, lifetime: { kind: 'invocation', invocationId: artifactId } } as const;
+    await runtime.storageRoot.bindNew(grant);
+    const call = (method: string, path: string, body?: unknown) =>
+      runtime.fetch(grant, new Request(`http://pages.test${path}`, { method,
+        headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body) }));
 
     // POST /annotations and POST /threads used to answer 503 comments_unavailable.
-    const annotationId = '00000003-1111-4111-8111-111111111111';
-    const annotation = await post(`${mount}/annotations`, { scope, idempotencyKey: annotationId, decisionRef: '',
+    const annotationId = randomUUID();
+    const annotation = await call('POST', '/annotations', { scope, idempotencyKey: annotationId, decisionRef: '',
       expected: { kind: 'creation', aggregateVersion: 0 }, content: { annotationId, primary: { resource, source },
         secondary: [], visualAnchors: [{ anchor: { kind: 'ui', resource, source, surfaceKey: 's1', renderVersion: releaseId },
           frame: { width: 800, height: 600, digest: 'd' }, shape: { kind: 'box', x: 0, y: 0, width: 1, height: 1 }, shapeId: 'pick' }],
-        body: { text: 'pin', codec: BODY_CODEC }, provenance } });
-    assert.equal(annotation.status, 200, annotation.body);
-    const threadId = '00000004-1111-4111-8111-111111111111';
-    const thread = await post(`${mount}/threads`, { scope, idempotencyKey: threadId, decisionRef: '',
+        body: { text: 'pin', codec: BODY_CODEC }, provenance: { attribution: ATTRIBUTION } } });
+    const annotationBody = await annotation.text();
+    assert.equal(annotation.status, 200, annotationBody);
+    const threadId = randomUUID();
+    const thread = await call('POST', '/threads', { scope, idempotencyKey: threadId, decisionRef: '',
       expected: { kind: 'creation', aggregateVersion: 0 }, content: { threadId, trigger: 'initial-registration',
-        primary: { resource, source }, annotationId, provenance } });
-    assert.equal(thread.status, 200, thread.body);
+        primary: { resource, source }, annotationId, provenance: { attribution: ATTRIBUTION } } });
+    const threadBody = await thread.text();
+    assert.equal(thread.status, 200, threadBody);
+    assert.equal((JSON.parse(threadBody) as { kind: string }).kind, 'thread-structure-revision');
 
-    // Listings through the mount are served, not 503.
-    const headers = { ...sameOrigin(site), Cookie: owner };
-    const listed = await call(`${mount}/threads/by-resource?namespace=artifacts&kind=artifact&id=${artifactId}`, { headers });
-    assert.equal(listed.status, 200, listed.body);
-    const records = (JSON.parse(listed.body) as { records: Array<{ kind: string }> }).records;
-    assert.deepEqual(records.map((r) => r.kind).sort(), ['annotation-revision', 'thread-structure-revision']);
-    const comments = await call(`${mount}/threads/${threadId}/comments`, { headers });
-    assert.equal(comments.status, 200, comments.body);
+    // GET threads listings are served, not 503.
+    const listed = await call('GET', `/threads/by-resource?namespace=artifacts&kind=artifact&id=${artifactId}`);
+    const listedBody = await listed.text();
+    assert.equal(listed.status, 200, listedBody);
+    const records = (JSON.parse(listedBody) as { records: Array<{ kind: string }> }).records;
+    assert.deepEqual(records.map((record) => record.kind).sort(), ['annotation-revision', 'thread-structure-revision']);
+    const commentsList = await call('GET', `/threads/${threadId}/comments`);
+    const commentsListBody = await commentsList.text();
+    assert.equal(commentsList.status, 200, commentsListBody);
+
+    // Lifecycle close (archive) then reopen (restore).
+    const lifecycle = (body: unknown) => call('POST', `/threads/${threadId}/lifecycle`, body);
+    const closed = await lifecycle({ scope, objectKind: 'thread', objectId: threadId, action: 'archive', archiveKind: 'shared',
+      reason: null, decisionRef: '', idempotencyKey: 'close-1', expected: { kind: 'creation', aggregateVersion: 0 } });
+    const closedBody = await closed.text();
+    assert.equal(closed.status, 200, closedBody);
+    const closedJson = JSON.parse(closedBody) as { action: string; hash: string };
+    assert.equal(closedJson.action, 'archive');
+    const reopened = await lifecycle({ scope, objectKind: 'thread', objectId: threadId, action: 'restore', archiveKind: null,
+      reason: null, decisionRef: '', idempotencyKey: 'reopen-1',
+      expected: { kind: 'revision', revisionHash: closedJson.hash } });
+    const reopenedBody = await reopened.text();
+    assert.equal(reopened.status, 200, reopenedBody);
+    assert.equal((JSON.parse(reopenedBody) as { action: string }).action, 'restore');
+
+    // Idempotence: a second migration run on the same database writes nothing
+    // new, and the host migrations stay recorded exactly once.
+    const { driver, close } = createCommentsPgDriver(databaseUrl);
+    try {
+      const count = (): Promise<number> => driver.transaction(
+        { isolation: 'serializable', readOnly: true, deadlineMs: 10000 },
+        (session) => readReceipts(session as unknown as HostSession).then((rows) => rows.length),
+      );
+      const before = await count();
+      assert.ok(before > 0);
+      await applyCommentsMigrations(driver);
+      assert.equal(await count(), before);
+      const hostRows = await db.query<{ filename: string; sha256: string }>(
+        `SELECT filename, sha256 FROM pages_app.schema_migrations WHERE package = 'pages_app'
+         AND filename IN ('0002_receipts.sql', '0003_comments_layout.sql') ORDER BY filename`);
+      assert.equal(hostRows.rows.length, 2);
+      for (const row of hostRows.rows) {
+        const sql = readFileSync(new URL(`../server/v1/migrations/${row.filename}`, import.meta.url), 'utf8');
+        assert.equal(row.sha256, sha256Hex(sql));
+      }
+    } finally { await close(); }
+
+    // Two pods opening at once both heal the same database safely.
+    const first = openPagesComments(env, ports, { clock: { now: () => 1717000000123 } });
+    const second = openPagesComments(env, ports, { clock: { now: () => 1717000000123 } });
+    try {
+      const [one, two] = await Promise.all([first.opened, second.opened]);
+      assert.ok(one && two);
+      assert.ok(one.storageRoot && two.storageRoot);
+    } finally { await first.close(); await second.close(); }
   });
