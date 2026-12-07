@@ -42,7 +42,7 @@ export const stepUpJtiSchemaCheckSql =
  * Schema). The function deletes only rows whose `expires_at` is past its own
  * retention window; it takes no argument, so a caller cannot widen it.
  */
-export const stepUpJtiPruneSql = 'select remote_purge_expired_stepup_jtis()';
+export const stepUpJtiPruneSql = 'select remote.remote_purge_expired_stepup_jtis()';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const queryTimeoutMs = 5_000;

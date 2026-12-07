@@ -170,7 +170,7 @@ test('should enforce atomic single-use JTI consumption across 2 concurrent Postg
     // the restricted purge function, not a table DELETE.
     const expiredJti = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
     assert.equal(await consumerA.consumeOnce(expiredJti, now - 1_000), true);
-    assert.equal(stepUpJtiPruneSql, 'select remote_purge_expired_stepup_jtis()',
+    assert.equal(stepUpJtiPruneSql, 'select remote.remote_purge_expired_stepup_jtis()',
       'pruning calls the restricted SECURITY DEFINER function');
     assert.doesNotMatch(stepUpJtiPruneSql, /\bdelete\b/iu, 'pruning issues no table DELETE');
     // The function is executed by remote_app, and only rows past its one-hour
