@@ -4,10 +4,11 @@
   import { Alert, Button, CommentLayer, type CommentLayerCreatePayload, type CommentLayerFrameSource } from '@sentropic/design-system-svelte';
   import type { ReviewComment } from '@sentropic/design-system-review-core';
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
-  import { artifactId, grantPageConsent, loginUrl, pageError, pages, siteLogin } from './api.ts';
+  import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
   import { controlReaderBridge } from './reader-bridge.ts';
   import { CommentsRequestError, fetchCommentsContext, openReaderComments, type ReaderComments } from './reader-comments.ts';
+  import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
   let { gate = $bindable(), accountReady, onLegacyAccount }: {
@@ -42,6 +43,8 @@
   let error = $state('');
   let handleMessage: ((event: MessageEvent) => Promise<void>) | undefined;
   let renewal: ReturnType<typeof setTimeout> | undefined;
+  let agentMissing = $state(false);
+  const agentPresence = createReaderAgentPresence((missing) => { agentMissing = missing; });
   let disposed = false;
   const sandbox = 'allow-scripts allow-same-origin';
   const readerError = artifactId ? 'Impossible d’ouvrir la page.' : 'The reader could not open this page.';
@@ -53,6 +56,7 @@
     return () => {
       disposed = true;
       stopReview?.();
+      agentPresence.reset();
       clearTimeout(renewal);
       window.removeEventListener('message', onMessage);
     };
@@ -121,6 +125,7 @@
     commentErrorSignIn = false;
     panelOpen = false;
     reviewGeneration += 1;
+    agentPresence.reset();
   }
 
   async function reloadComments() {
@@ -231,9 +236,11 @@
     const access = gate;
     const id = access?.artifactId ?? artifactId;
     if (disposed || !reading || !access?.commentsEnabled || !id) return;
-    const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; });
+    const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; },
+      { onHandshake: () => agentPresence.noteHandshake() });
     if (!close) return;
     stopReview = close;
+    agentPresence.arm();
     try {
       const context = await fetchCommentsContext(id, access.releaseId);
       if (stopReview === close && context.releaseId === access.releaseId) {
@@ -289,6 +296,17 @@
       gate.consentRequired = false;
       renew();
     } catch (cause) {
+      // A release refusal means the gate snapshot may be stale (republished
+      // while the consent screen was open) or the store lagging: refresh the
+      // gate so the next attempt uses the current release instead of looping
+      // on the refused one.
+      const code = requestCode(cause);
+      if (artifactId && (code === 'release_not_visible' || code === 'release_mismatch')) {
+        try {
+          const access = await pages.readerGate();
+          if (!disposed) openRelease(artifactId, access);
+        } catch { /* Fall through to the refusal message below. */ }
+      }
       error = artifactId ? pageError(cause, 'Impossible d’enregistrer votre accord.') : 'Reader consent could not be saved.';
     } finally {
       saving = false;
@@ -320,6 +338,9 @@
     {/key}
     {#if reading}
       {@const { targetOrigin } = gate}
+      {#if agentMissing && gate?.commentsEnabled}
+        <div class="reader-agent-missing"><Alert title="Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture." /></div>
+      {/if}
       {#snippet frame()}
         <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={targetOrigin + '/index.html'} {sandbox} allow="clipboard-write" onload={reviewLoaded}></iframe>
       {/snippet}

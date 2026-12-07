@@ -192,16 +192,17 @@ test('comments admission runs before canonical storage and the page still render
   assert.equal((await post(`${mount}/${artifactId}/lifecycle`, {})).status, 404);
   const own = `?namespace=artifacts&kind=artifact&id=${artifactId}`;
   // LST1 is admitted from CP3a on: a malformed target or an unknown key is still
-  // refused at the mount (400), while a well-formed one reaches storage (503 here,
-  // because this database carries no comments runtime).
+  // refused at the mount (400), while a well-formed one reaches storage. The
+  // comments runtime self-heals a v1-deployed database at open, so the
+  // well-formed listing is served (200, empty) instead of 503.
   assert.equal((await call(`${mount}/threads/by-resource?namespace=artifacts&kind=artifact&id=${artifactId}&extra=1`, { headers })).status, 400);
   assert.equal((await call(`${mount}/threads/by-resource?namespace=artifacts&kind=artifact`, { headers })).status, 400);
-  assert.equal((await call(`${mount}/threads/by-resource${own}`, { headers })).status, 503);
-  assert.equal((await call(`${mount}/threads/${artifactId}/comments`, { headers })).status, 503);
+  assert.equal((await call(`${mount}/threads/by-resource${own}`, { headers })).status, 200);
+  assert.equal((await call(`${mount}/threads/${artifactId}/comments`, { headers })).status, 404);
   assert.equal((await call(`${head}?limit=1`, { headers })).status, 400);
   assert.equal((await call(head, { method: 'TRACE', headers })).status, 404);
   const large = await call(`${mount}/`, { method: 'POST', headers, body: [Buffer.alloc(65537)] });
   assert.equal(large.status, 413);
-  assert.equal((await call(head, { headers })).status, 503);
+  assert.equal((await call(head, { headers })).status, 404);
   assert.equal((await call(`/p/${artifactId}`, { headers: { Cookie: owner } })).status, 200);
 });

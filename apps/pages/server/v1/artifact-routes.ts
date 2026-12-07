@@ -1,10 +1,12 @@
 import { projectArtifactHttpOutcome, type ArtifactApp } from '@sentropic/artifacts/http';
 import { ARTIFACTS_TOOL_DEFINITIONS, createArtifactsManifest, type ArtifactsToolName } from '@sentropic/artifacts/mcp-core';
 import { parseUploadPageCookie, renderUploadPageDocument } from '@sentropic/artifacts/server/upload-page';
+import { McpAuthError, type McpAuth } from '@sentropic/mcp-auth';
 import { userKeyFor } from '../adapters/s3.ts';
 import type { SiteActor } from '../ports.ts';
 import type { createPagesArtifactApplication } from './artifact-application.ts';
 import { deleteConfirmationPath } from './delete-confirmation.ts';
+import { verifyPagesMcpActor } from './mcp-auth.ts';
 
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const uploadPath = new RegExp(`^/api/v1/artifacts/upload/(${uuid})(/exchange|/files|/files/(${uuid})/commit)?$`);
@@ -25,7 +27,7 @@ export type PagesArtifactHost = Pick<Application, 'profile' | 'confirmation' | '
 const error = (status: number, code: string) => Response.json({ code }, { status });
 const scopeFor = (name: ArtifactsToolName) => ARTIFACTS_TOOL_DEFINITIONS[name].mutability === 'read-only' ? readScope : writeScope;
 
-export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = false, browserUpload = false) {
+export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = false, browserUpload = false, mcpAuth: McpAuth | null = null) {
   const uploadPageEnabled = (name: ArtifactsToolName) => browserUpload || name !== 'artifacts_create_upload_page';
   const allowedDuringCutover = (name: ArtifactsToolName) =>
     scopeFor(name) === readScope && name !== 'artifacts_lookup_people';
@@ -66,7 +68,13 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = fa
       case 'tools/call': {
         const name = args.name as ArtifactsToolName;
         if (!tools.has(name)) return failure(-32602, 'Unknown tool');
-        if (!actor.scopes.includes(scopeFor(name))) return error(403, 'insufficient_scope');
+        if (!actor.scopes.includes(scopeFor(name))) {
+          if (mcpAuth) {
+            return mcpAuth.challenge(new McpAuthError(403, 'insufficient_scope',
+              `Missing required scope: ${scopeFor(name)}.`, { requiredScopes: [scopeFor(name)] }));
+          }
+          return error(403, 'insufficient_scope');
+        }
         if (readOnly && !allowedDuringCutover(name)) return error(503, 'pages_read_only');
         if (!uploadPageEnabled(name)) return error(503, 'browser_upload_unavailable');
         const result = await host.invoke(name, args.arguments ?? {}, actor);
@@ -168,10 +176,30 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = fa
     const origin = request.headers.get('origin');
     if (origin !== null && origin !== url.origin) return error(403, 'origin_forbidden');
     if (path === pagesMcpPath && method !== 'POST') return error(405, 'method_not_allowed');
-    if (path === pagesMcpPath && !bearer) return new Response(null, { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } });
+    if (path === pagesMcpPath && !bearer && !mcpAuth) {
+      return new Response(null, { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } });
+    }
     if ((uploadMatch || confirmationMatch) && bearer) return error(401, 'cookie_required');
-    if (method === 'POST' && !bearer && (origin !== url.origin || request.headers.get('sec-fetch-site') !== 'same-origin')) {
+    // MCP discovery clients do not send an Origin header: an unauthenticated
+    // MCP call must reach the verifier so it is challenged with the
+    // resource-metadata URL, not refused as a cross-origin browser POST.
+    const mcpDiscovery = mcpAuth && path === pagesMcpPath;
+    if (method === 'POST' && !bearer && !mcpDiscovery &&
+        (origin !== url.origin || request.headers.get('sec-fetch-site') !== 'same-origin')) {
       return error(403, 'origin_forbidden');
+    }
+    if (path === pagesMcpPath && mcpAuth) {
+      let actor: Actor;
+      try {
+        actor = await verifyPagesMcpActor(mcpAuth, request);
+      } catch (challengeError) {
+        return mcpAuth.challenge(challengeError);
+      }
+      if (!actor.scopes.some((scope) => scope === readScope || scope === writeScope)) {
+        return mcpAuth.challenge(new McpAuthError(403, 'insufficient_scope',
+          'Missing required scope.', { requiredScopes: [readScope] }));
+      }
+      return mcp(request, actor, read);
     }
     const actor = await host.actor(request);
     if (!actor) return path === pagesMcpPath

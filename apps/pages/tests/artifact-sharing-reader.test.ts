@@ -120,7 +120,8 @@ async function fixture(t: TestContext) {
     method: 'POST', headers: { ...sameOrigin(site), Cookie: session, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   async function setAccess(actor: SiteActor, principalId: string, action: 'grant' | 'revoke') {
-    const token = await idp.accessToken({ sub: actor.sub, email: actor.email, email_verified: true, scope: 'pages:artifacts:write' });
+    const token = await idp.accessToken({ sub: actor.sub, email: actor.email, email_verified: true,
+      aud: site + '/api/v1/mcp/apps/pages', scope: 'pages:artifacts:write' });
     const response = await call('/api/v1/mcp/apps/pages', {
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'artifacts_set_access', arguments: {
