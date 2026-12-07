@@ -298,7 +298,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   const get = (call: ReturnType<typeof client>, session: string, path: string) => call(path, { headers: { Cookie: session } });
   const sessionId = (cookie: string) => createHash('sha256').update(cookie.split('=')[1]).digest('hex');
   const token = await idp.accessToken({ sub: 'owner', email: 'owner@example.test', email_verified: true,
-    scope: 'pages:artifacts:read pages:artifacts:write' });
+    aud: site + '/api/v1/mcp/apps/pages', scope: 'pages:artifacts:read pages:artifacts:write' });
   const mcp = (call: ReturnType<typeof client>, method: string, params: object = {}) => call('/api/v1/mcp/apps/pages', {
     method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
