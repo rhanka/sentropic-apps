@@ -45,9 +45,9 @@ test('the reference scenario is deterministic: identical faults, identical log',
   assert.deepEqual(runReferenceScenario(noFaults).events, runReferenceScenario({ ...noFaults }).events);
 });
 
-test('the no-fault baseline commits intent, audit and outcome in order', () => {
+test('the no-fault baseline commits intent and audit before the forward, then the outcome', () => {
   const { events } = runReferenceScenario(noFaults);
-  assert.deepEqual(events, ['intent-commit:op-1', 'workstation-write:op-1', 'audit-commit', 'outcome:op-1:applied']);
+  assert.deepEqual(events, ['intent-commit:op-1', 'audit-commit', 'workstation-write:op-1', 'outcome:op-1:applied']);
 });
 
 test('SIGKILL between chosen steps stops the scenario at exactly that step', () => {
@@ -59,10 +59,13 @@ test('SIGKILL between chosen steps stops the scenario at exactly that step', () 
     const { events } = runReferenceScenario({ ...noFaults, brokerKillPoint: point });
     assert.equal(events.at(-1), marker);
     assert.ok(!events.some((event) => event.startsWith('outcome:')), 'no outcome after the kill point');
+    if (point === 'after-intent-commit') {
+      assert.ok(!events.some((event) => event.startsWith('workstation-write')), 'no forward before the audit confirmation');
+    }
   }
 });
 
-test('database outage and audit delay above 500 ms refuse the mutation', () => {
+test('database outage and audit delay above 500 ms refuse the mutation with no forward', () => {
   assert.ok(runReferenceScenario({ ...noFaults, postgresDown: true }).events
     .includes('audit-refused:postgres-unavailable'));
   assert.ok(runReferenceScenario({ ...noFaults, postgresPartitionOf: 1 }).events
@@ -72,6 +75,28 @@ test('database outage and audit delay above 500 ms refuse the mutation', () => {
   const fast = runReferenceScenario({ ...noFaults, auditCommitDelayMs: 120 }).events;
   assert.ok(!fast.includes('mutation-refused:audit-wait>500ms'));
   assert.ok(fast.includes('audit-commit:delayed-120ms'));
+  assert.ok(fast.includes('workstation-write:op-1'), 'a committed audit still forwards');
+  assert.ok(fast.includes('outcome:op-1:applied'));
+});
+
+test('a refused mutation produces no workstation write and no applied outcome', () => {
+  // The suite must prove the absence of unauthorized effects, not merely the
+  // presence of a refusal marker.
+  for (const faults of [
+    { ...noFaults, postgresDown: true },
+    { ...noFaults, postgresPartitionOf: 1 as const },
+    { ...noFaults, auditCommitDelayMs: 600 },
+  ]) {
+    const { events } = runReferenceScenario(faults);
+    assert.ok(!events.some((event) => event.startsWith('workstation-write')),
+      'no forward after a refusal: ' + JSON.stringify(events));
+    assert.ok(!events.some((event) => event === 'outcome:op-1:applied'),
+      'no applied outcome after a refusal: ' + JSON.stringify(events));
+    assert.ok(events.some((event) => event.startsWith('outcome:op-1:refused')),
+      'a refused outcome is recorded: ' + JSON.stringify(events));
+    assert.ok(events.indexOf('intent-commit:op-1') < events.findIndex((event) => event.startsWith('audit-')),
+      'the intent is committed before the audit attempt');
+  }
 });
 
 test('EOF without a matching bye is never an acknowledgement', () => {

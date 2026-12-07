@@ -106,10 +106,12 @@ export interface ReferenceRun {
 }
 
 /**
- * Reference scenario: one mutating operation through intent, workstation
- * write, audit and outcome, with the workstation kill/opt-out leg. Every
- * fault point lands at a named step; the returned log is the evidence the SAT
- * suite asserts on.
+ * Reference scenario: one mutating operation through intent submission,
+ * audit confirmation, recheck, forward (workstation write) and outcome, with
+ * the workstation kill/opt-out leg. The committed intent comes before any
+ * forward, and a refusal learned before the forward produces no workstation
+ * effect and a refused outcome (MONDAY r4 §4.3.5). Every fault point lands at
+ * a named step; the returned log is the evidence the SAT suite asserts on.
  */
 export function runReferenceScenario(faults: FaultPlan): ReferenceRun {
   const events: string[] = [];
@@ -123,20 +125,27 @@ export function runReferenceScenario(faults: FaultPlan): ReferenceRun {
     return { events, workstationClock };
   }
 
+  // Audit first: the durable intent/outcome pair is confirmed (or refused)
+  // before anything is forwarded.
+  const audit = new FakeAudit(faults.auditCommitDelayMs);
+  if (faults.postgresDown || faults.postgresPartitionOf !== null) {
+    events.push('audit-refused:postgres-unavailable');
+    events.push('outcome:op-1:refused:audit-unavailable');
+    return { events, workstationClock };
+  }
+  if (faults.auditCommitDelayMs > 500) {
+    audit.append(events, 'audit-commit');
+    events.push('mutation-refused:audit-wait>500ms');
+    events.push('outcome:op-1:refused:audit-wait>500ms');
+    return { events, workstationClock };
+  }
+  audit.append(events, 'audit-commit');
+
+  // Recheck after the audit commitment, then forward.
   events.push('workstation-write:op-1');
   if (faults.brokerKillPoint === 'after-workstation-write') {
     events.push('broker-killed:after-workstation-write');
     return { events, workstationClock };
-  }
-
-  const audit = new FakeAudit(faults.auditCommitDelayMs);
-  if (faults.postgresDown || faults.postgresPartitionOf !== null) {
-    events.push('audit-refused:postgres-unavailable');
-  } else if (faults.auditCommitDelayMs > 500) {
-    audit.append(events, 'audit-commit');
-    events.push('mutation-refused:audit-wait>500ms');
-  } else {
-    audit.append(events, 'audit-commit');
   }
 
   if (faults.brokerKillPoint === 'before-outcome') {
