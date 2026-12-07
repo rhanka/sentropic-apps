@@ -154,6 +154,8 @@ interface CeremonyRecord {
   readonly sid: string;
   readonly generation: number | string;
   readonly incarnation: string;
+  /** r4 §2.4: for acquire, the exact current share revision at issuance. */
+  readonly shareRevision?: string;
   /** Captured fences at issuance; validated again before any async success applies. */
   readonly brokerGeneration: number;
   readonly bootId: string;
@@ -1308,6 +1310,7 @@ export class RemoteBroker {
       sid: terminal.sid,
       generation: terminal.generation,
       incarnation: terminal.incarnation,
+      shareRevision: terminal.shareRevision,
       brokerGeneration: identity?.brokerGeneration ?? 0,
       bootId: identity?.bootId ?? '',
       authorizationFence: this.#authorizationFence,
@@ -1554,7 +1557,11 @@ export class RemoteBroker {
       ceremony === undefined ||
       (browser.ceremony === ceremony && this.#authorizationFence === ceremony.authorizationFence &&
         (this.#brokerIdentity?.()?.brokerGeneration ?? ceremony.brokerGeneration) === ceremony.brokerGeneration &&
-        (this.#brokerIdentity?.()?.bootId ?? ceremony.bootId) === ceremony.bootId);
+        (this.#brokerIdentity?.()?.bootId ?? ceremony.bootId) === ceremony.bootId &&
+        // r4 §2.4: the captured share revision must still be the current one —
+        // an off/on of the same incarnation issues a fresh revision and
+        // invalidates the ceremony captured under the old one.
+        (ceremony.shareRevision === undefined || channel.identity?.shareRevision === ceremony.shareRevision));
     const reservationValid = () =>
       ceremony === undefined ||
       (browser.ceremony === ceremony && (ceremony.state === 'checking' || ceremony.state === 'consumed'));

@@ -80,6 +80,18 @@ function createHarness(): Harness {
     v1ExpiresAtMs: Date.now() + 7 * 86_400_000,
     audit,
     controlState,
+    // r4 §4.3.9: a live trunk is only admitted with a confirmed generation,
+    // a completed predecessor barrier and a request-anchored authority window
+    // (see main-startup's fakeClaimedBrokerGeneration stand-in).
+    generationConfirmed: () => true,
+    barrierComplete: () => true,
+    authority: () => ({
+      brokerGeneration: 1,
+      bootId: 'boot-test',
+      stateGeneration: 1,
+      trunkId: '',
+      authorityExpiresAtMs: Date.now() + 6_000,
+    }),
   });
 
   const listeners = createRemoteListeners({
@@ -232,6 +244,12 @@ class TrunkClient {
     });
   }
 
+  last(t: string): Record<string, unknown> {
+    const rec = this.received.filter((f) => f.t === t).at(-1);
+    assert.ok(rec, `expected ${t} in ${JSON.stringify(this.received.map((f) => f.t))}`);
+    return rec;
+  }
+
   close(): void {
     if (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING) {
       this.socket.terminate();
@@ -346,12 +364,12 @@ test('should bridge live trunk catalogue and terminal I/O to browser and close b
     {
       sid: 'sess-1', name: 'claude-main', workspaceLabel: 'sentropic-apps',
       cliHost: 'claude', workStatus: 'working', terminalHost: 'h2a',
-      updatedAt: '2026-12-05T19:00:00.000Z', operable: true,
+      updatedAt: '2026-12-05T19:00:00.000Z', operable: true, generation: 1, incarnation: 'inc-1',
     },
     {
       sid: 'sess-2', name: 'codex-review', workspaceLabel: 'sentropic',
       cliHost: 'codex', workStatus: 'idle', terminalHost: 'h2a',
-      updatedAt: '2026-12-05T19:01:00.000Z', operable: true,
+      updatedAt: '2026-12-05T19:01:00.000Z', operable: true, generation: 2, incarnation: 'inc-2',
     },
   ];
   trunk.send({ t: 'cat.snapshot.part', ch: 1, catSeq: 1, nodeId, snapId: 'snap-1', part: 0, rows });
