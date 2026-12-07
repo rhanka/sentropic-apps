@@ -102,6 +102,15 @@ spec:
                   *) printf 'unexpected failure for %s: %s\n' "$$2" "$$out" >&2; exit 1 ;;
                 esac
               }
+              # Snapshot the neighboring catalog (every object outside the two
+              # owned schemas, tables and functions alike) so the Job proves it
+              # touched zero Pages or other neighbor objects — not merely zero
+              # public-schema tables owned by Remote roles.
+              neighbor_fingerprint() {
+                psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                  "select md5(coalesce(string_agg(x, ',' order by x), '')) from (select n.nspname || '.' || c.relname || ':' || c.relkind::text as x from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit') and c.relkind in ('r', 'v', 'm', 'S', 'f') union all select n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit')) t"
+              }
+              neighbor_before="$$(neighbor_fingerprint)"
               # One executable owner: this Job applies both reviewed files in
               # dependency order — the step-up / control-state migration first
               # (carried verbatim from feat/remote-monday-server), then the
@@ -110,6 +119,8 @@ spec:
                 printf 'applying %s\n' "$$script"
                 psql "$$migration_url" -v ON_ERROR_STOP=1 -q -f "$$script"
               done
+              neighbor_after="$$(neighbor_fingerprint)"
+              [ "$$neighbor_before" = "$$neighbor_after" ] || { printf 'the migration touched a neighboring object\n' >&2; exit 1; }
 
               # Both migrations ran above; fail closed unless BOTH server-side
               # objects exist — a distinct count of two, never "at least one",

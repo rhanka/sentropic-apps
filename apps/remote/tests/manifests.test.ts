@@ -169,6 +169,34 @@ function assertCredentials(docs: Manifest[]) {
   });
 }
 
+function assertNetworkPolicy(docs: Manifest[]) {
+  const policies = docs.filter((doc) => doc.kind === 'NetworkPolicy');
+  assert.equal(policies.length, 1, 'one pod perimeter policy');
+  const [policy] = policies;
+  assert.deepEqual(policy.spec?.podSelector, { matchLabels: { 'app.kubernetes.io/name': 'remote' } });
+  assert.deepEqual(policy.spec?.policyTypes, ['Ingress', 'Egress']);
+  const ingress = policy.spec?.ingress ?? [];
+  assert.equal(ingress.length, 1, 'one ingress rule: edge to 8080 only');
+  assert.deepEqual(ingress[0].from, [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'traefik' } } }]);
+  assert.deepEqual(ingress[0].ports, [{ protocol: 'TCP', port: 8080 }]);
+  const egress = policy.spec?.egress ?? [];
+  assert.equal(egress.length, 3, 'three egress rules: DNS, database, OIDC 443');
+  assert.deepEqual(egress[0].to, [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } } }]);
+  assert.deepEqual(egress[0].ports, [{ protocol: 'UDP', port: 53 }, { protocol: 'TCP', port: 53 }]);
+  assert.deepEqual(egress[1].to, [{ podSelector: { matchLabels: { 'app.kubernetes.io/component': 'postgres' } } }]);
+  assert.deepEqual(egress[1].ports, [{ protocol: 'TCP', port: 5432 }]);
+  assert.deepEqual(egress[2].ports, [{ protocol: 'TCP', port: 443 }]);
+  assert.ok(!egress[2].to, 'only the OIDC 443 rule is peerless by design; every other rule pins its peer');
+  const text = JSON.stringify(policy.spec);
+  assert.ok(!text.includes('9090'), 'the admin port never appears in the perimeter');
+  for (const rule of [...ingress, ...egress]) {
+    for (const port of rule.ports ?? []) {
+      assert.ok(port.port !== 9090 && String(port.port) !== '9090', 'port 9090 stays kubelet-local');
+    }
+  }
+  assert.ok(!ingress.some((rule) => !rule.from || rule.from.length === 0), 'no catch-all ingress peer');
+}
+
 for (const tier of Object.keys(tiers) as (keyof typeof tiers)[]) {
   const namespace = 'sentropic-apps-remote-' + tier;
   test(tier + ' overlay routes the Remote mounts through Traefik without compression', () => {
@@ -177,6 +205,7 @@ for (const tier of Object.keys(tiers) as (keyof typeof tiers)[]) {
     assertMiddleware(docs);
     assertWorkload(docs, tier, namespace);
     assertCredentials(docs);
+    assertNetworkPolicy(docs);
   });
 }
 
@@ -370,8 +399,14 @@ test('the migration Job proves the r4 D4 privilege matrix and the reconciliation
   assert.ok(!/cross join lateral aclexplode/u.test(script), 'the leak check must not count explicit ACL entries only');
   assert.match(script, /reconcile_unmatched_intents/u);
   assert.match(script, /remote_purge_expired_stepup_jtis/u);
-  // Zero Pages objects: no public-schema table owned by a Remote/audit role.
+  // Zero Pages objects: no public-schema table owned by a Remote/audit role,
+  // plus a pre/post catalog fingerprint over every neighboring schema so an
+  // altered or added neighbor object cannot pass unnoticed.
   assert.match(script, /schemaname = 'public'/u);
+  assert.match(script, /neighbor_before=/u);
+  assert.match(script, /neighbor_after=/u);
+  assert.match(script, /\[ "\$\$neighbor_before" = "\$\$neighbor_after" \]/u);
+  assert.match(script, /pg_get_function_identity_arguments/u);
   // The audit writer is probed on a real connection: table mutations, reads and
   // both maintenance functions are refused.
   assert.match(script, /SELECT count\(\*\) FROM audit\.events/u);
