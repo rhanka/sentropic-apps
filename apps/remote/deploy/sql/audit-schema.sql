@@ -193,13 +193,17 @@ alter function audit.reconcile_unmatched_intents(bigint, text) owner to audit_ow
 revoke all on function audit.reconcile_unmatched_intents(bigint, text) from public;
 revoke execute on function audit.reconcile_unmatched_intents(bigint, text) from public;
 
--- The SECURITY DEFINER body reads the control row as its owner; the grant is
--- mirrored here (audit_owner is created above) for the apply order where the
--- remote schema already exists. step-up-schema.sql holds the mirrored grant.
+-- The SECURITY DEFINER body reads the control row as its owner; it needs schema
+-- USAGE on `remote` (PostgreSQL checks the schema before the table) plus SELECT
+-- on the control row, and nothing else. The grant is mirrored here (audit_owner
+-- is created above) for the apply order where the remote schema already exists.
+-- step-up-schema.sql holds the mirrored grant.
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'remote_owner')
+     and to_regnamespace('remote') is not null
      and to_regclass('remote.v1_control_state') is not null then
+    grant usage on schema remote to audit_owner;
     grant select on remote.v1_control_state to audit_owner;
   end if;
 end

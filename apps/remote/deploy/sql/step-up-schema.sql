@@ -53,10 +53,13 @@ create table if not exists remote.v1_control_state (
   run_state text not null default 'clean' check (run_state in ('running', 'clean')),
   heartbeat_at timestamptz,
   updated_at timestamptz not null default now(),
-  check (state_generation >= 0),
-  check (broker_generation >= 0),
-  check (fenced_through_generation >= 0),
-  check (fenced_through_generation <= broker_generation)
+  -- Named exactly as the corrective migration below adds them, so a fresh
+  -- install and an r3 upgrade end with the same constraint names (and the
+  -- migration's not-exists guards skip them instead of duplicating them).
+  constraint v1_control_state_state_generation_check check (state_generation >= 0),
+  constraint v1_control_state_broker_generation_check check (broker_generation >= 0),
+  constraint v1_control_state_fenced_through_generation_check check (fenced_through_generation >= 0),
+  constraint v1_control_state_fenced_through_le_broker_check check (fenced_through_generation <= broker_generation)
 );
 
 -- The r2 single-enum shape is gone. Dropped before the singleton row is
@@ -143,9 +146,11 @@ begin
   end if;
   -- The SECURITY DEFINER reconciliation function (audit schema) reads the
   -- control row to validate its caller and obtain the fencing watermark; it
-  -- needs SELECT and nothing else. Granted here when audit_owner already exists;
-  -- audit-schema.sql holds the mirrored grant for the opposite apply order.
+  -- needs schema USAGE and SELECT and nothing else. Granted here when
+  -- audit_owner already exists; audit-schema.sql holds the mirrored grant for
+  -- the opposite apply order.
   if exists (select 1 from pg_roles where rolname = 'audit_owner') then
+    grant usage on schema remote to audit_owner;
     grant select on remote.v1_control_state to audit_owner;
   end if;
 end
