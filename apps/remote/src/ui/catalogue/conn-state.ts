@@ -1,19 +1,38 @@
 import type { ConnStateHint, ControlLatchSet, ControlSummary } from '../../broker/protocol.ts';
 
-// r3b review addendum: `stateGeneration` is a decimal string on the wire. The browser never
-// converts it to a JS number (values above 2^53 would silently lose precision).
+// r4 §2.4: `stateGeneration` is a decimal string (or null when unavailable) on the wire. The
+// browser never converts it to a JS number (values above 2^53 would silently lose precision).
 const DECIMAL_GENERATION = /^[0-9]{1,20}$/;
 
 export function isDecimalStateGeneration(value: unknown): value is string {
   return typeof value === 'string' && DECIMAL_GENERATION.test(value);
 }
 
+/**
+ * Parses the frozen r4 latch array (§2.4 step 0) into the derived boolean set. Only the three
+ * known latch names are accepted, each at most once; any other shape — including the pre-r4
+ * boolean object — is dropped.
+ */
 export function readControlLatches(value: unknown): ControlLatchSet | null {
-  if (!value || typeof value !== 'object') return null;
-  const record = value as Record<string, unknown>;
-  if (typeof record.killed !== 'boolean' || typeof record.quarantined !== 'boolean' ||
-    typeof record.recoveryRequired !== 'boolean') return null;
-  return { killed: record.killed, quarantined: record.quarantined, recoveryRequired: record.recoveryRequired };
+  if (!Array.isArray(value)) return null;
+  let killed = false;
+  let quarantined = false;
+  let recoveryRequired = false;
+  for (const entry of value) {
+    if (entry === 'killed') {
+      if (killed) return null;
+      killed = true;
+    } else if (entry === 'quarantined') {
+      if (quarantined) return null;
+      quarantined = true;
+    } else if (entry === 'recovery-required') {
+      if (recoveryRequired) return null;
+      recoveryRequired = true;
+    } else {
+      return null;
+    }
+  }
+  return { killed, quarantined, recoveryRequired };
 }
 
 // r4 §2.4 step 0: the scalar `control` is a compatibility summary only, with priority
@@ -59,7 +78,8 @@ export function readConnStateHint(frame: {
   const grantExpiresAtMs = frame.grantExpiresAtMs;
   if (grantExpiresAtMs !== undefined &&
     (typeof grantExpiresAtMs !== 'number' || !Number.isSafeInteger(grantExpiresAtMs))) return null;
-  if (frame.stateGeneration !== undefined && !isDecimalStateGeneration(frame.stateGeneration)) return null;
+  // r4: `stateGeneration` is required but nullable — a missing field is not the wire.
+  if (frame.stateGeneration !== null && !isDecimalStateGeneration(frame.stateGeneration)) return null;
   return {
     t: 'conn.state',
     ch: 0,
@@ -70,14 +90,38 @@ export function readConnStateHint(frame: {
     recoveryAvailable: frame.recoveryAvailable,
     brokerFencePending: frame.brokerFencePending,
     persisted: frame.persisted,
+    stateGeneration: frame.stateGeneration,
     ...(grantExpiresAtMs === undefined ? {} : { grantExpiresAtMs }),
-    ...(frame.stateGeneration === undefined ? {} : { stateGeneration: frame.stateGeneration }),
   };
 }
 
 /** A restrictive transition (kill, quarantine, revocation / recovery-required) is any set latch. */
 export function hasRestrictiveLatch(latches: ControlLatchSet): boolean {
   return latches.killed || latches.quarantined || latches.recoveryRequired;
+}
+
+/**
+ * Reads the frozen r4 recovery success body (§2.4: `200 { control, latches, stateGeneration }`).
+ * The latch array uses the same wire shape as `conn.state`; `stateGeneration` is required but
+ * nullable. An unparseable body is not a confirmed success.
+ */
+export function readRecoverySuccessBody(payload: unknown): {
+  readonly control: ControlSummary;
+  readonly latches: ControlLatchSet;
+  readonly stateGeneration: string | null;
+} | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const record = payload as Record<string, unknown>;
+  if (typeof record.control !== 'string' || !CONTROL_SUMMARIES.has(record.control)) return null;
+  const latches = readControlLatches(record.latches);
+  if (!latches) return null;
+  if (record.control !== controlSummaryOf(latches)) return null;
+  if (record.stateGeneration !== null && !isDecimalStateGeneration(record.stateGeneration)) return null;
+  return {
+    control: record.control as ControlSummary,
+    latches,
+    stateGeneration: record.stateGeneration as string | null,
+  };
 }
 
 export type RecoveryOp = 'reactivate' | 'resume-after-unclean' | 'unquarantine';

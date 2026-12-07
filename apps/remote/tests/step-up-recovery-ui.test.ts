@@ -113,8 +113,8 @@ function harness(options: HarnessOptions = {}) {
   const calls: RecordedCall[] = [];
   const routes: Record<string, { status: number; body?: unknown } | { status: number; body?: unknown }[]> = {
     'POST /api/v1/kill': options.killResponse ?? { status: 200, body: { fenced: true, persisted: true, workstationAcked: true, stateGeneration: '7' } },
-    'POST /api/v1/reactivate': options.reactivateSequence ?? options.reactivateResponse ?? { status: 200, body: { control: 'active', stateGeneration: '43' } },
-    'POST /api/v1/quarantine/recover': options.quarantineSequence ?? options.quarantineResponse ?? { status: 200, body: { control: 'active', stateGeneration: '44' } },
+    'POST /api/v1/reactivate': options.reactivateSequence ?? options.reactivateResponse ?? { status: 200, body: { control: 'active', latches: [], stateGeneration: '43' } },
+    'POST /api/v1/quarantine/recover': options.quarantineSequence ?? options.quarantineResponse ?? { status: 200, body: { control: 'active', latches: [], stateGeneration: '44' } },
   };
   const fetchImpl = (async (input: URL | RequestInfo, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -149,18 +149,27 @@ function harness(options: HarnessOptions = {}) {
   return { fixture, scheduler, bus, popups, calls, fetchImpl, stepUp };
 }
 
-function connState(latches: { killed: boolean; quarantined: boolean; recoveryRequired: boolean }, extra: Record<string, unknown> = {}) {
+function latchSet(names: readonly string[]) {
   return {
-    t: 'conn.state', ch: 0, mode: 'restricted', control: controlSummaryOf(latches), controlGrant: false,
-    latches, recoveryAvailable: true, brokerFencePending: false, persisted: true,
+    killed: names.includes('killed'),
+    quarantined: names.includes('quarantined'),
+    recoveryRequired: names.includes('recovery-required'),
+  };
+}
+
+function connState(names: readonly string[], extra: Record<string, unknown> = {}) {
+  return {
+    t: 'conn.state', ch: 0, mode: 'restricted', control: controlSummaryOf(latchSet(names)), controlGrant: false,
+    latches: [...names], recoveryAvailable: true, brokerFencePending: false, persisted: true,
+    stateGeneration: null,
     ...extra,
   } as const;
 }
 
-const noLatches = { killed: false, quarantined: false, recoveryRequired: false };
-const recoveryRequired = { killed: false, quarantined: false, recoveryRequired: true };
-const killed = { killed: true, quarantined: false, recoveryRequired: false };
-const quarantined = { killed: false, quarantined: true, recoveryRequired: false };
+const noLatches: readonly string[] = [];
+const recoveryRequired = ['recovery-required'] as const;
+const killed = ['killed'] as const;
+const quarantined = ['quarantined'] as const;
 
 function recoverState(op: string, extra: Record<string, unknown> = {}) {
   return {
@@ -444,7 +453,7 @@ test('should poll the recovery endpoint on 202 step-up-pending with the same cha
     reactivateSequence: [
       { status: 202, body: { code: 'step-up-pending', retryAfterMs: 2_000 } },
       { status: 202, body: { code: 'step-up-pending', retryAfterMs: 2_000 } },
-      { status: 200, body: { control: 'active', latches: { killed: false, quarantined: false, recoveryRequired: true }, stateGeneration: '43' } },
+      { status: 200, body: { control: 'active', latches: [], stateGeneration: '43' } },
     ],
   });
   const shell = await mountShell(h);

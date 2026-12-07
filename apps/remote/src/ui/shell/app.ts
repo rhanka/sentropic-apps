@@ -4,6 +4,7 @@ import type { ConnectBrowser } from '../catalogue/transport.ts';
 import {
   hasRestrictiveLatch,
   latchBannerCopy,
+  readRecoverySuccessBody,
   recoveryButtonLabels,
   recoveryDialogCopy,
   recoveryErrorCopy,
@@ -416,6 +417,12 @@ export async function bootstrapRemoteShell(
       if (res.status === 200) {
         // 200 { control, latches, stateGeneration }: exactly one latch cleared; conn.state will follow.
         // The previous control grant is never restored: taking control needs its own ceremony.
+        // The body uses the r4 latch array; an unparseable body is not a confirmed success.
+        const success = readRecoverySuccessBody(await res.json().catch(() => null));
+        if (!success) {
+          status.textContent = recoveryErrorCopy.generic;
+          return;
+        }
         status.textContent = 'Verrou levé. Un seul verrou est levé par confirmation ; la prise de contrôle demande sa propre confirmation passkey.';
         return;
       }

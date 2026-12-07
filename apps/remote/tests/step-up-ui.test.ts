@@ -600,7 +600,7 @@ test('should not open a popup when the hint says the grant is held, and open it 
   // Stale hint: the connection already holds a grant, so the click must not open a popup.
   socket.emit({
     t: 'conn.state', ch: 0, mode: 'full', control: 'active', controlGrant: true,
-    latches: { killed: false, quarantined: false, recoveryRequired: false },
+    latches: [] as string[],
     recoveryAvailable: true, brokerFencePending: false, persisted: true, stateGeneration: '7',
   });
   button(fixture.root, 'Take control').click();

@@ -157,18 +157,36 @@ interface Gap {
 
 // Display hint only (§2.4 step 0): the server decides; the UI uses it to pick its copy.
 // Carries channel 0: it belongs to the connection, not to a terminal.
-// r3b (review addendum): the browser reads the LATCH SET, not one scalar state, and
-// `stateGeneration` travels as a decimal string — never as a JS number.
-// r4: `control` is a compatibility summary only (priority killed, quarantined,
-// recovery-required, active); the latch set stays authoritative. `recoveryAvailable` is a
-// UI hint only — every request is independently authorized — and `brokerFencePending` is true
-// while the predecessor-fencing barrier of §4.3.9 has not completed.
+// r4: `latches` is the complete effective independent latch set as an ordered string array
+// (canonical order: killed, quarantined, recovery-required); `stateGeneration` is a decimal
+// string or null when unavailable — never a JSON number. `control` is a compatibility summary
+// only (priority killed, quarantined, recovery-required, active); the latch array stays
+// authoritative. `recoveryAvailable` is a UI hint only — every request is independently
+// authorized — and `brokerFencePending` is true while the predecessor-fencing barrier of
+// §4.3.9 has not completed.
+export type ControlLatchName = 'killed' | 'quarantined' | 'recovery-required';
+export const CONTROL_LATCH_ORDER: readonly ControlLatchName[] = ['killed', 'quarantined', 'recovery-required'];
 export interface ControlLatchSet {
   readonly killed: boolean;
   readonly quarantined: boolean;
   readonly recoveryRequired: boolean;
 }
 export type ControlSummary = 'active' | 'killed' | 'quarantined' | 'recovery-required';
+/** Frozen r4 `conn.state` wire shape (§2.4 step 0). */
+export interface ConnStateWire {
+  t: 'conn.state';
+  ch: 0;
+  mode: 'full' | 'restricted';
+  control: ControlSummary;
+  controlGrant: boolean;
+  grantExpiresAtMs?: number;
+  latches: readonly ControlLatchName[];
+  recoveryAvailable: boolean;
+  brokerFencePending: boolean;
+  persisted: boolean;
+  stateGeneration: string | null;
+}
+/** Validated `conn.state` hint: the wire array parsed into the derived boolean set. */
 export interface ConnStateHint {
   t: 'conn.state';
   ch: 0;
@@ -180,7 +198,7 @@ export interface ConnStateHint {
   recoveryAvailable: boolean;
   brokerFencePending: boolean;
   persisted: boolean;
-  stateGeneration?: string;
+  stateGeneration: string | null;
 }
 
 // Recovery challenge request (§2.4 frozen recovery contract): connection-scoped, channel 0.
@@ -202,7 +220,7 @@ export interface RecoverState {
 }
 
 export type BrowserRecord = (Open & { nodeId: string }) | Resume | Input | Control | Close | Credit | RecoverRequest;
-export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit | TermClosed | ConnStateHint | RecoverState |
+export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit | TermClosed | ConnStateWire | RecoverState |
   { t: 'err'; ch: number; code: 'not-available' | 'protocol-error' | 'capacity'; retryable: boolean };
 export type BrowserFrame = BrowserMessage & { v: 1; s: number };
 export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit;

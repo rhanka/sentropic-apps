@@ -415,7 +415,7 @@ test('should disable write controls immediately when the grant is invalidated on
   const socket = openSession(fixture);
   const full = (extra: Record<string, unknown>) => ({
     t: 'conn.state', ch: 0, mode: 'full', control: 'active', controlGrant: true,
-    latches: { killed: false, quarantined: false, recoveryRequired: false },
+    latches: [] as string[],
     recoveryAvailable: true, brokerFencePending: false, persisted: true, stateGeneration: '10',
     ...extra,
   });
@@ -477,7 +477,7 @@ test('should clear the pending ceremony and acquire challenge when a restrictive
   // A kill lands on this very connection: the latch set arrives on the wire.
   socket.emit({
     t: 'conn.state', ch: 0, mode: 'restricted', control: 'killed', controlGrant: false,
-    latches: { killed: true, quarantined: false, recoveryRequired: false },
+    latches: ['killed'],
     recoveryAvailable: false, brokerFencePending: false,
     persisted: false, stateGeneration: '9007199254740993',
   });
