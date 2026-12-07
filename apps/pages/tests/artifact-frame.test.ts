@@ -96,8 +96,38 @@ test('the visible review frame opens a composer and rebinds after navigation', {
 test('a page whose meta CSP blocks the agent shows the comments-unavailable message', { timeout: 60_000 }, async (t) => {
   const { page } = await openReviewPage(t, '',
     `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`);
+  const frame = page.locator('iframe.published-page');
+  await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
+  const before = await frame.boundingBox();
   await page.clock.fastForward(5_000);
   await page.getByText('Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture.').waitFor();
+  const banner = page.locator('.reader-agent-missing');
+  assert.equal(await banner.count(), 1);
+  // The wrapper must win the cascade so the banner overlays the reader
+  // instead of entering the grid flow and shrinking the published page.
+  assert.equal(await banner.evaluate((element) => getComputedStyle(element).position), 'absolute');
+  const checkOverlay = async (frameBefore: { height: number } | null) => {
+    const readerBox = await page.locator('.reader').boundingBox();
+    const bannerBox = await banner.boundingBox();
+    const frameAfter = await frame.boundingBox();
+    assert.ok(readerBox && bannerBox && frameBefore && frameAfter);
+    assert.ok(bannerBox.y - readerBox.y < 64, `banner should sit near the reader top (offset ${bannerBox.y - readerBox.y}px)`);
+    assert.ok(Math.abs(frameAfter.height - frameBefore.height) <= 8,
+      `published frame height should not shrink (${frameBefore.height}px -> ${frameAfter.height}px)`);
+  };
+  await checkOverlay(before);
+  // Same overlay contract on a narrow phone viewport: the banner stays an
+  // overlay near the reader top and the published frame still fills the reader.
+  await page.setViewportSize({ width: 360, height: 800 });
+  assert.equal(await banner.evaluate((element) => getComputedStyle(element).position), 'absolute');
+  const phoneReader = await page.locator('.reader').boundingBox();
+  const phoneBanner = await banner.boundingBox();
+  const phoneFrame = await frame.boundingBox();
+  assert.ok(phoneReader && phoneBanner && phoneFrame);
+  assert.ok(phoneBanner.y - phoneReader.y < 64,
+    `banner should sit near the reader top on a phone viewport (offset ${phoneBanner.y - phoneReader.y}px)`);
+  assert.ok(Math.abs(phoneFrame.height - phoneReader.height) <= 8,
+    `published frame should fill the reader on a phone viewport (${phoneFrame.height}px vs ${phoneReader.height}px)`);
 });
 
 test('a same-realm ready and forged picks can only open an empty composer for an in-viewport anchor', { timeout: 60_000 }, async (t) => {

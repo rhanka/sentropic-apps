@@ -194,7 +194,7 @@
     {#if reading}
       {@const { targetOrigin } = gate}
       {#if agentMissing && gate?.commentsEnabled}
-        <Alert class="reader-agent-missing" title="Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture." />
+        <div class="reader-agent-missing"><Alert title="Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture." /></div>
       {/if}
       {#snippet frame()}
         <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={targetOrigin + '/index.html'} {sandbox} allow="clipboard-write" onload={reviewLoaded}></iframe>
