@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import type { IncomingMessage } from 'node:http';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import pg from 'pg';
@@ -222,4 +223,101 @@ test('two pods opening an unhealed v1 database at once both heal it exactly once
     const meshSchemas = await db.query(
       "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'cluster_mesh%' ORDER BY 1");
     assert.deepEqual(meshSchemas.rows.map((row) => row.schema_name), ['cluster_mesh', 'cluster_mesh_outbox']);
+  });
+
+// Grant contract witness: a runtime role WITHOUT CREATE on the database or on
+// schema pages_app must fail the heal with a clear, logged 42501 — 503 with
+// the SQLSTATE as cause — and leave no partial state (the transaction rolls
+// back atomically). The role keeps USAGE + SELECT,INSERT on the ledger so the
+// failure is precisely at the first CREATE.
+test('a runtime role without CREATE fails the heal clearly and writes nothing',
+  { skip: process.env.DATABASE_URL ? false : 'needs DATABASE_URL' }, async (t) => {
+    const url = process.env.DATABASE_URL!;
+    const { databaseUrl, db } = await createUnhealedV1Database(url, 'pages_comments_nocreate');
+    t.after(() => db.end());
+    await assertUnhealedV1State(db);
+
+    const { Pool } = requireNested('pg') as typeof import('pg');
+    const admin = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
+    t.after(async () => {
+      const cleanup = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 2000 });
+      try { await cleanup.query('DROP OWNED BY pages_comments_limited'); } catch { /* best effort */ }
+      finally { await cleanup.end(); }
+      await admin.query('DROP ROLE IF EXISTS pages_comments_limited').catch(() => undefined);
+      await admin.end();
+    });
+    await admin.query('DROP ROLE IF EXISTS pages_comments_limited');
+    await admin.query("CREATE ROLE pages_comments_limited LOGIN PASSWORD 'pages'");
+    await admin.query('GRANT CONNECT ON DATABASE pages_comments_nocreate TO pages_comments_limited');
+    {
+      const grants = new Pool({ connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 2000 });
+      try {
+        await grants.query('GRANT USAGE ON SCHEMA pages_app TO pages_comments_limited');
+        await grants.query('GRANT SELECT, INSERT ON pages_app.schema_migrations TO pages_comments_limited');
+      } finally { await grants.end(); }
+    }
+
+    const limitedUrl = new URL(databaseUrl);
+    limitedUrl.username = 'pages_comments_limited';
+    limitedUrl.password = 'pages';
+    const artifactId = randomUUID();
+    const annotationId = randomUUID();
+    const path = `/api/comments/${artifactId}/annotations/${annotationId}`;
+    const principalId = 'a'.repeat(64);
+    const scope = { tenantId: 'pages-preprod', workspaceId: `personal:${principalId}` };
+    const page = {
+      scope, resource: { scope, namespace: 'artifacts', kind: 'artifact', id: artifactId },
+      principal: principalId, consented: true, canComment: true, pageId: artifactId,
+      withContext: async <T>(run: () => Promise<T>) => run(),
+    };
+    const authority = { open: async () => page, labels: async () => ({}) };
+    const comments = openPagesComments(witnessEnv(limitedUrl.href), witnessPorts,
+      { clock: { now: () => 1717000000123 }, authority });
+    t.after(comments.close);
+    await assert.rejects(comments.opened, (error: unknown) => (error as { code?: string }).code === '42501');
+
+    // Through the mount, the failure is a 503 carrying the specific cause and
+    // a structured log line — never a message, body or token.
+    const logged: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args.map((arg) => String(arg)).join(' ')); };
+    let response: Response | undefined;
+    try {
+      const req = { method: 'GET', headers: {} } as unknown as IncomingMessage;
+      response = await comments.route({ req, origin: 'http://pages.test', target: path, path }, 'test-actor' as never);
+    } finally { console.error = originalError; }
+    assert.ok(response);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { code: 'comments_unavailable', cause: '42501' });
+    const loggedFailure = logged.map((line) => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; } })
+      .find((entry) => entry !== null && entry.event === 'comments_route_error');
+    assert.ok(loggedFailure, 'the heal failure must be logged as a structured event');
+    assert.equal(loggedFailure.errorCode, '42501');
+
+    // No partial state: the heal rolled back atomically.
+    await assertUnhealedV1State(db);
+  });
+
+// A read-only instance never heals: pointed at an unhealed database its open
+// rejects and it writes no DDL; pointed at a pre-healed database it serves.
+test('a read-only runtime never heals and serves from a pre-healed database',
+  { skip: process.env.DATABASE_URL ? false : 'needs DATABASE_URL' }, async (t) => {
+    const url = process.env.DATABASE_URL!;
+    const { databaseUrl, db } = await createUnhealedV1Database(url, 'pages_comments_readonly');
+    t.after(() => db.end());
+    await assertUnhealedV1State(db);
+
+    const readOnly = openPagesComments(witnessEnv(databaseUrl), witnessPorts,
+      { readOnly: true, clock: { now: () => 1717000000123 } });
+    t.after(readOnly.close);
+    await assert.rejects(readOnly.opened, (error: unknown) => (error as { code?: string }).code === '42P01');
+    await assertUnhealedV1State(db);
+
+    const { driver, close } = createCommentsPgDriver(databaseUrl);
+    try { await applyCommentsMigrations(driver); } finally { await close(); }
+    const again = openPagesComments(witnessEnv(databaseUrl), witnessPorts,
+      { readOnly: true, clock: { now: () => 1717000000123 } });
+    t.after(again.close);
+    const runtime = await again.opened;
+    assert.ok(runtime.storageRoot);
   });
