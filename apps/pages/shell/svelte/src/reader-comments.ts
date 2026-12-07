@@ -5,9 +5,11 @@
 // ReviewComment rows (D1 + D13). Writes are human-submit only: create is the
 // three-post sequence (annotation, thread, comment), reply pins the listing
 // heads, and close/reopen drive the thread lifecycle endpoint.
+import { get } from 'svelte/store';
 import { resolveAuthorshipFromFallback, type Comment, type CommentState, type ReviewComment } from '@sentropic/design-system-review-core';
 import type { CommentLayerCreatePayload } from '@sentropic/design-system-svelte';
 import { fetchThreads, type AssembledThread, type ListingPage, type ListingReader } from '../../../server/comments/assemble.ts';
+import { translate } from './locale.ts';
 
 export interface CommentsScope { tenantId: string; workspaceId: string }
 export interface CommentsResource { scope: CommentsScope; namespace: string; kind: string; id: string }
@@ -19,6 +21,10 @@ export interface CommentsContext {
   releaseId: string;
   bodyCodec: { format: string; codecId: string; specDigest: string; extensions: readonly string[] };
   attribution: Record<string, unknown>;
+  // True when the serving mount admits the thread lifecycle tail (v1 artifact
+  // mount); the legacy mount answers 404 there, so the UI must hide
+  // Resolve/Reopen for it (PR #53 M3).
+  lifecycle: boolean;
 }
 
 export class CommentsRequestError extends Error {
@@ -39,7 +45,7 @@ export interface ReaderComments {
 }
 
 export async function fetchCommentsContext(pageId: string, releaseId: string): Promise<CommentsContext> {
-  const response = await fetch(`/api/comments/${pageId}/context`, {
+  const response = await fetch(`/api/comments/${encodeURIComponent(pageId)}/context`, {
     credentials: 'same-origin', headers: { 'x-pages-release': releaseId },
   });
   if (!response.ok) {
@@ -50,15 +56,20 @@ export async function fetchCommentsContext(pageId: string, releaseId: string): P
 }
 
 export function openReaderComments(pageId: string, releaseId: string, context: CommentsContext): ReaderComments {
-  const mount = `/api/comments/${pageId}`;
+  const mount = `/api/comments/${encodeURIComponent(pageId)}`;
   const releaseHeaders = { 'x-pages-release': releaseId };
   const resource = context.resource;
   const source = { variant: 'observed', sourceVersion: context.releaseId, evidence: 'reader-consent' } as const;
-  // Session-side lifecycle knowledge: the mount admits no lifecycle listing,
-  // so the head hash and the closed flag are tracked from our own POST answers.
+  // Lifecycle knowledge per thread: the head hash and the closed flag are
+  // reconstructed from the server lifecycle chain on every list() (PR #53 B1),
+  // so a reload or a second reader sees the same state; our own POST answers
+  // refresh the maps for the action just taken.
   const lifecycleHeads = new Map<string, string>();
   const closedThreads = new Map<string, boolean>();
   let threads = new Map<string, AssembledThread>();
+  // Labels cache: a failed /labels read keeps the last good names instead of
+  // relabelling every author (PR #53 MINOR 5).
+  let labelCache: Record<string, string> = {};
 
   async function request(path: string, body?: object): Promise<Response> {
     return fetch(mount + path, {
@@ -92,11 +103,39 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
     return `pages-frame-v1:${width}x${height}`;
   }
 
+  // Fail-closed lifecycle projection for one thread: page its lifecycle chain
+  // to exhaustion, then derive the closed flag and the head hash the next
+  // close/reopen must pin its `expected` to. Unknown actions leave the prior
+  // state; tombstoned threads read closed.
+  async function readLifecycle(threadId: string): Promise<{ closed: boolean; head: string | null }> {
+    let closed = false;
+    let head: string | null = null;
+    const seen = new Set<string>();
+    let cursor: string | null = null;
+    for (;;) {
+      const params = new URLSearchParams({ limit: '100' });
+      if (cursor) params.set('cursor', cursor);
+      const page = await expectOk<ListingPage>(await request(`/threads/${encodeURIComponent(threadId)}/lifecycle?${params}`));
+      if (!page || !Array.isArray(page.records)) throw new CommentsRequestError(503);
+      for (const record of page.records) {
+        if (!record || record.kind !== 'lifecycle-event') continue;
+        if (typeof record.hash === 'string' && record.hash.length > 0) head = record.hash;
+        if (record.action === 'archive' || record.action === 'tombstone') closed = true;
+        else if (record.action === 'restore') closed = false;
+      }
+      if (page.nextCursor === null || typeof page.nextCursor !== 'string' || seen.has(page.nextCursor)) break;
+      seen.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+    return { closed, head };
+  }
+
   async function list(): Promise<ReviewComment[]> {
     const commentMeta = new Map<string, CommentMeta>();
     // The production listing reader: LST1 by-resource, then LST2 by-thread,
     // paged by the assembler itself. Comment head metadata (author, first
-    // registration time) is captured from the same LST2 records.
+    // registration time) is captured from the same LST2 records; a malformed
+    // head never breaks the listing, it is skipped (PR #53 MINOR 6).
     const read: ListingReader = async (entry, cursor) => {
       const params = new URLSearchParams({ limit: '100' });
       if (cursor) params.set('cursor', cursor);
@@ -105,39 +144,60 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
         : `/threads/${encodeURIComponent(entry.threadId)}/comments?${params}`;
       const page = await expectOk<ListingPage>(await request(tail));
       for (const record of page.records) {
-        if (record && record.kind === 'comment-revision') {
-          commentMeta.set(record.commentId, {
-            principal: record.provenance.registration.principal,
-            registeredAt: record.provenance.registration.registeredAt,
-          });
-        }
+        if (!record || record.kind !== 'comment-revision') continue;
+        const registration = record.provenance?.registration;
+        if (!registration || typeof registration !== 'object') continue;
+        const { principal, registeredAt } = registration as { principal?: unknown; registeredAt?: unknown };
+        if (typeof principal !== 'string' || principal.length === 0) continue;
+        if (typeof registeredAt !== 'number' || !Number.isFinite(registeredAt)) continue;
+        commentMeta.set(record.commentId, { principal, registeredAt });
       }
       return page;
     };
     const assembled = await fetchThreads(read, { scope: context.scope, pageId, releaseId: context.releaseId });
     threads = new Map(assembled.map((thread) => [thread.threadId, thread]));
+    // Reconstruct lifecycle state from the server, in the same bounded batches
+    // of 8 concurrent reads the assembler uses (PR #53 B1).
+    for (let i = 0; i < assembled.length; i += 8) {
+      const states = await Promise.all(assembled.slice(i, i + 8).map(async (thread) => ({
+        threadId: thread.threadId, state: await readLifecycle(thread.threadId),
+      })));
+      for (const { threadId, state } of states) {
+        closedThreads.set(threadId, state.closed);
+        if (state.head !== null) lifecycleHeads.set(threadId, state.head);
+        else lifecycleHeads.delete(threadId);
+      }
+    }
     // labels read: once per list(), for the distinct principals of the rows.
     const principals = [...new Set([...commentMeta.values()].map((meta) => meta.principal).filter((p) => p.length > 0))];
-    let labels: Record<string, string> = {};
     if (principals.length) {
       const query = principals.map((principal) => `principal=${encodeURIComponent(principal)}`).join('&');
       const response = await request(`/labels?${query}`);
-      if (response.ok) labels = await response.json() as Record<string, string>;
+      if (response.ok) labelCache = { ...labelCache, ...(await response.json() as Record<string, string>) };
     }
+    const labels = labelCache;
+    const unknownLabel = get(translate)('Membre', 'Former participant');
     const rows: ReviewComment[] = [];
     for (const thread of assembled) {
       const state: CommentState = closedThreads.get(thread.threadId) === true ? 'closed' : 'open';
       for (const row of thread.rows) {
         const meta = commentMeta.get(row.commentId);
+        if (!meta) continue;
+        let createdAt: string;
+        try {
+          createdAt = new Date(meta.registeredAt).toISOString();
+        } catch {
+          continue;
+        }
         const wire: Comment = {
           id: row.commentId,
           tenant: { workspaceId: context.scope.workspaceId, tenantId: context.scope.tenantId },
           target: { kind: 'artifact', id: pageId, sectionKey: row.sectionKey },
           threadId: row.threadId,
-          author: { id: meta?.principal ?? '', kind: 'human' },
+          author: { id: meta.principal, kind: 'human' },
           state,
           body: row.text,
-          createdAt: new Date(meta?.registeredAt ?? 0).toISOString(),
+          createdAt,
         };
         rows.push({
           ...wire,
@@ -145,7 +205,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
             resolveHumanActor: (principal) => ({
               actorId: principal,
               kind: 'human',
-              displayLabel: labels[principal] ?? 'Former participant',
+              displayLabel: labels[principal] ?? unknownLabel,
               color: '#64748b',
             }),
           }),
@@ -155,7 +215,15 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
     return rows;
   }
 
+  // The mount refuses bodies over 8192 UTF-8 bytes with 400; fail fast with a
+  // precise error so the reader keeps their draft and learns the real limit
+  // (PR #53 MINOR 1). The 413 path stays for the 64 KiB whole-envelope bound.
+  function checkBodySize(body: string): void {
+    if (new TextEncoder().encode(body).length > 8192) throw new CommentsRequestError(400, 'body_too_large');
+  }
+
   async function create(payload: CommentLayerCreatePayload): Promise<void> {
+    checkBodySize(payload.body);
     const annotationId = crypto.randomUUID();
     const threadId = crypto.randomUUID();
     const commentId = crypto.randomUUID();
@@ -191,6 +259,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
   }
 
   async function reply(threadId: string, body: string): Promise<void> {
+    checkBodySize(body);
     const thread = threads.get(threadId);
     if (!thread) throw new CommentsRequestError(404, 'not_found');
     const commentId = crypto.randomUUID();
@@ -215,10 +284,13 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
       archiveKind: closed ? 'shared' : null,
       reason: null,
       decisionRef: '',
-      idempotencyKey: `${action}:${threadId}:${crypto.randomUUID()}`,
+      // Keyed by the pinned head: a retry on the same head replays idempotently
+      // instead of conflicting, while a later head mints a fresh key
+      // (PR #53 MINOR 7).
+      idempotencyKey: `${action}:${threadId}:${head ?? 'creation'}`,
       expected: head ? { kind: 'revision', revisionHash: head } : CREATION,
     };
-    const event = await post(`/threads/${threadId}/lifecycle`, body);
+    const event = await post(`/threads/${encodeURIComponent(threadId)}/lifecycle`, body);
     if (typeof event?.hash === 'string') lifecycleHeads.set(threadId, event.hash);
     closedThreads.set(threadId, closed);
   }
