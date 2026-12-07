@@ -631,7 +631,7 @@ export function createSiteRouter(options: SiteOptions) {
       const { page, lagging } = await readRelease(id, requested, note);
       const accessGrantId = page ? await accessFor(page, actor, id) : undefined;
       if (!page || accessGrantId === undefined) throw new RequestError(404, 'page_not_found');
-      if (requested !== null && page.releaseId !== requested) {
+      if (requested === null || page.releaseId !== requested) {
         return lagging ? errorResponse(409, 'release_not_visible') : errorResponse(403, 'release_mismatch');
       }
       await store.grantConsent(page, actor);
