@@ -119,10 +119,13 @@
           {/snippet}
           {#snippet extraSelectors()}
             {#if reader && gate?.commentsEnabled}
-              <Button variant="secondary" size="sm" onclick={() => { commentsOpen = true; }}>
+              <Button variant="secondary" size="sm" aria-expanded={commentsOpen} onclick={() => { commentsOpen = true; }}>
                 <Icon name="comment" />{$translate('Commentaires', 'Comments')}
                 {#if openCommentCount > 0}
-                  <Badge size="sm" tone="info" aria-label={$translate('Fils ouverts', 'Open threads')}>{openCommentCount}</Badge>
+                  <Badge size="sm" tone="info" aria-hidden="true">{openCommentCount}</Badge>
+                  <span class="comments-count-label">{$translate(
+                    openCommentCount > 1 ? `${openCommentCount} fils ouverts` : `${openCommentCount} fil ouvert`,
+                    openCommentCount > 1 ? `${openCommentCount} open threads` : `${openCommentCount} open thread`)}</span>
                 {/if}
               </Button>
             {/if}
@@ -163,3 +166,19 @@
     </div>
   {/snippet}
 </ThemeProvider>
+
+<style>
+  /* Count wording for the header comments button: announced as part of the
+     button's own accessible name while the badge glyph stays hidden. */
+  .comments-count-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+</style>
