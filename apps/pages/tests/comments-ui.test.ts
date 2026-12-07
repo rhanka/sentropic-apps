@@ -235,6 +235,11 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     // placeholder/submitLabel/cancelLabel/label are settable, and only
     // through a custom composer snippet).
     const frPage = await openPagesBrowser(t, address.port, commenter, undefined, 'fr');
+    // R3-N3: the 5xx watch covers the French-locale context too.
+    const frErrors: { url: string; status: number }[] = [];
+    frPage.context().on('response', (response) => {
+      if (response.status() >= 500) frErrors.push({ url: response.url(), status: response.status() });
+    });
     const frHeading = frPage.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
     await frPage.goto(`${site}/p/${artifactId}`);
     await frHeading.waitFor({ timeout: 30_000 });
@@ -246,9 +251,11 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     assert.equal(await frPage.getByPlaceholder(/Add a comment/).count(), 1);
 
     // Framecheck evidence: create (3 posts), close and reopen (2 lifecycle
-    // posts), one reply (1 post), all 200, no 5xx anywhere.
+    // posts), one reply (1 post), all 200, no 5xx on any of the three
+    // contexts (main, viewer, French locale).
     assert.deepEqual(serverErrors, []);
     assert.deepEqual(viewerErrors, []);
+    assert.deepEqual(frErrors, []);
     const tails = commentPosts.map(({ path }) => path.slice(`/api/comments/${artifactId}`.length)).sort();
     assert.deepEqual(tails, ['/', '/', '/annotations', '/threads', `/threads/${commentThreadOf(commentPosts)}/lifecycle`,
       `/threads/${commentThreadOf(commentPosts)}/lifecycle`].sort());
