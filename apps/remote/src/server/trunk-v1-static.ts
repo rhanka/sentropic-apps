@@ -24,6 +24,16 @@ import { FrameDecoder, LinkSequence, TRUNK_RECORD_MAX_BYTES, canonicalBytes, enc
  * - S3 ordered `kill` -> `bye` (1.5 s cap) and durable reconnect rejection.
  * - S6 duplicate workstation key quarantine with 2 s `ping { probeId }` check.
  */
+/** r4 §4.3.9 authority window handed to the trunk after each confirmed heartbeat. */
+export interface TrunkAuthority {
+  readonly brokerGeneration: number;
+  readonly bootId: string;
+  readonly stateGeneration: number;
+  readonly trunkId: string;
+  /** Absolute epoch-ms end of the request-anchored generation-authority window. */
+  readonly authorityExpiresAtMs: number;
+}
+
 export interface StaticPinnedNodeConfig {
   readonly meshId: 'remote-preprod' | 'remote-prod';
   readonly endpoint: string;
@@ -39,6 +49,12 @@ export interface StaticPinnedNodeConfig {
   readonly controlState?: ControlStateStore;
   /** §4.3.9 pre-`ready` gate, last check: the broker generation is confirmed. */
   readonly generationConfirmed?: () => boolean;
+  /** r4 §4.3.9: `false` until the predecessor barrier completed — no `ready` before it. */
+  readonly barrierComplete?: () => boolean;
+  /** r4 §4.3.9: the current authority window, extended into `ready` and `authority.renew`. */
+  readonly authority?: () => TrunkAuthority | undefined;
+  /** r4 M4: synchronous local fence hook (advance fence, invalidate grants/ceremonies, release leases). */
+  readonly onFenceLocal?: (reason: string) => void;
   /** §4.3.9: called once when the broker generation can no longer be confirmed. */
   readonly onGenerationLost?: (reason: 'superseded' | 'unconfirmed') => void;
 }
@@ -57,6 +73,8 @@ export interface TrunkConnection {
 export interface StaticTrunkConnection {
   readonly attachment: CatalogueAttachment;
   readonly socket: BrokerSocket<TrunkFrame>;
+  /** r4 §4.3.9: the fresh per-trunk identity carried by `ready` and `authority.renew`. */
+  readonly trunkId: string;
 }
 
 /** The transport handed over by the HTTP upgrade router; the adapter owns it. */
@@ -71,10 +89,21 @@ export interface UpgradeSocket {
 export interface StaticTrunkAdapter extends TrunkUpgradePort<TrunkServer> {
   readonly keyFingerprint: string;
   dial(request: Request, transport: UpgradeSocket): StaticTrunkConnection | undefined;
-  /** §4.3.3: `kill` → `bye` (1.5 s cap); reports whether the workstation acked. */
+  /**
+   * §4.3.3 r4: `kill { killId }` → matching explicit `bye { reason: 'killed', killId }`
+   * on the same authenticated link (1.5 s cap). EOF, close, timeout and unmatched
+   * acknowledgements return false; with several targeted links ALL must ack.
+   */
   killAll(options?: { readonly reason?: string; readonly revokeKey?: boolean }): Promise<{ ackedByWorkstation: boolean }>;
   /** §4.3.9: closes every `/trunk/v1` link, e.g. on an unconfirmed generation. */
   closeTrunk(reason: string): void;
+  /**
+   * r4 §4.3.9: sends `authority.renew` on every live link after a successful
+   * generation confirmation. Only a strictly newer valid deadline on the same
+   * generation/boot/state identity is sent; never beyond the v1 expiry.
+   * Returns the number of links renewed.
+   */
+  renewAuthority(authority: TrunkAuthority): number;
   activeLinkCount(): number;
   close(): void;
 }
@@ -190,7 +219,10 @@ function buildSignedAuthPayload(
   for (const [field, expected] of Object.entries(expectedEchoes)) {
     if (record[field] !== undefined && record[field] !== expected) return undefined;
   }
-  if (!isPositiveIntArray(record.protocolVersions) || !record.protocolVersions.includes(1)) {
+  // r4 §4.3.9: a legacy workstation that does not negotiate the r4 protocol
+  // revision (2) lacks mandatory authority support (`authority.renew`) and is
+  // refused; version 1 alone is not accepted any more.
+  if (!isPositiveIntArray(record.protocolVersions) || !record.protocolVersions.includes(2)) {
     return undefined;
   }
   if (typeof record.clientTime !== 'number' || !Number.isFinite(record.clientTime)) {
@@ -235,8 +267,16 @@ interface Link {
   cancelProbe?: () => void;
   pendingProbeId?: string;
   awaitingKillBye?: () => void;
-  /** Set when the workstation's `bye { reason: 'killed' }` arrives during killAll. */
+  /** The `killId` of the in-flight kill this link must acknowledge. */
+  pendingKillId?: string;
+  /** Set only by a matching `bye { reason: 'killed', killId }` during killAll. */
   killAcked?: boolean;
+  /** r4 §4.3.9: fresh per-trunk identity, carried by `ready` and `authority.renew`. */
+  trunkId?: string;
+  /** r4 §4.3.9: the last authority deadline renewed on this link. */
+  authorityExpiresAtMs?: number;
+  /** r4 M4: no authority renewal while the link is being probed after a duplicate. */
+  authoritySuppressed?: boolean;
   lastPongAt: number;
   connection?: TrunkConnection;
   live: boolean;
@@ -469,25 +509,40 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
       return true;
     }
+    // r4 §4.3.9: no `ready` before the predecessor barrier completed and the
+    // watermark committed — not even for a clean predecessor.
+    if (config.barrierComplete !== undefined && !config.barrierComplete()) {
+      emit(link, { t: 'err', ch: 0, code: 'broker-fence-pending', retryable: true });
+      shutdown(link, 'protocol-error', WS_POLICY_VIOLATION);
+      return true;
+    }
     return false;
   }
 
   /**
-   * S6 duplicate workstation key quarantine:
-   * - Never silently supersedes the live link.
-   * - Immediately latches durable `quarantined` state, closes L2 without `ready`,
-   *   detaches L1's broker connection (releasing all leases immediately), and
-   *   runs a 2 s `ping { probeId }` check on L1. A pong is an *overlap*
-   *   observation, never a custody proof (§4.3.6): a responsive prior link only
-   *   means two authenticated links were live at once.
+   * r4 M4 — fence BEFORE probe. After a second link `L2` authenticates with the
+   * pinned key while `L1` is open, and synchronously before the first `await`:
+   * set the local quarantine latch, advance the authorization fence, invalidate
+   * all grants and pending ceremonies, cancel queued forwards, release all
+   * controller leases and stop native authority renewal to both links. Only
+   * then start durable persistence (independently of the probe) and only then
+   * run the diagnostic 2 s probe. The probe cannot delay fencing or renew
+   * authority, and ZERO mutation forwarding is permitted throughout the probe.
    */
   function quarantineDuplicate(newcomer: Link): void {
     const existingLinks = [...live];
-    // 0 ms in-memory latch, then persist: restrictive is unconditional.
+    // 1. Synchronous local fence, before any await: latch + fence + grants +
+    //    ceremonies + queued forwards + leases + authority renewal stop.
     void controlState.restrict('quarantined', {
       reason: 'duplicate-connection',
       overlapObserved: false,
     });
+    config.onFenceLocal?.('duplicate-connection');
+    for (const link of [newcomer, ...existingLinks]) {
+      link.authoritySuppressed = true;
+    }
+    // 2. Close L2 without `ready`; begin durable quarantine persistence
+    //    immediately, independently of the probe.
     emit(newcomer, { t: 'err', ch: 0, code: 'node-quarantined', retryable: false });
     shutdown(newcomer, 'protocol-error', WS_POLICY_VIOLATION);
 
@@ -507,6 +562,7 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       prior.connection = undefined;
       conn?.disconnect();
 
+      // 3. The diagnostic-only probe. It never renews authority.
       const probeId = randomBytes(16).toString('base64url');
       prior.pendingProbeId = probeId;
       emit(prior, { t: 'ping', ch: 0, at: clock.now(), probeId });
@@ -573,8 +629,13 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       return true;
     }
     if (t === 'bye') {
-      // EOF is never a kill acknowledgement; only this explicit `bye` counts.
-      if (link.awaitingKillBye) link.killAcked = true;
+      // r4 §4.3.3: EOF, close, timeout and unmatched acknowledgements never
+      // count. Only `bye { reason: 'killed', killId }` matching the in-flight
+      // kill on this same authenticated link is a qualifying acknowledgement.
+      if (link.awaitingKillBye && record.reason === 'killed' &&
+          typeof record.killId === 'string' && record.killId === link.pendingKillId) {
+        link.killAcked = true;
+      }
       shutdown(link, 'disconnected', 1000);
       return true;
     }
@@ -633,6 +694,11 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
     }
     const sigBytes = decodeSignature(record.signature);
     if (!sigBytes) return refuse(link, 'auth-refused', 'invalid-signature');
+    // r4 §4.3.9: refuse a legacy workstation that does not negotiate protocol
+    // revision 2 (mandatory authority support) with its own refusal code.
+    if (!isPositiveIntArray(record.protocolVersions) || !record.protocolVersions.includes(2)) {
+      return refuse(link, 'auth-refused', 'authority-support-required');
+    }
     const payload = buildSignedAuthPayload(config, issued, record);
     if (!payload) return refuse(link, 'auth-refused', 'identity-mismatch');
 
@@ -667,6 +733,15 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
     const serverTime = new Date(clock.now()).toISOString();
     const bindNonce = randomBytes(16).toString('base64url');
     link.bindNonce = bindNonce;
+    // r4 §4.3.9: `ready` carries the generation authority — decimal-string
+    // generations, a fresh per-trunk identity and the absolute epoch-ms deadline.
+    const authority = config.authority?.();
+    if (!authority || clock.now() >= authority.authorityExpiresAtMs || clock.now() >= config.v1ExpiresAtMs) {
+      return refuse(link, 'auth-refused', 'broker-generation-unconfirmed');
+    }
+    const trunkId = randomBytes(16).toString('base64url');
+    link.trunkId = trunkId;
+    link.authorityExpiresAtMs = authority.authorityExpiresAtMs;
     emit(link, {
       t: 'ready',
       ch: 0,
@@ -676,6 +751,11 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       syncGeneration: 1,
       stateSync: 'full',
       hardExpiresAt: new Date(config.v1ExpiresAtMs).toISOString(),
+      brokerGeneration: authority.brokerGeneration.toString(10),
+      bootId: authority.bootId,
+      stateGeneration: authority.stateGeneration.toString(10),
+      trunkId,
+      authorityExpiresAtMs: authority.authorityExpiresAtMs,
     });
 
     // Reserve exact sequence for state.begin so AuthoritySyncStager hashes identical JCS bytes.
@@ -824,17 +904,23 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       transport.onMessage((chunk) => { onChunk(link, decoder, chunk); });
       transport.onClose(() => { shutdown(link, 'disconnected', 1000); });
       // SPEC §7.2 / h2a types.ts:561-570: no nodeId or enrolmentRef leaked pre-auth; numeric serverTime.
+      // r4: the hello offers protocol revisions 1 and 2; only a v2 workstation
+      // carries the mandatory authority support (§4.3.9).
       emit(link, {
         t: 'hello',
         ch: 0,
-        protocolVersions: [1],
+        protocolVersions: [1, 2],
         nonce,
         meshId: config.meshId,
         endpoint: config.endpoint,
         tenantId: config.tenantId,
         serverTime,
       });
-      return { attachment, socket: link.channel };
+      return {
+        attachment,
+        socket: link.channel,
+        get trunkId() { return link.trunkId ?? ''; },
+      };
     },
 
     install(target, path) {
@@ -849,6 +935,9 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
         reason: options.reason ?? 'killed',
         ...(options.revokeKey ? { revokeKeyFingerprint: keyFingerprint } : {}),
       });
+      // r4: the broker-level fence invalidates grants, ceremonies, tickets and
+      // queued forwards synchronously, before any await here.
+      config.onFenceLocal?.('killed');
       audit.record('site-kill-all');
       for (const link of [...preAuth]) {
         emit(link, { t: 'err', ch: 0, code: 'killed', retryable: false });
@@ -857,11 +946,15 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       for (const link of [...probing]) {
         shutdown(link, 'draining', WS_POLICY_VIOLATION);
       }
+      // r4 §4.3.3: fresh 128-bit killId; only a matching explicit
+      // `bye { reason: 'killed', killId }` on the same link counts.
+      const killId = randomBytes(16).toString('base64url');
       const liveLinks = [...live];
       const byeWaits = liveLinks.map((link) => new Promise<void>((resolve) => {
         live.delete(link);
         link.live = false;
         link.killAcked = false;
+        link.authoritySuppressed = true;
         clearLinkTimers(link);
         // Immediately detach broker connection so all leases release now,
         // without letting broker.#dropLink close the WS before `kill` -> `bye` completes.
@@ -878,11 +971,16 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
           cancelWait?.();
           cancelWait = undefined;
           link.awaitingKillBye = undefined;
+          link.pendingKillId = undefined;
           if (!link.closed) shutdown(link, 'draining', 1000);
           resolve();
         };
         link.awaitingKillBye = finish;
-        emit(link, { t: 'kill', ch: 0, ...(options.reason ? { reason: options.reason } : {}) });
+        link.pendingKillId = killId;
+        emit(link, {
+          t: 'kill', ch: 0, killId,
+          ...(options.reason ? { reason: options.reason } : {}),
+        });
         if (link.closed) {
           finish();
           return;
@@ -892,7 +990,46 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       await Promise.all([persistPromise, ...byeWaits]);
       // §4.3.3: workstation acknowledgement reported separately from fencing
       // and persistence — the HTTP kill route answers it as `workstationAcked`.
-      return { ackedByWorkstation: liveLinks.some((link) => link.killAcked === true) };
+      // With several targeted links, EVERY one must have acknowledged.
+      return { ackedByWorkstation: liveLinks.length > 0 && liveLinks.every((link) => link.killAcked === true) };
+    },
+
+    renewAuthority(authority) {
+      // r4 §4.3.9: a renewal is accepted only on the matching live authenticated
+      // trunks with the same generation/boot/state identity, must represent a
+      // strictly newer valid deadline, cannot outlive the v1 hard expiry,
+      // cannot reactivate an expired/cancelled/revoked window, and never
+      // renews the controller lease's independent deadline.
+      if (clock.now() >= config.v1ExpiresAtMs || clock.now() >= authority.authorityExpiresAtMs) return 0;
+      // A renewal can never outlive the v1 hard expiry.
+      if (authority.authorityExpiresAtMs > config.v1ExpiresAtMs) return 0;
+      const current = config.authority?.();
+      if (!current || current.brokerGeneration !== authority.brokerGeneration ||
+          current.bootId !== authority.bootId || current.stateGeneration !== authority.stateGeneration) {
+        return 0;
+      }
+      let renewed = 0;
+      for (const link of [...live]) {
+        if (link.probing || link.authoritySuppressed) continue;
+        if (link.authorityExpiresAtMs !== undefined && authority.authorityExpiresAtMs <= link.authorityExpiresAtMs) {
+          continue;
+        }
+        const trunkId = link.trunkId;
+        if (!trunkId) continue;
+        link.authorityExpiresAtMs = authority.authorityExpiresAtMs;
+        if (emit(link, {
+          t: 'authority.renew',
+          ch: 0,
+          brokerGeneration: authority.brokerGeneration.toString(10),
+          bootId: authority.bootId,
+          stateGeneration: authority.stateGeneration.toString(10),
+          trunkId,
+          authorityExpiresAtMs: authority.authorityExpiresAtMs,
+        })) {
+          renewed += 1;
+        }
+      }
+      return renewed;
     },
 
     closeTrunk(reason: 'superseded' | 'unconfirmed') {

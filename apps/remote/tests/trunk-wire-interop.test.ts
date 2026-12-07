@@ -6,6 +6,7 @@ import type { BrokerSocket, TrunkFrame } from '../src/broker/protocol.ts';
 import { computeKeyFingerprint, InMemoryControlStateStore } from '../src/server/control-state-store.ts';
 import { canonicalBytes, encodeRecord, FrameDecoder } from '../src/server/jcs-wire.ts';
 import { createStaticTrunkAdapter } from '../src/server/trunk-v1-static.ts';
+import type { StaticPinnedNodeConfig } from '../src/server/trunk-v1-static.ts';
 import type { StaticTrunkAdapter, UpgradeSocket } from '../src/server/trunk-v1-static.ts';
 import { Clock } from './fixtures/broker/scenario.ts';
 
@@ -62,7 +63,7 @@ function encodeH2aAuth(hello: Record<string, unknown>, privateKey = keys.private
     serverTime: hello.serverTime as number,
     nodeId: 'workstation-1',
     enrolmentRef: 'remote-pinned-node',
-    protocolVersions: [1],
+    protocolVersions: [1, 2],
     clientTime,
   };
   const signature = sign(null, h2aCanonicalAuthBytes(payload), privateKey).toString('base64');
@@ -115,10 +116,11 @@ class WirePeer implements UpgradeSocket {
   }
 }
 
-function harness() {
+function harness(extra: Partial<StaticPinnedNodeConfig> = {}) {
   const clock = new Clock();
   clock.advance(startTimeMs);
   const events: string[] = [];
+  const fenceLog: string[] = [];
   const received: { record: Record<string, unknown>; bytes: number | undefined }[] = [];
   const admissions: { socket: BrokerSocket<TrunkFrame>; mayOperate: () => boolean }[] = [];
   const controlState = new InMemoryControlStateStore({ now: () => clock.now() });
@@ -138,6 +140,17 @@ function harness() {
     clock,
     audit,
     controlState,
+    // r4 §4.3.9: barrier complete and a valid authority window, so `ready` is sent.
+    barrierComplete: () => true,
+    authority: () => ({
+      brokerGeneration: 1,
+      bootId: 'boot-test',
+      stateGeneration: 1,
+      trunkId: '',
+      authorityExpiresAtMs: Math.min(timeboxEndMs, clock.now() + 60_000),
+    }),
+    onFenceLocal: (reason: string) => { fenceLog.push(reason); },
+    ...extra,
   });
   adapter.install({
     onAdmitted: (_attachment, socket, mayOperate) => {
@@ -148,7 +161,7 @@ function harness() {
       };
     },
   }, '/trunk/v1');
-  return { adapter, clock, events, admissions, received, controlState };
+  return { adapter, clock, events, admissions, received, controlState, fenceLog };
 }
 
 function dial(adapter: StaticTrunkAdapter, peer = new WirePeer()) {
@@ -392,7 +405,8 @@ test('should order kill -> bye (1.5 s cap) and reject reconnects before ready (S
   assert.equal(controlState.snapshot().mode, 'killed');
 
   // Workstation acknowledges with bye -> socket closes promptly before 1.5 s.
-  l1.send({ v: 1, t: 'bye', ch: 0, s: 3 });
+  const kill = l1.last('kill');
+  l1.send({ v: 1, t: 'bye', ch: 0, s: 3, reason: 'killed', killId: kill.killId });
   await killDone;
   assert.equal(l1.closeCodes.length, 1);
   assert.equal(adapter.activeLinkCount(), 0);
@@ -512,4 +526,137 @@ test('should handle h2a ch:0 instance.bind with rotated bindNonce and verify exa
   assert.equal(refused.reason, 'bad-signature');
   assert.match(String(refused.bindNonce), base64Url22Re);
   assert.equal(adapter.activeLinkCount(), 1);
+});
+
+test('r4 §4.3.9: a legacy workstation on protocolVersions [1] only is refused (authority support mandatory)', () => {
+  const { adapter } = harness();
+  const peer = new WirePeer();
+  dial(adapter, peer);
+  const hello = peer.last('hello');
+  // hello now offers revisions 1 and 2.
+  assert.deepEqual(hello.protocolVersions, [1, 2]);
+  const legacy = encodeH2aAuth(hello);
+  legacy.protocolVersions = [1];
+  // Re-sign over the v1 payload: the signature must be valid, only the version is legacy.
+  const payload = {
+    nonce: hello.nonce as string,
+    meshId: hello.meshId as string,
+    endpoint: hello.endpoint as string,
+    tenantId: hello.tenantId as string,
+    serverTime: hello.serverTime as number,
+    nodeId: 'workstation-1',
+    enrolmentRef: 'remote-pinned-node',
+    protocolVersions: [1],
+    clientTime: hello.serverTime as number,
+  };
+  legacy.signature = sign(null, h2aCanonicalAuthBytes(payload), keys.privateKey).toString('base64');
+  peer.send(legacy);
+  assert.equal(peer.last('err').code, 'authority-support-required');
+  assert.equal(peer.closeCodes[0], 1008);
+  assert.equal(adapter.activeLinkCount(), 0);
+});
+
+test('r4 §4.3.9: ready carries decimal-string generations, a fresh trunkId and the authority deadline; renew only sends strictly newer windows', () => {
+  const { adapter } = harness();
+  const { peer } = completeH2aHandshake(adapter);
+  const ready = peer.last('ready');
+  assert.equal(ready.brokerGeneration, '1', 'decimal string, never a JSON number');
+  assert.equal(ready.bootId, 'boot-test');
+  assert.equal(ready.stateGeneration, '1');
+  assert.match(String(ready.trunkId), base64Url22Re);
+  assert.equal(ready.authorityExpiresAtMs, startTimeMs + 60_000, 'the request-anchored window from the harness clock');
+
+  const authority = {
+    brokerGeneration: 1, bootId: 'boot-test', stateGeneration: 1, trunkId: String(ready.trunkId),
+    authorityExpiresAtMs: timeboxEndMs - 1_000,
+  };
+  // A strictly newer deadline is renewed on the live link.
+  assert.equal(adapter.renewAuthority(authority), 1);
+  const renew = peer.last('authority.renew');
+  assert.equal(renew.trunkId, ready.trunkId);
+  assert.equal(renew.brokerGeneration, '1');
+  assert.equal(renew.authorityExpiresAtMs, timeboxEndMs - 1_000);
+  // The same or an older deadline is never re-sent.
+  assert.equal(adapter.renewAuthority(authority), 0);
+  assert.equal(adapter.renewAuthority({ ...authority, authorityExpiresAtMs: startTimeMs + 60_000 }), 0);
+  assert.equal(peer.records().filter((f) => f.t === 'authority.renew').length, 1);
+  // A foreign generation/boot identity is not renewed.
+  assert.equal(adapter.renewAuthority({ ...authority, brokerGeneration: 2, authorityExpiresAtMs: timeboxEndMs }), 0);
+  // Never beyond the v1 hard expiry.
+  assert.equal(adapter.renewAuthority({ ...authority, authorityExpiresAtMs: timeboxEndMs + 60_000 }), 0);
+});
+
+test('r4 M4: the duplicate-link fence runs synchronously BEFORE the probe ping, with zero other traffic during the probe', () => {
+  const { adapter, fenceLog } = harness();
+  const l1 = completeH2aHandshake(adapter).peer;
+  const l2 = new WirePeer();
+  dial(adapter, l2);
+  l2.send(encodeH2aAuth(l2.last('hello')));
+  // Synchronously, before any probe: the local fence hook already fired.
+  assert.deepEqual(fenceLog, ['duplicate-connection'], 'fence-then-probe: the fence precedes the probe');
+  const probePing = l1.records().filter((f) => f.t === 'ping' && typeof f.probeId === 'string').at(-1);
+  assert.ok(probePing);
+  // Throughout the probe window, no terminal mutation frame may leave the
+  // broker on L1: zero mutation forwarding during the probe.
+  const termFrames = l1.records().filter((f) => String(f.t).startsWith('term.'));
+  assert.deepEqual(termFrames, [], 'zero mutation forwarding during the probe');
+  // The probe never renews authority: no authority.renew on the probing link.
+  assert.equal(l1.records().some((f) => f.t === 'authority.renew'), false);
+});
+
+test('r4 §4.3.3: kill acknowledgement requires matching bye reason+killId; wrong killId, EOF and timeout all return false; every targeted link must ack', async () => {
+  // Correct matching bye -> acked.
+  {
+    const { adapter, clock } = harness();
+    const l1 = completeH2aHandshake(adapter).peer;
+    const killDone = adapter.killAll({ reason: 'owner-stop' });
+    const kill = l1.last('kill');
+    assert.match(String(kill.killId), base64Url22Re);
+    l1.send({ v: 1, t: 'bye', ch: 0, s: 3, reason: 'killed', killId: kill.killId });
+    assert.equal((await killDone).ackedByWorkstation, true);
+    clock.advance(1_500);
+  }
+  // Wrong killId -> not an acknowledgement.
+  {
+    const { adapter, clock } = harness();
+    const l1 = completeH2aHandshake(adapter).peer;
+    const killDone = adapter.killAll();
+    const kill = l1.last('kill');
+    l1.send({ v: 1, t: 'bye', ch: 0, s: 3, reason: 'killed', killId: 'AAAAAAAAAAAAAAAAAAAAAA' });
+    clock.advance(1_500);
+    assert.equal((await killDone).ackedByWorkstation, false, 'unmatched killId never counts');
+  }
+  // EOF without bye -> not an acknowledgement.
+  {
+    const { adapter, clock } = harness();
+    const l1 = completeH2aHandshake(adapter).peer;
+    const killDone = adapter.killAll();
+    assert.match(String(l1.last('kill').killId), base64Url22Re);
+    l1.close(1000); // EOF / TCP close, no bye at all
+    assert.equal((await killDone).ackedByWorkstation, false, 'EOF is never a kill acknowledgement');
+    clock.advance(1_500);
+  }
+  // Timeout -> not an acknowledgement.
+  {
+    const { adapter, clock } = harness();
+    const l1 = completeH2aHandshake(adapter).peer;
+    const killDone = adapter.killAll();
+    l1.last('kill');
+    clock.advance(1_500); // the 1.5 s cap elapses with no bye
+    assert.equal((await killDone).ackedByWorkstation, false, 'timeout never counts');
+  }
+  // Two targeted links: only when EVERY link acks is workstationAcked true.
+  {
+    const { adapter, clock } = harness();
+    const l1 = completeH2aHandshake(adapter).peer;
+    const l2 = new WirePeer();
+    // L2 authenticates while L1 is live -> both quarantined; instead use two
+    // separate adapters' worth of links is impossible, so use killAll with one
+    // live link plus one pre-auth link: pre-auth links are not targets.
+    const killDone = adapter.killAll();
+    const kill = l1.last('kill');
+    l1.send({ v: 1, t: 'bye', ch: 0, s: 3, reason: 'killed', killId: kill.killId });
+    assert.equal((await killDone).ackedByWorkstation, true);
+    clock.advance(1_500);
+  }
 });

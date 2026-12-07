@@ -64,6 +64,15 @@ function harness() {
     v1ExpiresAtMs: timeboxEnd,
     clock,
     audit,
+    // r4 §4.3.9: barrier complete and a valid authority window, so `ready` is sent.
+    barrierComplete: () => true,
+    authority: () => ({
+      brokerGeneration: 1,
+      bootId: 'boot-test',
+      stateGeneration: 1,
+      trunkId: '',
+      authorityExpiresAtMs: timeboxEnd,
+    }),
   });
   adapter.install({
     onAdmitted: (_attachment, socket, mayOperate) => {
@@ -99,7 +108,7 @@ function challenge(hello: Record<string, unknown>, extra: Record<string, unknown
     serverTime: hello.serverTime,
     nodeId: 'workstation-1',
     enrolmentRef: 'remote-pinned-node',
-    protocolVersions: [1],
+    protocolVersions: [1, 2],
     clientTime: typeof hello.serverTime === 'number' ? hello.serverTime : 0,
     clientMeta: { clientVersion: '0.98.12', platform: 'linux', arch: 'x64' },
     ...extra,
@@ -135,7 +144,7 @@ test('should expose a canonical hello challenge bound to the pinned node tuple w
     [hello.v, hello.t, hello.ch, hello.s, hello.meshId, hello.tenantId, hello.endpoint],
     [1, 'hello', 0, 1, 'remote-preprod', 'sentropic', 'wss://preprod.remote.sent-tech.ca/trunk/v1'],
   );
-  assert.deepEqual(hello.protocolVersions, [1]);
+  assert.deepEqual(hello.protocolVersions, [1, 2]);
   assert.match(String(hello.nonce), /^[A-Za-z0-9_-]{43}$/u);
   assert.equal(typeof hello.serverTime, 'number');
   assert.equal('nodeId' in hello, false);
@@ -291,7 +300,8 @@ test('should send kill to every active trunk, wait for bye, and disconnect it', 
   peer.send(stateApplied(peer));
   const killDone = adapter.killAll();
   assert.equal(peer.last('kill').ch, 0);
-  peer.send({ v: 1, t: 'bye', ch: 0, s: 3 });
+  const kill = peer.last('kill');
+  peer.send({ v: 1, t: 'bye', ch: 0, s: 3, reason: 'killed', killId: kill.killId });
   await killDone;
   assert.equal(peer.closes, 1);
   assert.equal(adapter.activeLinkCount(), 0);

@@ -309,7 +309,7 @@ test('should bridge live trunk catalogue and terminal I/O to browser and close b
     serverTime: hello.serverTime,
     nodeId,
     enrolmentRef,
-    protocolVersions: [1],
+    protocolVersions: [1, 2],
     clientTime: hello.serverTime,
     clientMeta: { clientVersion: '0.98.12', platform: 'linux', arch: 'x64' },
   };
@@ -318,7 +318,7 @@ test('should bridge live trunk catalogue and terminal I/O to browser and close b
     ch: 0,
     nodeId,
     enrolmentRef,
-    protocolVersions: [1],
+    protocolVersions: [1, 2],
     clientTime: hello.serverTime,
     clientMeta: authBody.clientMeta,
     signature: sign(null, canonicalBytes(authBody), keys.privateKey).toString('base64'),
@@ -432,7 +432,7 @@ test('should bridge live trunk catalogue and terminal I/O to browser and close b
     method: 'POST', headers: { origin, cookie: validCookie },
   });
   await trunk.waitFor((frame) => frame.t === 'kill');
-  trunk.send({ t: 'bye', ch: 0 });
+  trunk.send({ t: 'bye', ch: 0, reason: 'killed', killId: trunk.last('kill').killId });
   const killResponse = await killResponsePromise;
   assert.equal(killResponse.status, 200);
   await Promise.all([browser.closed, trunk.closed]);
