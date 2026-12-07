@@ -472,6 +472,8 @@ export class PgControlStateStore implements ControlStateStore {
   #retryDelayMs: number;
   #retryTimer: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
+  /** MAJOR-10: single-flight guard — concurrent `restrict()` calls share one statement. */
+  #flushInFlight: Promise<boolean> | undefined;
 
   constructor(options: PgControlStateStoreOptions) {
     this.#pool = options.pool ?? new pg.Pool({
@@ -714,18 +716,57 @@ export class PgControlStateStore implements ControlStateStore {
    * local value. Coalesced transitions commit as one durable increment, so a
    * double restrict during an outage advances both sides together and the
    * post-recovery CAS matches the snapshot generation. `true` when none remain.
+   *
+   * MAJOR-10: single-flight with snapshot-and-clear. Concurrent callers share
+   * one in-flight statement; the commit clears only the bindings the statement
+   * carried, so a transition issued (or a flush that failed) during the await
+   * stays pending and is retried instead of being reported persisted.
    */
   async #flush(): Promise<boolean> {
-    if (this.#closed) return !this.pendingRestrictive();
-    if (!this.pendingRestrictive()) return true;
+    for (;;) {
+      if (this.#closed) return !this.pendingRestrictive();
+      if (!this.pendingRestrictive()) return true;
+      const inFlight = this.#flushInFlight;
+      if (inFlight) {
+        try {
+          await inFlight;
+        } catch {
+          // The settlement below re-evaluates pending; a failure already
+          // scheduled its own retry.
+        }
+        continue;
+      }
+      const task = this.#flushOnce();
+      this.#flushInFlight = task;
+      try {
+        return await task;
+      } finally {
+        if (this.#flushInFlight === task) this.#flushInFlight = undefined;
+      }
+    }
+  }
+
+  async #flushOnce(): Promise<boolean> {
     const pending = this.#pending;
+    // Snapshot what this statement carries: transitions issued during the
+    // await are not in this snapshot and stay pending on success.
+    const carried: Binding = {
+      kill: pending.kill,
+      quarantine: pending.quarantine,
+      recovery: pending.recovery,
+      overlap: pending.overlap,
+      revoked: [...pending.revoked],
+    };
+    if (!carried.kill && !carried.quarantine && !carried.recovery && !carried.overlap && carried.revoked.length === 0) {
+      return true;
+    }
     try {
       const result = await this.#pool.query<{ state_generation: number | string }>(controlStateRestrictSql, [
-        pending.kill,
-        pending.quarantine,
-        pending.recovery,
-        pending.overlap,
-        pending.revoked,
+        carried.kill,
+        carried.quarantine,
+        carried.recovery,
+        carried.overlap,
+        carried.revoked,
         new Date(this.#updatedAtMs).toISOString(),
       ]);
       const adopted = result.rows[0] !== undefined ? toNumber(result.rows[0].state_generation) : NaN;
@@ -740,11 +781,14 @@ export class PgControlStateStore implements ControlStateStore {
       // statement carried; a transition issued during the await keeps its own
       // flag and is retried.
       this.#stateGeneration = Math.max(this.#stateGeneration, adopted);
-      pending.kill = false;
-      pending.quarantine = false;
-      pending.recovery = false;
-      pending.overlap = false;
-      pending.revoked = [];
+      if (carried.kill) pending.kill = false;
+      if (carried.quarantine) pending.quarantine = false;
+      if (carried.recovery) pending.recovery = false;
+      if (carried.overlap) pending.overlap = false;
+      if (carried.revoked.length > 0) {
+        const carriedSet = new Set(carried.revoked);
+        pending.revoked = pending.revoked.filter((fp) => !carriedSet.has(fp));
+      }
       this.#dbReachable = true;
       this.#retryDelayMs = this.#retryMs;
       this.#clearRetry();

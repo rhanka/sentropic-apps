@@ -267,6 +267,54 @@ test('BLOCKER-3: a stale row never resurrects a latch cleared by permit', async 
   assert.equal(store.snapshot().killed, false, 'stale row cannot resurrect a cleared latch');
 });
 
+test('MAJOR-10: a concurrent restrictive flush that fails is retried, never reported persisted', async (t) => {
+  const fake = createFakeControlPool();
+  fake.setTableExists(true);
+  const store = new PgControlStateStore({ pool: fake.pool, now: () => 1_700_000_000_000, retryMs: 10 });
+  t.after(() => store.close());
+  assert.equal(await store.load(), true);
+
+  // Fail exactly the second restrict statement once (statement timeout),
+  // then let the retry succeed. The first commit must not clear the binding
+  // the failed statement carried.
+  let restrictCalls = 0;
+  const innerQuery = fake.pool.query;
+  (fake.pool as { query: ControlStatePool['query'] }).query = (async (sql: string, values: unknown[] = []) => {
+    if (sql === controlStateRestrictSql) {
+      restrictCalls += 1;
+      if (restrictCalls === 2) throw new Error('statement timeout');
+    }
+    return innerQuery(sql, values);
+  }) as ControlStatePool['query'];
+
+  // Kill and quarantine admitted concurrently: with single-flight the second
+  // flush waits for the first instead of racing it with its own statement.
+  const first = store.restrict('killed', { reason: 'owner-kill' });
+  const second = store.restrict('quarantined', { reason: 'owner-quarantine' });
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1.fenced, true);
+  assert.equal(r2.fenced, true);
+  // The failed flush stays pending and fail-closed: never reported persisted.
+  assert.equal(store.pendingRestrictive(), true, 'failed quarantine stays pending');
+  assert.equal(store.snapshot().persisted, false);
+  assert.equal(store.snapshot().killed, true);
+  assert.equal(store.snapshot().quarantined, true, 'local latch stays fenced');
+  assert.equal(fake.getRow().killed, true);
+  assert.equal(fake.getRow().quarantined, false, 'durable row is missing the failed transition');
+  assert.equal(r1.persisted, false);
+  assert.equal(r2.persisted, false);
+
+  // The background retry re-issues exactly the missing binding and converges.
+  const deadline = Date.now() + 2_000;
+  while (store.pendingRestrictive() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(store.pendingRestrictive(), false, 'retry persists the missing transition');
+  assert.equal(store.snapshot().persisted, true);
+  assert.equal(fake.getRow().quarantined, true);
+  assert.equal(restrictCalls, 3, 'no extra statements: first commit, one failure, one retry');
+});
+
 test('BLOCKER-4: two restrictive transitions during an outage converge and recovery succeeds', async (t) => {
   const fake = createFakeControlPool();
   fake.setTableExists(true);
