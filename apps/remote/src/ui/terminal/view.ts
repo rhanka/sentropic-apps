@@ -134,6 +134,9 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   function retryAcquire() {
     const target = address();
     if (!target || !mapped || epoch !== undefined || ended || disposed) return;
+    // r4 §2.4: one in-flight retry per pending challenge — a timer or wake tick while a
+    // retry is still unanswered sends nothing; the broker reply re-arms the chain.
+    if (waiting) return;
     const held = challenge?.acquireChallengeId;
     if (!held) return;
     waiting = true;
@@ -422,6 +425,9 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       const namesHeld = pending !== null && held !== undefined && pending.acquireChallengeId === held;
       const live = pending !== null && pending.expiresAtMs > Date.now();
       if (held !== undefined && (!namesHeld || !live)) {
+        // Fail closed and settle the current ceremony locally: only an explicit fresh
+        // gesture starts a new one.
+        cancelStepUp();
         challenge = undefined;
         waiting = false;
         const message = pending !== null && namesHeld

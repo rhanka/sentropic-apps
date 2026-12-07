@@ -212,12 +212,12 @@ export function createBrowserStepUpClient(
       wakeOnce();
     }
 
-    // One wake-up triggers exactly one retry, then settles; repeated broadcasts do nothing.
+    // One wake-up triggers exactly one retry and never settles the ceremony; repeated
+    // broadcasts do nothing. Only a broker outcome settles.
     function wakeOnce() {
       if (wakeRetried) return;
       wakeRetried = true;
       handlers.onRetry?.();
-      settle({ status: 'completed' }, false);
     }
 
     // §8.3: while the challenge is pending, also retry on a 2 s timer (BroadcastChannel may be unavailable).

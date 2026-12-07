@@ -347,13 +347,16 @@ test('should open the blank popup synchronously on the take-control click, hand 
   ]);
   assert.equal(fixture.root.querySelector<HTMLElement>('.remote-step-up')!.hidden, true);
 
-  // A repeated wake-up must not produce a second retry.
+  // A repeated wake-up must not produce a second retry, and the wake never settles:
+  // the ceremony stays armed until a broker outcome arrives.
   bus.done();
   await flushMicrotasks();
   assert.equal(acquireCount(socket), 2);
-  assert.equal(scheduler.pendingCount, 0, 'timers are released once the ceremony settles');
+  assert.ok(scheduler.pendingCount > 0, 'the wake-up hint never settles the ceremony');
 
   socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 1 });
+  await flushMicrotasks();
+  assert.equal(scheduler.pendingCount, 0, 'timers are released once the broker settles the ceremony');
   assert.match(fixture.root.textContent!, /You have control/);
   assert.equal(button(fixture.root, 'Send').disabled, false);
   assert.equal(fixture.window.localStorage.length + fixture.window.sessionStorage.length, 0);
