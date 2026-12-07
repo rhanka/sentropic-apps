@@ -461,7 +461,7 @@ export function createSiteRouter(options: SiteOptions) {
     let page = await loadPage(id);
     note.seenReleaseId = page?.releaseId;
     if (page && (requested === null || page.releaseId === requested)) return { page, lagging: false };
-    if (false && requested !== null && await legacy!.hasRelease(id, requested)) { // TEMP-DISABLED
+    if (requested !== null && await legacy!.hasRelease(id, requested)) {
       const deadline = Date.now() + RELEASE_WAIT_MS;
       for (let attempt = 0; Date.now() < deadline; attempt += 1) {
         await sleep(Math.min(RELEASE_RETRY_BASE_MS * 2 ** attempt, RELEASE_RETRY_CAP_MS));

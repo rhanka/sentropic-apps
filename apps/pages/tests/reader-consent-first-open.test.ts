@@ -75,7 +75,7 @@ function publish(call: ReturnType<typeof client>, session: string, query: string
 
 // The full first-opening sequence a reader runs right after the publish 201:
 // gate -> grant -> gate -> activation -> subdomain redemption -> release file.
-async function openImmediately(call: ReturnType<typeof client>, session: string, artifactId: string) {
+async function openImmediately(call: ReturnType<typeof client>, session: string, artifactId: string, expectedHtml = testHtml) {
   const siteHeaders = { ...sameOrigin(site), Cookie: session };
   const post = (path: string, body: object) => call(path, {
     method: 'POST', headers: { ...siteHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -114,7 +114,7 @@ async function openImmediately(call: ReturnType<typeof client>, session: string,
   const grantCookie = cookie(redeem.headers, '__Host-artifacts_grant');
   const raw = await call('/index.html', { host, headers: { Cookie: grantCookie, 'Sec-Fetch-Dest': 'iframe' } });
   assert.equal(raw.status, 200, raw.body);
-  assert.equal(raw.body, testHtml);
+  assert.equal(raw.body, expectedHtml);
   return { releaseId };
 }
 
@@ -145,31 +145,10 @@ test('first opening of a new release seconds after its 201 survives store lag',
     const replacement = '<!doctype html><h1>Second edition</h1>';
     const republished = await publish(call, session, 'pageId=' + artifactId, replacement);
     assert.equal(republished.status, 201, republished.body);
-    const { releaseId } = await openImmediately(call, session, artifactId);
-    assert.ok(releaseId);
-    // The granted release is the one the gate published, and the frame serves it.
-    const host = `${artifactId}.${rawBase}`;
+    const { releaseId } = await openImmediately(call, session, artifactId, replacement);
+    // The granted release is the one the gate published.
     const gate = await call(`/reader-gate?pageId=${artifactId}`, { headers: { Cookie: session } });
     assert.equal(JSON.parse(gate.body).releaseId, releaseId);
-    assert.equal((await call('/index.html', {
-      host, headers: { Cookie: (await (async () => {
-        const nonceResponse = await call('/_reader/nonce', { host });
-        const nonceCookie = cookie(nonceResponse.headers, '__Host-artifacts_nonce');
-        const ticket = await call('/reader-activation', {
-          method: 'POST',
-          headers: { ...sameOrigin(site), Cookie: session, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ artifactId, releaseId, targetOrigin: `https://${host}`, channel: 'stable',
-            nonce: JSON.parse(nonceResponse.body).nonce }),
-        });
-        const { flowId, ticketId } = JSON.parse(ticket.body);
-        const redeem = await call('/_reader/activate', {
-          host, method: 'POST', headers: { ...sameOrigin(`https://${host}`), Cookie: nonceCookie,
-            'Content-Type': 'application/json', 'X-Artifact-Activation': '1' },
-          body: JSON.stringify({ flowId, ticketId }),
-        });
-        return cookie(redeem.headers, '__Host-artifacts_grant');
-      })()), 'Sec-Fetch-Dest': 'iframe' },
-    })).body, replacement);
   });
 
 test('a grant for a release that was never published is refused as a mismatch, not a lag', async (t) => {
