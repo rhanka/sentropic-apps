@@ -78,7 +78,7 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     // CPf3 witness, before any human submit: no comment row exists.
     const payloadsOf = async (kind: string) =>
       Number((await db.query(`SELECT count(*)::int AS n FROM cluster_mesh.payloads WHERE convert_from(bytes, 'UTF8') LIKE $1`,
-        [`%${kind}%`])).rows[0].n);
+        [`%"kind":"${kind}"%`])).rows[0].n);
     assert.equal(await payloadsOf('comment-revision'), 0);
     assert.equal(await payloadsOf('annotation-revision'), 0);
 
@@ -94,7 +94,7 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     });
     const frame = page.frameLocator('iframe.published-page');
     const heading = frame.getByRole('heading', { name: 'Published page' });
-    const pin = page.locator('.st-review-layer__pins [data-pin-section-key] button').first();
+    const pin = page.locator('button.st-review-pin').first();
 
     await page.goto(`${site}/p/${artifactId}`);
     await heading.waitFor({ timeout: 30_000 });
@@ -116,12 +116,22 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     await pin.waitFor({ timeout: 30_000 });
 
     // Open the thread panel on the pin, then close (archive) and reopen (restore) it.
+    // The buttons flip optimistically, so wait on the actual lifecycle POST answers.
+    const lifecycleAnswer = (action: string) => page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return response.request().method() === 'POST' && url.pathname.endsWith('/lifecycle') &&
+        (response.request().postDataJSON() as { action?: string } | null)?.action === action;
+    });
     await pin.click();
     await page.getByText('Great heading').waitFor({ timeout: 15_000 });
-    await page.getByRole('button', { name: 'Resolve', exact: true }).click();
-    await page.getByRole('button', { name: 'Reopen', exact: true }).waitFor({ timeout: 15_000 });
-    await page.getByRole('button', { name: 'Reopen', exact: true }).click();
-    await page.getByRole('button', { name: 'Resolve', exact: true }).waitFor({ timeout: 15_000 });
+    let answer = lifecycleAnswer('archive');
+    await page.getByRole('button', { name: 'Resolve', exact: true }).first().click();
+    assert.equal((await answer).status(), 200);
+    await page.getByRole('button', { name: 'Reopen', exact: true }).first().waitFor({ timeout: 15_000 });
+    answer = lifecycleAnswer('restore');
+    await page.getByRole('button', { name: 'Reopen', exact: true }).first().click();
+    assert.equal((await answer).status(), 200);
+    await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
 
     // Framecheck evidence: create (3 posts), close and reopen (2 lifecycle posts), all 200, no 5xx anywhere.
     assert.deepEqual(serverErrors, []);
