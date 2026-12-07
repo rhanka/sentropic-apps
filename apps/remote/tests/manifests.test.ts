@@ -349,14 +349,33 @@ test('the migration Job probes are executed end to end by a real-database witnes
   // with the canonical platform roles and exactly the stated grants.
   for (const marker of ['REMOTE_JOB_RUN_DIR', 'renders', 'preprod.yaml', 'prod.yaml',
     'identical migration script', "replaceAll('$$', '$')", 'REMOTE_DB_MIGRATION_URL', '127.0.0.1',
-    'remote_migration_job_run', 'grant create on database']) {
+    'remote_migration_job_run', 'grant create on database',
+    'identical SQL under the reviewed file names', 'remote-sql', "join(runDir, 'sql'", 'step-up-schema.sql']) {
     assert.ok(runnerText.includes(marker), 'the runner covers ' + marker);
   }
   const makefile = readFileSync(new URL('../Makefile', import.meta.url), 'utf8');
   assert.ok(makefile.includes('fixtures/migration-job-runner.ts'),
     'make test-remote-db runs the Job-script setup runner');
-  assert.ok(makefile.includes('sh /jobrun/job.sh'),
-    'make test-remote-db executes the extracted Job script in the database container');
+  // The script phase mirrors the Job container command (`sh -ec`): sourcing
+  // the extracted text runs it with the Job's `-e` flag, so an unchecked
+  // statement that passes today fails the phase the same way it would fail
+  // the rollout.
+  assert.ok(makefile.includes("sh -ec '. /jobrun/job.sh'"),
+    'make test-remote-db executes the extracted Job script under sh -ec in the database container');
+  // Replay proof: the same script runs a second time against the same
+  // script-phase database before the drop, in the posture a retried Job
+  // runs in. Both runs must pass.
+  assert.equal(makefile.split("sh -ec '. /jobrun/job.sh'").length - 1, 2,
+    'the script phase runs the extracted script twice: first apply plus replay');
+  assert.ok(makefile.indexOf("sh -ec '. /jobrun/job.sh'") < makefile.indexOf('drop database if exists remote_migration_job_run'),
+    'the replay runs before the script-phase database is dropped');
+  // /sql is mounted from the run directory the setup runner fills from the
+  // rendered generated ConfigMap — never replicated from the source files,
+  // so a generator regression breaks the database run.
+  assert.ok(makefile.includes('$(REMOTE_JOB_RUN_DIR)/sql'),
+    'the database container mounts /sql materialized from the rendered ConfigMap');
+  assert.ok(!makefile.includes('deploy/sql,target=/sql'),
+    'the script phase must not replicate /sql from the source directory');
   assert.ok(makefile.includes('renders/preprod.yaml') && makefile.includes('renders/prod.yaml'),
     'make test-remote-db renders both tiers before extraction');
   assert.ok(makefile.includes('apps/remote/tests/migration-job-pg.test.ts'),

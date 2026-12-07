@@ -13,16 +13,20 @@ import pg from 'pg';
  * tiers carry the identical migration script (the script is
  * tier-independent), unescapes the kubelet `$$` variable syntax the YAML
  * carries, writes the executable script plus file-backed credential files
- * for the migration, application and writer identities, and creates the
- * script-phase database with the canonical platform roles and exactly the
- * grants the platform request states — so the recipe can execute the real
- * script with `docker exec` in the database container.
+ * for the migration, application and writer identities, materializes the
+ * /sql files from the rendered generated ConfigMap (both tiers must carry
+ * identical SQL under the reviewed file names, so a generator regression
+ * breaks the database run instead of passing against the source files),
+ * and creates the script-phase database with the canonical platform roles
+ * and exactly the grants the platform request states — so the recipe can
+ * execute the real script with `docker exec` in the database container
+ * against ConfigMap-sourced SQL.
  *
- * The recipe executes the written script, fails the target when the script
- * fails, then drops the script-phase database and roles before running the
- * node witness (whose suffixed roles never collide with these canonical
- * names). Nothing here probes grants: the script itself and the node
- * witness second layer do that.
+ * The recipe executes the written script twice (first apply plus replay),
+ * fails the target when either run fails, then drops the script-phase
+ * database and roles before running the node witness (whose suffixed roles
+ * never collide with these canonical names). Nothing here probes grants:
+ * the script itself and the node witness second layer do that.
  */
 
 const { parseAllDocuments } = createRequire(join(homedir(), 'repo-lint/package.json'))('yaml');
@@ -70,6 +74,21 @@ function assertNoErrors(document: { errors: unknown[] }): void {
   if (document.errors.length > 0) throw new Error('migration-job-runner: invalid YAML: ' + JSON.stringify(document.errors));
 }
 
+const reviewedSqlFiles = ['step-up-schema.sql', 'audit-schema.sql'];
+
+function extractSqlConfigMap(renderPath: string): Record<string, string> {
+  const documents = parseAllDocuments(readFileSync(renderPath, 'utf8'));
+  for (const document of documents) {
+    assertNoErrors(document as { errors: unknown[] });
+    const manifest = (document as { toJS(): { kind: string; metadata?: { name: string }; data?: Record<string, string> } }).toJS();
+    if (manifest.kind === 'ConfigMap' && (manifest.metadata?.name ?? '').startsWith('remote-sql')) {
+      if (!manifest.data) throw new Error('migration-job-runner: no data in the remote-sql ConfigMap in ' + renderPath);
+      return manifest.data;
+    }
+  }
+  throw new Error('migration-job-runner: no remote-sql ConfigMap in ' + renderPath);
+}
+
 async function main(): Promise<void> {
   const preprod = extractJobScript(preprodRenderPath);
   const prod = extractJobScript(prodRenderPath);
@@ -80,7 +99,28 @@ async function main(): Promise<void> {
   // with plain sh, which has no kubelet expansion, so unescape here.
   const script = preprod.replaceAll('$$', '$');
   if (script.includes('$$')) throw new Error('migration-job-runner: unescaped $$ remainder');
+  // The database container mounts /sql from the run directory, so
+  // materialize the reviewed files from the rendered generated ConfigMap —
+  // never from the source directory. Both tiers must carry identical SQL
+  // under the reviewed file names: the Job applies /sql/step-up-schema.sql
+  // then /sql/audit-schema.sql, so a renamed or missing ConfigMap key must
+  // break this setup (and the database run) instead of passing silently.
+  const preprodSql = extractSqlConfigMap(preprodRenderPath);
+  const prodSql = extractSqlConfigMap(prodRenderPath);
+  if (JSON.stringify(preprodSql) !== JSON.stringify(prodSql)) {
+    throw new Error('migration-job-runner: the generated SQL ConfigMap data differs between tiers; the SQL must stay tier-independent');
+  }
+  const keys = Object.keys(preprodSql).sort();
+  if (JSON.stringify(keys) !== JSON.stringify([...reviewedSqlFiles].sort())) {
+    throw new Error('migration-job-runner: the generated SQL ConfigMap must carry exactly ' + reviewedSqlFiles.join(', '));
+  }
   mkdirSync(runDir, { recursive: true });
+  mkdirSync(join(runDir, 'sql'), { recursive: true });
+  for (const file of reviewedSqlFiles) {
+    const contents = preprodSql[file];
+    if (!contents || contents.length === 0) throw new Error('migration-job-runner: empty SQL in the generated ConfigMap for ' + file);
+    writeFileSync(join(runDir, 'sql', file), contents);
+  }
   writeFileSync(join(runDir, 'job.sh'), script, { mode: 0o755 });
 
   writeFileSync(join(runDir, 'REMOTE_DB_MIGRATION_URL'), urlFor('remote_migration'));

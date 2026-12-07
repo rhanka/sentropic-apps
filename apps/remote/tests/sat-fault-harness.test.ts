@@ -21,7 +21,7 @@ test('every fault-driven SAT case maps to harness fault points', () => {
   // SAT-10: fixture case — no fault point to drive, fixture setup only.
   // SAT-11: live-only case — drivable only against the real server, not the harness.
   // SAT-12: live-only case — drivable only against the real server, not the harness.
-  // SAT-15: predicate case — no fault point to drive, assertion only.
+  // SAT-15: live-only case — executed on the real activation workstation, live in Wave 3, with no deploy-side fault point to drive.
   const expected = [
     'SAT-01', 'SAT-02', 'SAT-04', 'SAT-06', 'SAT-07', 'SAT-08', 'SAT-09',
     'SAT-13', 'SAT-14', 'SAT-16', 'SAT-17', 'SAT-18', 'SAT-19',
