@@ -98,6 +98,14 @@ function violations(resources, namespace: string): string[] {
     }
   }
 
+  // The schema-owning migration credential is reserved for the pre-deploy
+  // Job: the running app must never mount it, so a file-read or code-exec
+  // flaw in the app cannot connect as the owning role.
+  if (bindings.has('REMOTE_DB_MIGRATION_URL') || Object.hasOwn(env, 'REMOTE_DB_MIGRATION_URL_REF') ||
+      Object.hasOwn(config?.data ?? {}, 'REMOTE_DB_MIGRATION_URL_REF')) {
+    problems.push('the schema-owning migration credential must not be mounted on the app pod');
+  }
+
   if (!Number.isInteger(pod?.terminationGracePeriodSeconds) ||
       pod.terminationGracePeriodSeconds < 1 || pod.terminationGracePeriodSeconds > 30) {
     problems.push('termination grace must be between 1 and 30 seconds');
@@ -169,6 +177,15 @@ function checkOverlay(resources, tier: string, namespace: string, origin: string
     }
   }
   const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]));
+  // The pre-deploy Job keeps the schema-owning credential: only the app pod is
+  // forbidden from mounting it.
+  const job = resources.find(({ kind }) => kind === 'Job');
+  const jobItems = (job?.spec?.template.spec.volumes ?? [])
+    .flatMap((volume) => (volume.projected?.sources ?? [])
+      .flatMap(({ secret }) => (secret?.items ?? []).map((item) => ({ secret: secret.name, ...item }))));
+  assert.ok(jobItems.some(({ secret, key, path }) =>
+    secret === 'remote-db-migration' && key === 'REMOTE_DB_MIGRATION_URL' && path === key),
+    'the migration Job must keep the REMOTE_DB_MIGRATION_URL projection');
   // This lot does not change the manifests: the report lists the additions they
   // still need. Declare the backend switch and its binding here so the startup
   // contract stays checked against the staged workload.

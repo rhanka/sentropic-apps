@@ -21,7 +21,6 @@ export const preprodConfig = {
   REMOTE_SESSION_KEY_REF: 'preprod-session',
   REMOTE_REFRESH_NONCE_KEY_REF: 'preprod-refresh',
   REMOTE_DB_URL_REF: 'preprod-app-db',
-  REMOTE_DB_MIGRATION_URL_REF: 'preprod-migration-db',
   REMOTE_AUDIT_BACKEND: 'http',
   REMOTE_AUDIT_APPEND_URL_REF: 'preprod-audit-url',
   REMOTE_AUDIT_APPEND_CREDENTIAL_REF: 'preprod-audit-writer',

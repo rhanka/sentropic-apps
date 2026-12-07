@@ -56,11 +56,6 @@ spec:
               value: remote-refresh
             - name: REMOTE_DB_URL_REF
               value: remote-db-app
-            # The app never opens the migration DSN: startup still names its
-            # mount so the credentials directory stays one declared shape, and
-            # the pre-deploy Job is the only reader of the file.
-            - name: REMOTE_DB_MIGRATION_URL_REF
-              value: remote-db-migration
             - name: REMOTE_AUDIT_APPEND_URL_REF
               value: remote-audit
             - name: REMOTE_AUDIT_APPEND_CREDENTIAL_REF
@@ -130,13 +125,6 @@ spec:
                   items:
                     - key: REMOTE_DB_URL
                       path: REMOTE_DB_URL
-              # Only the pre-deploy Job reads this file; the app names the mount
-              # and never opens it.
-              - secret:
-                  name: remote-db-migration
-                  items:
-                    - key: REMOTE_DB_MIGRATION_URL
-                      path: REMOTE_DB_MIGRATION_URL
               - secret:
                   name: remote-audit
                   items:

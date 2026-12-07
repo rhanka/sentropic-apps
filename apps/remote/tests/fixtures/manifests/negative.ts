@@ -40,6 +40,19 @@ export const negativeFixtures = [
     },
   },
   {
+    violation: 'the schema-owning migration credential must not be mounted on the app pod',
+    change: ({ deployment }) => {
+      const pod = deployment.spec.template.spec;
+      pod.volumes[0].projected.sources.push({
+        secret: {
+          name: 'remote-db-migration',
+          items: [{ key: 'REMOTE_DB_MIGRATION_URL', path: 'REMOTE_DB_MIGRATION_URL' }],
+        },
+      });
+      pod.containers[0].env.push({ name: 'REMOTE_DB_MIGRATION_URL_REF', value: 'remote-db-migration' });
+    },
+  },
+  {
     violation: 'forbidden namespace sentropic',
     change: ({ service }) => { service.metadata.namespace = 'sentropic'; },
   },
