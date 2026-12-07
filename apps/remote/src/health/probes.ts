@@ -20,7 +20,15 @@ export interface RemoteHealthChecks {
 export interface ControlPlaneStatus {
   readonly pg: boolean;
   readonly audit: boolean;
+  /** r4 §3.5 D6: qualification of the suspend-aware clock. */
+  readonly clockQualified: boolean;
   readonly brokerGenerationConfirmedAgeMs: number;
+  /** r4 §3.5 D6: all generation values are decimal strings, `null` when unclaimed. */
+  readonly brokerGeneration: string | null;
+  readonly stateGeneration: string | null;
+  readonly fencedThroughGeneration: string | null;
+  /** r4: `true` while the predecessor barrier has not completed. */
+  readonly brokerFencePending: boolean;
   readonly latches: readonly string[];
   readonly pendingRestrictive: boolean;
   readonly runState: string;

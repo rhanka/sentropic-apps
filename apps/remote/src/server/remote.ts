@@ -56,6 +56,16 @@ interface Options<Router> {
   onAuditUnavailable?: () => void;
   /** §4.3.9: `false` while the broker generation is unconfirmed. */
   isGenerationConfirmed?: () => boolean;
+  /** r4 §4.3.2/§4.3.9: the suspend-aware clock is currently qualified. */
+  clockQualified?: () => boolean;
+  /** r4 §4.3.9: the request-anchored generation-authority window is valid. */
+  authorityValid?: () => boolean;
+  /** r4 §4.3.9: absolute end of the current authority window, `null` when none. */
+  authorityExpiresAtMs?: () => number | null;
+  /** r4 §4.3.9: the predecessor barrier completed and the watermark committed. */
+  barrierComplete?: () => boolean;
+  /** r4 §4.3.9: the (generation, boot) identity this broker claimed. */
+  brokerIdentity?: () => { readonly brokerGeneration: number; readonly bootId: string } | undefined;
   /** M8: auth-hono 0.19.0 `revokeStepUpAuthorizations`, called on restrictive transitions. */
   revokeStepUpAuthorizations?: (siteSessionId: string) => void;
 }
@@ -81,6 +91,11 @@ export function createRemoteServer<Router>(options: Options<Router>) {
     controlState: options.controlState,
     onAuditUnavailable: options.onAuditUnavailable,
     isGenerationConfirmed: options.isGenerationConfirmed,
+    clockQualified: options.clockQualified,
+    authorityValid: options.authorityValid,
+    authorityExpiresAtMs: options.authorityExpiresAtMs,
+    barrierComplete: options.barrierComplete,
+    brokerIdentity: options.brokerIdentity,
     revokeStepUpAuthorizations: options.revokeStepUpAuthorizations,
   });
   siteLogin.mount(root, remoteMounts.siteLogin);
@@ -110,6 +125,8 @@ export function createRemoteServer<Router>(options: Options<Router>) {
     isAuditHealthy: () => broker.isAuditHealthy(),
     resetAuditHealthy: () => broker.resetAuditHealthy(),
     releaseAllLeases: () => broker.releaseAllLeases(),
+    /** r4 §4.3.8/§4.3.9 M8: fence every grant, ceremony, ticket and checking reservation. */
+    invalidateAuthorizations: (reason: string) => broker.invalidateAuthorizations(reason),
     killAll: () => broker.killAll(),
     logout: (id: string) => broker.logout(id),
     drain: () => broker.drain(),

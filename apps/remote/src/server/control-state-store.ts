@@ -123,6 +123,13 @@ export interface ControlStateStore {
    * here. Never downgrades a latch that is still unpersisted locally.
    */
   refresh(): Promise<boolean>;
+  /**
+   * r4 §4.3.9: merges a full durable row that was already fetched (generation
+   * claim or heartbeat `RETURNING *`) into memory, without persisting and
+   * without an extra query. Latches are the union of the durable flags and the
+   * local ones, so an unpersisted local latch is never downgraded.
+   */
+  mergeRow?(row: DurableControlRow): void;
   /** `true` while a restrictive transition has not reached PostgreSQL. */
   pendingRestrictive(): boolean;
   /** `true` once every pending restrictive transition has been persisted. */
@@ -229,6 +236,24 @@ export interface ControlStateRow {
   updated_at_ms: number | string | null;
 }
 
+/**
+ * A durable control row as returned by the generation claim / heartbeat
+ * `RETURNING *`: every column optional so partial rows merge too.
+ */
+export interface DurableControlRow {
+  readonly killed?: boolean;
+  readonly quarantined?: boolean;
+  readonly recovery_required?: boolean;
+  readonly overlap_observed?: boolean;
+  readonly revoked_node_fingerprints?: readonly string[] | null;
+  readonly state_generation?: number | string;
+  readonly broker_generation?: number | string;
+  readonly fenced_through_generation?: number | string;
+  readonly boot_id?: string | null;
+  readonly run_state?: 'running' | 'clean';
+  readonly updated_at_ms?: number | string | null;
+}
+
 const queryTimeoutMs = 5_000;
 const retryDelayMs = 250;
 const retryMaxMs = 5_000;
@@ -317,6 +342,20 @@ export class InMemoryControlStateStore implements ControlStateStore {
 
   async load(): Promise<boolean> {
     return this.#dbAvailable;
+  }
+
+  mergeRow(row: DurableControlRow): void {
+    this.#latches.killed = Boolean(row.killed) || this.#latches.killed;
+    this.#latches.quarantined = Boolean(row.quarantined) || this.#latches.quarantined;
+    this.#latches.recovery_required = Boolean(row.recovery_required) || this.#latches.recovery_required;
+    if (row.overlap_observed) this.#overlapObserved = true;
+    for (const fp of row.revoked_node_fingerprints ?? []) this.#revoked.add(fp);
+    this.#stateGeneration = Math.max(this.#stateGeneration, toNumber(row.state_generation));
+    this.#fencedThroughGeneration = Math.max(this.#fencedThroughGeneration, toNumber(row.fenced_through_generation));
+    this.#brokerGeneration = Math.max(this.#brokerGeneration, toNumber(row.broker_generation));
+    this.#bootId = row.boot_id ?? this.#bootId;
+    this.#runState = row.run_state ?? this.#runState;
+    this.#updatedAtMs = toNumber(row.updated_at_ms) || this.#now();
   }
 
   async schemaCompatible(): Promise<boolean> {
@@ -487,6 +526,12 @@ export class PgControlStateStore implements ControlStateStore {
     return read;
   }
 
+  mergeRow(row: DurableControlRow): void {
+    this.#mergeRow(row);
+    this.#loaded = true;
+    this.#dbReachable = true;
+  }
+
   async schemaCompatible(): Promise<boolean> {
     try {
       const result = await this.#pool.query<{ exists?: boolean }>(controlStateSchemaCheckSql);
@@ -599,31 +644,38 @@ export class PgControlStateStore implements ControlStateStore {
   async #read(): Promise<boolean> {
     try {
       const result = await this.#pool.query<ControlStateRow>(controlStateSelectSql);
-      const row = result.rows[0];
       this.#dbReachable = true;
-      if (row) {
-        const pending = this.#pending;
-        this.#latches.killed = Boolean(row.killed) || pending.kill;
-        this.#latches.quarantined = Boolean(row.quarantined) || pending.quarantine;
-        this.#latches.recovery_required = Boolean(row.recovery_required) || pending.recovery;
-        this.#overlapObserved = Boolean(row.overlap_observed) || pending.overlap;
-        for (const fp of row.revoked_node_fingerprints ?? []) this.#revoked.add(fp);
-        for (const fp of pending.revoked) this.#revoked.add(fp);
-        this.#stateGeneration = Math.max(this.#stateGeneration, toNumber(row.state_generation));
-        this.#fencedThroughGeneration = Math.max(this.#fencedThroughGeneration, toNumber(row.fenced_through_generation));
-        this.#brokerGeneration = Math.max(this.#brokerGeneration, toNumber(row.broker_generation));
-        this.#bootId = row.boot_id ?? this.#bootId;
-        this.#runState = row.run_state ?? this.#runState;
-        this.#updatedAtMs = toNumber(row.updated_at_ms) || this.#now();
-      } else {
-        this.#updatedAtMs = this.#now();
-      }
+      const row = result.rows[0];
+      if (row) this.#mergeRow(row);
+      else this.#updatedAtMs = this.#now();
       this.#loaded = true;
       return true;
     } catch {
       this.#dbReachable = false;
       return false;
     }
+  }
+
+  /**
+   * Merges a durable row with local state. A latch is the union of the durable
+   * flag and the pending local one, so a latch that is still unpersisted is
+   * never cleared by a stale read, and a latch set by another broker is picked
+   * up here.
+   */
+  #mergeRow(row: DurableControlRow): void {
+    const pending = this.#pending;
+    this.#latches.killed = Boolean(row.killed) || pending.kill;
+    this.#latches.quarantined = Boolean(row.quarantined) || pending.quarantine;
+    this.#latches.recovery_required = Boolean(row.recovery_required) || pending.recovery;
+    this.#overlapObserved = Boolean(row.overlap_observed) || pending.overlap;
+    for (const fp of row.revoked_node_fingerprints ?? []) this.#revoked.add(fp);
+    for (const fp of pending.revoked) this.#revoked.add(fp);
+    this.#stateGeneration = Math.max(this.#stateGeneration, toNumber(row.state_generation));
+    this.#fencedThroughGeneration = Math.max(this.#fencedThroughGeneration, toNumber(row.fenced_through_generation));
+    this.#brokerGeneration = Math.max(this.#brokerGeneration, toNumber(row.broker_generation));
+    this.#bootId = row.boot_id ?? this.#bootId;
+    this.#runState = row.run_state ?? this.#runState;
+    this.#updatedAtMs = toNumber(row.updated_at_ms) || this.#now();
   }
 
   /** Persists every outstanding restrictive transition; `true` when none remain. */

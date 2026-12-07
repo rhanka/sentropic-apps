@@ -27,6 +27,8 @@ import { PgControlStateStore } from './server/control-state-store.ts';
 import type { ControlStateStore } from './server/control-state-store.ts';
 import { createRemoteListeners, healthPort as defaultHealthPort, publicPort as defaultPublicPort } from './server/listeners.ts';
 import type { RemoteListeners } from './server/listeners.ts';
+import { createLinuxQualifiedClock } from './server/qualified-clock.ts';
+import type { QualifiedClockPort } from './server/qualified-clock.ts';
 import { createRemoteServer } from './server/remote.ts';
 import { createSiteLoginAdapter } from './server/site-login-adapter.ts';
 import type { KillWireResult, SiteLoginBackend } from './server/site-login-adapter.ts';
@@ -253,6 +255,8 @@ export interface MondayRuntimeDeps {
   readonly stepUpGate?: StepUpGatePort;
   readonly controlStateStore?: ControlStateStore;
   readonly brokerGeneration?: BrokerGeneration;
+  /** r4 §4.3.2: the suspend-aware qualified clock (Linux CLOCK_BOOTTIME adapter by default). */
+  readonly qualifiedClock?: QualifiedClockPort;
   readonly reconciler?: AuditReconciler;
   readonly auditSink?: AuditSinkPort<BrokerReceipt> & { close?(): Promise<void> };
   readonly host?: string;
@@ -326,19 +330,29 @@ export function createMondayRemoteRuntime(
   // adapter; TODO(auth-hono-0.19.0) replaces the stub at the pin site.
   const stepUpCeremony = deps.stepUpCeremony ?? createStubStepUpCeremonyBackend();
 
+  // §4.3.2 M5: the suspend-aware qualified clock (Linux CLOCK_BOOTTIME adapter).
+  // Without a qualified sample no generation authority can be installed (§4.3.9)
+  // and the data plane is fenced.
+  const qualifiedClock = deps.qualifiedClock ?? createLinuxQualifiedClock();
+  const clockQualified = () => qualifiedClock.sample() !== null;
+
   // §4.3.9 broker-generation fencing. The hooks close sockets and fence the
   // broker the moment the generation can no longer be confirmed.
   let superseded = false;
   let generationLost = false;
+  let clockFenced = false;
   const brokerGeneration = deps.brokerGeneration ?? createBrokerGeneration({
     connectionString: dbConnectionString,
     clock,
+    qualifiedClock,
+    v1ExpiresAtMs: config.v1ExpiresAtMs,
     log,
     hooks: {
       onSuperseded: () => {
         if (superseded) return;
         superseded = true;
         audit.record('broker-superseded');
+        server.invalidateAuthorizations('superseded');
         server.releaseAllLeases();
         trunk.closeTrunk('superseded');
         listeners.closeBrowsers(1001);
@@ -348,8 +362,53 @@ export function createMondayRemoteRuntime(
         if (generationLost || superseded) return;
         generationLost = true;
         audit.record('broker-generation-unconfirmed');
+        server.invalidateAuthorizations('generation-unconfirmed');
         server.closeTrunk();
         trunk.closeTrunk('unconfirmed');
+      },
+      onAuthorityExpired: () => {
+        // §4.3.9 loss of generation authority: refuse the data plane, invalidate
+        // grants and ceremonies, release leases, close the trunk and enter
+        // recovery-required through the restrictive-transition path (persisted
+        // in the background unless already superseded).
+        audit.record('broker-authority-expired');
+        server.invalidateAuthorizations('authority-expired');
+        server.releaseAllLeases();
+        trunk.closeTrunk('authority-expired');
+        if (!superseded) {
+          void controlState.restrict('recovery_required', { reason: 'authority-expired' }).catch(() => undefined);
+        }
+        server.refreshConnState();
+      },
+      onHeartbeatRow: (row) => {
+        // §4.3.9: merge the full durable row. A restrictive transition written
+        // by another broker immediately invalidates authorization, stops
+        // renewals, releases leases and republishes conn.state.
+        controlState.mergeRow?.(row);
+        const snap = controlState.snapshot();
+        if (snap.killed || snap.quarantined || snap.recoveryRequired) {
+          server.invalidateAuthorizations('durable-restriction-discovered');
+          server.releaseAllLeases();
+          server.refreshConnState();
+          return;
+        }
+        // After a successful heartbeat, renew native authority on every live
+        // link — only once the predecessor barrier completed and the
+        // request-anchored window is still valid.
+        const st = brokerGeneration.state();
+        if (brokerGeneration.barrierComplete() && brokerGeneration.authorityValid() &&
+            st.brokerGeneration !== null && st.bootId !== null && st.authorityExpiresAtMs !== null) {
+          trunk.renewAuthority({
+            brokerGeneration: st.brokerGeneration,
+            bootId: st.bootId,
+            stateGeneration: st.stateGeneration,
+            trunkId: '',
+            authorityExpiresAtMs: st.authorityExpiresAtMs,
+          });
+        }
+      },
+      onBarrierComplete: () => {
+        audit.record('predecessor-barrier-complete');
       },
     },
   });
@@ -377,6 +436,27 @@ export function createMondayRemoteRuntime(
     audit,
     controlState,
     generationConfirmed,
+    // r4 §4.3.9: no trunk `ready` before the predecessor barrier completed, and
+    // `ready`/`authority.renew` carry the request-anchored authority window.
+    barrierComplete: () => brokerGeneration.barrierComplete(),
+    authority: () => {
+      const st = brokerGeneration.state();
+      if (st.brokerGeneration === null || st.bootId === null || st.authorityExpiresAtMs === null) return undefined;
+      return {
+        brokerGeneration: st.brokerGeneration,
+        bootId: st.bootId,
+        stateGeneration: st.stateGeneration,
+        trunkId: '',
+        authorityExpiresAtMs: st.authorityExpiresAtMs,
+      };
+    },
+    onFenceLocal: (reason) => {
+      // M4: the trunk fenced locally before the duplicate probe — mirror the
+      // fence on the broker side (grants, ceremonies, queued forwards, leases).
+      server.invalidateAuthorizations(reason);
+      server.releaseAllLeases();
+      server.refreshConnState();
+    },
   });
 
   const siteLogin = createSiteLoginAdapter({
@@ -461,8 +541,10 @@ export function createMondayRemoteRuntime(
       isSuperseded: () => superseded,
     },
   }, async (): Promise<ControlPlaneStatus> => {
-    // §3.5 D6: /healthz/control reports pg, audit, brokerGenerationConfirmedAgeMs,
-    // latches, pendingRestrictive and runState. Always 200 — diagnostic only.
+    // §3.5 D6 r4: /healthz/control reports pg, audit, clockQualified,
+    // brokerGenerationConfirmedAgeMs, brokerGeneration, stateGeneration,
+    // fencedThroughGeneration (decimal strings), brokerFencePending, latches,
+    // pendingRestrictive and runState. Always 200 — diagnostic only.
     const snap = controlState.snapshot();
     const gen = brokerGeneration.state();
     let pgOk = true;
@@ -480,7 +562,12 @@ export function createMondayRemoteRuntime(
     return {
       pg: pgOk,
       audit: auditOk,
+      clockQualified: clockQualified(),
       brokerGenerationConfirmedAgeMs: gen.confirmedAgeMs,
+      brokerGeneration: gen.brokerGeneration === null ? null : String(gen.brokerGeneration),
+      stateGeneration: String(gen.stateGeneration),
+      fencedThroughGeneration: String(gen.fencedThroughGeneration),
+      brokerFencePending: !gen.barrierComplete,
       latches,
       pendingRestrictive: controlState.pendingRestrictive(),
       runState: gen.runState ?? 'unknown',
@@ -546,6 +633,16 @@ export function createMondayRemoteRuntime(
     v1ExpiresAtMs: config.v1ExpiresAtMs,
     controlState,
     isGenerationConfirmed: () => generationConfirmed(),
+    clockQualified,
+    authorityValid: () => brokerGeneration.authorityValid(),
+    authorityExpiresAtMs: () => brokerGeneration.state().authorityExpiresAtMs,
+    barrierComplete: () => brokerGeneration.barrierComplete(),
+    brokerIdentity: () => {
+      const st = brokerGeneration.state();
+      return st.brokerGeneration !== null && st.bootId !== null
+        ? { brokerGeneration: st.brokerGeneration, bootId: st.bootId }
+        : undefined;
+    },
     revokeStepUpAuthorizations: (siteSessionId) => {
       void stepUpCeremony.revokeStepUpAuthorizations(siteSessionId).catch(() => undefined);
     },
@@ -604,8 +701,24 @@ export function createMondayRemoteRuntime(
         }, pruneIntervalMs);
         pruneTimer.unref();
       }
-      // §4.3.2: the 1 s active deadline sweep, second line behind per-lease timers.
-      sweepTimer = setInterval(() => server.sweep(), 1_000);
+      // §4.3.2: the 1 s active deadline sweep, second line behind per-lease
+      // timers — plus the clock-continuity check: clock uncertainty fences the
+      // data plane, invalidates grants and pending ceremonies and enters
+      // recovery-required through the restrictive-transition path.
+      sweepTimer = setInterval(() => {
+        server.sweep();
+        if (brokerGeneration.checkClockContinuity()) {
+          clockFenced = false;
+          return;
+        }
+        if (clockFenced || superseded) return;
+        clockFenced = true;
+        audit.record('clock-uncertain');
+        server.invalidateAuthorizations('clock-uncertain');
+        server.releaseAllLeases();
+        void controlState.restrict('recovery_required', { reason: 'clock-uncertain' }).catch(() => undefined);
+        server.refreshConnState();
+      }, 1_000);
       sweepTimer.unref();
       const boundHealthPort = await listeners.listenHealth(config.healthPort);
       const boundPublicPort = await listeners.listenPublic(config.publicPort);
@@ -621,17 +734,23 @@ export function createMondayRemoteRuntime(
           clearInterval(sweepTimer);
           sweepTimer = undefined;
         }
-        // §7 item 2 drain order: stop accepting → release leases → close
-        // /ws/v1 and /trunk/v1 → persist pending restrictive transitions →
-        // close the HTTP listener → write the clean-stop marker → exit.
+        // §3.5 D6 drain order: synchronous local fence → stop accepting →
+        // invalidate grants and ceremonies → cancel queued forwards and release
+        // leases → close browser/trunk sockets → persist admitted restrictive
+        // transitions → close the HTTP listener → conditional clean-stop marker.
         listeners.stopAccepting();
+        server.invalidateAuthorizations('drain');
         await server.drain();
         trunk.close();
         await controlState.flushPending().catch(() => false);
         await listeners.close();
-        // If this marker cannot be written the process still exits and the
-        // next broker starts in recovery-required (fail-closed).
-        await brokerGeneration.markCleanStop().catch(() => false);
+        // The clean-stop marker is written only with zero pending or ambiguous
+        // restrictive persistence and after irrevocable surrender of authority —
+        // a superseded broker never writes one. Otherwise run_state stays
+        // 'running' and the replacement starts locked (fail-closed).
+        if (!superseded && !controlState.pendingRestrictive()) {
+          await brokerGeneration.markCleanStop().catch(() => false);
+        }
         reconciler.stop();
         await reconciler.close().catch(() => undefined);
         await auditSink.close?.();
