@@ -60,10 +60,18 @@ export async function logout() {
   location.assign(url);
 }
 
+// Machine-readable refusal codes shared by the reader routes, mapped to
+// neutral French copy so the reader gets an actionable message.
+const readerCodeMessages: Record<string, string> = {
+  page_not_found: 'Cette page est introuvable ou n’est plus partagée.',
+  release_not_visible: 'La page vient d’être publiée, réessayez dans un instant.',
+  release_mismatch: 'Cette version de la page n’est plus à jour. Rechargez la page.',
+};
+
 export function pageError(cause: unknown, fallback: string, messages: Record<string, string> = {}) {
   if (!(cause instanceof RequestError)) return fallback;
   if (cause.status === 401) return 'Votre session a expiré. Reconnectez-vous.';
-  return (cause.code && messages[cause.code]) || fallback;
+  return (cause.code && (messages[cause.code] ?? readerCodeMessages[cause.code])) || fallback;
 }
 
 export const sitePages = {

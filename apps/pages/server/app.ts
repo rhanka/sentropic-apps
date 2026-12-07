@@ -3,7 +3,7 @@ import { createKeyMutex } from '@sentropic/artifacts/server/ports';
 import pg from 'pg';
 import { createShell, pageIdPattern } from '../shell/svelte/host.ts';
 import { createOidcSession } from './adapters/oidc.ts';
-import { createPageStore, createS3ClientsFromEnv, type FetchFn } from './adapters/s3.ts';
+import { assertSafeId, createPageStore, createS3ClientsFromEnv, type FetchFn, releasePrefix } from './adapters/s3.ts';
 import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
 import { createV0CommentsAuthority } from './comments-authority-v0.ts';
@@ -111,13 +111,13 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         return {
           comments, artifacts, sessionPool,
           siteRoute: createSiteRouter({
-            shell, auth, zip, comments,
+            shell, auth, zip, comments, log,
             v1: { artifacts: { ...artifacts, actor: auth.artifactsActor }, reader, sharing, browserUpload: artifacts.browserUpload,
               moderation: createPagesModeration(host), countUpload: artifacts.countUpload,
               publishUploadedFiles: artifacts.publishUploadedFiles, readOnly },
             ready: artifacts.ready,
           }),
-          rawRoute: createRawRouter(site, { artifactReader: reader, commentsEnabled: pagesCommentsConfigured(env) }),
+          rawRoute: createRawRouter(site, { artifactReader: reader, commentsEnabled: pagesCommentsConfigured(env), log }),
         };
       }
 
@@ -138,18 +138,22 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       return {
         comments, sessionPool,
         siteRoute: createSiteRouter({
-          shell, auth: createOidcSession({ ...sessionOptions, revokeSession, recordSignIn: readOnly ? undefined : access.recordSignIn }), zip, comments,
+          shell, auth: createOidcSession({ ...sessionOptions, revokeSession, recordSignIn: readOnly ? undefined : access.recordSignIn }), zip, comments, log,
           legacy: {
             pages, reader, tickets, access, hasConsent, pageWrites, readOnly,
             grantConsent: (page, actor) =>
               writer.put(consentKey(prefix, page, actor), { contentType: 'application/json', bytes: Buffer.from('{}') }),
+            hasRelease: async (pageId, releaseId) => {
+              assertSafeId('release id', releaseId);
+              return (await writer.list(releasePrefix(prefix, pageId, releaseId) + '/')).length > 0;
+            },
             uploadAttemptsPerHour: limit('PAGES_UPLOAD_ATTEMPTS_PER_HOUR', env.PAGES_UPLOAD_ATTEMPTS_PER_HOUR, 20),
             lookupAttemptsPerHour: limit('PAGES_LOOKUP_ATTEMPTS_PER_HOUR', env.PAGES_LOOKUP_ATTEMPTS_PER_HOUR, 30),
           },
           ready: () => writer.list(prefix + '/pages/.readiness/'),
         }),
-        rawRoute: createRawRouter(site, { reader, verifier, access, readOnly, commentsEnabled: comments.enabled,
-          isCurrentRelease: async (id, releaseId) => (await pages.getPage(id))?.releaseId === releaseId }),
+        rawRoute: createRawRouter(site, { reader, verifier, access, readOnly, commentsEnabled: comments.enabled, log,
+          currentReleaseId: async (id) => (await pages.getPage(id))?.releaseId ?? null }),
       };
     } finally {
       for (const name of secretNames) delete env[name];

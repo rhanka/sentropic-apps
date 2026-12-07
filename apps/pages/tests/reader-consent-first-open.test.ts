@@ -173,7 +173,7 @@ test('first opening of a new release seconds after its 201 survives store lag',
   });
 
 test('a grant for a release that was never published is refused as a mismatch, not a lag', async (t) => {
-  const { call, idp } = await start(t);
+  const { call, idp, logs } = await start(t);
   const session = await signIn(call, (url) => idp.authorize(url, {
     claims: { sub: 'owner', email: 'owner@example.test', name: 'owner' },
   }));
@@ -188,4 +188,17 @@ test('a grant for a release that was never published is refused as a mismatch, n
   });
   assert.equal(grant.status, 403, grant.body);
   assert.equal(JSON.parse(grant.body).code, 'release_mismatch');
+  // The refusal is logged as one structured JSON line: route, status, code,
+  // pageId, requested vs seen releaseId, artifacts mode, hashed actor only.
+  const lines = logs.map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+  const refusal = lines.find((entry) => entry.route === 'POST /reader-consents/grant');
+  assert.ok(refusal, `no structured refusal log in ${JSON.stringify(logs)}`);
+  assert.equal(refusal.status, 403);
+  assert.equal(refusal.code, 'release_mismatch');
+  assert.equal(refusal.pageId, artifactId);
+  assert.equal(refusal.requestedReleaseId, bogus);
+  assert.ok(typeof refusal.seenReleaseId === 'string' && refusal.seenReleaseId !== bogus);
+  assert.equal(refusal.mode, 'legacy');
+  assert.match(refusal.actor, /^[0-9a-f]{64}$/);
+  assert.ok(!('cookie' in refusal) && !('secret' in refusal));
 });

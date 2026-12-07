@@ -95,7 +95,7 @@ test('reader consent is keyed on the pages.read scope version and survives relea
     assert.equal((await reader.gate(artifactId, viewer))?.consentRequired, true);
 
     // Consent given on release A.
-    assert.equal(await reader.grant(artifactId, releaseA, viewer), true);
+    assert.equal(await reader.grant(artifactId, releaseA, viewer), 'granted');
     assert.equal((await reader.evaluateGate(artifactId, viewerId)).allowed, true);
     assert.equal((await reader.gate(artifactId, viewer))?.consentRequired, false);
     const rows = await pool.query<{ scope_id: string; scope_version: string }>(
@@ -114,7 +114,7 @@ test('reader consent is keyed on the pages.read scope version and survives relea
     // A different artifact still requires its own consent.
     assert.equal((await reader.evaluateGate(siblingId, viewerId)).allowed, false);
     assert.equal((await reader.gate(siblingId, viewer))?.consentRequired, true);
-    assert.equal(await reader.grant(siblingId, siblingRelease, viewer), true);
+    assert.equal(await reader.grant(siblingId, siblingRelease, viewer), 'granted');
     assert.equal((await reader.evaluateGate(siblingId, viewerId)).allowed, true);
 
     // Another reader still needs their own consent.
@@ -131,7 +131,7 @@ test('reader consent is keyed on the pages.read scope version and survives relea
     assert.equal(revoked.rows[0]?.n, 1);
 
     // Re-grant after revoke mints a fresh row and works again on the new release.
-    assert.equal(await reader.grant(artifactId, releaseB, viewer), true);
+    assert.equal(await reader.grant(artifactId, releaseB, viewer), 'granted');
     assert.equal((await reader.evaluateGate(artifactId, viewerId)).allowed, true);
     assert.equal((await reader.gate(artifactId, viewer))?.consentRequired, false);
 

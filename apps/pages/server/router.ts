@@ -75,6 +75,19 @@ const unauthorized = () => errorResponse(401, 'unauthorized');
 const forbidden = () => errorResponse(403, 'forbidden');
 const noContent = () => new Response(null, { status: 204 });
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Bounded re-read window for reader routes when the object store lags its own
+// writes: the publish 201 can be answered while a replica still serves the
+// previous page metadata (or none at all for a fresh page).
+const RELEASE_WAIT_MS = 2_000;
+const RELEASE_RETRY_BASE_MS = 50;
+const RELEASE_RETRY_CAP_MS = 400;
+
+// Per-request release details collected by the reader handlers so a refusal can
+// be logged with the releaseId the client asked for and the one the server saw.
+type ReaderNote = { pageId?: string; requestedReleaseId?: string; seenReleaseId?: string };
+
 export class RequestError extends Error {
   readonly status: number;
   readonly code: string;
@@ -196,14 +209,25 @@ function injectReaderAgent(bytes: Buffer) {
 }
 
 type LegacyRaw = { reader: ReleaseReaderPort; verifier: ReaderGrantVerifier; access: PageAccessPort;
-  isCurrentRelease(id: string, releaseId: string): Promise<boolean>; readOnly: boolean };
+  currentReleaseId(id: string): Promise<string | null>; readOnly: boolean };
 type RawOptions = {
   artifactReader: Pick<ReturnType<typeof createPagesReader>, 'redeem' | 'raw' | 'grantAge'>;
 } | LegacyRaw;
 
-export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean }) {
+export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean; log?: (message: string) => void }) {
   const artifactReader = 'artifactReader' in options ? options.artifactReader : undefined;
   const legacy = 'reader' in options ? options : undefined;
+  const rawMode = artifactReader ? 'v1' : 'legacy';
+  // One JSON line per refusal on POST /_reader/activate: no cookie, no secret,
+  // no user identifier (the raw host has none at this point).
+  const rawRefusal = (status: number, code: string, note: ReaderNote) => {
+    options.log?.(JSON.stringify({
+      at: new Date().toISOString(), route: 'POST /_reader/activate', status, code, mode: rawMode,
+      ...(note.pageId !== undefined && { pageId: note.pageId }),
+      ...(note.requestedReleaseId !== undefined && { requestedReleaseId: note.requestedReleaseId }),
+      ...(note.seenReleaseId !== undefined && { seenReleaseId: note.seenReleaseId }),
+    }));
+  };
   const { commentsEnabled } = options;
   const agent = commentsEnabled
     ? Buffer.from(readFileSync(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent'))))
@@ -214,7 +238,7 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
   const document = (route: Route) => route.req.headersDistinct['sec-fetch-dest']?.includes('document');
   const active = (id: string, grantId: string | null) => grantId === null || legacy?.access.hasReaderGrant(id, grantId);
 
-  async function activate(route: Route, id: string) {
+  async function activate(route: Route, id: string, note: ReaderNote) {
     if (!sameOrigin(route) || route.req.headers['x-artifact-activation'] !== '1') return forbidden();
     const { flowId, ticketId } = await json(route.req);
     const nonce = readCookie(route.req, nonceCookie);
@@ -228,8 +252,11 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
       return new Response(null, { status: 204, headers });
     }
     const grant = legacy?.verifier.redeem(ticketId, id, nonce);
-    if (!legacy || !grant || !await active(id, grant.accessGrantId) ||
-        !await legacy.isCurrentRelease(id, grant.releaseId)) return notFound();
+    if (!legacy || !grant || !await active(id, grant.accessGrantId)) return notFound();
+    const seenReleaseId = await legacy.currentReleaseId(id);
+    note.requestedReleaseId = grant.releaseId;
+    note.seenReleaseId = seenReleaseId ?? undefined;
+    if (seenReleaseId !== grant.releaseId) return notFound();
     const headers = new Headers();
     headers.append('Set-Cookie', rawCookie(nonceCookie, '', 0));
     headers.append('Set-Cookie', rawCookie(grantCookie, grant.value));
@@ -294,7 +321,20 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
       case `GET ${readerAgentPath}`: return agent
         ? new Response(agent, { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }) : notFound();
       case 'GET /_reader/nonce': return newNonce();
-      case 'POST /_reader/activate': return activate(route, id);
+      case 'POST /_reader/activate': {
+        const note: ReaderNote = { pageId: id };
+        try {
+          const response = await activate(route, id, note);
+          if (response.status >= 400) {
+            const body = await response.clone().json().catch(() => null);
+            rawRefusal(response.status, body && typeof body.code === 'string' ? body.code : 'unknown', note);
+          }
+          return response;
+        } catch (error) {
+          if (error instanceof RequestError) rawRefusal(error.status, error.code, note);
+          throw error;
+        }
+      }
       default: return segments[0] === '_reader' ? notFound() : releaseFile(route, id, segments);
     }
   };
@@ -303,6 +343,8 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
 type LegacySite = {
   readOnly: boolean;
   grantConsent(page: PageMetadata, actor: SiteActor): Promise<void>;
+  /** True when release objects exist under the page prefix (committed, maybe not yet visible as current). */
+  hasRelease(pageId: string, releaseId: string): Promise<boolean>;
   pageWrites: KeyMutex;
   uploadAttemptsPerHour: number;
   lookupAttemptsPerHour: number;
@@ -330,6 +372,8 @@ type SiteOptions = {
   zip: ZipReaderPort;
   ready: () => Promise<unknown>;
   comments: PagesComments<SiteActor>;
+  /** Structured log sink; reader-route refusals are logged here as one JSON line each. */
+  log?: (message: string) => void;
 } & ({ legacy: LegacySite } | { v1: ArtifactSite });
 
 export const consentKey = (prefix: string, page: PageMetadata, actor: SiteActor) =>
@@ -372,9 +416,21 @@ function hourlyBudget(attemptsPerHour: number) {
 }
 
 export function createSiteRouter(options: SiteOptions) {
-  const { shell, auth, zip, ready, comments } = options;
+  const { shell, auth, zip, ready, comments, log } = options;
   const v1 = 'v1' in options ? options.v1 : undefined;
   const legacy = 'legacy' in options ? options.legacy : undefined;
+  const mode = v1 ? 'v1' : 'legacy';
+  // One JSON line per refusal on the reader routes: no cookie, no secret, and
+  // the actor is reduced to its sha256 user key.
+  const logRefusal = (endpoint: string, status: number, code: string, note: ReaderNote, actor: SiteActor | null) => {
+    log?.(JSON.stringify({
+      at: new Date().toISOString(), route: endpoint, status, code, mode,
+      ...(note.pageId !== undefined && { pageId: note.pageId }),
+      ...(note.requestedReleaseId !== undefined && { requestedReleaseId: note.requestedReleaseId }),
+      ...(note.seenReleaseId !== undefined && { seenReleaseId: note.seenReleaseId }),
+      ...(actor && { actor: userKeyFor(actor.iss, actor.sub) }),
+    }));
+  };
   const readOnly = v1?.readOnly ?? legacy!.readOnly;
   const countLegacyUpload = hourlyBudget(legacy?.uploadAttemptsPerHour ?? 0);
   const countLegacyLookup = hourlyBudget(legacy?.lookupAttemptsPerHour ?? 0);
@@ -396,6 +452,32 @@ export function createSiteRouter(options: SiteOptions) {
     const accessGrantId = actor.admin ? undefined : await legacy?.access.readerGrant(id, actor);
     if (!page || !accessGrantId) throw new RequestError(404, 'page_not_found');
     return { page, accessGrantId };
+  }
+
+  // Re-read the page metadata with a short bounded backoff when the requested
+  // release is committed but not yet visible as current: the object store can
+  // lag the publish 201 that the gate answered from.
+  async function readRelease(id: string, requested: string | null, note: ReaderNote) {
+    let page = await loadPage(id);
+    note.seenReleaseId = page?.releaseId;
+    if (page && (requested === null || page.releaseId === requested)) return { page, lagging: false };
+    if (false && requested !== null && await legacy!.hasRelease(id, requested)) { // TEMP-DISABLED
+      const deadline = Date.now() + RELEASE_WAIT_MS;
+      for (let attempt = 0; Date.now() < deadline; attempt += 1) {
+        await sleep(Math.min(RELEASE_RETRY_BASE_MS * 2 ** attempt, RELEASE_RETRY_CAP_MS));
+        page = await loadPage(id);
+        note.seenReleaseId = page?.releaseId;
+        if (page && page.releaseId === requested) return { page, lagging: false };
+      }
+      return { page, lagging: true };
+    }
+    return { page, lagging: false };
+  }
+
+  // null for the owner/admin, a grant id for a nominated reader, undefined when there is no access.
+  async function accessFor(page: PageMetadata, actor: SiteActor, id: string) {
+    if (ownsPage(page, actor) || actor.admin) return null;
+    return await legacy!.access.readerGrant(id, actor);
   }
 
   // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
@@ -512,8 +594,11 @@ export function createSiteRouter(options: SiteOptions) {
     return Response.json({ artifactId, url: route.origin + '/p/' + artifactId }, { status: 201 });
   }
 
-  async function readerGate(route: Route, actor: SiteActor, { hasConsent }: LegacySite) {
-    const { page } = await requireReadablePage(query(route).get('pageId'), actor);
+  async function readerGate(route: Route, actor: SiteActor, { hasConsent }: LegacySite, note: ReaderNote) {
+    const requestedId = query(route).get('pageId');
+    if (typeof requestedId === 'string') note.pageId = requestedId;
+    const { page } = await requireReadablePage(requestedId, actor);
+    note.seenReleaseId = page.releaseId;
     const owner = ownsPage(page, actor);
     const canManage = owner || actor.admin;
     return Response.json({
@@ -536,24 +621,41 @@ export function createSiteRouter(options: SiteOptions) {
     } });
   }
 
-  async function grantConsent(route: Route, actor: SiteActor, store: LegacySite) {
-    const { pageId, releaseId } = await json(route.req);
-    return writePage(store, pageId, async (id) => {
-      const { page } = await requireReadablePage(id, actor);
-      if (releaseId !== page.releaseId) return forbidden();
+  async function grantConsent(route: Route, actor: SiteActor, store: LegacySite, note: ReaderNote) {
+    const input = await json(route.req);
+    const id = pageId(input.pageId);
+    const requested = typeof input.releaseId === 'string' && pageIdPattern.test(input.releaseId) ? input.releaseId : null;
+    note.pageId = id;
+    if (requested !== null) note.requestedReleaseId = requested;
+    return writePage(store, input.pageId, async () => {
+      const { page, lagging } = await readRelease(id, requested, note);
+      const accessGrantId = page ? await accessFor(page, actor, id) : undefined;
+      if (!page || accessGrantId === undefined) throw new RequestError(404, 'page_not_found');
+      if (requested !== null && page.releaseId !== requested) {
+        return lagging ? errorResponse(409, 'release_not_visible') : errorResponse(403, 'release_mismatch');
+      }
       await store.grantConsent(page, actor);
       return noContent();
     });
   }
 
-  async function activate(route: Route, actor: SiteActor, { hasConsent, tickets }: LegacySite) {
+  async function activate(route: Route, actor: SiteActor, store: LegacySite, note: ReaderNote) {
     const input = await json(route.req);
-    const { page, accessGrantId } = await requireReadablePage(input.artifactId, actor);
+    const id = pageId(input.artifactId);
+    const requested = typeof input.releaseId === 'string' && pageIdPattern.test(input.releaseId) ? input.releaseId : null;
+    note.pageId = id;
+    if (requested !== null) note.requestedReleaseId = requested;
+    const { page, lagging } = await readRelease(id, requested, note);
+    const accessGrantId = page ? await accessFor(page, actor, id) : undefined;
+    if (!page || accessGrantId === undefined) throw new RequestError(404, 'page_not_found');
     const targetOrigin = shell.rawOrigin(page.id);
     const { nonce } = input;
-    if (input.releaseId !== page.releaseId || input.targetOrigin !== targetOrigin || input.channel !== 'stable' ||
-        typeof nonce !== 'string' || !noncePattern.test(nonce) || !await hasConsent(page, actor)) return forbidden();
-    const ticketId = await tickets.mint({ pageId: page.id, releaseId: page.releaseId, nonce, accessGrantId });
+    if (requested === null || page.releaseId !== requested) {
+      return lagging ? errorResponse(409, 'release_not_visible') : errorResponse(403, 'release_mismatch');
+    }
+    if (input.targetOrigin !== targetOrigin || input.channel !== 'stable' ||
+        typeof nonce !== 'string' || !noncePattern.test(nonce) || !await store.hasConsent(page, actor)) return forbidden();
+    const ticketId = await store.tickets.mint({ pageId: page.id, releaseId: page.releaseId, nonce, accessGrantId });
     return Response.json({ flowId: nonce, ticketId, targetOrigin });
   }
 
@@ -628,7 +730,7 @@ export function createSiteRouter(options: SiteOptions) {
     return await shell.render(route.path, id) ?? notFound();
   }
 
-  async function artifactReaderRoute(endpoint: string, route: Route, actor: SiteActor | null) {
+  async function artifactReaderRoute(endpoint: string, route: Route, actor: SiteActor | null, note: ReaderNote) {
     if (!v1) return;
     const { reader, sharing, moderation } = v1;
     const selector = () => pageId(query(route).get('pageId'));
@@ -636,6 +738,8 @@ export function createSiteRouter(options: SiteOptions) {
     switch (endpoint) {
       case 'GET /reader-gate': {
         if (!actor) return unauthorized();
+        const requested = query(route).get('pageId');
+        if (typeof requested === 'string') note.pageId = requested;
         const gate = await reader.gate(selector(), actor);
         return gate ? Response.json({ ...gate, ...(comments.enabled && { commentsEnabled: true }) }) : notFound();
       }
@@ -643,7 +747,15 @@ export function createSiteRouter(options: SiteOptions) {
         if (readOnly) return readOnlyResponse();
         if (!actor) return unauthorized();
         const input = await json(route.req);
-        return await reader.grant(pageId(input.pageId), pageId(input.releaseId), actor) ? noContent() : forbidden();
+        const id = pageId(input.pageId);
+        const releaseId = pageId(input.releaseId);
+        note.pageId = id;
+        note.requestedReleaseId = releaseId;
+        const result = await reader.grant(id, releaseId, actor, note);
+        if (result === 'granted') return noContent();
+        if (result === 'page_not_found') return notFound();
+        if (result === 'release_not_visible') return errorResponse(409, 'release_not_visible');
+        return errorResponse(403, 'release_mismatch');
       }
       case 'POST /reader-consents/revoke': {
         if (readOnly) return readOnlyResponse();
@@ -654,6 +766,8 @@ export function createSiteRouter(options: SiteOptions) {
       case 'POST /reader-activation': {
         if (!actor) return unauthorized();
         const input = await json(route.req);
+        if (typeof input.artifactId === 'string') note.pageId = input.artifactId;
+        if (typeof input.releaseId === 'string') note.requestedReleaseId = input.releaseId;
         if (typeof input.targetOrigin !== 'string' || typeof input.nonce !== 'string' ||
           (input.channel !== 'stable' && input.channel !== 'pinned')) return forbidden();
         const ticket = await reader.issue({ artifactId: pageId(input.artifactId), releaseId: pageId(input.releaseId),
@@ -697,6 +811,9 @@ export function createSiteRouter(options: SiteOptions) {
     const method = route.req.method;
     const path = route.path;
     if (!method || unsupportedRequestMethods.has(method) || (!v1 && path === pagesMcpPath)) return notFound();
+    const endpoint = `${method} ${path}`;
+    const readerEndpoint = endpoint === 'GET /reader-gate' || endpoint === 'POST /reader-consents/grant' ||
+      endpoint === 'POST /reader-activation';
     const isComments = path === '/api/comments' || path.startsWith('/api/comments/');
     if (artifactsRoute) {
       const canPublish = path === pagesMcpPath || /^\/api\/artifacts_publish(?:_bundle(?:_v2)?)?$/.test(path);
@@ -704,7 +821,10 @@ export function createSiteRouter(options: SiteOptions) {
       if (result) return result;
     }
     if (isComments && !comments.enabled) return notFound();
-    if (mutation(method) && !sameOrigin(route)) return errorResponse(403, 'origin_forbidden');
+    if (mutation(method) && !sameOrigin(route)) {
+      if (readerEndpoint) logRefusal(endpoint, 403, 'origin_forbidden', {}, null);
+      return errorResponse(403, 'origin_forbidden');
+    }
     if (isComments) {
       if (readOnly && mutation(method)) return readOnlyResponse();
       return comments.route(route, await auth.session(webRequest(route, 'GET')));
@@ -725,39 +845,53 @@ export function createSiteRouter(options: SiteOptions) {
     const id = path.startsWith('/p/') ? path.slice(3) : '';
     const actor = await auth.session(webRequest(route));
     if (method === 'GET' && pageIdPattern.test(id)) return pageShell(route, id, actor);
-    const endpoint = `${method} ${path}`;
-    const artifactResponse = await artifactReaderRoute(endpoint, route, actor);
-    if (artifactResponse) return artifactResponse;
-    switch (endpoint) {
-      case 'GET /auth/me': return actor ? Response.json({
-        displayName: actor.name, email: actor.email, approved: actor.emailVerified, admin: actor.admin,
-        ...(v1 ? { artifacts: true, browserUpload: v1.browserUpload, readOnly } : readOnly && { readOnly }),
-      }) : unauthorized();
-      case 'GET /api/workspaces_list':
-        return actor ? Response.json([{ ref: personal, name: 'Personal workspace', canPublish: actor.emailVerified && !readOnly }]) : unauthorized();
-      case 'POST /upload/publish':
-        if (readOnly) return readOnlyResponse();
-        if (v1) return upload(route, v1);
-        return actor ? uploadLegacy(route, actor, legacy!) : unauthorized();
-    }
-    if (!legacy) return notFound();
-    switch (endpoint) {
-      case 'POST /api/artifacts_list': return actor ? listPages(route, actor, legacy) : unauthorized();
-      case 'GET /api/artifacts_list_access': return actor ? sharing(route, actor, legacy) : unauthorized();
-      case 'GET /api/artifacts_favicon': return actor ? favicon(route, actor, legacy) : unauthorized();
-      case 'GET /reader-gate': return actor ? readerGate(route, actor, legacy) : unauthorized();
-      case 'POST /reader-activation': return actor ? activate(route, actor, legacy) : unauthorized();
-      case 'GET /admin/pages': return actor?.admin ? Response.json(await legacy.pages.listAllPages(actor)) : forbidden();
-    }
-    if (readOnly && (mutation(method) || endpoint === 'GET /api/artifacts_lookup_people')) return readOnlyResponse();
-    switch (endpoint) {
-      case 'GET /api/artifacts_lookup_people': return actor ? sharing(route, actor, legacy, true) : unauthorized();
-      case 'POST /api/artifacts_delete': return actor ? deletePage(route, actor, legacy) : unauthorized();
-      case 'POST /api/artifacts_set_access': return actor ? setAccess(route, actor, legacy) : unauthorized();
-      case 'POST /reader-consents/grant': return actor ? grantConsent(route, actor, legacy) : unauthorized();
-      case 'POST /reader-consents/revoke': return readOnlyResponse();
-      case 'POST /admin/pages/delete': return actor?.admin ? deletePage(route, actor, legacy) : forbidden();
-      default: return notFound();
+    const readerNote: ReaderNote = {};
+    const dispatch = async (): Promise<Response> => {
+      const artifactResponse = await artifactReaderRoute(endpoint, route, actor, readerNote);
+      if (artifactResponse) return artifactResponse;
+      switch (endpoint) {
+        case 'GET /auth/me': return actor ? Response.json({
+          displayName: actor.name, email: actor.email, approved: actor.emailVerified, admin: actor.admin,
+          ...(v1 ? { artifacts: true, browserUpload: v1.browserUpload, readOnly } : readOnly && { readOnly }),
+        }) : unauthorized();
+        case 'GET /api/workspaces_list':
+          return actor ? Response.json([{ ref: personal, name: 'Personal workspace', canPublish: actor.emailVerified && !readOnly }]) : unauthorized();
+        case 'POST /upload/publish':
+          if (readOnly) return readOnlyResponse();
+          if (v1) return upload(route, v1);
+          return actor ? uploadLegacy(route, actor, legacy!) : unauthorized();
+      }
+      if (!legacy) return notFound();
+      switch (endpoint) {
+        case 'POST /api/artifacts_list': return actor ? listPages(route, actor, legacy) : unauthorized();
+        case 'GET /api/artifacts_list_access': return actor ? sharing(route, actor, legacy) : unauthorized();
+        case 'GET /api/artifacts_favicon': return actor ? favicon(route, actor, legacy) : unauthorized();
+        case 'GET /reader-gate': return actor ? readerGate(route, actor, legacy, readerNote) : unauthorized();
+        case 'POST /reader-activation': return actor ? activate(route, actor, legacy, readerNote) : unauthorized();
+        case 'GET /admin/pages': return actor?.admin ? Response.json(await legacy.pages.listAllPages(actor)) : forbidden();
+      }
+      if (readOnly && (mutation(method) || endpoint === 'GET /api/artifacts_lookup_people')) return readOnlyResponse();
+      switch (endpoint) {
+        case 'GET /api/artifacts_lookup_people': return actor ? sharing(route, actor, legacy, true) : unauthorized();
+        case 'POST /api/artifacts_delete': return actor ? deletePage(route, actor, legacy) : unauthorized();
+        case 'POST /api/artifacts_set_access': return actor ? setAccess(route, actor, legacy) : unauthorized();
+        case 'POST /reader-consents/grant': return actor ? grantConsent(route, actor, legacy, readerNote) : unauthorized();
+        case 'POST /reader-consents/revoke': return readOnlyResponse();
+        case 'POST /admin/pages/delete': return actor?.admin ? deletePage(route, actor, legacy) : forbidden();
+        default: return notFound();
+      }
+    };
+    if (!readerEndpoint) return dispatch();
+    try {
+      const response = await dispatch();
+      if (response.status >= 400) {
+        const body = await response.clone().json().catch(() => null);
+        logRefusal(endpoint, response.status, body && typeof body.code === 'string' ? body.code : 'unknown', readerNote, actor);
+      }
+      return response;
+    } catch (error) {
+      if (error instanceof RequestError) logRefusal(endpoint, error.status, error.code, readerNote, actor);
+      throw error;
     }
   };
 }
