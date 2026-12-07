@@ -55,9 +55,16 @@ export const noFaults: FaultPlan = {
 /** SAT → fault points the harness must provide (r3 §6 item 4 + r4 extensions). */
 export const satFaultMap: Record<string, (keyof FaultPlan)[]> = {
   'SAT-01': ['pollBeforeCallback', 'concurrentChallengeReservation'],
+  // MONDAY r4 §5: the stolen-cookie case is driven by the attacker context.
+  'SAT-02': ['attackerBrowserContext'],
   'SAT-04': ['shortSuspendMs', 'queuedEffectsCrossingExpiry'],
   'SAT-06': ['postgresDown', 'auditCommitDelayMs'],
   'SAT-07': ['dropWorkstationBye', 'eofWithoutKillAck'],
+  // MONDAY r4 §5: the clean-restart/generation-loss case is driven by the
+  // kill point, the second instance, the clean shutdown with an unresolved
+  // restriction and the before-watermark recovery.
+  'SAT-08': ['brokerKillPoint', 'secondBrokerInstance', 'cleanShutdownWithUnresolvedRestriction',
+    'replacementRecoveryBeforeWatermark'],
   'SAT-09': ['secondBrokerInstance'],
   'SAT-13': ['postgresDown', 'brokerKillPoint', 'secondBrokerInstance'],
   'SAT-14': ['attackerBrowserContext', 'pollBeforeCallback'],

@@ -42,7 +42,7 @@ same digest.
 | 3 | Sync configuration | Identity-sync configuration hash, suspension state and last successful Job | Rehearsal transcript appendix | SHA-256 of configuration columns plus the Job name and completion time, no secret values |
 | 4 | Policy list | Full OAuth client list with hashes to prove unrelated clients are unchanged | Rehearsal transcript appendix | SHA-256 of policy columns only, no secret values |
 | 5 | DNS records | Authoritative and recursive answers for the tier host before cutover | Rehearsal transcript appendix | Exact record compare |
-| 6 | NetworkPolicy baseline | Canonical dumps of both Remote NetworkPolicies (application and migration Job) plus the neighboring Pages policy list | Rehearsal transcript appendix | SHA-256 over the canonical sorted dump (namespace, name, podSelector, sorted rules) |
+| 6 | NetworkPolicy baseline | Canonical dumps of both Remote NetworkPolicies (application and migration Job) plus the neighboring Pages policy list | Rehearsal transcript appendix | SHA-256 over the canonical dump (namespace, name, podSelector, rules in declared order) |
 
 ## Rollback sequence (r4 §3.6, seven units, in order)
 

@@ -169,14 +169,14 @@ function assertNetworkPolicy(docs: Manifest[]) {
 
 function assertJobNetworkPolicy(docs: Manifest[]) {
   // The migration Job pod holds the only copy of the schema-owning
-  // credential, so it gets its own egress-only policy: nothing may open a
+  // credential, so it gets its own deny-ingress policy: nothing may open a
   // connection to it, and it may resolve names and reach the tier database
   // only. The selectors must match the placement answer the platform receipt
   // gives (see the platform request).
   const [policy] = docs.filter((doc) => doc.kind === 'NetworkPolicy' && doc.metadata.name === 'remote-migration');
   assert.ok(policy, 'the migration Job perimeter policy exists');
   assert.deepEqual(policy.spec?.podSelector, { matchLabels: { 'app.kubernetes.io/name': 'remote-migration' } });
-  assert.deepEqual(policy.spec?.policyTypes, ['Egress']);
+  assert.deepEqual(policy.spec?.policyTypes, ['Ingress', 'Egress']);
   assert.ok(!policy.spec?.ingress, 'the Job policy carries no ingress rules at all');
   const egress = policy.spec?.egress ?? [];
   assert.equal(egress.length, 2, 'two egress rules: DNS and the tier database');
