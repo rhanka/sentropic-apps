@@ -468,8 +468,9 @@ test('should treat every broadcast as an untrusted wake-up: one retry, never a s
   assert.equal(popups[0].closed, false, 'the broadcast never settles the ceremony');
   assert.ok(scheduler.pendingCount > 0, 'retry and timeout timers keep running');
   assert.equal(
-    fixture.root.querySelector<HTMLElement>('[data-step-up-error]'), null,
-    'no failure is recorded from an untrusted broadcast',
+    fixture.root.querySelector<HTMLElement>('[data-step-up-error]')?.dataset.stepUpError,
+    'step-up-required',
+    'an untrusted broadcast never records a failure',
   );
 
   // A repeated failure-shaped broadcast is ignored the same way.
@@ -615,8 +616,11 @@ test('should handle closed popup cleanly and preserve the wake-up during the clo
   bus.done();
   await flushMicrotasks();
 
-  assert.equal(acquireCount(socket), 2);
-  assert.equal(scheduler.pendingCount, 0);
+  assert.equal(acquireCount(socket), 2, 'the wake-up still retries inside the grace window');
+  assert.ok(scheduler.pendingCount > 0, 'the wake-up never settles: the grace timer still runs');
+  scheduler.advance(1_000);
+  await flushMicrotasks();
+  assert.equal(scheduler.pendingCount, 0, 'the closed popup settles the ceremony after the grace');
 });
 
 test('should offer the second gesture when the popup was blocked, and open it synchronously on that click', async (t) => {

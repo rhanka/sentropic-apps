@@ -48,6 +48,9 @@ const defaultSchedule = (delayMs: number, callback: () => void) => {
 
 // r4 §2.4 recovery contract: HTTP 202 { code: 'step-up-pending', retryAfterMs } is non-terminal.
 const RECOVERY_RETRY_DEFAULT_MS = 2_000;
+// Floor for the 202 retry delay: a `retryAfterMs: 0` (or any sub-floor value) must not turn the
+// poll into an immediate re-POST hammering an endpoint whose every call is a consumption attempt.
+const RECOVERY_RETRY_FLOOR_MS = 1_000;
 
 function isSessionInfo(value: unknown): value is RemoteShellSessionInfo {
   if (!value || typeof value !== 'object') return false;
@@ -126,6 +129,7 @@ export async function bootstrapRemoteShell(
   let recoveryCeremony: StepUpCeremony | undefined;
   let recoveryChallenge: RecoveryChallenge | undefined;
   let currentRecoveryOp: RecoveryOp | undefined;
+  let recoveryPollStarted = false;
   // r4 (M2): one scheduled recovery poll per pending challenge; cancelled on any terminal
   // answer, connection loss or restrictive transition.
   let recoveryPollCancel: (() => void) | undefined;
@@ -288,6 +292,7 @@ export async function bootstrapRemoteShell(
     recoveryRequest = undefined;
     recoveryCeremony = undefined;
     recoveryChallenge = undefined;
+    recoveryPollStarted = false;
     recoveryPollCancel?.();
     recoveryPollCancel = undefined;
     request?.abort();
@@ -296,6 +301,7 @@ export async function bootstrapRemoteShell(
   function finishRecovery(request: AbortController) {
     recoveryPollCancel?.();
     recoveryPollCancel = undefined;
+    recoveryPollStarted = false;
     if (recoveryRequest === request) {
       recoveryRequest = undefined;
       recoveryChallenge = undefined;
@@ -346,12 +352,23 @@ export async function bootstrapRemoteShell(
     } else if (recoveryCeremony && recoveryCeremony.popup === null) {
       offerRecoveryFallback(currentRecoveryOp ?? 'reactivate');
     }
+    // r4 (M1/M2): the frozen execution endpoint is polled as soon as the challenge is held —
+    // independent of the untrusted BroadcastChannel wake-up, which stays an accelerator only.
+    // The first POST may already answer 202 step-up-pending.
+    startRecoveryPoll(recoveryRequest, currentRecoveryOp ?? 'reactivate');
+  }
+
+  function startRecoveryPoll(request: AbortController, op: RecoveryOp) {
+    if (disposed || signedOut || recoveryRequest !== request || recoveryPollStarted) return;
+    recoveryPollStarted = true;
+    void executeRecovery(op, request);
   }
 
   function onRecoveryCeremonyDone(request: AbortController, op: RecoveryOp, outcome: StepUpFlowOutcome) {
     if (recoveryRequest !== request) return;
     if (outcome.status === 'completed') {
-      void executeRecovery(op, request);
+      // The wake-up never settles a ceremony; the poll started when the challenge was held.
+      startRecoveryPoll(request, op);
       return;
     }
     if (recoveryRequest === request) recoveryRequest = undefined;
@@ -397,20 +414,35 @@ export async function bootstrapRemoteShell(
           signal: request.signal,
         });
       } catch {
-        finishRecovery(request);
+        // r4: a network failure is reported independently of finishing the request — the
+        // status must not stay on the pending text forever.
         if (stillPending()) status.textContent = recoveryErrorCopy.generic;
+        finishRecovery(request);
         return;
       }
       if (!stillPending()) return;
       if (res.status === 202) {
-        // Non-terminal: keep the same recoveryChallengeId and poll again after retryAfterMs.
+        // Non-terminal only as `202 { code: 'step-up-pending', retryAfterMs }`: any other body
+        // is not a pending reply. The delay is clamped to a sane floor and the loop stops at
+        // the challenge expiry — every call is a consumption attempt.
         const payload: unknown = await res.json().catch(() => null);
+        const code = payload && typeof payload === 'object' ? (payload as { code?: unknown }).code : undefined;
+        if (code !== 'step-up-pending') {
+          status.textContent = recoveryErrorCopy.generic;
+          finishRecovery(request);
+          return;
+        }
+        if (challenge.expiresAtMs !== undefined && Date.now() >= challenge.expiresAtMs) {
+          status.textContent = stepUpMessages['acquire-challenge-expired'];
+          finishRecovery(request);
+          return;
+        }
         const retryAfterMs = payload && typeof payload === 'object' &&
           Number.isSafeInteger((payload as { retryAfterMs?: unknown }).retryAfterMs)
           ? (payload as { retryAfterMs: number }).retryAfterMs
           : RECOVERY_RETRY_DEFAULT_MS;
         status.textContent = stepUpMessages.pending;
-        recoveryPollCancel = schedule(Math.max(0, retryAfterMs), () => { void poll(); });
+        recoveryPollCancel = schedule(Math.max(RECOVERY_RETRY_FLOOR_MS, retryAfterMs), () => { void poll(); });
         return;
       }
       finishRecovery(request);

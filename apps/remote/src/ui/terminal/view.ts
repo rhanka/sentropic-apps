@@ -461,8 +461,10 @@ export function openTerminal(parent: HTMLElement, options: Options) {
             ceremony.start(issued.startTicket, issued.ticketExpiresAtMs);
           }
         } else {
-          // A refusal that mints no ticket consumes the held challenge: only a fresh acquire re-arms.
+          // A refusal that mints no ticket consumes the held challenge and settles the
+          // ceremony (terminal refusal): only a fresh explicit gesture starts a new one.
           challenge = undefined;
+          cancelStepUp();
         }
         handleStepUpRefusal(stepUpCode);
         return;

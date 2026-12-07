@@ -387,7 +387,8 @@ test('should clear a pending recovery ceremony when a restrictive latch lands on
   await flush();
   await flush();
   assert.equal(h.calls.length, callsBefore, 'no recovery execute after a restrictive transition');
-  assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 0);
+  // r4 (M1/M2): the poll started when the challenge was held — only that pre-kill POST ran.
+  assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 1, 'only the initiation poll hit the endpoint');
   assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0);
 });
 
