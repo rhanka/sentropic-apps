@@ -274,8 +274,17 @@ test('the migration Job proves the r4 D4 privilege matrix and the reconciliation
   assert.match(script, /remote_app cannot execute remote\.remote_purge_expired_stepup_jtis\(\)/u);
   // r4 item 18: direct reconciler invocation is refused before the predecessor
   // barrier completes (seeded row) and on a mismatched generation, and inserts
-  // no outcome rows.
+  // no outcome rows. The audit schema stores the reason in the payload, not in
+  // a column, and a reused database may already hold reconciled outcomes, so
+  // the Job snapshots the count before the refused invocations and asserts it
+  // is unchanged after them — never a global zero.
   assert.match(script, /expect_refused "\$\$app_url" "SELECT audit\.reconcile_unmatched_intents\(0, 'migration-probe'\)"/u);
   assert.match(script, /expect_refused "\$\$app_url" "SELECT audit\.reconcile_unmatched_intents\(99, 'migration-probe'\)"/u);
-  assert.match(script, /reason = 'reconciled-no-outcome'/u);
+  assert.match(script, /payload->>'reason' = 'reconciled-no-outcome'/u);
+  assert.match(script, /where phase = 'outcome' and payload->>'reason'/u);
+  assert.ok(!/where phase = 'outcome' and reason = /u.test(script), 'the reason is a payload field, never a column');
+  assert.match(script, /reconciled_before=/u);
+  assert.match(script, /reconciled_after=/u);
+  assert.match(script, /\[ "\$\$reconciled_after" = "\$\$reconciled_before" \]/u);
+  assert.ok(!/\[ "\$\$reconciled" = "0" \]/u.test(script), 'never assert a global zero on a reused database');
 });

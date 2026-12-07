@@ -179,12 +179,19 @@ spec:
               # Direct invocation against the seeded row (run_state 'clean',
               # boot_id NULL) must be refused even though the EXECUTE grant
               # exists, and a mismatched generation must be refused as well.
-              # Neither call may insert an outcome row.
+              # Neither call may insert an outcome row. The audit schema keeps
+              # the reason inside the payload (no `reason` column), and a
+              # reused database may already hold legitimate reconciled
+              # outcomes from earlier generations, so snapshot the count before
+              # the refused invocations and assert it is unchanged after them —
+              # never a global zero.
+              reconciled_before="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from audit.events where phase = 'outcome' and payload->>'reason' = 'reconciled-no-outcome'")"
               expect_refused "$$app_url" "SELECT audit.reconcile_unmatched_intents(0, 'migration-probe')"
               expect_refused "$$app_url" "SELECT audit.reconcile_unmatched_intents(99, 'migration-probe')"
-              reconciled="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
-                "select count(*) from audit.events where phase = 'outcome' and reason = 'reconciled-no-outcome'")"
-              [ "$$reconciled" = "0" ] || { printf 'reconciler inserted outcomes despite the barrier guard\n' >&2; exit 1; }
+              reconciled_after="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from audit.events where phase = 'outcome' and payload->>'reason' = 'reconciled-no-outcome'")"
+              [ "$$reconciled_after" = "$$reconciled_before" ] || { printf 'reconciler inserted outcomes despite the barrier guard\n' >&2; exit 1; }
               printf 'r4 privilege matrix and reconciliation barrier verified\n'
           volumeMounts:
             - name: remote-credentials
