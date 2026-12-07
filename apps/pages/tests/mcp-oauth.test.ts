@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { compileArtifactsProfile, RADAR_ARTIFACTS_PROFILE } from '@sentropic/artifacts/mcp-core';
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from 'jose';
+import { assetMime, reservedFirstSegments } from '../core/src/ports/profile.ts';
 import { createPagesArtifactRoutes, pagesMcpPath, type PagesArtifactHost } from '../server/v1/artifact-routes.ts';
 import { createPagesMcpAuth, pagesMcpScopes } from '../server/v1/mcp-auth.ts';
 
@@ -17,23 +18,60 @@ const KEY_ID = 'pages-mcp-test-key';
 const READ = 'pages:artifacts:read';
 const WRITE = 'pages:artifacts:write';
 
+// Production Pages profile: the same capability set the real server compiles
+// in server/v1/artifacts.ts (16 base capabilities) plus the two added in
+// server/v1/artifact-application.ts (delete, create_upload_page) = 18 tools.
+// The operations list mirrors production so profile validation matches; only
+// the publish size limits keep their RADAR defaults (irrelevant here).
 const profile = compileArtifactsProfile({
   ...RADAR_ARTIFACTS_PROFILE, profileRevisionId: 'pages-artifacts.v2', resultEnvelopeVersion: 2,
   requireExpectedCurrentReleaseId: true,
-  selectedCapabilities: [...new Set([...RADAR_ARTIFACTS_PROFILE.selectedCapabilities, 'artifacts_list_versions',
-    'artifacts_revert', 'artifacts_create_upload_page', 'artifacts_publish_bundle_v2'] as const)],
+  rules: {
+    ...RADAR_ARTIFACTS_PROFILE.rules, allowPublicSharing: false, reservedFirstSegments,
+    mimeTypes: ['html', 'css', 'js', 'json', 'svg', 'ico', 'png', 'woff2'].map((ext) => assetMime(`asset.${ext}`)),
+  },
+  selectedCapabilities: [
+    'artifacts_ensure', 'artifacts_publish', 'artifacts_list', 'artifacts_get', 'artifacts_get_source',
+    'artifacts_list_versions', 'artifacts_revert', 'artifacts_lookup_people', 'artifacts_list_access',
+    'artifacts_set_access', 'artifacts_create_upload', 'artifacts_commit_upload', 'artifacts_list_assets',
+    'artifacts_publish_bundle', 'artifacts_publish_bundle_v2', 'artifacts_revoke_reader_consent',
+    'artifacts_delete', 'artifacts_create_upload_page',
+  ] as const,
   operations: [
-    ...RADAR_ARTIFACTS_PROFILE.operations.filter(({ operation }) => operation !== 'create_upload_page'),
-    { operation: 'create_upload_page', limits: {}, defaults: {} },
+    ...RADAR_ARTIFACTS_PROFILE.operations.filter(({ operation }) => !['create_upload_page', 'delete',
+      'create_upload', 'commit_upload', 'publish_bundle', 'publish_bundle_v2',
+      'revoke_reader_consent', 'list_assets'].includes(operation)),
+    { operation: 'create_upload', limits: { idempotencyKeyMaxUnits: 256 }, defaults: {} },
+    { operation: 'commit_upload', limits: { idempotencyKeyMaxUnits: 256 }, defaults: { profile: {} } },
+    { operation: 'publish_bundle', limits: { idempotencyKeyMaxUnits: 256 }, defaults: { profile: {} } },
     { operation: 'publish_bundle_v2', limits: { idempotencyKeyMaxUnits: 256 }, defaults: { profile: {} } },
+    { operation: 'revoke_reader_consent', limits: { idempotencyKeyMaxUnits: 256 }, defaults: {} },
+    { operation: 'list_assets', limits: { listAssetsLimitMin: 1, listAssetsLimitMax: 100 }, defaults: { limit: 20 } },
+    { operation: 'create_upload_page', limits: {}, defaults: {} },
+    { operation: 'delete', limits: { idempotencyKeyMaxUnits: 256 }, defaults: {} },
   ],
 });
+
+// The read/write split the MCP route enforces via scopeFor(): 7 read-only
+// tools, 11 write tools (see the review §3 table).
+const READ_TOOLS = [
+  'artifacts_list', 'artifacts_get', 'artifacts_get_source', 'artifacts_list_versions',
+  'artifacts_lookup_people', 'artifacts_list_access', 'artifacts_list_assets',
+];
+const WRITE_TOOLS = [
+  'artifacts_ensure', 'artifacts_publish', 'artifacts_create_upload', 'artifacts_commit_upload',
+  'artifacts_set_access', 'artifacts_delete', 'artifacts_revert', 'artifacts_publish_bundle',
+  'artifacts_revoke_reader_consent', 'artifacts_create_upload_page', 'artifacts_publish_bundle_v2',
+];
 
 type FakeIdp = {
   issuer: string;
   tokenUrl: string;
   publicKey: Awaited<ReturnType<typeof generateKeyPair>>['publicKey'];
-  accessToken(sub: string, scope: string, options?: { aud?: string; expired?: boolean }): Promise<string>;
+  privateKey: Awaited<ReturnType<typeof generateKeyPair>>['privateKey'];
+  accessToken(sub: string, scope: string, options?: {
+    aud?: string; expired?: boolean; noExp?: boolean; noSub?: boolean;
+  }): Promise<string>;
   issueRefresh(sub: string, scope: string): string;
 };
 
@@ -42,12 +80,16 @@ async function startFakeMcpIdp(t: TestContext): Promise<FakeIdp> {
   const publicJwk = { ...await exportJWK(publicKey), alg: 'EdDSA', kid: KEY_ID, use: 'sig' };
   const refreshTokens = new Map<string, { sub: string; scope: string }>();
   let issuer = '';
-  const accessToken = async (sub: string, scope: string, options: { aud?: string; expired?: boolean } = {}) => {
+  const accessToken = async (sub: string, scope: string, options: {
+    aud?: string; expired?: boolean; noExp?: boolean; noSub?: boolean;
+  } = {}) => {
     const payload: JWTPayload = { scope, client_id: 'pages-mcp' };
     const signer = new SignJWT(payload)
       .setProtectedHeader({ alg: 'EdDSA', kid: KEY_ID })
-      .setIssuer(issuer).setSubject(sub).setAudience(options.aud ?? RESOURCE).setIssuedAt();
-    if (options.expired) signer.setExpirationTime(new Date(Date.now() - 5_000));
+      .setIssuer(issuer).setAudience(options.aud ?? RESOURCE).setIssuedAt();
+    if (!options.noSub) signer.setSubject(sub);
+    if (options.noExp) { /* omit exp: must be refused with 401 */ }
+    else if (options.expired) signer.setExpirationTime(new Date(Date.now() - 5_000));
     else signer.setExpirationTime('5m');
     return signer.sign(privateKey);
   };
@@ -84,7 +126,7 @@ async function startFakeMcpIdp(t: TestContext): Promise<FakeIdp> {
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   issuer = `http://127.0.0.1:${address.port}`;
-  return { issuer, tokenUrl: issuer + '/token', publicKey,
+  return { issuer, tokenUrl: issuer + '/token', publicKey, privateKey,
     accessToken,
     issueRefresh: (sub: string, scope: string) => {
       const refresh = randomUUID();
@@ -100,6 +142,114 @@ function stubHost(calls: unknown[], artifactId = randomUUID()): PagesArtifactHos
       calls.push({ tool, args, principal: principal.sub });
       return { ok: true, replayed: false, invocationId: randomUUID(), commitState: 'not_committed',
         result: { status: 200, body: { artifactId } } };
+    },
+    upload: {
+      signer: { sign: () => '', verify: () => '' } as never,
+      s3Origins: [],
+      pages: {
+        get: async () => undefined, create: async () => {}, markExpired: async () => {}, markExchanged: async () => {},
+        listExpiredPages: async () => [], countActiveByOwner: async () => 0,
+      },
+      service: {
+        mint: async () => { throw new Error('unexpected mint'); },
+        exchange: async () => { throw new Error('unexpected exchange'); },
+        listStaged: async () => [], commitFile: async () => { throw new Error('unexpected commit'); },
+        createFile: async () => { throw new Error('unexpected create'); },
+      },
+    },
+    confirmation: {
+      read: async () => undefined, approve: async () => false, install: async () => {},
+      port: { async request() { throw new Error('unexpected request'); }, async consume() { return 'invalid'; } },
+    },
+  };
+}
+
+// Stateful in-memory host for the production-flow test below. It goes through
+// the real MCP route (scope filter, readOnly, upload gates) and mimics the
+// real dispatch outcomes the review asks for: publish, new version (CAS),
+// list_versions, revert, set_access, and delete with a confirmation_required
+// round-trip carrying a managementUrl shaped like production
+// (site + /api/v1/artifacts/control/delete-confirmations/<uuid>).
+// The real DB dispatch (approval, CAS, commit authorization) is covered by
+// the DB-gated suites (artifacts-host, sharing-reader, v0-import).
+type FlowEntry = { releases: string[]; current: string | null; access: Map<string, string>; deleted: boolean };
+
+function createFlowHost(calls: unknown[]): PagesArtifactHost & { store: Map<string, FlowEntry> } {
+  const store = new Map<string, FlowEntry>();
+  const pending = new Map<string, { artifactId: string; expectedCurrentReleaseId: string | null }>();
+  const ok = (body: unknown) => ({ ok: true as const, replayed: false, invocationId: randomUUID(),
+    commitState: 'not_committed' as const, result: { status: 200, body } });
+  const confirmationFailure = (confirmationRef: string, managementUrl: string) => {
+    const invocationId = randomUUID();
+    return { ok: false as const, replayed: false, invocationId, commitState: 'not_committed' as const,
+      failure: { kind: 'operational', category: 'unauthorized_at_commit', httpStatus: 409,
+        publicCode: 'confirmation_required', retriable: false,
+        details: { confirmationRef, managementUrl, expiresAt: new Date(Date.now() + 600_000).toISOString() },
+        invocationId, commitState: 'not_committed' as const, operation: 'delete', phase: 'commit' } };
+  };
+  return {
+    store,
+    profile, storageScopeId: 'pages-preprod', actor: async () => { throw new Error('stub actor is never used'); },
+    async invoke(tool, args, principal) {
+      calls.push({ tool, args, principal: principal.sub });
+      const body = (args ?? {}) as Record<string, unknown>;
+      const artifactId = body.artifactId as string;
+      if (tool === 'artifacts_lookup_people') {
+        return ok({ people: [{ userRef: 'user-ref-reader-1', displayName: 'Reader', emailHint: 'r***@example.test' }] });
+      }
+      if (tool === 'artifacts_set_access') {
+        const entry = store.get(artifactId);
+        if (!entry || entry.deleted) return ok({ artifactId, terminal: false });
+        entry.access.set(String(body.principalId), String(body.action));
+        return ok({ artifactId, principalId: body.principalId, action: body.action });
+      }
+      if (tool === 'artifacts_publish_bundle_v2') {
+        const expected = (body.expectedCurrentReleaseId ?? null) as string | null;
+        let entry = store.get(artifactId);
+        if (!entry) {
+          if (expected !== null) throw new Error('unexpected CAS for new artifact in test');
+          const releaseId = randomUUID();
+          store.set(artifactId, { releases: [releaseId], current: releaseId, access: new Map(), deleted: false });
+          return ok({ artifactId, releaseId });
+        }
+        if (entry.deleted || entry.current !== expected) throw new Error('unexpected CAS mismatch in test');
+        const releaseId = randomUUID();
+        entry.releases.unshift(releaseId);
+        entry.current = releaseId;
+        return ok({ artifactId, releaseId });
+      }
+      if (tool === 'artifacts_list_versions') {
+        const entry = store.get(artifactId);
+        const versions = (entry?.releases ?? []).map((releaseId) => ({ releaseId, isCurrent: releaseId === entry?.current }));
+        return ok({ artifactId, currentReleaseId: entry?.current ?? null, versions });
+      }
+      if (tool === 'artifacts_revert') {
+        const entry = store.get(artifactId);
+        const target = (body.targetReleaseId ?? body.releaseId) as string;
+        if (!entry || entry.deleted || entry.current !== (body.expectedCurrentReleaseId ?? null) ||
+            !entry.releases.includes(target)) throw new Error('unexpected revert state in test');
+        const releaseId = randomUUID();
+        entry.releases.unshift(releaseId);
+        entry.current = releaseId;
+        return ok({ artifactId, releaseId });
+      }
+      if (tool === 'artifacts_delete') {
+        const entry = store.get(artifactId);
+        const expected = (body.expectedCurrentReleaseId ?? null) as string | null;
+        if (!entry || entry.deleted || entry.current !== expected) throw new Error('unexpected delete state in test');
+        const ref = body.confirmationRef as string | undefined;
+        if (typeof ref !== 'string' || !ref) {
+          const confirmationRef = randomUUID();
+          pending.set(confirmationRef, { artifactId, expectedCurrentReleaseId: expected });
+          return confirmationFailure(confirmationRef, SITE + '/api/v1/artifacts/control/delete-confirmations/' + confirmationRef) as never;
+        }
+        const challenge = pending.get(ref);
+        if (!challenge || challenge.artifactId !== artifactId) throw new Error('unknown confirmationRef in test');
+        pending.delete(ref);
+        entry.deleted = true;
+        return ok({ artifactId, terminal: true });
+      }
+      return ok({ artifactId });
     },
     upload: {
       signer: { sign: () => '', verify: () => '' } as never,
@@ -284,4 +434,133 @@ test('an SDK client lists the tools and publishes a page, then refreshes after e
   const { client: restarted } = await connectClient(origin, refreshed.access_token as string);
   const relisted = await restarted.listTools();
   assert.ok(relisted.tools.some((tool) => tool.name === 'artifacts_publish_bundle_v2'));
+});
+
+test('tokens with no exp, no sub or another alg are refused with a 401 challenge', async (t) => {
+  const idp = await startFakeMcpIdp(t);
+  const { mcp } = createPagesMcpAuth({ siteOrigin: SITE, oidcIssuer: idp.issuer, env: {},
+    keySource: { resolveKey: async () => idp.publicKey } });
+  const route = createPagesArtifactRoutes(stubHost([]), false, false, mcp);
+  const post = (token: string) => route(new Request(RESOURCE, { method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } }),
+  async () => ({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }));
+  const expectChallenge = (response: Response | undefined) => {
+    assert.equal(response?.status, 401);
+    const challenge = response?.headers.get('www-authenticate') ?? '';
+    assert.ok(challenge.includes('error="invalid_token"'), challenge);
+    assert.ok(challenge.includes(`resource_metadata="${CANONICAL_PRM}"`), challenge);
+  };
+
+  expectChallenge(await post(await idp.accessToken('owner', READ, { noExp: true })));
+  expectChallenge(await post(await idp.accessToken('owner', READ, { noSub: true })));
+  expectChallenge(await post(await idp.accessToken('', READ)));
+
+  // Another algorithm: HS256 signed with a known secret. The kit key source
+  // below can verify HS256, so only the Pages EdDSA pin refuses it.
+  const hsSecret = new Uint8Array(32);
+  crypto.getRandomValues(hsSecret);
+  const { mcp: hsMcp } = createPagesMcpAuth({ siteOrigin: SITE, oidcIssuer: idp.issuer, env: {},
+    keySource: { resolveKey: async (header) => header.alg === 'HS256' ? hsSecret : idp.publicKey } });
+  const hsRoute = createPagesArtifactRoutes(stubHost([]), false, false, hsMcp);
+  const hsToken = await new SignJWT({ scope: READ, client_id: 'pages-mcp' })
+    .setProtectedHeader({ alg: 'HS256' }).setIssuer(idp.issuer).setSubject('owner')
+    .setAudience(RESOURCE).setIssuedAt().setExpirationTime('5m').sign(hsSecret);
+  const hsResponse = await hsRoute(new Request(RESOURCE, { method: 'POST',
+    headers: { Authorization: `Bearer ${hsToken}`, 'Content-Type': 'application/json' } }),
+  async () => ({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }));
+  expectChallenge(hsResponse);
+});
+
+test('production tools/list composition and the publish/version/revert/access/delete flow', async (t) => {
+  const idp = await startFakeMcpIdp(t);
+  const { mcp } = createPagesMcpAuth({ siteOrigin: SITE, oidcIssuer: idp.issuer, env: {},
+    keySource: { resolveKey: async () => idp.publicKey } });
+  const calls: unknown[] = [];
+  const host = createFlowHost(calls);
+  const route = createPagesArtifactRoutes(host, false, false, mcp);
+  const origin = await startRouteServer(t, route);
+  const list = async (token: string) => {
+    const response = await fetch(origin + pagesMcpPath, { method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
+    assert.equal(response.status, 200);
+    return (await response.json()).result.tools.map((tool: { name: string }) => tool.name).sort();
+  };
+  const call = async (token: string, name: string, args: unknown, id = 2) => {
+    const response = await fetch(origin + pagesMcpPath, { method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }) });
+    assert.equal(response.status, 200);
+    return (await response.json()).result as { isError: boolean; structuredContent: {
+      ok?: boolean; output?: Record<string, unknown>; error?: { code?: string; details?: Record<string, unknown> } } };
+  };
+
+  // tools/list composition: read token sees the 7 read tools, write token
+  // sees the 10 write tools visible without browser upload, both see 17.
+  const readToken = await idp.accessToken('owner', READ);
+  const writeToken = await idp.accessToken('owner', WRITE);
+  const bothToken = await idp.accessToken('owner', `${READ} ${WRITE}`);
+  assert.deepEqual(await list(readToken), [...READ_TOOLS].sort());
+  assert.deepEqual(await list(writeToken),
+    [...WRITE_TOOLS].filter((name) => name !== 'artifacts_create_upload_page').sort());
+  const both = await list(bothToken);
+  assert.equal(both.length, 17);
+  assert.ok(!both.includes('artifacts_create_upload_page'));
+  assert.ok(both.includes('artifacts_delete'));
+
+  const artifactId = randomUUID();
+  const files = [{ path: 'index.html', mimeType: 'text/html', text: '<h1>Flow page</h1>' }];
+
+  const first = await call(bothToken, 'artifacts_publish_bundle_v2', {
+    artifactId, idempotencyKey: randomUUID(), expectedCurrentReleaseId: null, files,
+  });
+  assert.equal(first.isError, false, JSON.stringify(first));
+  const releaseA = first.structuredContent.output?.releaseId as string;
+  assert.match(releaseA, /^[0-9a-f-]{36}$/);
+
+  const second = await call(bothToken, 'artifacts_publish_bundle_v2', {
+    artifactId, idempotencyKey: randomUUID(), expectedCurrentReleaseId: releaseA,
+    files: [{ path: 'index.html', mimeType: 'text/html', text: '<h1>Flow page v2</h1>' }],
+  });
+  assert.equal(second.isError, false, JSON.stringify(second));
+  const releaseB = second.structuredContent.output?.releaseId as string;
+  assert.notEqual(releaseB, releaseA);
+
+  const versions = await call(bothToken, 'artifacts_list_versions', { artifactId });
+  assert.equal(versions.isError, false, JSON.stringify(versions));
+  assert.deepEqual((versions.structuredContent.output?.versions as Array<{ releaseId: string }>)
+    .map(({ releaseId }) => releaseId), [releaseB, releaseA]);
+
+  const reverted = await call(bothToken, 'artifacts_revert', {
+    artifactId, targetReleaseId: releaseA, expectedCurrentReleaseId: releaseB, idempotencyKey: randomUUID(),
+  });
+  assert.equal(reverted.isError, false, JSON.stringify(reverted));
+  const releaseC = reverted.structuredContent.output?.releaseId as string;
+  assert.notEqual(releaseC, releaseB);
+
+  const lookedUp = await call(bothToken, 'artifacts_lookup_people', { query: 'Reader', limit: 1 });
+  assert.equal(lookedUp.isError, false, JSON.stringify(lookedUp));
+  const granted = await call(bothToken, 'artifacts_set_access', {
+    artifactId, principalId: 'user-ref-reader-1', action: 'grant', grant: 'read', idempotencyKey: randomUUID(),
+  });
+  assert.equal(granted.isError, false, JSON.stringify(granted));
+
+  const challenged = await call(bothToken, 'artifacts_delete', {
+    artifactId, expectedCurrentReleaseId: releaseC, idempotencyKey: randomUUID(),
+  });
+  assert.equal(challenged.isError, true);
+  assert.equal(challenged.structuredContent.error?.code, 'confirmation_required');
+  const details = challenged.structuredContent.error?.details as {
+    confirmationRef?: unknown; managementUrl?: unknown; expiresAt?: unknown };
+  assert.equal(typeof details.confirmationRef, 'string');
+  // Browser approval itself stays out of MCP: the client follows the
+  // managementUrl in a browser, then repeats the call with confirmationRef.
+  assert.match(String(details.managementUrl),
+    new RegExp(`^${SITE.replaceAll('.', '[.]')}/api/v1/artifacts/control/delete-confirmations/[0-9a-f-]{36}$`));
+  const deleted = await call(bothToken, 'artifacts_delete', {
+    artifactId, expectedCurrentReleaseId: releaseC, idempotencyKey: randomUUID(),
+    confirmationRef: details.confirmationRef,
+  });
+  assert.equal(deleted.isError, false, JSON.stringify(deleted));
+  assert.equal(deleted.structuredContent.output?.terminal, true);
 });
