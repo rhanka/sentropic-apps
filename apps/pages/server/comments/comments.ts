@@ -210,7 +210,13 @@ export function openPagesComments<Actor>(
       const request = new Request(origin + tail + query, { method: req.method, headers, body });
       return await withGrant(capability, (runtime, grant) => runtime.fetch(grant, request)) ?? Response.json({ code: 'denied' }, { status: 403 });
     } catch (error) {
-      return (error as { code?: string } | null)?.code === 'invalid-request' ? invalid() : commentsUnavailable();
+      const code = (error as { code?: string } | null)?.code;
+      if (code !== 'invalid-request') {
+        // Structured cause only — error class and code, never messages, bodies,
+        // tokens or user data — so a 503 stays diagnosable from the pod logs.
+        console.error(JSON.stringify({ event: 'comments_route_error', errorClass: error instanceof Error ? error.constructor.name : typeof error, errorCode: code ?? null }));
+      }
+      return code === 'invalid-request' ? invalid() : commentsUnavailable();
     }
   }
 }
