@@ -1002,3 +1002,58 @@ test('r4 M2 / SAT-01: polling before the callback keeps the SAME challenge pendi
   h.clock.advance(5_000);
   await drained;
 });
+
+test('r4 M2/M8: a proof consumption completing after the ceremony was cancelled installs no grant and forwards nothing', async () => {
+  const h = makeBrokerHarness();
+  const a = h.connectBrowser();
+  h.openChannel(a.conn);
+
+  // Mint the challenge, arm the matching proof, and start the consumption.
+  a.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  const chal = a.frames.findLast((f) => f.t === 'term.ctl.state' && f.state === 'refused-step-up-required');
+  assert.ok(chal && chal.t === 'term.ctl.state' && chal.acquireChallengeId);
+  const targetId = buildOperateAcquireTargetId('remote-preprod', a.conn.connectionId, chal.acquireChallengeId);
+  h.proofSource.put({
+    jti: jti1,
+    siteSessionId: h.session.siteSessionId,
+    userId: h.session.userId,
+    purpose: 'operate-acquire',
+    targetId,
+    binding: { kind: 'connection', value: a.conn.connectionId },
+    expiresAtMs: h.clock.now() + 300_000,
+    authorizationExpiresAtMs: h.session.expiresAt,
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(h.clock.now() / 1000),
+    issuedAtMs: h.clock.now(),
+  });
+  a.conn.receive({
+    t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
+  });
+  // Cancel the ceremony synchronously (M8 restrictive transition) while the
+  // consumption is still in flight.
+  h.broker.invalidateAuthorizations('killed');
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(a.frames.some((f) => f.t === 'term.ctl.state' && f.state === 'granted'), false,
+    'a cancelled ceremony never installs a grant, even when its proof was durably consumed');
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length, 0,
+    'nothing is forwarded after cancellation');
+
+  // The cancelled challenge is terminal: a retry is refused and mints a fresh one.
+  a.conn.receive({
+    t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const retry = a.frames.findLast((f) => f.t === 'term.ctl.state');
+  assert.ok(retry && retry.t === 'term.ctl.state');
+  assert.notEqual(retry.state, 'granted');
+  assert.notEqual(retry.acquireChallengeId, chal.acquireChallengeId,
+    'the cancelled challenge is never revived; a fresh ceremony is issued');
+
+  const drained = h.broker.drain();
+  h.clock.advance(5_000);
+  await drained;
+});
