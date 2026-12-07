@@ -17,9 +17,10 @@ test-remote-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 	done;
 test-remote-smoke: TEST_PATTERN := *smoke*
 
-# Remote append-only audit witness. Uses its own container, network and
-# credentials so it never touches the Pages database project.
-REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts
+# Remote append-only audit witness plus the migration Job probe witness. Each
+# uses its own container, network, database and role names so it never touches
+# the Pages database project or the other live-DB files.
+REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts apps/remote/tests/migration-job-pg.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 REMOTE_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
 

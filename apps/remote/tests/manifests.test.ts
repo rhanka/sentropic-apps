@@ -218,6 +218,24 @@ test('the platform request stages the complete required edge rule list for the k
   assert.ok(/9090/.test(request) && /unrouted/u.test(request), 'the request keeps 9090 and the control-health path unrouted');
 });
 
+test('the migration Job probes are executed end to end by a real-database witness', () => {
+  // The r4 D4 privilege matrix and barrier must run against a real database,
+  // not only be matched as text in the Job script.
+  const witness = new URL('./migration-job-pg.test.ts', import.meta.url);
+  assert.ok(existsSync(witness), 'the real-database Job probe witness exists');
+  const makefile = readFileSync(new URL('../Makefile', import.meta.url), 'utf8');
+  assert.ok(makefile.includes('apps/remote/tests/migration-job-pg.test.ts'),
+    'make test-remote-db runs the Job probe witness');
+  const witnessText = readFileSync(witness, 'utf8');
+  // The witness applies both reviewed files in the Job's order and executes
+  // the writer/app probes plus the barrier guard on real connections.
+  for (const marker of ['step-up-schema.sql', 'audit-schema.sql', 'reconcile_unmatched_intents',
+    'remote_purge_expired_stepup_jtis', "payload->>'reason' = 'reconciled-no-outcome'",
+    'reconciliation caller rejected']) {
+    assert.ok(witnessText.includes(marker), 'the witness covers ' + marker);
+  }
+});
+
 test('the migration Job is the single executable owner of both reviewed SQL files', () => {
   const sql = new URL('../deploy/sql/', import.meta.url);
   // Both reviewed files are carried in deploy/sql: the step-up /
