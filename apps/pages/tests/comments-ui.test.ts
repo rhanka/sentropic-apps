@@ -68,12 +68,15 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     const sign = (sub: string) => signIn(call, (u) => idp.authorize(u, { claims: { sub, name: sub, email: `${sub}@example.test` } }));
     const owner = await sign('owner');
     const commenter = await sign('commenter');
+    const viewer = await sign('viewer');
 
     // Publish a page with one anchorable block; the raw host injects the reader agent.
     const { artifactId, post } = await publishAndRead(call, owner, pageHtml, commentedHtml);
     assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'commenter@example.test', role: 'commenter' })).status, 204);
+    assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'viewer@example.test', role: 'viewer' })).status, 204);
     // The commenter is a consenting reader of the published page.
     await readPublishedPage(call, commenter, artifactId, { grantConsent: true, expectedHtml: commentedHtml });
+    await readPublishedPage(call, viewer, artifactId, { grantConsent: true, expectedHtml: commentedHtml });
 
     // CPf3 witness, before any human submit: no comment row exists.
     const payloadsOf = async (kind: string) =>
@@ -109,13 +112,15 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     await composer.getByRole('textbox').fill('Great heading');
     await composer.getByRole('button', { name: 'Comment', exact: true }).click();
     await pin.waitFor({ timeout: 30_000 });
+    // The thread pins exactly its heading block.
+    assert.equal(await pin.count(), 1);
 
     // Display after a full reload: the thread is listed from the mount and pinned on its block.
     await page.reload();
     await heading.waitFor({ timeout: 30_000 });
     await pin.waitFor({ timeout: 30_000 });
 
-    // Open the thread panel on the pin, then close (archive) and reopen (restore) it.
+    // Open the thread panel on the pin, then close (archive) it.
     // The buttons flip optimistically, so wait on the actual lifecycle POST answers.
     const lifecycleAnswer = (action: string) => page.waitForResponse((response) => {
       const url = new URL(response.url());
@@ -128,20 +133,73 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     await page.getByRole('button', { name: 'Resolve', exact: true }).first().click();
     assert.equal((await answer).status(), 200);
     await page.getByRole('button', { name: 'Reopen', exact: true }).first().waitFor({ timeout: 15_000 });
+
+    // B1: after a full reload the closed thread still reads closed, and reopen
+    // works against the server-reconstructed head (no stale expected: creation).
+    await page.reload();
+    await heading.waitFor({ timeout: 30_000 });
+    await pin.waitFor({ timeout: 30_000 });
+    await pin.click();
+    await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Reopen', exact: true }).first().waitFor({ timeout: 15_000 });
     answer = lifecycleAnswer('restore');
     await page.getByRole('button', { name: 'Reopen', exact: true }).first().click();
     assert.equal((await answer).status(), 200);
     await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
 
-    // Framecheck evidence: create (3 posts), close and reopen (2 lifecycle posts), all 200, no 5xx anywhere.
+    // Reply leg: the reply composer posts against the listing heads and the
+    // reply renders from the mount.
+    const replyBox = page.getByLabel('Reply to thread');
+    await replyBox.fill('Second thought');
+    await page.getByRole('button', { name: 'Reply', exact: true }).click();
+    await page.getByText('Second thought').waitFor({ timeout: 15_000 });
+
+    // B2 at 360 px: after a reload the panel never auto-opens as a modal
+    // sheet; the reader opens it from the pin instead.
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.reload();
+    await heading.waitFor({ timeout: 30_000 });
+    await pin.waitFor({ timeout: 30_000 });
+    assert.equal(await page.getByText('Great heading').count(), 0);
+    await pin.click();
+    await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+    await page.getByText('Second thought').waitFor({ timeout: 15_000 });
+
+    // Failure leg: an oversized reply never posts; the message names the real
+    // 8 Kio limit and the draft is preserved.
+    const postsBeforeOversize = commentPosts.length;
+    await replyBox.fill('x'.repeat(9000));
+    await page.getByRole('button', { name: 'Reply', exact: true }).click();
+    await page.getByText('The comment exceeds the 8 KiB limit.').waitFor({ timeout: 15_000 });
+    assert.equal(await replyBox.inputValue(), 'x'.repeat(9000));
+    assert.equal(commentPosts.length, postsBeforeOversize);
+
+    // M1: a read-only viewer sees the threads but gets no composer and no
+    // Resolve/Reopen/Reply actions.
+    const viewerPage = await openPagesBrowser(t, address.port, viewer);
+    const viewerHeading = viewerPage.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+    const viewerPin = viewerPage.locator('button.st-review-pin').first();
+    await viewerPage.goto(`${site}/p/${artifactId}`);
+    await viewerHeading.waitFor({ timeout: 30_000 });
+    await viewerPin.waitFor({ timeout: 30_000 });
+    assert.equal(await viewerPage.getByRole('button', { name: 'Add comment' }).count(), 0);
+    await viewerPin.click();
+    await viewerPage.getByText('Great heading').waitFor({ timeout: 15_000 });
+    await viewerPage.getByText('Second thought').waitFor({ timeout: 15_000 });
+    assert.equal(await viewerPage.getByRole('button', { name: 'Resolve', exact: true }).count(), 0);
+    assert.equal(await viewerPage.getByRole('button', { name: 'Reopen', exact: true }).count(), 0);
+    assert.equal(await viewerPage.getByLabel('Reply to thread').count(), 0);
+
+    // Framecheck evidence: create (3 posts), close and reopen (2 lifecycle
+    // posts), one reply (1 post), all 200, no 5xx anywhere.
     assert.deepEqual(serverErrors, []);
     const tails = commentPosts.map(({ path }) => path.slice(`/api/comments/${artifactId}`.length)).sort();
-    assert.deepEqual(tails, ['/', '/annotations', '/threads', `/threads/${commentThreadOf(commentPosts)}/lifecycle`,
+    assert.deepEqual(tails, ['/', '/', '/annotations', '/threads', `/threads/${commentThreadOf(commentPosts)}/lifecycle`,
       `/threads/${commentThreadOf(commentPosts)}/lifecycle`].sort());
-    assert.ok(commentPosts.length === 5 && commentPosts.every(({ status }) => status === 200),
+    assert.ok(commentPosts.length === 6 && commentPosts.every(({ status }) => status === 200),
       JSON.stringify(commentPosts));
-    // CPf3 witness, after exactly one human submit: one comment row, one pin, one thread, two lifecycle events.
-    assert.equal(await payloadsOf('comment-revision'), 1);
+    // CPf3 witness, after two human submits: two comments, one pin, one thread, two lifecycle events.
+    assert.equal(await payloadsOf('comment-revision'), 2);
     assert.equal(await payloadsOf('annotation-revision'), 1);
     assert.equal(await payloadsOf('thread-structure-revision'), 1);
     assert.equal(await payloadsOf('lifecycle-event'), 2);

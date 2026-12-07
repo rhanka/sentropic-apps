@@ -9,7 +9,7 @@ import selfsigned from 'selfsigned';
 import { browserOptions } from '../static-page/browser.ts';
 import { rawBase, site } from './server-http.ts';
 
-export async function openPagesBrowser(t: TestContext, port: number, session: string) {
+export async function openPagesBrowser(t: TestContext, port: number, session: string, viewport?: { width: number; height: number }) {
   const cert = await selfsigned.generate([{ name: 'commonName', value: rawBase }], { keySize: 2048 });
   const proxy = createServer({ key: cert.private, cert: cert.cert }, (req, res) => {
     const upstream = request({ hostname: '127.0.0.1', port, path: req.url, method: req.method, headers: req.headers }, (response) => {
@@ -37,7 +37,7 @@ export async function openPagesBrowser(t: TestContext, port: number, session: st
   const browser = await chromium.launch({ ...options, args: [...options.args ?? [], '--no-proxy-server',
     `--host-resolver-rules=MAP ${rawBase} ${target}, MAP *.${rawBase} ${target}`] });
   t.after(() => browser.close());
-  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, ...(viewport ? { viewport } : {}) });
   const [name, value] = session.split('=');
   await context.addCookies([{ name, value, url: site + '/', secure: true, httpOnly: true }]);
   const page = await context.newPage();
