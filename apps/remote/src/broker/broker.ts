@@ -1394,30 +1394,16 @@ export class RemoteBroker {
       this.#refuseControl(channel, 'refused-step-up-required', reason);
       return;
     }
-    const needsStepUp = this.#stepUpGate !== undefined && grant === undefined;
-    if (!needsStepUp) {
-      // `acquire-execute`: init + a valid grant on this exact connection + a
-      // computed valid per-lease deadline. Still no existing lease required.
-      const exec = evaluateAcquireExecute(init, {
-        hasGrant: true,
-        ...(leaseExpiresAtMs !== undefined ? { leaseExpiresAtMs } : {}),
-      });
-      if (!exec.ok) {
-        this.#refuseControl(channel, 'refused-step-up-required', this.#refusalReason(exec));
-        return;
-      }
-    }
-
+    // r4 §2.4 / SAT-01: a retry carrying an `acquireChallengeId` is NEVER
+    // treated as an ordinary grant-backed acquire — an unknown, consumed or
+    // cancelled challenge is refused even when this connection already holds
+    // a grant. The challenge path is therefore resolved before the
+    // grant/execute split.
+    const suppliedId = typeof record.acquireChallengeId === 'string' && record.acquireChallengeId.length > 0
+      ? record.acquireChallengeId
+      : undefined;
     let ceremony: CeremonyRecord | undefined;
-    if (needsStepUp) {
-      const suppliedId = typeof record.acquireChallengeId === 'string' && record.acquireChallengeId.length > 0
-        ? record.acquireChallengeId
-        : undefined;
-      if (!suppliedId) {
-        const fresh = this.#issueAcquireCeremony(browser, terminal);
-        this.#refuseControl(channel, 'refused-step-up-required', 'step-up-required', fresh);
-        return;
-      }
+    if (suppliedId !== undefined) {
       const live = browser.ceremony;
       if (!live || live.id !== suppliedId || live.state === 'consumed' || live.state === 'cancelled') {
         const fresh = this.#issueAcquireCeremony(browser, terminal);
@@ -1447,6 +1433,26 @@ export class RemoteBroker {
       // before any await, so concurrent retries cannot share one challenge.
       live.state = 'checking';
       ceremony = live;
+    }
+
+    const needsStepUp = ceremony === undefined && this.#stepUpGate !== undefined && grant === undefined;
+    if (needsStepUp) {
+      // `acquire-init` without a proof: mint the challenge, no grant, no lease.
+      const fresh = this.#issueAcquireCeremony(browser, terminal);
+      this.#refuseControl(channel, 'refused-step-up-required', 'step-up-required', fresh);
+      return;
+    }
+    if (ceremony === undefined) {
+      // `acquire-execute`: init + a valid grant on this exact connection + a
+      // computed valid per-lease deadline. Still no existing lease required.
+      const exec = evaluateAcquireExecute(init, {
+        hasGrant: true,
+        ...(leaseExpiresAtMs !== undefined ? { leaseExpiresAtMs } : {}),
+      });
+      if (!exec.ok) {
+        this.#refuseControl(channel, 'refused-step-up-required', this.#refusalReason(exec));
+        return;
+      }
     }
 
     // Resolve the grant source once, before the audit wait, so the recheck is
@@ -1559,10 +1565,13 @@ export class RemoteBroker {
 
     const pending = () => {
       // r4 M2: proof not yet available — restore `started`, retain the SAME
-      // challenge, reply `step-up-pending`; nothing was consumed.
+      // challenge, reply `step-up-pending`; nothing was consumed. Liveness is
+      // captured BEFORE the reservation is released, because `isStillLive`
+      // reads the very flags cleared below.
+      const live = isStillLive();
       if (ceremony && browser.ceremony === ceremony && ceremony.state === 'checking') ceremony.state = 'started';
       channel.acquireChecking = undefined;
-      if (isStillLive() && ceremony) {
+      if (live && ceremony) {
         this.#sendChannel(channel, {
           t: 'term.ctl.state', ch: channel.ch, sid: channel.sid, ...channel.identity!,
           state: stepUpPendingState, acquireChallengeId: ceremony.id, expiresAtMs: ceremony.expiresAtMs,
@@ -1576,9 +1585,12 @@ export class RemoteBroker {
     };
 
     const fail = (reason: ControlRefusalReason, includeFreshChallenge = false) => {
+      // Capture liveness BEFORE cancelling the reservation — `isStillLive`
+      // requires the reservation to still be held.
+      const live = isStillLive();
       if (ceremony && browser.ceremony === ceremony && ceremony.state === 'checking') ceremony.state = 'cancelled';
       channel.acquireChecking = undefined;
-      if (isStillLive()) {
+      if (live) {
         const fresh = includeFreshChallenge
           ? this.#issueAcquireCeremony(browser, {
             sid: channel.sid, generation: record.generation, incarnation: record.incarnation,
