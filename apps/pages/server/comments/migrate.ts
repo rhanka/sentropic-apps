@@ -58,17 +58,14 @@ const hostJournalEntries = (): LedgerEntry[] => HOST_JOURNAL_FILES.map((filename
   sql: readFileSync(new URL(`../v1/migrations/${filename}`, import.meta.url), 'utf8'),
 }));
 
-async function ensureCommentsHostMigrations(session: PgSession): Promise<void> {
-  await session.execute({
-    text: readFileSync(new URL('../v1/migrations/0001_ledger.sql', import.meta.url), 'utf8'),
-    values: [],
-  });
-  for (const statement of buildInstallStatements('pages_app', hostJournalEntries())) {
+async function ensureCommentsHostMigrations(session: PgSession, ledgerSql: string, journal: LedgerEntry[]): Promise<void> {
+  await session.execute({ text: ledgerSql, values: [] });
+  for (const statement of buildInstallStatements('pages_app', journal)) {
     await session.execute({ text: statement, values: [] });
   }
 }
 
-export async function applyCommentsMigrations(driver: InjectedPgDriver, deadlineMs = 30000): Promise<void> {
+async function applyCommentsMigrationsOnce(driver: InjectedPgDriver, deadlineMs: number): Promise<void> {
   const assets = await loadPgAssets({ comments: true });
   const history: PgHostHistory = {
     read: async (session) => {
@@ -78,9 +75,35 @@ export async function applyCommentsMigrations(driver: InjectedPgDriver, deadline
     complete: (session, receipt) => appendReceipt(asHost(session), receipt),
   };
   const host = commentsHostIdentity();
+  // Read the migration files before entering the transaction, so the
+  // advisory-locked section holds no filesystem latency.
+  const ledgerSql = readFileSync(new URL('../v1/migrations/0001_ledger.sql', import.meta.url), 'utf8');
+  const journal = hostJournalEntries();
   await driver.transaction({ isolation: 'serializable', readOnly: false, deadlineMs }, async (session) => {
     await session.execute({ text: `SELECT pg_advisory_xact_lock(hashtext('pages_app/pages_app'))`, values: [] });
-    await ensureCommentsHostMigrations(session);
+    await ensureCommentsHostMigrations(session, ledgerSql, journal);
     await applyPgMigrations(session, COMMENTS_LAYOUT, assets, history, host);
   });
+}
+
+// Two pods first-opening an unhealed database at once race on the advisory
+// lock: under serializable isolation the loser's snapshot is taken before the
+// winner commits, so its ledger write aborts (unique violation, serialization
+// failure, duplicate object) or its lock wait is cancelled on deadline. Each
+// retry runs the whole apply in a fresh transaction whose snapshot is taken
+// after the winner committed, so it sees the healed rows and skips.
+const HEAL_ATTEMPTS = 3;
+const HEAL_RETRY_CODES = new Set(['23505', '40001', '42710', '57014']);
+
+export async function applyCommentsMigrations(driver: InjectedPgDriver, deadlineMs = 30000): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await applyCommentsMigrationsOnce(driver, deadlineMs);
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      const retryable = (code !== undefined && HEAL_RETRY_CODES.has(code)) ||
+        (error instanceof Error && error.message === 'Pages comments transaction deadline expired');
+      if (!retryable || attempt >= HEAL_ATTEMPTS) throw error;
+    }
+  }
 }

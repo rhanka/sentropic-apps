@@ -115,19 +115,25 @@ export function openPagesComments<Actor>(
   }
   const { capabilities, resolver, decisions } = ports;
   const secret = cursorSecret(env.COMMENTS_CURSOR_KEY);
-  const { driver, close } = createCommentsPgDriver(env.DATABASE_URL);
+  const { driver, close, withAdvisoryLock } = createCommentsPgDriver(env.DATABASE_URL);
   async function initialize(): Promise<OpenedComments> {
-    // The v1 deploy's migration job applies the pages_app journal but not the
-    // cluster-mesh comments assets; apply them here (idempotent, advisory-
-    // locked) so the storage open below never refuses on a fresh database.
-    await applyCommentsMigrations(driver);
-    const storageRoot = await createCommentsPostgresStorage({
-      driver, layout: COMMENTS_LAYOUT, cursorSecret: secret, history: commentsHostHistory(), domainClock,
-      services: { capacity: COMMENTS_CAPACITY, capabilities, resolver, decisions, clock },
+    // Serialize the whole first open between pods: a session advisory lock
+    // taken before any transaction, so a second pod waits here instead of
+    // racing the heal (stale serializable snapshot) and the storage open
+    // (module-record lock contention) of the first.
+    return withAdvisoryLock('pages/comments-open', async () => {
+      // The v1 deploy's migration job applies the pages_app journal but not the
+      // cluster-mesh comments assets; apply them here (idempotent, advisory-
+      // locked) so the storage open below never refuses on a fresh database.
+      await applyCommentsMigrations(driver);
+      const storageRoot = await createCommentsPostgresStorage({
+        driver, layout: COMMENTS_LAYOUT, cursorSecret: secret, history: commentsHostHistory(), domainClock,
+        services: { capacity: COMMENTS_CAPACITY, capabilities, resolver, decisions, clock },
+      });
+      const module = createCommentsModule({ storage: storageRoot.adapter(), capacity: COMMENTS_CAPACITY });
+      const router = createCanonicalCommentsRouter({ store: module.store, capabilities, resolver, decisions }, { capacity: COMMENTS_CAPACITY });
+      return { storageRoot, module, router, fetch: (grant, request) => module.withContext(grant, async () => router.fetch(request)) };
     });
-    const module = createCommentsModule({ storage: storageRoot.adapter(), capacity: COMMENTS_CAPACITY });
-    const router = createCanonicalCommentsRouter({ store: module.store, capabilities, resolver, decisions }, { capacity: COMMENTS_CAPACITY });
-    return { storageRoot, module, router, fetch: (grant, request) => module.withContext(grant, async () => router.fetch(request)) };
   }
   let opened: Promise<OpenedComments> | undefined;
   function open() {
