@@ -465,15 +465,24 @@ test('SAT-06: write-ahead audit outage fails mutating ops closed, releases lease
   assert.ok(acquireRefusal && acquireRefusal.t === 'term.ctl.state' && acquireRefusal.reason === 'audit-unavailable');
   assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length, 1);
 
-  // 4. Audit recovers -> re-acquire -> resize fails closed when audit breaks again -> release still works.
+  // 4. Audit recovers -> r4 §4.3.5 M8: the outage TRANSITION invalidated the
+  // connection grant and audit recovery does not restore it, so a re-acquire
+  // mints a FRESH ceremony (nothing is forwarded until a new proof is consumed),
+  // then resize fails closed when audit breaks again -> release still works.
   h.setAuditMode('ok');
   h.broker.resetAuditHealthy();
+  const acquireForwardsBefore = h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length;
   a.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
   await new Promise((r) => setTimeout(r, 15));
-  h.trunk.receive({
-    t: 'term.ctl.state', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
-    state: 'granted', epoch: 2,
-  });
+  const freshChal = a.frames.findLast((f) => f.t === 'term.ctl.state' && f.state === 'refused-step-up-required');
+  assert.ok(freshChal && freshChal.t === 'term.ctl.state' && freshChal.acquireChallengeId, 'a fresh ceremony is issued');
+  assert.notEqual(freshChal.acquireChallengeId, undefined);
+  assert.equal(
+    h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length,
+    acquireForwardsBefore,
+    'the invalidated grant is not resurrected: zero new acquire forwarded',
+  );
+  await h.acquireWithStepUp(a, trunkCh, jti2, 2);
   h.setAuditMode('throw');
   a.conn.receive({ t: 'term.resize', ch: 2, sid: 'sess-1', cols: 120, rows: 40 });
   await new Promise((r) => setTimeout(r, 15));

@@ -12,11 +12,13 @@ import {
   createMondayRemoteRuntime,
   readMondayServerConfig,
 } from '../src/main.ts';
+import type { BrokerGeneration, BrokerGenerationState } from '../src/server/broker-generation.ts';
 import { InMemoryControlStateStore } from '../src/server/control-state-store.ts';
 import { canonicalBytes, encodeRecord, FrameDecoder } from '../src/server/jcs-wire.ts';
 import type { SiteLoginBackend } from '../src/server/site-login-adapter.ts';
 import { PgStepUpJtiStore, stepUpJtiConsumeSql, stepUpJtiSchemaCheckSql } from '../src/server/step-up.ts';
 import type { StepUpProof, StepUpProofSource } from '../src/server/step-up.ts';
+import { passkeyFreshAcr } from '../src/ports/remote.ts';
 import { Clock } from './fixtures/broker/scenario.ts';
 import { preprodConfig } from './fixtures/config/activation.ts';
 
@@ -58,6 +60,54 @@ const readyProofSource: StepUpProofSource = {
   isAvailable: () => true,
   readProof: async () => null,
 };
+
+/**
+ * r4 §4.3.9: a runtime without PostgreSQL cannot claim a broker generation,
+ * and an unclaimed generation keeps `/trunk/v1` closed. Tests that drive a
+ * live trunk inject this claimed, barrier-complete stand-in.
+ */
+function fakeClaimedBrokerGeneration(clock: Clock): BrokerGeneration {
+  const state = (): BrokerGenerationState => ({
+    confirmed: true,
+    brokerGeneration: 1,
+    bootId: 'boot-test',
+    runState: 'running',
+    recoveryRequiredAtBoot: false,
+    confirmedAgeMs: 0,
+    superseded: false,
+    stateGeneration: 1,
+    fencedThroughGeneration: 0,
+    authorityExpiresAtMs: clock.now() + 6_000,
+    authorityBootDeadline: null,
+    barrierPending: false,
+    barrierComplete: true,
+    clockUnqualified: false,
+  });
+  return {
+    claim: async () => ({
+      kind: 'claimed',
+      claim: {
+        brokerGeneration: 1,
+        bootId: 'boot-test',
+        recoveryRequired: false,
+        killed: false,
+        quarantined: false,
+        revokedNodeFingerprints: [],
+        stateGeneration: 1,
+        fencedThroughGeneration: 0,
+      },
+    }),
+    start: () => {},
+    isConfirmed: () => true,
+    authorityValid: () => true,
+    barrierComplete: () => true,
+    checkClockContinuity: () => true,
+    state,
+    markCleanStop: async () => true,
+    stop: () => {},
+    close: async () => {},
+  };
+}
 
 test('should enforce mandatory REMOTE_V1_EXPIRES_AT within 14 days, reject calendar rollover and http audit, and require Ed25519', () => {
   const config = readMondayServerConfig(mondayEnv(), {
@@ -335,7 +385,10 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
   const cookie = '__Host-remote_session=owner-tok';
   let auditMode: 'ok' | 'hang' | 'down' = 'ok';
   const consumed = new Set<string>();
-  const proofs = new Map<string, StepUpProof>();
+  // r4 §2.4: the targetId is server-derived (`${meshId}:${connectionId}:${acquireChallengeId}`)
+  // and never travels on the wire, so the fake IdP mints the proof for whatever
+  // target the broker asks about once the ceremony is armed.
+  let armedProof: Omit<StepUpProof, 'targetId'> | null = null;
 
   const auditSink = new AuditPgSink<BrokerReceipt>({
     now: () => clock.now(),
@@ -390,11 +443,18 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
     },
     stepUpProofSource: {
       isAvailable: () => true,
-      readProof: async (req) => proofs.get(req.targetId) ?? null,
+      readProof: async (req) => (armedProof ? { ...armedProof, targetId: req.targetId } : null),
     },
     auditSink,
     stepUpJtiStore: jtiStore,
     controlStateStore: new InMemoryControlStateStore({ now: () => clock.now() }),
+    brokerGeneration: fakeClaimedBrokerGeneration(clock),
+    // r4 §4.3.2 M5: the host clocksource (often `tsc`) is deliberately not a
+    // qualified source, so the Linux adapter refuses to sample and the data
+    // plane would fail closed. Inject an explicitly verified qualified clock.
+    qualifiedClock: {
+      sample: () => ({ bootTimeMs: 1_000, utcMs: clock.now(), utcErrorBoundMs: 10 }),
+    },
     termInBatchMs: 0,
     auditTimeoutMs: 30,
     host: '127.0.0.1',
@@ -444,11 +504,12 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
     serverTime: hello.serverTime,
     nodeId: 'ws-1',
     enrolmentRef: 'remote-pinned-node',
-    protocolVersions: [1],
+    protocolVersions: [1, 2],
     clientTime: hello.serverTime,
   };
   sendTrunk({
-    t: 'auth', ch: 0, nodeId: 'ws-1', enrolmentRef: 'remote-pinned-node', protocolVersions: [1],
+    // r4 §4.3.9: the trunk must negotiate protocol revision 2 (authority support).
+    t: 'auth', ch: 0, nodeId: 'ws-1', enrolmentRef: 'remote-pinned-node', protocolVersions: [1, 2],
     clientTime: hello.serverTime, signature: sign(null, canonicalBytes(authPayload), ed25519.privateKey).toString('base64'),
   });
   const stateBegin = await waitTrunk((r) => r.t === 'state.begin');
@@ -490,6 +551,8 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
     rows: [{
       sid: 'sess-1', name: 'main', workspaceLabel: 'repo', cliHost: 'claude',
       workStatus: 'idle', terminalHost: 'h2a', updatedAt: '2026-12-07T12:00:00.000Z', operable: true,
+      // r4 §4.3.4: the SHARED predicate requires the exact current identity.
+      generation: 1, incarnation: 'inc-1',
     }],
   });
   sendTrunk({ t: 'cat.snapshot.end', ch: 1, catSeq: 2, nodeId: 'ws-1', snapId: 's1', partCount: 1, totalRows: 1, truncatedRows: 0 });
@@ -505,22 +568,26 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
 
   sendBrowser({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
   const chal = await waitBrowser((r) => r.t === 'term.ctl.state' && r.state === 'refused-step-up-required');
-  proofs.set(String(chal.stepUpTargetId), {
+  armedProof = {
     jti: '11111111-2222-4333-8444-555555555599',
     siteSessionId: 'site-1',
     userId: 'owner-sub',
     purpose: 'operate-acquire',
-    targetId: String(chal.stepUpTargetId),
     expiresAtMs: clock.now() + 300_000,
     authorizationExpiresAtMs: clock.now() + 3_600_000,
-  });
+    // SAT-03: the exact fresh-passkey ACR plus hwk/user/mfa AMR are mandatory.
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(clock.now() / 1000),
+    issuedAtMs: clock.now(),
+  };
   sendBrowser({
     t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
     action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
   });
   await waitTrunk((r) => r.t === 'term.ctl' && r.action === 'acquire');
   sendTrunk({ t: 'term.ctl.state', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1', state: 'granted', epoch: 1 });
-  await waitBrowser((r) => r.t === 'term.ctl.state' && r.state === 'granted');
+  await waitBrowser((r) => r.t === "term.ctl.state" && r.state === "granted");
 
   // Trigger a write-ahead audit hang (> 30 ms) while AuditPgSink's readiness cache is still warm!
   auditMode = 'hang';
@@ -528,16 +595,38 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
     t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
     epoch: 1, inSeq: 1, ackThrough: 0, origin: 'user', dataB64: Buffer.from('a').toString('base64'),
   });
-  const refusal = await waitBrowser((r) => r.t === 'term.in.ack' && r.reason === 'audit-unavailable');
+  const refusal = await waitBrowser((r) => r.t === "term.in.ack" && r.reason === "audit-unavailable");
   assert.equal(refusal.result, 'refused');
-  // /readyz MUST flip to 503 immediately without waiting 10 s for the readiness cache!
-  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 503);
+  // r4 §3.5 D6: an audit failure never removes the emergency plane from the
+  // Service — /readyz stays 200 (listener valid, neither draining nor
+  // superseded); the outage is reported on /startupz (503) and
+  // /healthz/control (`audit: false`) without waiting for the 10 s cache.
+  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 200);
+  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/startupz`)).status, 503);
+  const controlDown = await (await fetch(`http://127.0.0.1:${ports.healthPort}/healthz/control`)).json() as { audit: boolean };
+  assert.equal(controlDown.audit, false);
 
-  // When AuditPgSink recovers after the 10 s probe cache expires, /readyz MUST recover to 200
-  // and allow subsequent re-acquire without restarting the pod!
+  // When AuditPgSink recovers after the 10 s probe cache expires, /startupz
+  // and /healthz/control report healthy again; /readyz never left 200.
   auditMode = 'ok';
   clock.advance(10_000);
   assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 200);
+  assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/startupz`)).status, 200);
+  const controlUp = await (await fetch(`http://127.0.0.1:${ports.healthPort}/healthz/control`)).json() as { audit: boolean };
+  assert.equal(controlUp.audit, true);
+  // r4 §4.3.5 / §4.3.8 M8: the transition into audit-unavailable invalidated the
+  // connection grant, and audit recovery does NOT restore it. A re-acquire now
+  // mints a FRESH ceremony (new challenge) and forwards nothing to the trunk.
+  const forwardedBefore = trunkReceived.filter((r) => r.t === 'term.ctl' && r.action === 'acquire').length;
   sendBrowser({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
-  await waitTrunk((r) => r.t === 'term.ctl' && r.action === 'acquire' && Number(r.s) > Number(openFrame.s) + 2);
+  const fresh = await waitBrowser((r) =>
+    r.t === 'term.ctl.state' && r.state === 'refused-step-up-required' &&
+    typeof r.acquireChallengeId === 'string' && r.acquireChallengeId !== chal.acquireChallengeId);
+  assert.ok(fresh.acquireChallengeId, 'a fresh ceremony is issued, the spent grant is not resurrected');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(
+    trunkReceived.filter((r) => r.t === 'term.ctl' && r.action === 'acquire').length,
+    forwardedBefore,
+    'zero new acquire forwarded after the audit-unavailable transition',
+  );
 });

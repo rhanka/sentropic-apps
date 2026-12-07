@@ -338,7 +338,11 @@ export class RemoteBroker {
           timeoutMs: options?.auditTimeoutMs,
           termInBatchMs: options?.termInBatchMs,
           onAuditUnavailable: () => {
-            this.releaseAllLeases('released');
+            // r4 §4.3.5 / §4.3.8 M8: the transition into audit-unavailable
+            // invalidates every grant, pending ceremony, ticket and queued
+            // forward (and releases leases). Recovery of the audit sink never
+            // restores them.
+            this.invalidateAuthorizations('audit-unavailable');
             options?.onAuditUnavailable?.();
           },
         })

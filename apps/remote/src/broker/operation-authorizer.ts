@@ -164,10 +164,13 @@ export class WriteAheadAuditGate {
   #recordHealth(ok: boolean): void {
     if (ok) {
       this.#healthy = true;
-    } else {
-      this.#healthy = false;
-      this.#onAuditUnavailable?.();
+      return;
     }
+    // r4 §4.3.5: the hook fires on the TRANSITION into audit-unavailable, not
+    // on every failed write while already unhealthy.
+    const wasHealthy = this.#healthy;
+    this.#healthy = false;
+    if (wasHealthy) this.#onAuditUnavailable?.();
   }
 }
 
