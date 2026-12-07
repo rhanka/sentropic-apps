@@ -15,6 +15,7 @@
     "typescript": "5.9.3"
   },
   "dependencies": {
+    "@sentropic/auth-hono": "^0.19.0",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0"
   }
