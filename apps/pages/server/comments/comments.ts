@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createCanonicalCommentsRouter, createCommentsModule, createCommentsPostgresStorage } from '@sentropic/cluster-mesh/comments';
 import type { CommentsReadRequest, CommentsServiceOptions } from '@sentropic/cluster-mesh/comments';
 import type { CapacityDescriptor } from '@sentropic/comments';
-import { COMMENTS_LAYOUT, commentsHostHistory } from './migrate.ts';
+import { COMMENTS_LAYOUT, applyCommentsMigrations, commentsHostHistory } from './migrate.ts';
 import { createCommentsPgDriver } from './driver.ts';
 import { ATTRIBUTION, BODY_CODEC, pageResource, validateD1Creation, type D12Ctx } from './validate-d12.ts';
 
@@ -117,6 +117,10 @@ export function openPagesComments<Actor>(
   const secret = cursorSecret(env.COMMENTS_CURSOR_KEY);
   const { driver, close } = createCommentsPgDriver(env.DATABASE_URL);
   async function initialize(): Promise<OpenedComments> {
+    // The v1 deploy's migration job applies the pages_app journal but not the
+    // cluster-mesh comments assets; apply them here (idempotent, advisory-
+    // locked) so the storage open below never refuses on a fresh database.
+    await applyCommentsMigrations(driver);
     const storageRoot = await createCommentsPostgresStorage({
       driver, layout: COMMENTS_LAYOUT, cursorSecret: secret, history: commentsHostHistory(), domainClock,
       services: { capacity: COMMENTS_CAPACITY, capabilities, resolver, decisions, clock },
