@@ -953,3 +953,52 @@ test('r4 §2.4 frozen recovery HTTP contract: challenge refused before the barri
   await broker.drain();
   clock.advance(5_000);
 });
+
+test('r4 M2 / SAT-01: polling before the callback keeps the SAME challenge pending — nothing consumed, no grant, no lease, zero forwards', async () => {
+  const h = makeBrokerHarness();
+  const a = h.connectBrowser();
+  const trunkCh = h.openChannel(a.conn)!;
+
+  // First acquire mints the challenge (acquire-init: no grant, no lease needed).
+  a.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  const chal = a.frames.findLast((f) => f.t === 'term.ctl.state' && f.state === 'refused-step-up-required');
+  assert.ok(chal && chal.t === 'term.ctl.state' && chal.acquireChallengeId);
+
+  // Poll the same challenge while no proof exists: step-up-pending, SAME id,
+  // and the challenge is NOT consumed — repeated polls behave identically.
+  for (let i = 0; i < 3; i++) {
+    a.conn.receive({
+      t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+      action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const pending = a.frames.findLast((f) => f.t === 'term.ctl.state' && f.state === 'step-up-pending');
+    assert.ok(pending && pending.t === 'term.ctl.state',
+      'poll ' + i + ' answers step-up-pending; last frames: ' + JSON.stringify(a.frames.slice(-3)));
+    assert.equal(pending.acquireChallengeId, chal.acquireChallengeId, 'the same challenge survives polling');
+  }
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length, 0,
+    'no acquire is forwarded while the proof is pending');
+  assert.equal(a.frames.some((f) => f.t === 'term.ctl.state' && f.state === 'granted'), false, 'no grant appears');
+
+  // The callback completes: exactly one consumption succeeds and one grant is installed.
+  await h.acquireWithStepUp(a, trunkCh, jti1, 1);
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length, 1);
+  assert.equal(a.frames.findLast((f) => f.t === 'term.ctl.state' && f.state === 'granted')?.state, 'granted');
+
+  // Replaying the spent challenge is refused even though the connection now holds a grant.
+  a.conn.receive({
+    t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  const replay = a.frames.findLast((f) => f.t === 'term.ctl.state');
+  assert.ok(replay && replay.t === 'term.ctl.state');
+  assert.notEqual(replay.state, 'granted');
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length, 1,
+    'the spent challenge never forwards again');
+
+  const drained = h.broker.drain();
+  h.clock.advance(5_000);
+  await drained;
+});
