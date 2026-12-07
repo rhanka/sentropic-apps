@@ -111,6 +111,7 @@ test('BLOCKER-5: a real sealed session authorizes the socket and pending proofs 
 
 test('BLOCKER-5: the live proof source composes session claims onto the library proof', async () => {
   const claims = createSessionClaimsRegistry();
+  const stepUpAuthTime = Math.floor(nowMs / 1000);
   const libraryProof = {
     jti: randomUUID(),
     purpose: 'operate-acquire' as const,
@@ -119,7 +120,7 @@ test('BLOCKER-5: the live proof source composes session claims onto the library 
     userId: 'owner-sub',
     client: 'remote-preprod',
     tenantId: 'sentropic',
-    authTime: Math.floor(nowMs / 1000),
+    authTime: stepUpAuthTime,
     expiresAt: nowMs + 300_000,
   };
   const stubHandle = { peekStepUpProof: () => libraryProof };
@@ -134,9 +135,9 @@ test('BLOCKER-5: the live proof source composes session claims onto the library 
     emailVerified: true,
     acr: passkeyFreshAcr,
     amr: ['hwk', 'user', 'mfa'],
-    authTime: Math.floor(nowMs / 1000),
+    authTime: stepUpAuthTime - 600,
     loginJti: 'login-jti-1',
-    issuedAt: nowMs,
+    issuedAt: nowMs - 600_000,
     expiresAt: nowMs + 8 * 60 * 60_000,
   });
   const proof = await source.readProof({
@@ -149,12 +150,16 @@ test('BLOCKER-5: the live proof source composes session claims onto the library 
   assert.ok(proof);
   assert.equal(proof?.acr, passkeyFreshAcr);
   assert.deepEqual(proof?.amr, ['hwk', 'user', 'mfa']);
-  assert.equal(proof?.authTime, Math.floor(nowMs / 1000));
-  assert.equal(proof?.issuedAtMs, nowMs);
+  // NEW-BLOCKER-1: the step-up's own auth_time, not the login one.
+  assert.equal(proof?.authTime, stepUpAuthTime);
+  assert.notEqual(proof?.authTime, stepUpAuthTime - 600);
+  // No login-issued bound and no copied binding: the gate grants exactly the
+  // server-derived request binding.
+  assert.equal(proof?.issuedAtMs, undefined);
+  assert.equal(proof?.binding, undefined);
   assert.equal(proof?.loginJti, 'login-jti-1');
   assert.equal(proof?.meshId, 'remote-preprod');
   assert.equal(proof?.tenantId, 'sentropic');
-  assert.deepEqual(proof?.binding, { kind: 'connection', value: 'conn-1' });
 });
 
 test('BLOCKER-5: a seen-but-vanished proof stays pending until expiry, then surfaces', async () => {
@@ -234,6 +239,127 @@ test('BLOCKER-5: the gate refuses an expired composed proof (no pending forever)
     purpose: 'operate-acquire',
     targetId: 't',
     binding: { kind: 'connection', value: 'c' },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'step-up-expired');
+});
+
+test('NEW-BLOCKER-1: a step-up ten minutes after login succeeds on the step-up auth_time', async () => {
+  const loginAuthTime = Math.floor(nowMs / 1000) - 600;
+  const stepUpAuthTime = Math.floor(nowMs / 1000);
+  const jti = randomUUID();
+  const claims = createSessionClaimsRegistry();
+  claims.note({
+    siteSessionId: 'sess-live-1',
+    site: 'remote',
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    userId: 'owner-sub',
+    email: '',
+    emailVerified: true,
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: loginAuthTime,
+    loginJti: 'login-jti-1',
+    issuedAt: nowMs - 600_000,
+    expiresAt: nowMs + 8 * 60 * 60_000,
+  });
+  const live = {
+    jti,
+    purpose: 'operate-acquire' as const,
+    targetId: 'remote-preprod:conn-1:chal-1',
+    siteSessionId: 'sess-live-1',
+    userId: 'owner-sub',
+    client: 'remote-preprod',
+    tenantId: 'sentropic',
+    authTime: stepUpAuthTime,
+    expiresAt: nowMs + 300_000,
+  };
+  const source = createLibraryProofSource(
+    { peekStepUpProof: () => live },
+    claims,
+    { now: () => nowMs },
+  );
+  const consumed = new Set<string>();
+  const gate = createStepUpGate({
+    proofSource: source,
+    jtiStore: {
+      consumeOnce: async (candidate: string) => {
+        if (consumed.has(candidate)) return false;
+        consumed.add(candidate);
+        return true;
+      },
+      isReady: () => true,
+    },
+    clock: { now: () => nowMs, schedule: () => () => {} },
+  });
+  const request = {
+    siteSessionId: 'sess-live-1',
+    userId: 'owner-sub',
+    purpose: 'operate-acquire' as const,
+    targetId: 'remote-preprod:conn-1:chal-1',
+    binding: { kind: 'connection' as const, value: 'conn-1' },
+    meshId: 'remote-preprod' as const,
+    tenantId: 'sentropic' as const,
+    loginJti: 'login-jti-1',
+  };
+  const first = await gate.consumeStepUpProof(request);
+  assert.equal(first.ok, true, 'fresh step-up ten minutes after login must succeed');
+  // A replayed proof (same jti) fails single-use, even though the step-up
+  // auth_time is still fresh.
+  const replay = await gate.consumeStepUpProof(request);
+  assert.equal(replay.ok, false);
+  assert.equal(replay.reason, 'step-up-already-consumed');
+});
+
+test('NEW-BLOCKER-1: a stale step-up auth_time is refused even with a fresh login', async () => {
+  const staleAuthTime = Math.floor(nowMs / 1000) - 600;
+  const claims = createSessionClaimsRegistry();
+  claims.note({
+    siteSessionId: 'sess-live-1',
+    site: 'remote',
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    userId: 'owner-sub',
+    email: '',
+    emailVerified: true,
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(nowMs / 1000),
+    loginJti: 'login-jti-1',
+    issuedAt: nowMs,
+    expiresAt: nowMs + 8 * 60 * 60_000,
+  });
+  const live = {
+    jti: randomUUID(),
+    purpose: 'operate-acquire' as const,
+    targetId: 'remote-preprod:conn-1:chal-1',
+    siteSessionId: 'sess-live-1',
+    userId: 'owner-sub',
+    client: 'remote-preprod',
+    tenantId: 'sentropic',
+    authTime: staleAuthTime,
+    expiresAt: nowMs + 300_000,
+  };
+  const source = createLibraryProofSource(
+    { peekStepUpProof: () => live },
+    claims,
+    { now: () => nowMs },
+  );
+  const gate = createStepUpGate({
+    proofSource: source,
+    jtiStore: { consumeOnce: async () => true, isReady: () => true },
+    clock: { now: () => nowMs, schedule: () => () => {} },
+  });
+  const result = await gate.consumeStepUpProof({
+    siteSessionId: 'sess-live-1',
+    userId: 'owner-sub',
+    purpose: 'operate-acquire',
+    targetId: 'remote-preprod:conn-1:chal-1',
+    binding: { kind: 'connection', value: 'conn-1' },
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    loginJti: 'login-jti-1',
   });
   assert.equal(result.ok, false);
   assert.equal(result.reason, 'step-up-expired');

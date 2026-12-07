@@ -121,23 +121,30 @@ export function createLibraryProofSource(
       const live = handle.peekStepUpProof(request.siteSessionId);
       if (
         live &&
+        live.siteSessionId === request.siteSessionId &&
         live.userId === request.userId &&
         live.purpose === request.purpose &&
         live.targetId === request.targetId
       ) {
+        // NEW-BLOCKER-1: the step-up's own `authTime` and `tenantId` come
+        // from the live library proof (fresh passkey ceremony), never from
+        // the cached login session. `meshId`, `loginJti`, `acr`/`amr` remain
+        // session claims: the library verifies ACR/AMR at the step-up
+        // callback, and the gate's assurance check on the composed claims is
+        // a second layer, not the live-path evidence. The proof carries no
+        // binding of its own — the gate grants exactly the server-derived
+        // request binding — and no login `issuedAtMs` bound.
         const composed: StepUpProof = {
           jti: live.jti,
           siteSessionId: live.siteSessionId,
           userId: live.userId,
-          purpose: request.purpose,
-          targetId: request.targetId,
+          purpose: live.purpose,
+          targetId: live.targetId,
           expiresAtMs: live.expiresAt,
-          binding: request.binding,
           meshId: claim.meshId,
-          tenantId: claim.tenantId,
+          tenantId: live.tenantId,
           loginJti: claim.loginJti,
-          authTime: claim.authTime,
-          issuedAtMs: claim.issuedAt,
+          authTime: live.authTime,
           acr: claim.acr,
           amr: claim.amr,
         };
