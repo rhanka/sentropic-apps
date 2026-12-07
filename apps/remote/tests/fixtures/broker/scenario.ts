@@ -120,7 +120,7 @@ export function scenario(t: TestContext, clock = new Clock()) {
     assert.ok(link);
     return {
       socket,
-      receive(record: TrunkRecord) { link.receive(record); },
+      receive(record: TrunkRecord, encodedCatalogueBytes?: number) { link.receive(record, encodedCatalogueBytes); },
       catalogue() {
         link.receive({
           v: 1, ch: 1, s: 1, catSeq: 1, t: 'cat.snapshot.part', nodeId: attachment.nodeId,

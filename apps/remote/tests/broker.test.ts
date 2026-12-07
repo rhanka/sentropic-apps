@@ -313,3 +313,69 @@ test('should stop admission and input, release leases, and close both hops by th
   assert.equal(node.socket.closed, 'draining');
   assert.equal(browser.socket.closed, 'draining');
 });
+
+test('r4 §2.4 step 0 conn.state wire shape and §4.3.4 shareRevision on every forwarded session op', { timeout }, async (t) => {
+  const s = scenario(t);
+  const node = s.node();
+  const publish = (snapId: string, catSeq: number, shareRevision: string) => {
+    node.receive({
+      v: 1, ch: 1, s: catSeq, catSeq, t: 'cat.snapshot.part', nodeId: attachment.nodeId,
+      snapId, part: 0, rows: [{
+        sid: terminal.sid, operable: true, workStatus: 'working',
+        generation: terminal.generation, incarnation: terminal.incarnation, shareRevision,
+      }],
+    }, 300);
+    node.receive({
+      v: 1, ch: 1, s: catSeq + 1, catSeq: catSeq + 1, t: 'cat.snapshot.end', nodeId: attachment.nodeId,
+      snapId, partCount: 1, totalRows: 1, truncatedRows: 0,
+    }, 180);
+  };
+  const browser = await s.browser();
+  publish('s1', 1, 'rev-1');
+
+  // §2.4 step 0: conn.state travels first at connect with the complete r4 shape.
+  const connState = browser.socket.frames[0];
+  assert.equal(connState.t, 'conn.state');
+  assert.equal(connState.mode, 'full');
+  assert.equal(connState.control, 'active');
+  assert.deepEqual(connState.latches, []);
+  assert.equal(connState.controlGrant, false);
+  assert.equal(connState.persisted, true);
+  assert.ok(connState.stateGeneration === null || typeof connState.stateGeneration === 'string',
+    'stateGeneration is a decimal string or null, never a JSON number');
+  assert.equal(connState.brokerFencePending, false);
+  assert.equal(connState.recoveryAvailable, false);
+
+  browser.open();
+  const ch = node.socket.last('term.open').ch;
+  node.opened(ch);
+  browser.acquire();
+  node.receive({ t: 'term.ctl.state', ch, ...terminal, state: 'granted', epoch: 7 });
+  assert.equal(browser.socket.last('term.ctl.state').state, 'granted');
+  assert.equal(node.socket.last('term.ctl').shareRevision, 'rev-1',
+    'the forwarded acquire carries the captured current share revision');
+  browser.type(7, 1);
+  assert.equal(node.socket.last('term.in').shareRevision, 'rev-1',
+    'the forwarded input carries the captured current share revision');
+
+  // Off/on of the same incarnation publishes a FRESH share revision (never reused).
+  publish('s2', 3, 'rev-2');
+  // The old channel identity (rev-1) is stale now: mutation is refused `excluded`, zero bytes forwarded.
+  browser.type(7, 2);
+  assert.equal(browser.socket.last('term.in.ack').reason, 'excluded');
+  assert.equal(node.socket.all('term.in').length, 1, 'no frame with the stale share revision reaches the trunk');
+
+  // A fresh open re-captures the current revision and forwards again.
+  browser.open(3);
+  const ch2 = node.socket.last('term.open').ch;
+  node.opened(ch2);
+  browser.acquire(3);
+  node.receive({ t: 'term.ctl.state', ch: ch2, ...terminal, state: 'granted', epoch: 8 });
+  assert.equal(browser.socket.last('term.ctl.state').state, 'granted');
+  assert.equal(node.socket.last('term.ctl').shareRevision, 'rev-2');
+  browser.send({
+    t: 'term.in', ch: 3, ...terminal, epoch: 8, inSeq: 1, ackThrough: 0, origin: 'user', dataB64: b64(typed),
+  });
+  assert.equal(node.socket.last('term.in').shareRevision, 'rev-2');
+  assert.equal(node.socket.all('term.in').length, 2);
+});
