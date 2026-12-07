@@ -4,5 +4,3 @@ namespace: sentropic-apps-remote-prod
 resources:
   - ../../base
   - config.yaml
-patches:
-  - path: ingress-patch.yaml
