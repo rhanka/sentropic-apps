@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, AppChrome, IdentityMenu, Modal, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
+  import { Alert, AppChrome, Badge, Button, Icon, IdentityMenu, Modal, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
   import { entropicTheme } from '@sentropic/design-system-themes';
   import type { ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, artifactPublication, loginUrl, logout, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
@@ -16,6 +16,11 @@
   let account = $state<SiteAccount | null>(null);
   let gate = $state<ReaderGate>();
   let sharingOpen = $state(false);
+  // Reader comments entry point: opening the panel through the header button
+  // is the only way to reach threads whose block is off-screen (no pin) and
+  // resolved threads after a reload, at every width.
+  let commentsOpen = $state(false);
+  let openCommentCount = $state(0);
   let versionOpen = $state(false);
   let versionBusy = $state(false);
   let pageActionBusy = $state(false);
@@ -113,6 +118,14 @@
             />
           {/snippet}
           {#snippet extraSelectors()}
+            {#if reader && gate?.commentsEnabled}
+              <Button variant="secondary" size="sm" onclick={() => { commentsOpen = true; }}>
+                <Icon name="comment" />{$translate('Commentaires', 'Comments')}
+                {#if openCommentCount > 0}
+                  <Badge size="sm" tone="info" aria-label={$translate('Fils ouverts', 'Open threads')}>{openCommentCount}</Badge>
+                {/if}
+              </Button>
+            {/if}
             {#if page}
               {#if gate?.canShare && !account?.readOnly}
                 <button type="button" class="st-appHeader__control" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
@@ -131,7 +144,7 @@
         </div>
       {/if}
 
-      {#if reader}<Reader bind:gate {accountReady} onLegacyAccount={(current) => { account = current; }} />{:else}<Upload {accountReady} />{/if}
+      {#if reader}<Reader bind:gate bind:panelOpen={commentsOpen} bind:openThreadCount={openCommentCount} {accountReady} onLegacyAccount={(current) => { account = current; }} />{:else}<Upload {accountReady} />{/if}
 
       {#if sharingOpen && managedArtifactId && page && gate?.owner}
         <Sharing pageId={managedArtifactId} title={page.title} author={page.author} owner={gate.owner}
