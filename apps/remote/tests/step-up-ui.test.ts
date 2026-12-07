@@ -12,7 +12,6 @@ import type { MessageTarget, StepUpSchedule } from '../src/ui/step-up/client.ts'
 import {
   STEP_UP_BLANK_PATH,
   STEP_UP_CANCEL_LABEL,
-  STEP_UP_CHANNEL_NAME,
   STEP_UP_CHANNEL_NAME_R3,
   STEP_UP_CONTINUE_LABEL,
   STEP_UP_DONE_MESSAGE,
@@ -25,7 +24,6 @@ import {
   stepUpMessages,
 } from '../src/ui/step-up/port.ts';
 import type { StepUpBroadcastChannel, StepUpPopupWindow } from '../src/ui/step-up/port.ts';
-import { completeStepUpReturn } from '../src/ui/step-up/return.ts';
 import { startStepUpPopup } from '../src/ui/step-up/popup.ts';
 import { announceStepUpDone } from '../src/ui/step-up/done.ts';
 import {
@@ -445,6 +443,63 @@ test('should accept the ready beacon only from our popup and our origin, and nev
   assert.equal(acquireCount(socket), 2);
 });
 
+test('should treat every broadcast as an untrusted wake-up: one retry, never a settle', async (t) => {
+  const fixture = browserFixture();
+  const { stepUp, scheduler, bus, popups } = stepUpHarness(fixture);
+  const app = mountRemote(fixture.root, { ...fixture, stepUp });
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSessionInTerminal(fixture);
+  button(fixture.root, 'Take control').click();
+  emitStepUpChallenge(socket);
+  sendReady(fixture, popups[0]);
+  const before = acquireCount(socket);
+
+  // A failure-shaped broadcast is foreign noise, not a verdict: it is ignored entirely —
+  // no retry, no settle, no recorded failure. Only the bare done shape wakes the retry.
+  const failure = bus.create(STEP_UP_CHANNEL_NAME_R3);
+  failure.postMessage({ type: 'step-up-complete', ok: false, error: 'step-up-failed' });
+  failure.close();
+  await flushMicrotasks();
+  assert.equal(acquireCount(socket), before, 'a failure-shaped broadcast is ignored');
+  assert.equal(popups[0].closed, false, 'the broadcast never settles the ceremony');
+  assert.ok(scheduler.pendingCount > 0, 'retry and timeout timers keep running');
+  assert.equal(
+    fixture.root.querySelector<HTMLElement>('[data-step-up-error]'), null,
+    'no failure is recorded from an untrusted broadcast',
+  );
+
+  // A repeated failure-shaped broadcast is ignored the same way.
+  const repeat = bus.create(STEP_UP_CHANNEL_NAME_R3);
+  repeat.postMessage({ type: 'step-up-complete', ok: false, error: 'step-up-failed' });
+  repeat.close();
+  await flushMicrotasks();
+  assert.equal(acquireCount(socket), before, 'repeated noise still settles nothing');
+  assert.equal(popups[0].closed, false);
+
+  // The done wake-up triggers exactly one retry and never settles: the ceremony settles on
+  // broker outcomes alone.
+  bus.done();
+  await flushMicrotasks();
+  assert.equal(acquireCount(socket), before + 1, 'the done hint triggers one retry');
+  assert.deepEqual(acquireFrames(socket).at(-1), {
+    ...address, t: 'term.ctl', action: 'acquire', acquireChallengeId: fixtureChallengeId,
+  });
+  assert.equal(popups[0].closed, false, 'the done hint never settles either');
+  assert.ok(scheduler.pendingCount > 0, 'the ceremony is still armed');
+
+  // A post on the removed legacy channel reaches nothing at all.
+  const legacy = bus.create('sentropic-remote-step-up');
+  legacy.postMessage({ type: 'step-up-complete', ok: true });
+  legacy.close();
+  await flushMicrotasks();
+  assert.equal(acquireCount(socket), before + 1, 'no legacy channel is listened to');
+
+  // Only a broker outcome settles: granted lands control.
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 1 });
+  assert.match(fixture.root.textContent!, /You have control/);
+});
+
 test('should prompt in French on step-up-expired and start a fresh ceremony on the next take-control click', async (t) => {
   const fixture = browserFixture();
   const { stepUp, bus, popups } = stepUpHarness(fixture);
@@ -744,29 +799,17 @@ test('should wire bootstrapRemoteShell with real BroadcastChannel and build CSP-
   socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 1 });
   assert.match(fixture.root.textContent!, /You have control/);
 
-  // The r2 return page keeps working on the channel name it was built with.
-  const r2 = browserFixture();
-  const r2Bus = new FakeChannelBus();
-  const r2Message = completeStepUpReturn({ channelName: STEP_UP_CHANNEL_NAME, createChannel: r2Bus.create, closeWindow() {} });
-  assert.deepEqual(r2Message, { type: 'step-up-complete', ok: true });
-  await r2.window.happyDOM.close();
-
-  // Verify build.mjs produces CSP-clean blank/popup and returnTo bundles.
+  // Verify build.mjs produces CSP-clean blank/popup and done bundles. The legacy outcome
+  // return page is gone: no bundle, no channel, no trust in any page post.
   const buildResult = spawnSync(process.execPath, [fileURLToPath(new URL('../build.mjs', import.meta.url))], { encoding: 'utf8' });
   assert.equal(buildResult.status, 0, buildResult.stderr);
   const distUi = fileURLToPath(new URL('../dist/ui/', import.meta.url));
-  assert.ok(existsSync(distUi + 'step-up-return.html'));
-  assert.ok(existsSync(distUi + 'assets/step-up-return.js'));
+  assert.equal(existsSync(distUi + 'step-up-return.html'), false, 'legacy return page is not bundled');
+  assert.equal(existsSync(distUi + 'assets/step-up-return.js'), false, 'legacy return script is not bundled');
   assert.ok(existsSync(distUi + 'auth/step-up/blank.html'));
   assert.ok(existsSync(distUi + 'assets/step-up-popup.js'));
   assert.ok(existsSync(distUi + 'auth/step-up/done.html'));
   assert.ok(existsSync(distUi + 'assets/step-up-done.js'));
-
-  await assertCspCleanHtml(readFileSync(distUi + 'step-up-return.html', 'utf8'), {
-    scripts: ['/assets/step-up-return.js'],
-    stylesheets: ['/assets/remote.css'],
-  });
-  assertNoDomHtmlSinks(readFileSync(distUi + 'assets/step-up-return.js', 'utf8'));
 
   await assertCspCleanHtml(readFileSync(distUi + 'auth/step-up/blank.html', 'utf8'), {
     scripts: ['/assets/step-up-popup.js'],

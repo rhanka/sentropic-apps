@@ -1,6 +1,5 @@
 import { isDecimalStateGeneration, isRecoveryOp } from '../catalogue/conn-state.ts';
 
-export const STEP_UP_CHANNEL_NAME = 'sentropic-remote-step-up' as const;
 export const STEP_UP_CHANNEL_NAME_R3 = 'remote-step-up' as const;
 export const STEP_UP_DONE_MESSAGE = 'remote-step-up-done' as const;
 export const STEP_UP_READY_MESSAGE = 'remote-step-up-ready' as const;
@@ -138,12 +137,6 @@ export interface StepUpPopupWindow extends StepUpPopupHandle {
   postMessage(message: unknown, targetOrigin: string): void;
 }
 
-export interface StepUpBroadcastMessage {
-  readonly type: 'step-up-complete';
-  readonly ok: boolean;
-  readonly error?: string;
-}
-
 export interface StepUpDoneMessage {
   readonly type: typeof STEP_UP_DONE_MESSAGE;
 }
@@ -256,15 +249,7 @@ export function classifyStepUpRefusal(frame: unknown): StepUpErrorCode | null {
   return fromState;
 }
 
-export function isStepUpChannelMessage(value: unknown): value is StepUpBroadcastMessage {
-  if (!value || typeof value !== 'object') return false;
-  const record = value as Record<string, unknown>;
-  return record.type === 'step-up-complete' &&
-    typeof record.ok === 'boolean' &&
-    (record.error === undefined || typeof record.error === 'string');
-}
-
-// r3 wake-up: no identifier, no trust, only proof that a ceremony may be finished.
+// r4 wake-up: no identifier, no trust, only proof that a ceremony may be finished.
 export function isStepUpDoneMessage(value: unknown): value is StepUpDoneMessage {
   return Boolean(value) && typeof value === 'object' &&
     (value as Record<string, unknown>).type === STEP_UP_DONE_MESSAGE &&
@@ -272,7 +257,9 @@ export function isStepUpDoneMessage(value: unknown): value is StepUpDoneMessage 
 }
 
 // Nothing the UI navigates to may carry a ticket, a challenge or a target: only these pages.
+// The legacy outcome return page is gone: only the blank handoff page and the bare done
+// wake-up remain.
 export function isStepUpPagePath(pathname: string): boolean {
   return pathname === STEP_UP_BLANK_PATH || pathname === STEP_UP_START_PATH ||
-    pathname === '/step-up-return.html' || pathname === '/auth/step-up/done';
+    pathname === '/auth/step-up/done';
 }

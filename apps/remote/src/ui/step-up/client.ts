@@ -1,6 +1,5 @@
 import {
   STEP_UP_BLANK_PATH,
-  STEP_UP_CHANNEL_NAME,
   STEP_UP_CHANNEL_NAME_R3,
   STEP_UP_CLOSED_GRACE_MS,
   STEP_UP_POLL_MS,
@@ -11,7 +10,6 @@ import {
   STEP_UP_START_MESSAGE,
   STEP_UP_TICKET_TTL_MS,
   STEP_UP_TIMEOUT_MS,
-  isStepUpChannelMessage,
   isStepUpDoneMessage,
 } from './port.ts';
 import type {
@@ -36,7 +34,6 @@ export interface MessageTarget {
 
 export interface BrowserStepUpClientOptions {
   readonly blankPath?: string;
-  readonly channelName?: string;
   readonly wakeChannelName?: string;
   readonly timeoutMs?: number;
   readonly pollIntervalMs?: number;
@@ -104,7 +101,6 @@ export function createBrowserStepUpClient(
   const win = options.window;
   const baseHref = options.baseHref ?? defaultBaseHref(win);
   const blankUrl = new URL(options.blankPath ?? STEP_UP_BLANK_PATH, baseHref).href;
-  const channelName = options.channelName ?? STEP_UP_CHANNEL_NAME;
   const wakeChannelName = options.wakeChannelName ?? STEP_UP_CHANNEL_NAME_R3;
   const timeoutMs = options.timeoutMs ?? STEP_UP_TIMEOUT_MS;
   const pollIntervalMs = options.pollIntervalMs ?? STEP_UP_POLL_MS;
@@ -209,11 +205,11 @@ export function createBrowserStepUpClient(
     }
 
     function onChannelMessage(event: { readonly data: unknown }) {
-      // The r3 done page only wakes us up; the r2 return page still reports its outcome.
-      if (isStepUpDoneMessage(event.data)) return wakeOnce();
-      if (!isStepUpChannelMessage(event.data)) return;
-      if (event.data.ok) wakeOnce();
-      else settle({ status: 'failed', reason: 'channel-error' }, false);
+      // r4 §2.4: every broadcast is an untrusted wake-up hint only. It may trigger one retry
+      // and must never settle the ceremony — neither as completed nor as failed. Only broker
+      // outcomes (granted, terminal refusal, expiry, connection loss, user cancel) settle.
+      if (!isStepUpDoneMessage(event.data)) return;
+      wakeOnce();
     }
 
     // One wake-up triggers exactly one retry, then settles; repeated broadcasts do nothing.
@@ -287,19 +283,15 @@ export function createBrowserStepUpClient(
           settle({ status: 'failed', reason: 'ticket-expired' }, true);
           return;
         }
-        // The wake channels and the retry timer arm only once a challenge is pending.
+        // The wake channel and the retry timer arm only once a challenge is pending.
+        // The legacy outcome channel is gone: no post from any page is ever trusted.
         const wake = createChannel(wakeChannelName);
-        const legacy = createChannel(channelName);
-        if (!wake && !legacy) {
+        if (!wake) {
           settle({ status: 'failed', reason: 'unavailable' }, true);
           return;
         }
-        for (const channel of [wake, legacy]) {
-          if (channel) {
-            channels.push(channel);
-            channel.addEventListener('message', onChannelMessage);
-          }
-        }
+        channels.push(wake);
+        wake.addEventListener('message', onChannelMessage);
         armRetry();
         // The ticket is held in memory only until the protected handoff: it is posted to our
         // popup exactly once, only after its checked ready beacon, and never put in a URL.
