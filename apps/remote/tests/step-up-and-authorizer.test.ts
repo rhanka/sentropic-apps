@@ -760,3 +760,196 @@ test('SAT-08 & SAT-10 (broker side): clean drain/restart drops grants to observe
   assert.equal(nextRefusal.state, 'refused-step-up-required');
   await hNext.broker.drain();
 });
+
+test('r4 §2.4 frozen recovery HTTP contract: challenge refused before the barrier, 202 pending retains it, 503 re-check, 409 on stale state, 200 decimal-string result', async () => {
+  const clock = new Clock();
+  clock.advance(startMs);
+  const jtiStore = createFakeJtiStore(clock);
+  const proofSource = new MemoryProofSource();
+  const stepUpGate = createStepUpGate({ proofSource, jtiStore, clock });
+  const controlState = new InMemoryControlStateStore({
+    now: () => clock.now(),
+    initial: { brokerGeneration: 1, bootId: 'boot-test', runState: 'running', fencedThroughGeneration: 1 },
+  });
+  const audit = new BrokerAudit({
+    log: () => {}, metric: () => {},
+    audit: { isReady: () => true, append: async () => {} },
+  });
+  let barrier = true;
+  const broker = new RemoteBroker(clock, audit, {
+    stepUpGate,
+    durableAudit: true,
+    termInBatchMs: 0,
+    auditTimeoutMs: 40,
+    v1ExpiresAtMs,
+    controlState,
+    isGenerationConfirmed: () => true,
+    barrierComplete: () => barrier,
+  });
+  // An unclean predecessor left the durable recovery-required latch set.
+  await controlState.restrict('recovery_required', { reason: 'unclean-boot' });
+
+  const app = new Hono();
+  const siteLogin = createSiteLoginAdapter({
+    backend: {
+      isAvailable: () => true,
+      mount(root, routes) {
+        root.post(routes.path + '/logout', () => new Response(null, { status: 200 }));
+      },
+      authorizeWebSocket: async (req) =>
+        req.headers.get('cookie') === validCookie
+          ? {
+              siteSessionId: 'site-1',
+              expiresAt: startMs + 8 * 3_600_000,
+              meshId: 'remote-preprod',
+              tenantId: 'sentropic',
+              userId: 'owner-1',
+              loginJti,
+            }
+          : null,
+    },
+    origin,
+    cookieName,
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    ownerUserId: 'owner-1',
+    audit,
+    kill: async () => ({ fenced: true, persisted: true, workstationAcked: false, stateGeneration: String(controlState.snapshot().stateGeneration) }),
+  });
+  siteLogin.mount(app, { path: '/auth', stepUp: { method: 'POST', path: '/auth/step-up' } });
+  mountControlRoutes(app, {
+    origin,
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    keyFingerprint,
+    uiDistDir: '/nonexistent',
+    csp: "default-src 'self'; script-src 'self'",
+    audit,
+    controlState,
+    stepUpGate,
+    stepUpCeremony: createStubStepUpCeremonyBackend(),
+    recovery: {
+      reserveRecoveryChallenge: (id) => broker.reserveRecoveryChallenge(id),
+      releaseRecoveryChallenge: (id) => broker.releaseRecoveryChallenge(id),
+      completeRecoveryChallenge: (id, outcome) => broker.completeRecoveryChallenge(id, outcome),
+      isConnectionLive: (connectionId, siteSessionId) => broker.isConnectionLive(connectionId, siteSessionId),
+      redeemStartTicket: (ticket) => broker.redeemStartTicket(ticket),
+    },
+    isGenerationConfirmed: () => true,
+    barrierComplete: () => barrier,
+    brokerCaller: () => ({ brokerGeneration: 1, bootId: 'boot-test' }),
+    verifyOwnerSession: (req) => siteLogin.verifyOwnerSession(req),
+    clock,
+  });
+
+  function connectWs() {
+    const frames: BrowserFrame[] = [];
+    const socket: BrokerSocket<BrowserFrame> = {
+      write: (frame) => { frames.push(frame); return true; },
+      flush: () => Promise.resolve(),
+      close: () => {},
+    };
+    const conn = broker.connectBrowser({
+      siteSessionId: 'site-1',
+      expiresAt: startMs + 8 * 3_600_000,
+      meshId: 'remote-preprod',
+      tenantId: 'sentropic',
+      userId: 'owner-1',
+      loginJti,
+    }, socket)!;
+    return { conn, frames };
+  }
+
+  function mint(op: 'resume-after-unclean') {
+    const ws = connectWs();
+    ws.conn.receive({ t: 'ctl.recover', ch: 0, op });
+    const chal = ws.frames.findLast((f) => f.t === 'ctl.recover.state');
+    assert.ok(chal && chal.t === 'ctl.recover.state' && chal.state === 'step-up-required' && chal.recoveryChallengeId);
+    return { ws, chal };
+  }
+
+  const post = (path: string, id: string) => app.fetch(new Request(origin + path, {
+    method: 'POST',
+    headers: { origin, cookie: validCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ recoveryChallengeId: id }),
+  }));
+
+  // Phase 1 gate: while the predecessor barrier is incomplete, NO challenge is
+  // issued at all — recovery answers refused/recovery-unavailable.
+  barrier = false;
+  const earlyWs = connectWs();
+  earlyWs.conn.receive({ t: 'ctl.recover', ch: 0, op: 'resume-after-unclean' });
+  const early = earlyWs.frames.findLast((f) => f.t === 'ctl.recover.state');
+  assert.ok(early && early.t === 'ctl.recover.state');
+  assert.equal(early.state, 'refused');
+  assert.equal(early.reason, 'recovery-unavailable');
+
+  // Mint a challenge with the barrier complete, then fence again before execution:
+  // the route re-evaluates recover-init and answers 503 without spending anything.
+  barrier = true;
+  const c1 = mint('resume-after-unclean');
+  barrier = false;
+  const fenced = await post('/api/v1/reactivate', c1.chal.recoveryChallengeId!);
+  assert.equal(fenced.status, 503);
+  assert.equal((await fenced.json() as { code: string }).code, 'recovery-unavailable');
+
+  // Barrier back: the same challenge is still live. Without a proof the execution
+  // is 202 step-up-pending, the challenge is NOT consumed, and polling may repeat.
+  barrier = true;
+  const pending1 = await post('/api/v1/reactivate', c1.chal.recoveryChallengeId!);
+  assert.equal(pending1.status, 202);
+  const pendingBody = await pending1.json() as { code: string; retryAfterMs: number };
+  assert.equal(pendingBody.code, 'step-up-pending');
+  assert.equal(pendingBody.retryAfterMs, 2_000);
+  const pending2 = await post('/api/v1/reactivate', c1.chal.recoveryChallengeId!);
+  assert.equal(pending2.status, 202, 'the retained challenge answers pending again, still unconsumed');
+
+  // Matching proof: 200 with { control, latches, stateGeneration } — decimal string.
+  proofSource.put({
+    jti: jti1,
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'anomaly-step-up',
+    targetId: buildRecoveryTargetId('remote-preprod', 'resume-after-unclean', c1.ws.conn.connectionId, c1.chal.recoveryChallengeId!, c1.chal.stateGeneration!),
+    binding: { kind: 'connection', value: c1.ws.conn.connectionId },
+    expiresAtMs: clock.now() + 300_000,
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(clock.now() / 1000),
+    issuedAtMs: clock.now(),
+  });
+  const okRes = await post('/api/v1/reactivate', c1.chal.recoveryChallengeId!);
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json() as { control: string; latches: string[]; stateGeneration: string };
+  assert.equal(okBody.control, 'active');
+  assert.deepEqual(okBody.latches, []);
+  assert.equal(typeof okBody.stateGeneration, 'string', 'stateGeneration is a decimal string, never a JSON number');
+  assert.equal(controlState.snapshot().recoveryRequired, false, 'the targeted latch is cleared');
+
+  // Stale state: a fresh challenge is captured, then a kill lands before execution.
+  // The proof is spent, the answer is 409 refused-state-changed, and the kill stands.
+  await controlState.restrict('recovery_required', { reason: 'unclean-boot-2' });
+  const c2 = mint('resume-after-unclean');
+  proofSource.clear();
+  proofSource.put({
+    jti: jti2,
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'anomaly-step-up',
+    targetId: buildRecoveryTargetId('remote-preprod', 'resume-after-unclean', c2.ws.conn.connectionId, c2.chal.recoveryChallengeId!, c2.chal.stateGeneration!),
+    binding: { kind: 'connection', value: c2.ws.conn.connectionId },
+    expiresAtMs: clock.now() + 300_000,
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(clock.now() / 1000),
+    issuedAtMs: clock.now(),
+  });
+  await controlState.restrict('killed', { reason: 'owner-kill' });
+  const stale = await post('/api/v1/reactivate', c2.chal.recoveryChallengeId!);
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json() as { code: string }).code, 'refused-state-changed');
+  assert.equal(controlState.snapshot().killed, true, 'the newer restriction is never cleared by the stale CAS');
+
+  await broker.drain();
+  clock.advance(5_000);
+});
