@@ -28,6 +28,7 @@ import {
   evaluateAcquireInit,
   evaluateBase,
   evaluateMutate,
+  evaluateObserve,
   evaluateOptIn,
   evaluateRecoverInit,
   evaluateRelease,
@@ -67,15 +68,22 @@ export interface RemoteBrokerOptions {
   readonly clockQualified?: () => boolean;
   /** r4: the current (brokerGeneration, bootId) pair, captured into grants and challenges. */
   readonly brokerIdentity?: () => { readonly brokerGeneration: number; readonly bootId: string } | undefined;
+  /**
+   * MINOR-2: the pinned workstation key fingerprint. The predicates encode
+   * the §4.3.7 terms as written only when revocation is evaluated here too
+   * (the trunk handshake, link closures and the permissive CAS keep
+   * enforcing it regardless).
+   */
+  readonly pinnedKeyFingerprint?: string;
   /** Emitted when a recovery challenge is minted, so the HTTP route can mount it. */
   readonly onRecoveryChallenge?: (challenge: RecoveryChallenge) => void;
   /** Open ceremonies, so `POST /auth/step-up/start` can redeem a ticket. */
   readonly stepUpTickets?: ReturnType<typeof createStartTicketRegistry>;
   /**
-   * M8 / ADDENDUM 12:05 — `revokeStepUpAuthorizations(siteSessionId)` of the
-   * auth-hono 0.19.0 adapter. Every restrictive transition (kill, key
-   * revocation, `h2a remote off`) invalidates grants and pending ceremonies;
-   * recovery never restores the previous authorization.
+   * M8 — `revokeStepUpAuthorizations(siteSessionId)` of the auth-hono 0.19.0
+   * adapter. Every restrictive transition (kill, key revocation,
+   * `h2a remote off`) invalidates grants and pending ceremonies; recovery
+   * never restores the previous authorization.
    */
   readonly revokeStepUpAuthorizations?: (siteSessionId: string) => void;
 }
@@ -252,6 +260,12 @@ interface Channel {
    */
   acquireGrantSource?: unknown;
   pendingCtlOpId?: string;
+  /**
+   * MAJOR-2: the authorization fence captured when the acquire was forwarded.
+   * A workstation `granted` that arrives after an invalidation installs no
+   * lease: the fence no longer matches, and the epoch is released instead.
+   */
+  pendingCtlFence?: number;
   acquireOnOpen?: boolean;
   resume?: Pick<Resume, 'epoch' | 'lastAckedInSeq'>;
   sync?: Sync;
@@ -300,6 +314,7 @@ export class RemoteBroker {
   readonly #authorityExpiresAtMs?: () => number | null;
   readonly #clockQualified?: () => boolean;
   readonly #brokerIdentity?: () => { readonly brokerGeneration: number; readonly bootId: string } | undefined;
+  readonly #pinnedKeyFingerprint?: string;
   readonly #onRecoveryChallenge?: (challenge: RecoveryChallenge) => void;
   readonly #revokeStepUp?: (siteSessionId: string) => void;
   readonly #tickets: ReturnType<typeof createStartTicketRegistry>;
@@ -320,6 +335,12 @@ export class RemoteBroker {
   constructor(clock: BrokerClock, audit: BrokerAudit, options?: RemoteBrokerOptions) {
     this.#clock = clock;
     this.#audit = audit;
+    // MAJOR-7 (server item 12): a step-up gate without durable write-ahead
+    // audit would forward acquires without consuming the proof and inputs
+    // without an intent. That composition cannot be constructed.
+    if (options?.stepUpGate !== undefined && options?.durableAudit !== true) {
+      throw new Error('Remote broker requires durableAudit with a step-up gate');
+    }
     this.#stepUpGate = options?.stepUpGate;
     this.#canMutate = options?.canMutate;
     this.#durableAudit = options?.durableAudit ?? false;
@@ -331,6 +352,7 @@ export class RemoteBroker {
     this.#authorityExpiresAtMs = options?.authorityExpiresAtMs;
     this.#clockQualified = options?.clockQualified;
     this.#brokerIdentity = options?.brokerIdentity;
+    this.#pinnedKeyFingerprint = options?.pinnedKeyFingerprint;
     this.#onRecoveryChallenge = options?.onRecoveryChallenge;
     this.#revokeStepUp = options?.revokeStepUpAuthorizations;
     this.#tickets = options?.stepUpTickets ?? createStartTicketRegistry({ clock });
@@ -339,6 +361,9 @@ export class RemoteBroker {
           audit,
           timeoutMs: options?.auditTimeoutMs,
           termInBatchMs: options?.termInBatchMs,
+          // BLOCKER-2: every broker intent/outcome carries the claimed
+          // (generation, boot) identity for crash reconciliation (SAT-18).
+          brokerIdentity: options?.brokerIdentity,
           onAuditUnavailable: () => {
             // r4 §4.3.5 / §4.3.8 M8: the transition into audit-unavailable
             // invalidates every grant, pending ceremony, ticket and queued
@@ -513,6 +538,10 @@ export class RemoteBroker {
       for (const channel of browser.channels.values()) {
         channel.acquireChecking = undefined;
         channel.acquireGrantSource = undefined;
+        // MAJOR-2: `acquireUntil`/`pendingCtlOpId`/`pendingCtlFence` are left
+        // for the `granted` path to consume: a delayed `granted` must release
+        // the workstation epoch and answer the browser with a loss state,
+        // not drop the link. The bumped fence above is what makes it stale.
       }
     }
     this.releaseAllLeases('released');
@@ -735,6 +764,11 @@ export class RemoteBroker {
   /** `BASE` of §4.3.7 (r4: OWNER + AUTHORITY + timebox + latches + key), in-memory. */
   #base(browser: Browser, nowMs = this.#clock.now()): PredicateDecision {
     const snap = this.#controlStateStore?.snapshot();
+    // MINOR-2: the predicate states the pinned-key term as written. Without
+    // a pinned fingerprint the term is vacuous (as before); the trunk
+    // handshake, link closures and the permissive CAS enforce it regardless.
+    const pinned = this.#pinnedKeyFingerprint;
+    const keyRevoked = pinned !== undefined && (this.#controlStateStore?.isKeyRevoked(pinned) ?? false);
     const latch = this.#controlStateStore === undefined
       ? undefined
       : snap?.killed
@@ -755,7 +789,7 @@ export class RemoteBroker {
       ...(this.#v1ExpiresAtMs !== undefined ? { v1ExpiresAtMs: this.#v1ExpiresAtMs } : {}),
       controlActive: latch === undefined,
       latch,
-      keyRevoked: false,
+      keyRevoked,
       brokerGenerationConfirmed: generationConfirmed && authorityValid,
       clockQualified,
       ...(authorityExpiresAtMs !== undefined && authorityExpiresAtMs !== null ? { authorityExpiresAtMs } : {}),
@@ -946,9 +980,11 @@ export class RemoteBroker {
       databaseReachable: snap.persisted,
       auditHealthy: this.#auditGate?.isHealthy() ?? true,
       pendingRestrictive: !snap.persisted,
-      // The pinned-key eligibility is enforced again at the CAS with the real
-      // fingerprint; phase 1 has none to check.
-      keyEligible: true,
+      // MINOR-2: phase 1 checks the pinned key's revocation, exactly as the
+      // CAS does with the real fingerprint. Without a pinned fingerprint the
+      // term stays vacuous (as before).
+      keyEligible: this.#pinnedKeyFingerprint === undefined ||
+        !snap.revokedNodeFingerprints.includes(this.#pinnedKeyFingerprint),
       supersededOrDraining: !this.#accepting || (this.#isGenerationConfirmed !== undefined && !this.#isGenerationConfirmed()),
     });
     if (!init.ok) return refuse(this.#refusalReason(init));
@@ -1027,6 +1063,18 @@ export class RemoteBroker {
     return challenge;
   }
 
+  /** MAJOR-5: `true` while a concurrent execution holds this challenge (`checking`). */
+  isRecoveryChallengeContended(id: string): boolean {
+    const challenge = this.#recoveryChallenges.get(id);
+    return challenge !== undefined && challenge.state === 'checking' &&
+      this.#clock.now() < challenge.challengeExpiresAtMs;
+  }
+
+  /** r4 §4.3.8 M8: the current authorization fence, captured into grants and challenges. */
+  authorizationFence(): number {
+    return this.#authorizationFence;
+  }
+
   /** Definitive outcome: the challenge is spent and leaves the registry. */
   completeRecoveryChallenge(id: string, outcome: 'consumed' | 'cancelled'): void {
     const challenge = this.#recoveryChallenges.get(id);
@@ -1056,7 +1104,26 @@ export class RemoteBroker {
 
   /** Redeems a start ticket (§2.4 phase 2). */
   redeemStartTicket(startTicket: unknown): RedeemedTicket {
-    return isWellFormedTicket(startTicket) ? this.#tickets.redeem(startTicket) : { ok: false };
+    const redeemed: RedeemedTicket =
+      isWellFormedTicket(startTicket) ? this.#tickets.redeem(startTicket) : { ok: false };
+    // MINOR-1: redeeming the ticket moves the ceremony `issued` → `started`,
+    // so the wire and diagnostics show the start instead of jumping straight
+    // to the retry's `checking` reservation.
+    if (redeemed.ok && 'intent' in redeemed) {
+      const intent = redeemed.intent;
+      if (intent.kind === 'operate-acquire') {
+        for (const browser of this.#browsers.values()) {
+          const ceremony = browser.ceremony;
+          if (ceremony?.id === intent.acquireChallengeId && ceremony.state === 'issued') {
+            ceremony.state = 'started';
+          }
+        }
+      } else {
+        const challenge = this.#recoveryChallenges.get(intent.recoveryChallengeId);
+        if (challenge && challenge.state === 'issued') challenge.state = 'started';
+      }
+    }
+    return redeemed;
   }
 
   #open(browser: Browser, record: (Open & { nodeId: string }) | Resume, previous?: Channel): void {
@@ -1075,10 +1142,19 @@ export class RemoteBroker {
     const candidates = [...this.#nodes.values()].filter((node) =>
       node.attachment.nodeId === nodeId && sameScope(browser.session, node.attachment));
     const node = previous?.node ?? (candidates.length === 1 ? candidates[0] : undefined);
-    // §4.3.7 observe: default-deny — `sid` must be opted in and operable in the
-    // live catalogue projection for the exact incarnation the row names.
-    if (!node || (!previous && !this.#readModel.read(node.attachment)?.rows.some((row) => row.sid === sid && row.operable))) {
+    // MAJOR-1 (§4.3.7 observe): default-deny — `BASE + SHARED`. A fresh open
+    // needs the `sid` present and operable; a resume additionally re-checks
+    // the exact identity (incarnation, generation, share revision). A fenced
+    // broker refuses the open here instead of relying on trunk-admission
+    // gates to have masked it at boot.
+    if (!node) {
       this.#sendBrowser(browser, { t: 'err', ch, code: 'not-available', retryable: true });
+      return;
+    }
+    const observe = this.#observeOpen(browser, node.attachment, sid, previous?.identity);
+    if (!observe.ok) {
+      const code = this.#observeErrorCode(observe);
+      this.#sendBrowser(browser, { t: 'err', ch, code, retryable: code === 'not-available' });
       return;
     }
     if (!previous && (browser.channels.size >= maxBrowserChannels || node.channels.size >= maxTrunkChannels)) {
@@ -1121,6 +1197,16 @@ export class RemoteBroker {
   #openMapping(channel: Channel): void {
     const link = channel.node.link;
     if (!link || channel.mapping || !channel.browserReady || !channel.browser.socket) return;
+    // MAJOR-1: the observe predicate is re-evaluated at forward time — an
+    // authority, barrier or clock loss between admission and this forward must
+    // not leak a `term.open` onto an already-admitted link.
+    const observe = this.#observeOpen(channel.browser, channel.node.attachment, channel.sid, channel.identity);
+    if (!observe.ok) {
+      const code = this.#observeErrorCode(observe);
+      this.#sendBrowser(channel.browser, { t: 'err', ch: channel.ch, code, retryable: code === 'not-available' });
+      this.#remove(channel);
+      return;
+    }
     const ch = link.nextCh++;
     channel.mapping = {
       link, ch, credit: new CreditLedger(), opened: false, segment: 0,
@@ -1130,6 +1216,13 @@ export class RemoteBroker {
     this.#sendTrunk(link, {
       t: 'term.open', ch, sid: channel.sid, mode: 'observe',
       afterSeq: channel.delivered.seq, receivedSegBytes: channel.delivered.bytes, ...channel.size,
+      // r4 §4.3.4: a resumed forward carries the captured identity the
+      // workstation must match; a fresh open carries no identity yet.
+      ...(channel.identity === undefined ? {} : {
+        generation: channel.identity.generation,
+        incarnation: channel.identity.incarnation,
+        ...(channel.identity.shareRevision === undefined ? {} : { shareRevision: channel.identity.shareRevision }),
+      }),
     });
   }
 
@@ -1200,6 +1293,28 @@ export class RemoteBroker {
       this.#remove(channel);
       return;
     }
+    // MAJOR-1: the workstation-reported identity authorizes the subscription
+    // now. The (sid, generation) must be present and operable, and a share
+    // revision captured from the exact current row travels with the channel;
+    // a rebooted incarnation under a known generation opens (the catalogue
+    // catches up), while an unknown generation never does.
+    {
+      const rows = this.#readModel.read(channel.node.attachment)?.rows.filter(
+        (row) => row.sid === channel.sid && row.operable,
+      ) ?? [];
+      const shared = rows.length === 0
+        ? { ok: false as const, reason: 'not-opted-in' as const }
+        : rows.some((row) => String(row.generation ?? '') === String(record.generation))
+          ? { ok: true as const }
+          : { ok: false as const, reason: 'stale-incarnation' as const };
+      const observe = evaluateObserve(this.#base(channel.browser), shared);
+      if (!observe.ok) {
+        const code = this.#observeErrorCode(observe);
+        this.#sendBrowser(channel.browser, { t: 'err', ch: channel.ch, code, retryable: code === 'not-available' });
+        this.#remove(channel);
+        return;
+      }
+    }
     channel.identity = {
       generation: record.generation,
       incarnation: record.incarnation,
@@ -1245,6 +1360,22 @@ export class RemoteBroker {
         (wire.seq !== null && firstSeq !== wire.seq + 1) ||
         ((seg !== 0 || !segLast) && firstSeq !== lastSeq) || wire.bytes + bytes > maxSegmentBytes ||
         !mapping.credit.canSend(bytes)) return this.#dropLink(mapping.link, 'protocol-error');
+    // MAJOR-1: output is authorized per relay, not by admission. While the
+    // predicate fails (fence, authority/barrier loss, revoked share) the
+    // bytes stall here — nothing streams to a fenced screen. (`term.out`
+    // carries no generation; the authorized identity does.)
+    if (channel.identity !== undefined) {
+      const observe = evaluateObserve(
+        this.#base(channel.browser),
+        evaluateOptIn(this.#optInOf(channel.node.attachment), {
+          sid: channel.sid,
+          generation: channel.identity.generation,
+          incarnation: channel.identity.incarnation,
+          shareRevision: channel.identity.shareRevision,
+        }),
+      );
+      if (!observe.ok) return;
+    }
     mapping.credit.sent(bytes);
     const browserOpen = channel.browserReady && channel.browser.socket !== undefined;
     if (browserOpen && !channel.credit.canSend(bytes)) return this.#dropLink(mapping.link, 'protocol-error');
@@ -1468,6 +1599,8 @@ export class RemoteBroker {
 
     if (!needsStepUp && this.#canMutate === undefined && !this.#durableAudit) {
       channel.acquireUntil = this.#clock.now() + graceMs;
+      // MAJOR-2: capture the fence here too — the `granted` path rechecks it.
+      channel.pendingCtlFence = this.#authorizationFence;
       const identity = channel.identity;
       const forward: Extract<TrunkFrame, { t: 'term.ctl' }> = {
         t: 'term.ctl', ch: mapping.ch, sid: record.sid,
@@ -1674,6 +1807,17 @@ export class RemoteBroker {
       }
       // Definitive outcome: the challenge is spent exactly once.
       if (browser.ceremony === ceremony && ceremony.state === 'checking') ceremony.state = 'consumed';
+      // MAJOR-4: close the pre-consumption intent with its own correlated
+      // outcome, so the reconciler never appends `uncertain` for a successful
+      // ceremony in the next generation.
+      if (consumeOpId && this.#auditGate) {
+        this.#auditGate.recordOutcome('step-up-consume-outcome', {
+          opId: consumeOpId,
+          outcome: 'applied',
+          jti: result.jti,
+          connectionId: browser.id,
+        });
+      }
       // S5: durable audit of step-up consumption before activating grant.
       if (this.#auditGate) {
         const stepUpOpId = this.#auditGate.newOpId();
@@ -1689,7 +1833,13 @@ export class RemoteBroker {
           opId: stepUpOpId, outcome: 'applied', jti: result.jti, connectionId: browser.id,
         });
       } else {
-        this.#audit.record('step-up-consumed', 1, { jti: result.jti, connectionId: browser.id });
+        // BLOCKER-2: gate-less composition still stamps the claimed identity.
+        const fallbackIdentity = this.#brokerIdentity?.();
+        this.#audit.record('step-up-consumed', 1, {
+          jti: result.jti,
+          connectionId: browser.id,
+          ...(fallbackIdentity ? { brokerGeneration: fallbackIdentity.brokerGeneration, bootId: fallbackIdentity.bootId } : {}),
+        });
       }
       if (!isStillLive()) {
         channel.acquireChecking = undefined;
@@ -1767,6 +1917,9 @@ export class RemoteBroker {
     channel.acquireGrantSource = undefined;
     channel.acquireUntil = this.#clock.now() + graceMs;
     channel.pendingCtlOpId = ctlOpId;
+    // MAJOR-2: capture the fence (and grant identity) with the forward, so a
+    // `granted` that arrives after an invalidation cannot install a lease.
+    channel.pendingCtlFence = this.#authorizationFence;
     // Review #12: construct clean outbound object (strip acquireChallengeId & any extra keys).
     // §4.3.2: the forwarded acquire carries the per-lease deadline in server time,
     // so the end of the browser session ends each workstation lease.
@@ -1795,14 +1948,55 @@ export class RemoteBroker {
         if (sameTerminal(peer, record)) peer.epochFloor = Math.max(peer.epochFloor, record.epoch);
       }
       channel.acquireUntil = undefined;
+      // MAJOR-2: the workstation acknowledgement alone never installs a lease.
+      // In a gated composition the fence captured at forward time, the live
+      // grant, the base predicate and the recomputed deadline are rechecked
+      // synchronously first. A stale `granted` releases the workstation epoch
+      // and answers the browser with a loss state — never a fake "in control"
+      // indicator, never a link drop. Gate-less (test-only) compositions keep
+      // the previous behavior: they hold no grants to invalidate.
+      const fence = channel.pendingCtlFence;
+      channel.pendingCtlFence = undefined;
+      const staleOpId = channel.pendingCtlOpId;
       channel.pendingCtlOpId = undefined;
       const grantedAtMs = this.#clock.now();
+      const gated = this.#stepUpGate !== undefined;
+      const deadline = this.#lateLeaseDeadline(channel.browser);
+      const base = gated ? this.#base(channel.browser, grantedAtMs) : { ok: true as const };
+      const stale = gated && (fence !== this.#authorizationFence ||
+        !this.#hasValidControlGrant(channel.browser) || !base.ok || deadline === undefined);
+      if (stale) {
+        const mapping = channel.mapping;
+        if (mapping?.opened) {
+          this.#sendTrunk(mapping.link, {
+            t: 'term.ctl', action: 'release', ch: mapping.ch, sid: channel.sid,
+            ...channel.identity!, epoch: record.epoch,
+          });
+        }
+        this.#rememberLoss(channel, record.epoch, 'released');
+        this.#notifyLoss(channel, record.epoch, 'released');
+        if (staleOpId && this.#auditGate) {
+          this.#auditGate.recordOutcome('term-ctl-outcome', {
+            opId: staleOpId,
+            outcome: 'refused',
+            reason: 'step-up-required',
+            nodeId: channel.node.attachment.nodeId,
+            sid: channel.sid,
+            epoch: record.epoch,
+            connectionId: channel.browser.id,
+          });
+        }
+        this.#schedule();
+        return;
+      }
       channel.lease = {
         epoch: record.epoch, idleAt: grantedAtMs + idleMs, ackThrough: 0,
         outcomeThrough: 0, sentThrough: 0, pending: new Map(), pendingBytes: 0, opIds: new Map(),
         // §4.3.2: the lease carries the deadline the workstation was given, so the
-        // broker and the workstation expire it at the same instant.
-        leaseExpiresAtMs: this.#lateLeaseDeadline(channel.browser) ?? grantedAtMs + idleMs,
+        // broker and the workstation expire it at the same instant. In a gated
+        // composition the fallback is unreachable (an undefined deadline takes
+        // the stale path above); gate-less compositions keep the old behavior.
+        leaseExpiresAtMs: deadline ?? grantedAtMs + idleMs,
       };
       this.#armLeaseExpiry(channel);
       this.#audit.record('control-granted', 1, {
@@ -2101,6 +2295,49 @@ export class RemoteBroker {
     });
   }
 
+  /**
+   * MAJOR-1 (§4.3.7): observe is `BASE + SHARED`. With an established identity
+   * the exact opt-in/share check runs; before the workstation reports one
+   * (fresh `term.open`), the sid must at least be present and operable.
+   */
+  #observeOpen(
+    browser: Browser,
+    attachment: CatalogueAttachment,
+    sid: string,
+    identity?: { generation: number | string; incarnation: string; shareRevision?: string },
+  ): PredicateDecision {
+    const base = this.#base(browser);
+    const shared = identity
+      ? evaluateOptIn(this.#optInOf(attachment), { sid, ...identity })
+      : this.#readModel.read(attachment)?.rows.some((row) => row.sid === sid && row.operable)
+        ? { ok: true as const }
+        : { ok: false as const, reason: 'not-opted-in' as const };
+    return evaluateObserve(base, shared);
+  }
+
+  /**
+   * Maps an observe predicate decision onto the browser-facing error code.
+   * The open path keeps the historical `not-available` for opt-in absence
+   * (default-deny observe); terminal latch codes stay explicit. The mutate
+   * path's `excluded` mapping is untouched.
+   */
+  #observeErrorCode(decision: Extract<PredicateDecision, { ok: false }>): BrowserErrorCode {
+    switch (decision.reason) {
+      case 'killed':
+        return 'killed';
+      case 'node-quarantined':
+        return 'node-quarantined';
+      case 'recovery-required':
+        return 'recovery-required';
+      case 'broker-generation-unconfirmed':
+        return 'broker-generation-unconfirmed';
+      case 'stale-incarnation':
+        return 'stale-incarnation';
+      default:
+        return 'not-available';
+    }
+  }
+
   /** Maps a mutate predicate decision onto the browser-facing error code. */
   #mutateErrorCode(decision: Extract<PredicateDecision, { ok: false }>): BrowserErrorCode {
     switch (decision.reason) {
@@ -2256,11 +2493,16 @@ export class RemoteBroker {
       return;
     }
     if (outbound.t === 'term.resize') channel.size = { cols: outbound.cols, rows: outbound.rows };
-    const sent = this.#sendTrunk(mapping.link, outbound);
+    // MAJOR-4: §4.3.5 reserves `applied` for a matching workstation
+    // acknowledgement. The trunk wire has no resize/stop ack, so a completed
+    // socket write is `uncertain`, never `applied` — the trail must not
+    // certify a termination the workstation refused or never received.
+    // Promoting this to `applied` needs a workstation ack the lane must add.
+    this.#sendTrunk(mapping.link, outbound);
     if (opId && this.#auditGate) {
       this.#auditGate.recordOutcome(outcomeEvent, {
         opId,
-        outcome: sent ? 'applied' : 'uncertain',
+        outcome: 'uncertain',
         nodeId: channel.node.attachment.nodeId,
         sid: channel.sid,
         epoch: channel.lease?.epoch,
@@ -2455,6 +2697,7 @@ export class RemoteBroker {
     channel.acquireUntil = undefined;
     channel.acquireChecking = undefined;
     channel.pendingCtlOpId = undefined;
+    channel.pendingCtlFence = undefined;
     if (!mapping) return;
     mapping.link.channels.delete(mapping.ch);
     if (close) this.#sendTrunk(mapping.link, { t: 'term.close', ch: mapping.ch, sid: channel.sid });
@@ -2677,6 +2920,9 @@ export class RemoteBroker {
 
   #publish(browser: Browser): void {
     if (!browser.socket) return;
+    // MAJOR-1 (§4.3.9 restricted mode): a fenced broker serves `conn.state`
+    // and the `ctl.recover` exchange only — no catalogue.
+    if (!this.#base(browser).ok) return;
     const entries = [];
     for (const node of this.#nodes.values()) {
       if (!node.revision || !sameScope(browser.session, node.attachment)) continue;

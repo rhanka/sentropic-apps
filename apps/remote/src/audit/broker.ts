@@ -60,6 +60,11 @@ interface Sinks {
   log(receipt: BrokerReceipt): void;
   metric(receipt: BrokerReceipt): void;
   audit: AuditSinkPort<BrokerReceipt>;
+  /**
+   * MAJOR-4: called once per saturation episode. The production composition
+   * fences write control here instead of dropping bookkeeping silently.
+   */
+  onSaturated?: () => void;
 }
 
 const defaultDurableTimeoutMs = 500;
@@ -120,21 +125,38 @@ export function sanitizeReceipt(
 export class BrokerAudit {
   readonly #pending = new Set<Promise<void>>();
   #sinks: Sinks;
+  #saturated = false;
 
   constructor(sinks: Sinks) {
     this.#sinks = sinks;
   }
 
+  /** `true` while the append queue is saturated and writes are being shed. */
+  isSaturated(): boolean {
+    return this.#saturated;
+  }
+
   record(event: BrokerEvent, count = 1, meta?: BrokerReceiptMeta): void {
     const receipt = sanitizeReceipt(event, count, meta);
     this.#emit(receipt);
-    if (this.#pending.size >= 64) {
+    // MAJOR-4: a saturated queue sheds the append AND fences, instead of
+    // dropping bookkeeping silently while mutations continue. The fence hook
+    // fires once per saturation episode; the unavailable telemetry fires per
+    // shed row, as before.
+    if (this.#saturated || this.#pending.size >= 64) {
       this.#unavailable();
+      if (!this.#saturated) {
+        this.#saturated = true;
+        try { this.#sinks.onSaturated?.(); } catch { /* Telemetry must not interrupt fencing. */ }
+      }
       return;
     }
     const write = Promise.resolve().then(() => this.#sinks.audit.append(receipt))
       .catch(() => this.#unavailable())
-      .finally(() => { this.#pending.delete(write); });
+      .finally(() => {
+        this.#pending.delete(write);
+        if (this.#pending.size < 64) this.#saturated = false;
+      });
     this.#pending.add(write);
   }
 

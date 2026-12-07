@@ -240,6 +240,9 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
   let barrierDone = false;
   let barrierBootDeadline: number | null = null;
   let clockUnqualified = false;
+  // MINOR-6: once shutdown begins, completions landing late fence silently —
+  // they must not fire the superseded hook during an orderly stop.
+  let closeBegun = false;
   let lastSample: QualifiedClockSample | null = null;
   let beatInFlight = false;
   let cancelHeartbeat: (() => void) | undefined;
@@ -285,7 +288,7 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
     confirmed = false;
     authorityExpiresAtMs = null;
     authorityBootDeadline = null;
-    options.hooks?.onSuperseded();
+    if (!closeBegun) options.hooks?.onSuperseded();
   }
 
   function mergeRow(row: ControlStateFullRow): void {
@@ -333,11 +336,14 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
           return;
         }
         const row = result.rows[0];
-        mergeRow(row);
+        // MINOR-4: the authority window is installed BEFORE the row merge, so
+        // the heartbeat hook (which renews native authority on every live
+        // link) reads the fresh window instead of lagging one heartbeat
+        // behind. The merge itself still carries the full durable row.
+        installAuthority(requestSample, receivedAtMs);
         confirmed = true;
         lastConfirmedAt = receivedAtMs;
-        // The window is anchored at the request sample, not at receipt.
-        installAuthority(requestSample, receivedAtMs);
+        mergeRow(row);
       }
     } catch {
       confirmed = false;
@@ -443,9 +449,18 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
         mergeRow(row);
         if (requestSample !== null) {
           installAuthority(requestSample, clock.now());
-          // The barrier is measured from receipt of the successful claim, on
-          // the qualified suspend-aware boot clock.
-          barrierBootDeadline = requestSample.bootTimeMs + barrierMs;
+          // MAJOR-8: the barrier is measured from RECEIPT of the successful
+          // claim, on the qualified suspend-aware boot clock — never from the
+          // request sample, which would subtract the whole claim round-trip
+          // from the 7 s wait and admit overlapping predecessor authority.
+          const receiptSample = qualifiedSample();
+          if (receiptSample !== null) {
+            barrierBootDeadline = receiptSample.bootTimeMs + barrierMs;
+          } else {
+            // Qualification lost mid-claim: stay fenced; the watchdog
+            // restarts the wait from a newly qualified sample.
+            barrierBootDeadline = null;
+          }
         }
         // The data plane stays closed until the barrier completes.
         barrierPending = true;
@@ -556,6 +571,9 @@ export function createBrokerGeneration(options: BrokerGenerationOptions = {}): B
     },
 
     async close() {
+      // MINOR-6: an in-flight heartbeat landing after this marker sees zero
+      // rows and fences — but must not fire the superseded hook on the way out.
+      closeBegun = true;
       closed = true;
       this.stop();
       if (brokerGeneration !== null && !superseded) {

@@ -242,6 +242,7 @@ async function acquireGranted(h: ReturnType<typeof makeSat16Harness>) {
     jti: '11111111-2222-4333-8444-555555555551', siteSessionId: 'site-1', userId: 'owner-1',
     purpose: 'operate-acquire', targetId, binding: { kind: 'connection', value: h.conn.connectionId },
     expiresAtMs: h.clock.now() + 300_000, acr: passkeyFreshAcr, amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(h.clock.now() / 1000), meshId: 'remote-preprod', tenantId: 'sentropic',
   });
   h.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire', acquireChallengeId: chal.acquireChallengeId });
   await new Promise((r) => setTimeout(r, 20));

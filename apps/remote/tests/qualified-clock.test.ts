@@ -64,33 +64,41 @@ test('SAT-04: continuity rejects boot regression and UTC/boot discontinuities ou
   assert.equal(samplesContinuous(base, null as unknown as QualifiedClockSample), false);
 });
 
-test('SAT-04: the Linux adapter refuses when the clocksource is unknown or the bound exceeds the limit', () => {
-  const good = createLinuxQualifiedClock({
-    readBootMs: () => 5_000, readClockSource: () => 'acpi_pm', now: () => 1_700_000_000_000,
-  });
-  assert.deepEqual(good.sample(), { bootTimeMs: 5_000, utcMs: 1_700_000_000_000, utcErrorBoundMs: maxUtcErrorMs });
-  const badSource = createLinuxQualifiedClock({
-    readBootMs: () => 5_000, readClockSource: () => 'tsc', now: () => 1_700_000_000_000,
-  });
-  assert.equal(badSource.sample(), null, 'tsc alone proves nothing about sync');
-  const noSource = createLinuxQualifiedClock({
-    readBootMs: () => 5_000, readClockSource: () => null, now: () => 1_700_000_000_000,
-  });
-  assert.equal(noSource.sample(), null);
-  const noBoot = createLinuxQualifiedClock({
-    readBootMs: () => null, readClockSource: () => 'hpet', now: () => 1_700_000_000_000,
-  });
-  assert.equal(noBoot.sample(), null, 'no CLOCK_BOOTTIME — no qualified sample');
+test('SAT-04: the Linux adapter qualifies only on an operator-verified bound (BLOCKER-6)', () => {
+  // BLOCKER-6: a kernel clocksource name is counter-hardware evidence, never
+  // UTC-synchronization evidence. No clocksource — however "stable" — may
+  // qualify a sample; only an explicit verified bound does.
   const verified = createLinuxQualifiedClock({
-    readBootMs: () => 5_000, readClockSource: () => null, now: () => 1_700_000_000_000,
+    readBootMs: () => 5_000, now: () => 1_700_000_000_000,
     verifiedUtcErrorBoundMs: 250,
   });
-  assert.ok(verified.sample() !== null, 'an operator-verified bound qualifies the sample');
+  assert.deepEqual(verified.sample(), { bootTimeMs: 5_000, utcMs: 1_700_000_000_000, utcErrorBoundMs: 250 });
+  const noBound = createLinuxQualifiedClock({
+    readBootMs: () => 5_000, now: () => 1_700_000_000_000,
+  });
+  assert.equal(noBound.sample(), null, 'no verified bound — no qualified sample');
+  const noBoot = createLinuxQualifiedClock({
+    readBootMs: () => null, now: () => 1_700_000_000_000,
+    verifiedUtcErrorBoundMs: 100,
+  });
+  assert.equal(noBoot.sample(), null, 'no CLOCK_BOOTTIME — no qualified sample');
   const verifiedTooLarge = createLinuxQualifiedClock({
-    readBootMs: () => 5_000, readClockSource: () => null, now: () => 1_700_000_000_000,
+    readBootMs: () => 5_000, now: () => 1_700_000_000_000,
     verifiedUtcErrorBoundMs: maxUtcErrorMs + 1,
   });
   assert.equal(verifiedTooLarge.sample(), null);
+});
+
+test('BLOCKER-6: an offset host clock is not laundered by the adapter', () => {
+  // The adapter reports UTC as read; qualification is the bound, not the
+  // value. A host minutes off UTC with a 250 ms operator bound still reports
+  // its real (wrong) time — the bound must come from sync evidence, and an
+  // operator who cannot verify sync must refuse to set one (sample stays
+  // unqualified). This pins that no adapter path invents the bound.
+  const offset = createLinuxQualifiedClock({
+    readBootMs: () => 5_000, now: () => 1_700_000_000_000 + 180_000,
+  });
+  assert.equal(offset.sample(), null);
 });
 
 test('SAT-04: the fake clock drives scripted samples and then reports unqualified', () => {

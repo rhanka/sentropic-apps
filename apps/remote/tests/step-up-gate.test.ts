@@ -143,6 +143,10 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
       targetId: targetA,
       binding: { kind: 'connection', value: 'conn_a' },
       acr: passkeyFreshAcr,
+      amr: ['hwk', 'user', 'mfa'],
+      authTime: Math.floor(clock.now() / 1000),
+      meshId: 'remote-preprod',
+      tenantId: 'sentropic',
       expiresAtMs: clock.now() + 60_000,
       ...bad,
     });
@@ -150,9 +154,21 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
   }
   assert.equal(pg.table.size, 0);
 
-  // 3b. SAT-03: any acr other than the exact wire value is refused — including
-  // the bare prose nickname `passkey-fresh` — and nothing is consumed.
-  for (const badAcr of ['passkey-fresh', 'urn:sentropic:loa:passkey-Fresh', '']) {
+  // 3b. SAT-03 / MAJOR-6: any acr other than the exact wire value is refused —
+  // including the bare prose nickname `passkey-fresh` — and absence of acr,
+  // amr, auth_time, tenant, mesh or binding-scope is a refusal with the same
+  // terminal code, never a pending poll. Nothing is consumed.
+  for (const bad of [
+    { acr: 'passkey-fresh' },
+    { acr: 'urn:sentropic:loa:passkey-Fresh' },
+    { acr: '' },
+    { acr: undefined },
+    { amr: undefined },
+    { amr: ['user', 'mfa'] },
+    { authTime: undefined },
+    { tenantId: undefined },
+    { meshId: undefined },
+  ]) {
     proofSource.put('site-1', {
       jti: jtiA,
       siteSessionId: 'site-1',
@@ -160,10 +176,15 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
       purpose: 'operate-acquire',
       targetId: targetA,
       binding: { kind: 'connection', value: 'conn_a' },
-      acr: badAcr,
+      acr: passkeyFreshAcr,
+      amr: ['hwk', 'user', 'mfa'],
+      authTime: Math.floor(clock.now() / 1000),
+      meshId: 'remote-preprod',
+      tenantId: 'sentropic',
       expiresAtMs: clock.now() + 60_000,
+      ...bad,
     });
-    assert.deepEqual(await gate.consumeStepUpProof(req), { ok: false, reason: 'step-up-required' });
+    assert.deepEqual(await gate.consumeStepUpProof(req), { ok: false, reason: 'step-up-target-mismatch' });
   }
   assert.equal(pg.table.size, 0);
 
@@ -176,6 +197,10 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
     targetId: targetA,
     binding: { kind: 'connection', value: 'conn_a' },
     acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(clock.now() / 1000),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
     expiresAtMs: clock.now(),
   });
   assert.deepEqual(await gate.consumeStepUpProof(req), { ok: false, reason: 'step-up-expired' });
@@ -190,6 +215,10 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
     targetId: targetA,
     binding: { kind: 'connection', value: 'conn_a' },
     acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(clock.now() / 1000),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
     expiresAtMs: clock.now() + 120_000,
   });
   const ok = await gate.consumeStepUpProof(req);
@@ -212,6 +241,10 @@ test('should consume a bound step-up proof once and refuse replays, mismatches, 
     targetId: targetB,
     binding: { kind: 'connection', value: 'conn_b' },
     acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(clock.now() / 1000),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
     expiresAtMs: clock.now() + 120_000,
   });
   const req2: StepUpConsumeRequest = {
@@ -272,6 +305,8 @@ test('should bind step-up strictly to connectionId and isolate concurrent socket
     stepUpGate: gate,
     durableAudit: true,
     termInBatchMs: 0,
+    // BLOCKER-2: the claimed identity every broker intent/outcome must carry.
+    brokerIdentity: () => ({ brokerGeneration: 7, bootId: 'boot-live-1' }),
   });
 
   const trunkFrames: TrunkFrame[] = [];
@@ -376,6 +411,10 @@ test('should bind step-up strictly to connectionId and isolate concurrent socket
     targetId: targetA2,
     binding: { kind: 'connection', value: browserA.connectionId },
     acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(clock.now() / 1000),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
     expiresAtMs: clock.now() + 300_000,
     authorizationExpiresAtMs: session.expiresAt,
   });
@@ -440,6 +479,35 @@ test('should bind step-up strictly to connectionId and isolate concurrent socket
   const ctlOutcome = auditRows.find((r) => r.event === 'term-ctl-outcome' && r.phase === 'outcome' && r.opId === ctlIntent?.opId);
   assert.ok(ctlIntent?.opId);
   assert.ok(ctlOutcome);
+  // BLOCKER-2: every broker intent/outcome carries the claimed generation and boot identity.
+  for (const row of auditRows.filter((r) => r.phase === 'intent' || r.phase === 'outcome')) {
+    assert.equal(row.brokerGeneration, 7, `${row.event} carries the claimed generation`);
+    assert.equal(row.bootId, 'boot-live-1', `${row.event} carries the claimed boot identity`);
+  }
 
   await broker.drain();
+});
+
+test('MAJOR-7: a step-up gate without durable audit cannot be constructed', () => {
+  const clock = new Clock();
+  const audit = new BrokerAudit({ log: () => {}, metric: () => {}, audit: { isReady: () => true, append: async () => {} } });
+  const gate = createStepUpGate({
+    proofSource: new FakeProofSource(),
+    jtiStore: new PgStepUpJtiStore({ pool: createFakePgPool(() => clock.now()).pool, now: () => clock.now() }),
+    clock,
+  });
+  // The unguarded composition (gate but no write-ahead audit) throws instead
+  // of forwarding acquires without consuming the proof.
+  assert.throws(
+    () => new RemoteBroker(clock, audit, { stepUpGate: gate }),
+    /durableAudit/,
+  );
+  assert.throws(
+    () => new RemoteBroker(clock, audit, { stepUpGate: gate, durableAudit: false }),
+    /durableAudit/,
+  );
+  // Gate-less compositions still construct (unit-test scenarios carry no
+  // ceremony to bypass); the production composition always sets both.
+  const gateless = new RemoteBroker(clock, audit, {});
+  assert.equal(gateless.isAccepting(), true);
 });

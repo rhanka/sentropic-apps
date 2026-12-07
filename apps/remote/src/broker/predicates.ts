@@ -184,25 +184,15 @@ export function evaluateMutate(base: PredicateDecision, context: MutateContext):
   return allow;
 }
 
-export interface AcquireFacts {
-  /** A live `ConnectionControlGrant` on this connection, or a single-shot recovery proof. */
-  readonly hasGrant: boolean;
-  /** The per-lease deadline that would be granted, `undefined` when it would be too short. */
-  readonly leaseExpiresAtMs?: number;
-  /** Another connection holds a remote lease on that session. */
-  readonly heldByOther: boolean;
-}
-
 /**
- * §4.3.7 acquire — **no existing lease is required**. That is the whole r3
- * correction: the r2 circular predicate made the first acquisition impossible.
+ * MAJOR-1 (§4.3.7): observe is `BASE + SHARED` — the exact opt-in/share check
+ * with no grant and no lease. Every `term.open`, forwarded session operation,
+ * relayed output byte and catalogue publication is authorized by this
+ * predicate, never by trunk-admission gates or loss hooks alone.
  */
-export function evaluateAcquire(base: PredicateDecision, facts: AcquireFacts): PredicateDecision {
+export function evaluateObserve(base: PredicateDecision, shared: PredicateDecision): PredicateDecision {
   if (!base.ok) return base;
-  if (facts.heldByOther) return deny('refused-held');
-  if (!facts.hasGrant) return deny('step-up-required');
-  if (facts.leaseExpiresAtMs === undefined) return deny('lease-too-short');
-  return allow;
+  return shared;
 }
 
 /** Facts shared by `acquire-init` and `acquire-execute` (r4 §4.3.7). */
@@ -266,31 +256,6 @@ export function evaluateRelease(): PredicateDecision {
 }
 
 export function evaluateEmergency(): PredicateDecision {
-  return allow;
-}
-
-export interface RecoverFacts {
-  /** `state_generation` captured when the challenge was issued. */
-  readonly expectedStateGeneration: number;
-  readonly currentStateGeneration: number;
-  readonly databaseReachable: boolean;
-  readonly brokerGenerationConfirmed: boolean;
-  readonly pendingRestrictive: boolean;
-  readonly hasRecoveryProof: boolean;
-}
-
-/** §4.3.7 recover: single-use proof, CAS on the generation, database and generation confirmed. */
-export function evaluateRecover(base: PredicateDecision, facts: RecoverFacts): PredicateDecision {
-  if (!facts.databaseReachable || !facts.brokerGenerationConfirmed || facts.pendingRestrictive) {
-    return deny('recovery-unavailable');
-  }
-  if (!facts.hasRecoveryProof) return deny('step-up-required');
-  // BASE is checked without the latch: recovery exists to clear a latch.
-  if (!base.ok && base.reason !== 'killed' && base.reason !== 'node-quarantined' &&
-      base.reason !== 'recovery-required' && base.reason !== 'broker-generation-unconfirmed') {
-    return base;
-  }
-  if (facts.expectedStateGeneration !== facts.currentStateGeneration) return deny('not-controller');
   return allow;
 }
 

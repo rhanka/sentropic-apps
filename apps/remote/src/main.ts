@@ -1,6 +1,8 @@
 import { createPublicKey } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { buildSiteLoginPolicy, createLiveAuth } from './auth/site-login-live.ts';
+import type { LiveAuth } from './auth/site-login-live.ts';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -22,7 +24,7 @@ import type { ControlPlaneStatus } from './health/probes.ts';
 import type { AuditSinkPort, StepUpGatePort } from './ports/remote.ts';
 import { createBrokerGeneration } from './server/broker-generation.ts';
 import type { BrokerGeneration } from './server/broker-generation.ts';
-import { mountControlRoutes } from './server/control-routes.ts';
+import { mountControlRoutes, stepUpDonePath } from './server/control-routes.ts';
 import { PgControlStateStore } from './server/control-state-store.ts';
 import type { ControlStateStore } from './server/control-state-store.ts';
 import { createRemoteListeners, healthPort as defaultHealthPort, publicPort as defaultPublicPort } from './server/listeners.ts';
@@ -38,6 +40,7 @@ import {
   PgStepUpJtiStore,
 } from './server/step-up.ts';
 import type { StepUpJtiStore, StepUpProofSource } from './server/step-up.ts';
+import type { ConsumedStepUpJtiRecord } from './ports/remote.ts';
 import { createStaticTrunkAdapter } from './server/trunk-v1-static.ts';
 import type { StaticTrunkAdapter } from './server/trunk-v1-static.ts';
 
@@ -61,6 +64,12 @@ const mondayKeys = new Set([
   'REMOTE_PUBLIC_PORT',
   'REMOTE_HEALTH_PORT',
   'REMOTE_UI_DIST_DIR',
+  // BLOCKER-5/BLOCKER-6: stripped before the strict base parser (the OIDC and
+  // session key refs stay in `baseEnv`: they are required secret references).
+  'REMOTE_PREVIOUS_SESSION_KEY_REF',
+  'REMOTE_AUTH_ALLOWED_USER_IDS',
+  'REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS',
+  'REMOTE_UTC_ERROR_BOUND_MS',
 ]);
 
 const contentTypes: Readonly<Record<string, string>> = {
@@ -73,6 +82,19 @@ const contentTypes: Readonly<Record<string, string>> = {
   '.json': 'application/json; charset=utf-8',
   '.ico': 'image/x-icon',
 };
+
+export interface MondayAuthConfig {
+  /** OIDC client secret reference (required secret reference, read at composition). */
+  readonly clientSecretRef: string;
+  /** Session-key reference: file holds base64 of 32 AES-256-GCM bytes. */
+  readonly sessionKeyRef: string;
+  /** Previous session key reference for one rotation window (optional). */
+  readonly previousSessionKeyRef?: string;
+  /** Non-empty; always contains the owner. Defaults to the owner alone. */
+  readonly allowedUserIds: readonly string[];
+  /** Exact pathnames accepted as step-up `returnTo`; always contains the done page. */
+  readonly allowedStepUpReturnPaths: readonly string[];
+}
 
 export interface MondayServerConfig {
   readonly base: RemoteConfig;
@@ -88,6 +110,10 @@ export interface MondayServerConfig {
   readonly publicPort: number;
   readonly healthPort: number;
   readonly uiDistDir: string;
+  /** BLOCKER-5: allowlist and secret references for the live auth-hono policy. */
+  readonly auth: MondayAuthConfig;
+  /** BLOCKER-6: operator-verified UTC error bound, ms, within [1, 250]. */
+  readonly utcErrorBoundMs: number;
 }
 
 export interface ReadMondayConfigOptions {
@@ -118,6 +144,108 @@ function parsePort(env: Environment, key: string, fallback: number): number {
 
 function readSecretFile(path: string, reader: (file: string) => string): string {
   return reader(path).trim();
+}
+
+/** MAJOR-3: the whole kill (persistence + `bye` wait) answers within 2 s. */
+const killDeadlineMs = 1_900;
+
+async function withKillDeadline(
+  kill: Promise<{ ackedByWorkstation: boolean }>,
+  deadlineMs: number,
+  log: (message: string) => void,
+): Promise<{ ackedByWorkstation: boolean }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      kill,
+      new Promise<{ ackedByWorkstation: boolean }>((resolve) => {
+        timer = setTimeout(() => {
+          log('Remote kill deadline elapsed: answering fenced while persistence/bye continue in background');
+          resolve({ ackedByWorkstation: false });
+        }, deadlineMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function readSecretRef(env: Environment, key: string): string {
+  const value = env[key];
+  if (!value || !secretRefPattern.test(value)) {
+    invalid(key, 'must be a lowercase secret reference name');
+  }
+  return value;
+}
+
+function readCsvList(env: Environment, key: string): string[] | undefined {
+  const raw = env[key];
+  if (raw === undefined) return undefined;
+  const items = raw.split(',').map((part) => part.trim()).filter((part) => part.length > 0);
+  if (items.length === 0 || items.some((item) => /[\s\x00-\x1f\x7f]/u.test(item))) {
+    invalid(key, 'must be a nonempty comma-separated list without whitespace');
+  }
+  return items;
+}
+
+/**
+ * BLOCKER-5: allowlist and secret references for the live auth-hono 0.19.0
+ * policy. The owner is always allowlisted; the step-up `returnTo` allowlist
+ * always contains the done page the ceremony entry point uses.
+ */
+function readMondayAuthConfig(env: Environment, ownerUserId: string): MondayAuthConfig {
+  const allowedUserIds = readCsvList(env, 'REMOTE_AUTH_ALLOWED_USER_IDS') ?? [ownerUserId];
+  if (!allowedUserIds.includes(ownerUserId)) {
+    invalid('REMOTE_AUTH_ALLOWED_USER_IDS', 'must include REMOTE_OWNER_USER_ID');
+  }
+  const allowedStepUpReturnPaths =
+    readCsvList(env, 'REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS') ?? [stepUpDonePath];
+  for (const path of allowedStepUpReturnPaths) {
+    if (!path.startsWith('/')) invalid('REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS', 'must be exact pathnames');
+  }
+  if (!allowedStepUpReturnPaths.includes(stepUpDonePath)) {
+    invalid('REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS', 'must include ' + stepUpDonePath);
+  }
+  const previousRef = env.REMOTE_PREVIOUS_SESSION_KEY_REF;
+  if (previousRef !== undefined && !secretRefPattern.test(previousRef)) {
+    invalid('REMOTE_PREVIOUS_SESSION_KEY_REF', 'must be a lowercase secret reference name');
+  }
+  return Object.freeze({
+    clientSecretRef: readSecretRef(env, 'REMOTE_OIDC_CLIENT_SECRET_REF'),
+    sessionKeyRef: readSecretRef(env, 'REMOTE_SESSION_KEY_REF'),
+    ...(previousRef === undefined ? {} : { previousSessionKeyRef: previousRef }),
+    allowedUserIds: Object.freeze([...allowedUserIds]),
+    allowedStepUpReturnPaths: Object.freeze([...allowedStepUpReturnPaths]),
+  });
+}
+
+/** BLOCKER-6: the UTC error bound is operator-verified, never a bare constant. */
+function readUtcErrorBoundMs(env: Environment): number {
+  const raw = env.REMOTE_UTC_ERROR_BOUND_MS;
+  if (raw === undefined || !/^[0-9]+$/u.test(raw)) {
+    invalid('REMOTE_UTC_ERROR_BOUND_MS', 'must be a whole number of milliseconds from 1 to 250');
+  }
+  const boundMs = Number(raw);
+  if (!Number.isSafeInteger(boundMs) || boundMs < 1 || boundMs > 250) {
+    invalid('REMOTE_UTC_ERROR_BOUND_MS', 'must be a whole number of milliseconds from 1 to 250');
+  }
+  return boundMs;
+}
+
+/** A session-key file holds base64 of exactly 32 AES-256-GCM bytes, nothing else. */
+export function decodeSessionKeyFile(contents: string, key: string): Uint8Array {
+  const raw = contents.trim();
+  let bytes: Uint8Array;
+  try {
+    bytes = Uint8Array.from(Buffer.from(raw, 'base64'));
+  } catch {
+    invalid(key, 'must be base64 of exactly 32 bytes');
+  }
+  if (bytes.length !== 32 || Buffer.from(bytes).toString('base64') !== raw) {
+    invalid(key, 'must be base64 of exactly 32 bytes');
+  }
+  return bytes;
 }
 
 export function readMondayServerConfig(
@@ -196,6 +324,8 @@ export function readMondayServerConfig(
     publicPort: parsePort(env, 'REMOTE_PUBLIC_PORT', defaultPublicPort),
     healthPort: parsePort(env, 'REMOTE_HEALTH_PORT', defaultHealthPort),
     uiDistDir: env.REMOTE_UI_DIST_DIR ?? resolve(process.cwd(), 'dist/ui'),
+    auth: readMondayAuthConfig(env, ownerUserId),
+    utcErrorBoundMs: readUtcErrorBoundMs(env),
   });
 }
 
@@ -247,8 +377,15 @@ function mountStaticUi(app: Hono, uiDistDir: string, publicOrigin: string): void
 export interface MondayRuntimeDeps {
   readonly readCredential?: (path: string) => string;
   readonly clock?: BrokerClock;
+  /**
+   * BLOCKER-5: `true` builds the production `@sentropic/auth-hono` 0.19.0
+   * site-login, ceremony and proof source from the Monday config and the
+   * mounted credential files, refusing startup when they are absent. Explicit
+   * backend deps and this flag never mix.
+   */
+  readonly useLiveAuth?: boolean;
   readonly siteLoginBackend?: SiteLoginBackend;
-  /** ADDENDUM 12:05 — auth-hono 0.19.0 ceremony surface (stub until published). */
+  /** Test seam: an explicit ceremony backend always beats the live one. */
   readonly stepUpCeremony?: StepUpCeremonyBackend;
   readonly stepUpProofSource?: StepUpProofSource;
   readonly stepUpJtiStore?: StepUpJtiStore;
@@ -305,6 +442,16 @@ export function createMondayRemoteRuntime(
     log: () => {},
     metric: () => {},
     audit: auditSink,
+    // MAJOR-4: audit saturation fences write control at once — grants,
+    // ceremonies, tickets and queued forwards die, leases release, and the
+    // trunk closes — instead of mutating while outcomes are shed.
+    onSaturated: () => {
+      if (auditSink instanceof AuditPgSink) auditSink.invalidateReadiness();
+      server.invalidateAuthorizations('audit-saturated');
+      server.releaseAllLeases();
+      trunk.closeTrunk('unconfirmed');
+      server.refreshConnState();
+    },
   });
 
   const dbConnectionString = !deps.stepUpJtiStore || !deps.controlStateStore
@@ -321,19 +468,70 @@ export function createMondayRemoteRuntime(
     now: () => clock.now(),
     log,
   });
+  // BLOCKER-5: production replaces the three placeholders at this composition
+  // root with the pinned `@sentropic/auth-hono` 0.19.0 backends. The JTI store
+  // above doubles as the library's `stepUpJtiStore`, so both sides share one
+  // single-use consumption row.
+  let liveAuth: LiveAuth | undefined;
+  if (deps.useLiveAuth === true) {
+    if (deps.siteLoginBackend !== undefined || deps.stepUpCeremony !== undefined ||
+        deps.stepUpProofSource !== undefined || deps.stepUpGate !== undefined) {
+      throw new Error('Invalid Remote Monday configuration: useLiveAuth never mixes with explicit auth deps');
+    }
+    const clientSecret = readSecretFile(
+      credentialDirectory + '/' + config.auth.clientSecretRef, readCredential,
+    );
+    if (!clientSecret || /[\s\x00-\x1f\x7f]/u.test(clientSecret)) {
+      throw new Error('Invalid Remote Monday configuration: OIDC client secret must be nonempty');
+    }
+    const sessionKey = decodeSessionKeyFile(
+      readSecretFile(credentialDirectory + '/' + config.auth.sessionKeyRef, readCredential),
+      'REMOTE_SESSION_KEY_REF',
+    );
+    const previousRef = config.auth.previousSessionKeyRef;
+    const previousSessionKey = previousRef === undefined ? undefined : decodeSessionKeyFile(
+      readSecretFile(credentialDirectory + '/' + previousRef, readCredential),
+      'REMOTE_PREVIOUS_SESSION_KEY_REF',
+    );
+    // The server JTI store doubles as the library's `stepUpJtiStore`: its
+    // `markConsumed` is the same single-use row the gate consumes through.
+    const libraryJtiStore = {
+      markConsumed: (jti: string, record?: ConsumedStepUpJtiRecord): Promise<boolean> => {
+        if (!jtiStore.markConsumed) throw new Error('step-up store unavailable');
+        return jtiStore.markConsumed(jti, record);
+      },
+    };
+    liveAuth = createLiveAuth(buildSiteLoginPolicy({
+      publicOrigin: config.base.publicOrigin,
+      meshId: config.base.meshId,
+      tenantId: config.tenantId,
+      issuer: config.base.oidcIssuer,
+      clientId: config.base.oidcClientId,
+      clientSecret,
+      redirectUri: config.base.oidcRedirectUri,
+      cookieName: config.cookieName as `__Host-${string}`,
+      sessionKey,
+      ...(previousSessionKey === undefined ? {} : { previousSessionKey }),
+      allowedUserIds: config.auth.allowedUserIds,
+      allowedStepUpReturnPaths: config.auth.allowedStepUpReturnPaths,
+      stepUpJtiStore: libraryJtiStore,
+      now: () => clock.now(),
+    }));
+  }
   const stepUpGate = deps.stepUpGate ?? createStepUpGate({
-    proofSource: deps.stepUpProofSource ?? createUnavailableStepUpProofSource(),
+    proofSource: deps.stepUpProofSource ?? liveAuth?.proofSource ?? createUnavailableStepUpProofSource(),
     jtiStore,
     clock,
   });
-  // ADDENDUM 12:05: the auth-hono 0.19.0 ceremony surface behind the local
-  // adapter; TODO(auth-hono-0.19.0) replaces the stub at the pin site.
-  const stepUpCeremony = deps.stepUpCeremony ?? createStubStepUpCeremonyBackend();
+  const stepUpCeremony = deps.stepUpCeremony ?? liveAuth?.ceremony ?? createStubStepUpCeremonyBackend();
 
   // §4.3.2 M5: the suspend-aware qualified clock (Linux CLOCK_BOOTTIME adapter).
-  // Without a qualified sample no generation authority can be installed (§4.3.9)
-  // and the data plane is fenced.
-  const qualifiedClock = deps.qualifiedClock ?? createLinuxQualifiedClock();
+  // The bound is the operator-verified `REMOTE_UTC_ERROR_BOUND_MS`; without a
+  // qualified sample no generation authority can be installed (§4.3.9) and the
+  // data plane is fenced.
+  const qualifiedClock = deps.qualifiedClock ?? createLinuxQualifiedClock({
+    verifiedUtcErrorBoundMs: config.utcErrorBoundMs,
+  });
   const clockQualified = () => qualifiedClock.sample() !== null;
 
   // §4.3.9 broker-generation fencing. The hooks close sockets and fence the
@@ -460,7 +658,7 @@ export function createMondayRemoteRuntime(
   });
 
   const siteLogin = createSiteLoginAdapter({
-    backend: deps.siteLoginBackend,
+    backend: deps.siteLoginBackend ?? liveAuth?.backend,
     origin: config.base.publicOrigin,
     cookieName: config.cookieName,
     meshId: config.base.meshId,
@@ -468,27 +666,27 @@ export function createMondayRemoteRuntime(
     ownerUserId: config.ownerUserId,
     audit,
     onLogout: (siteSessionId) => {
+      liveAuth?.forgetSession(siteSessionId);
       server.logout(siteSessionId);
     },
     kill: async ({ revokeKey, siteSessionId }) => {
-      // M8: a kill invalidates grants and pending ceremonies of the session.
-      await stepUpCeremony.revokeStepUpAuthorizations(siteSessionId);
+      // MAJOR-3 (§4.3.3, SAT-07/13): the local fence comes before the first
+      // await, and the single restrictive persistence plus the `bye` wait run
+      // concurrently under one deadline under 2 s. The trunk's `restrict` is
+      // the single owner of the kill transition, so the reported generation is
+      // read after both settle instead of one increment behind.
+      void stepUpCeremony.revokeStepUpAuthorizations(siteSessionId).catch(() => undefined);
       server.killAll();
-      // §4.3.8: restrictive transition — in memory first (0 ms), persisted in
-      // the background; never waits for step-up or audit.
-      const restricted = await controlState.restrict('killed', {
-        reason: 'owner-kill',
-        ...(revokeKey ? { revokeKeyFingerprint: trunk.keyFingerprint } : {}),
-      });
-      const ack = await trunk.killAll({ reason: 'owner-kill', revokeKey });
+      const killSettled = trunk.killAll({ reason: 'owner-kill', revokeKey });
+      const ack = await withKillDeadline(killSettled, killDeadlineMs, log);
       listeners.closeBrowsers(1000);
       // §4.3.3: fenced / persisted / workstationAcked reported separately;
       // stateGeneration serialized as a decimal string on the wire.
       const result: KillWireResult = {
         fenced: true,
-        persisted: restricted.persisted,
+        persisted: !controlState.pendingRestrictive(),
         workstationAcked: ack.ackedByWorkstation,
-        stateGeneration: String(restricted.stateGeneration),
+        stateGeneration: String(controlState.snapshot().stateGeneration),
       };
       return result;
     },
@@ -559,14 +757,16 @@ export function createMondayRemoteRuntime(
       ...(snap.quarantined ? ['quarantined'] as const : []),
       ...(snap.recoveryRequired ? ['recovery_required'] as const : []),
     ];
+    // MINOR-9: the durable control-plane fields come from the one store
+    // snapshot; the age is an explicit `null` until the first confirmation.
     return {
       pg: pgOk,
       audit: auditOk,
       clockQualified: clockQualified(),
-      brokerGenerationConfirmedAgeMs: gen.confirmedAgeMs,
+      brokerGenerationConfirmedAgeMs: Number.isFinite(gen.confirmedAgeMs) ? gen.confirmedAgeMs : null,
       brokerGeneration: gen.brokerGeneration === null ? null : String(gen.brokerGeneration),
-      stateGeneration: String(gen.stateGeneration),
-      fencedThroughGeneration: String(gen.fencedThroughGeneration),
+      stateGeneration: String(snap.stateGeneration),
+      fencedThroughGeneration: String(snap.fencedThroughGeneration),
       brokerFencePending: !gen.barrierComplete,
       latches,
       pendingRestrictive: controlState.pendingRestrictive(),
@@ -601,6 +801,9 @@ export function createMondayRemoteRuntime(
       reserveRecoveryChallenge: (id) => server.reserveRecoveryChallenge(id),
       releaseRecoveryChallenge: (id) => server.releaseRecoveryChallenge(id),
       completeRecoveryChallenge: (id, outcome) => server.completeRecoveryChallenge(id, outcome),
+      isRecoveryChallengeContended: (id) => server.isRecoveryChallengeContended(id),
+      authorizationFence: () => server.authorizationFence(),
+      refreshConnState: () => server.refreshConnState(),
       isConnectionLive: (connectionId, siteSessionId) => server.isConnectionLive(connectionId, siteSessionId),
       redeemStartTicket: (ticket) => server.redeemStartTicket(ticket),
     },
@@ -646,6 +849,7 @@ export function createMondayRemoteRuntime(
     revokeStepUpAuthorizations: (siteSessionId) => {
       void stepUpCeremony.revokeStepUpAuthorizations(siteSessionId).catch(() => undefined);
     },
+    pinnedKeyFingerprint: trunk.keyFingerprint,
     onAuditUnavailable: () => {
       if (auditSink instanceof AuditPgSink) auditSink.invalidateReadiness();
     },
@@ -683,14 +887,14 @@ export function createMondayRemoteRuntime(
         brokerGeneration.start();
         // §4.3.5 r4: reconcile only after the predecessor barrier completed and
         // the watermark committed, then every 30 s — never as a substitute for
-        // fencing. The caller is the (generation, boot) pair.
+        // fencing, and never as an immediate call at claim time. The caller is
+        // the (generation, boot) pair.
         const caller = () => {
           const st = brokerGeneration.state();
           return st.brokerGeneration !== null && st.bootId !== null && brokerGeneration.barrierComplete()
             ? { brokerGeneration: st.brokerGeneration, bootId: st.bootId }
             : undefined;
         };
-        void reconciler.runOnce(claim.claim.brokerGeneration, claim.claim.bootId).catch(() => 0);
         reconciler.start(caller);
       }
       // Load persisted latch / revoked-key state before opening listeners.
@@ -768,6 +972,8 @@ async function runCli(): Promise<void> {
   let superseded = false;
   let shutdownStarted = false;
   const runtime = createMondayRemoteRuntime(config, {
+    // Production serves real logins: the pinned auth-hono backends or nothing.
+    useLiveAuth: true,
     // §4.3.9: a superseded broker fences itself, then exits 1.
     onSuperseded: () => {
       superseded = true;

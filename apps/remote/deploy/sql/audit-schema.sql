@@ -168,7 +168,9 @@ begin
         'operation', orphans.event,
         'outcome', 'uncertain',
         'reason', 'reconciled-no-outcome',
-        'brokerGeneration', orphans.broker_generation,
+        -- MINOR-3 (§4.3.8): generations are canonical decimal strings, never
+        -- JSON numbers, in durable audit metadata.
+        'brokerGeneration', orphans.broker_generation::text,
         'bootId', orphans.boot_id
       ),
       orphans.op_id,

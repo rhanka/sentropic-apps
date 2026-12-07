@@ -22,7 +22,8 @@ export interface ControlPlaneStatus {
   readonly audit: boolean;
   /** r4 §3.5 D6: qualification of the suspend-aware clock. */
   readonly clockQualified: boolean;
-  readonly brokerGenerationConfirmedAgeMs: number;
+  /** Milliseconds since confirmation, or `null` when never confirmed (never `Infinity`). */
+  readonly brokerGenerationConfirmedAgeMs: number | null;
   /** r4 §3.5 D6: all generation values are decimal strings, `null` when unclaimed. */
   readonly brokerGeneration: string | null;
   readonly stateGeneration: string | null;

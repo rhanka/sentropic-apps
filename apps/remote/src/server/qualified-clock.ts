@@ -92,16 +92,6 @@ export function samplesContinuous(
   return Math.abs(utcDelta - bootDelta) <= tolerance;
 }
 
-/**
- * Kernel clocksources treated as stable enough to bound UTC error at
- * `MAX_UTC_ERROR_MS`. `tsc`/`jiffies` are deliberately absent: they say nothing
- * about synchronization. The bound is only ever claimed when the kernel
- * reports one of these sources; otherwise the sample is unqualified.
- */
-const stableClockSources = new Set([
-  'acpi_pm', 'hpet', 'kvm', 'hyperv', 'xen', 'vmware', 'paravirt',
-]);
-
 function readProcUptimeBootMs(): number | null {
   try {
     const first = readFileSync('/proc/uptime', 'utf8').trim().split(/\s+/u)[0];
@@ -113,43 +103,35 @@ function readProcUptimeBootMs(): number | null {
   }
 }
 
-function readKernelClockSource(): string | null {
-  try {
-    return readFileSync('/sys/devices/system/clocksource/clocksource0/current_clocksource', 'utf8').trim();
-  } catch {
-    return null;
-  }
-}
-
 export interface LinuxQualifiedClockOptions {
-  /** Test/operator hook: an explicitly verified bound overrides the clocksource heuristic. */
+  /**
+   * BLOCKER-6: the ONLY bound source. An operator-verified UTC error bound in
+   * ms (production: `REMOTE_UTC_ERROR_BOUND_MS`), from real synchronization
+   * evidence for the host. A kernel clocksource name is evidence about counter
+   * hardware, never about UTC synchronization, so it can no longer qualify a
+   * sample; without an explicit bound the sample is unqualified and control
+   * refuses. `0` is accepted for tests that drive the fake clock contract.
+   */
   readonly verifiedUtcErrorBoundMs?: number;
   readonly readBootMs?: () => number | null;
-  readonly readClockSource?: () => string | null;
   readonly now?: () => number;
 }
 
 /**
  * Linux adapter: `CLOCK_BOOTTIME` from `/proc/uptime`, UTC from `Date.now()`,
- * and the error bound from a verified source — an explicit operator-verified
- * bound, or the kernel clocksource when it is a known-stable source. Anything
- * else is unqualified and control refuses.
+ * and the error bound from the operator-verified configuration. Anything else
+ * is unqualified and control refuses.
  */
 export function createLinuxQualifiedClock(options: LinuxQualifiedClockOptions = {}): QualifiedClockPort {
   const readBootMs = options.readBootMs ?? readProcUptimeBootMs;
-  const readClockSource = options.readClockSource ?? readKernelClockSource;
   const now = options.now ?? Date.now;
   return {
     sample() {
       const bootTimeMs = readBootMs();
       const utcMs = now();
       if (bootTimeMs === null || !Number.isFinite(utcMs)) return null;
-      let bound = options.verifiedUtcErrorBoundMs;
-      if (bound === undefined) {
-        const source = readClockSource();
-        if (source === null || !stableClockSources.has(source)) return null;
-        bound = maxUtcErrorMs;
-      }
+      const bound = options.verifiedUtcErrorBoundMs;
+      if (bound === undefined) return null;
       const sample = { bootTimeMs, utcMs, utcErrorBoundMs: bound };
       return isQualifiedSample(sample) ? sample : null;
     },

@@ -271,3 +271,107 @@ test('r4 §4.3.9: authority expiry on the boot-time cap fires onAuthorityExpired
   assert.equal(events.filter((e) => e === 'authority-expired').length, 1, 'never re-announced');
   await gen.close();
 });
+
+test('MINOR-4: the heartbeat hook observes the fresh authority window', async () => {
+  const clock = new Clock();
+  clock.advance(startMs);
+  const fake = createPool();
+  const qc = controllableClock(sample(1_000, startMs, 100));
+  const seen: (number | null)[] = [];
+  let gen: ReturnType<typeof createBrokerGeneration>;
+  gen = createBrokerGeneration({
+    pool: fake.pool, clock, qualifiedClock: qc, v1ExpiresAtMs,
+    heartbeatMs: 2_000, leaseTtlMs: 6_000,
+    hooks: {
+      onSuperseded: () => {},
+      onGenerationLost: () => {},
+      onHeartbeatRow: () => { seen.push(gen.state().authorityExpiresAtMs); },
+    },
+  });
+  await gen.claim();
+  gen.start();
+  // Lockstep qualified clock: the first heartbeat's request sample is 2 s
+  // after the claim's.
+  qc.set(() => sample(1_000 + (clock.now() - startMs), clock.now(), 100));
+  clock.advance(2_000);
+  await new Promise((r) => setTimeout(r, 10));
+  // The claim installed W0; the heartbeat must present W1 anchored at its own
+  // request sample — not W0 lagging one beat behind.
+  const w0 = Math.floor(startMs - 100 + brokerLeaseTtlMs - brokerAuthGuardMs);
+  const w1 = Math.floor(startMs + 2_000 - 100 + brokerLeaseTtlMs - brokerAuthGuardMs);
+  assert.ok(w1 > w0);
+  assert.ok(seen.length >= 2, 'claim merge plus heartbeat merge both fired the hook');
+  assert.equal(seen.at(-1), w1);
+  await gen.close();
+});
+
+test('MINOR-6: an in-flight heartbeat landing after close fences silently', async () => {
+  const clock = new Clock();
+  clock.advance(startMs);
+  const fake = createPool();
+  const qc = controllableClock(sample(1_000, startMs, 100));
+  const events: string[] = [];
+  const gen = createBrokerGeneration({
+    pool: fake.pool, clock, qualifiedClock: qc, v1ExpiresAtMs,
+    heartbeatMs: 2_000, leaseTtlMs: 6_000,
+    hooks: {
+      onSuperseded: () => events.push('superseded'),
+      onGenerationLost: () => events.push('lost'),
+    },
+  });
+  await gen.claim();
+  gen.start();
+  // The next heartbeat is submitted, then superseded on the wire while its
+  // response is still in flight.
+  fake.holdNextHeartbeat();
+  fake.setHeartbeatRows(0);
+  clock.advance(2_000);
+  await new Promise((r) => setTimeout(r, 10));
+  const closing = gen.close();
+  fake.releaseHeartbeat();
+  await closing;
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(gen.state().superseded, true, 'the late completion still fences');
+  assert.deepEqual(events, [], 'no superseded hook fires during an orderly stop');
+});
+
+test('MAJOR-8: a held claim anchors the predecessor barrier at receipt, not at the request', async () => {
+  const clock = new Clock();
+  clock.advance(startMs);
+  const fake = createPool();
+  // Hold the claim response: 5 s pass between the request sample (boot 1_000)
+  // and the receipt.
+  let releaseClaim!: () => void;
+  const claimGate = new Promise<void>((resolve) => { releaseClaim = resolve; });
+  const pool: BrokerGenerationPool = {
+    query: (async (sql: string, values: unknown[] = []) => {
+      if (sql === brokerClaimSql) await claimGate;
+      return fake.pool.query(sql, values);
+    }) as BrokerGenerationPool['query'],
+  };
+  const qc = controllableClock(sample(1_000, startMs, 100));
+  const gen = createBrokerGeneration({
+    pool, clock, qualifiedClock: qc, v1ExpiresAtMs,
+    heartbeatMs: 2_000, leaseTtlMs: 6_000, barrierMs: predecessorBarrierMs,
+  });
+  const pending = gen.claim();
+  await new Promise((r) => setTimeout(r, 10));
+  clock.advance(5_000);
+  qc.set(sample(1_000 + 5_000, startMs + 5_000, 100));
+  releaseClaim();
+  const claim = await pending;
+  assert.equal(claim.kind, 'claimed');
+  gen.start();
+  const tick = async (ms: number) => { clock.advance(ms); await new Promise((r) => setTimeout(r, 10)); };
+  // Lockstep qualified clock from receipt: boot 6_000 + 7_000 = 13_000.
+  qc.set(() => sample(1_000 + (clock.now() - startMs), clock.now(), 100));
+  // 6.9 s after receipt: not yet, even though 11.9 s elapsed since the request
+  // (the old request-anchored deadline would already have fired at boot 8_000).
+  await tick(6_900);
+  assert.equal(gen.barrierComplete(), false);
+  assert.equal(fake.queries.some((q) => q.sql === brokerAdvanceWatermarkSql), false);
+  await tick(1_600);
+  assert.ok(fake.queries.some((q) => q.sql === brokerAdvanceWatermarkSql), 'watermark advanced after the receipt-anchored barrier');
+  assert.equal(gen.barrierComplete(), true);
+  await gen.close();
+});

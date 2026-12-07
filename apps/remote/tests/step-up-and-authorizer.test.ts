@@ -65,7 +65,11 @@ class MemoryProofSource implements StepUpProofSource {
   }
 }
 
-function makeBrokerHarness(options: { readonly auditTimeoutMs?: number; readonly sessionExpiresAtMs?: number } = {}) {
+function makeBrokerHarness(options: {
+  readonly auditTimeoutMs?: number;
+  readonly sessionExpiresAtMs?: number;
+  readonly pinnedKeyFingerprint?: string;
+} = {}) {
   const clock = new Clock();
   clock.advance(startMs);
   const jtiStore = createFakeJtiStore(clock);
@@ -93,6 +97,7 @@ function makeBrokerHarness(options: { readonly auditTimeoutMs?: number; readonly
     v1ExpiresAtMs,
     controlState,
     onAuditUnavailable: () => { auditUnavailableCallbacks += 1; },
+    ...(options.pinnedKeyFingerprint === undefined ? {} : { pinnedKeyFingerprint: options.pinnedKeyFingerprint }),
   });
 
   const trunkFrames: TrunkFrame[] = [];
@@ -187,6 +192,8 @@ function makeBrokerHarness(options: { readonly auditTimeoutMs?: number; readonly
       amr: ['hwk', 'user', 'mfa'],
       authTime: Math.floor(clock.now() / 1000),
       issuedAtMs: clock.now(),
+      meshId: 'remote-preprod',
+      tenantId: 'sentropic',
     });
     client.conn.receive({
       t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
@@ -235,9 +242,14 @@ test('SAT-01 & SAT-03: single-use challenge & jti, loginJti reuse, auth_time/acr
 
   for (const [label, badProof, expectedReason] of [
     ['loginJti reuse', { jti: loginJti }, 'step-up-already-consumed'],
-    ['wrong acr', { jti: jti1, acr: 'password' }, 'step-up-required'],
-    ['bare acr nickname is refused (SAT-03)', { jti: jti1, acr: 'passkey-fresh' }, 'step-up-required'],
-    ['missing hwk in amr', { jti: jti1, amr: ['user', 'mfa'] }, 'step-up-required'],
+    ['wrong acr', { jti: jti1, acr: 'password' }, 'step-up-target-mismatch'],
+    ['bare acr nickname is refused (SAT-03)', { jti: jti1, acr: 'passkey-fresh' }, 'step-up-target-mismatch'],
+    ['missing acr', { jti: jti1, acr: undefined }, 'step-up-target-mismatch'],
+    ['missing hwk in amr', { jti: jti1, amr: ['user', 'mfa'] }, 'step-up-target-mismatch'],
+    ['missing amr', { jti: jti1, amr: undefined }, 'step-up-target-mismatch'],
+    ['missing auth_time', { jti: jti1, authTime: undefined }, 'step-up-target-mismatch'],
+    ['missing tenant', { jti: jti1, tenantId: undefined }, 'step-up-target-mismatch'],
+    ['missing mesh', { jti: jti1, meshId: undefined }, 'step-up-target-mismatch'],
     ['auth_time older than 5 min', { jti: jti1, authTime: nowSec - 301 }, 'step-up-expired'],
     ['auth_time before step-up issued', { jti: jti1, issuedAtMs: h.clock.now(), authTime: nowSec - 10 }, 'step-up-expired'],
   ] as const) {
@@ -254,6 +266,8 @@ test('SAT-01 & SAT-03: single-use challenge & jti, loginJti reuse, auth_time/acr
       amr: ['hwk', 'user', 'mfa'],
       authTime: nowSec,
       issuedAtMs: h.clock.now(),
+      meshId: 'remote-preprod',
+      tenantId: 'sentropic',
       ...badProof,
     });
     const res = await h.stepUpGate.consumeStepUpProof(baseReq);
@@ -274,6 +288,8 @@ test('SAT-01 & SAT-03: single-use challenge & jti, loginJti reuse, auth_time/acr
     amr: ['hwk', 'user', 'mfa'],
     authTime: nowSec,
     issuedAtMs: h.clock.now(),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
   });
   a.conn.receive({
     t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
@@ -575,6 +591,9 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated recovery over the live socket, revokeKe
       reserveRecoveryChallenge: (id) => broker.reserveRecoveryChallenge(id),
       releaseRecoveryChallenge: (id) => broker.releaseRecoveryChallenge(id),
       completeRecoveryChallenge: (id, outcome) => broker.completeRecoveryChallenge(id, outcome),
+      isRecoveryChallengeContended: (id) => broker.isRecoveryChallengeContended(id),
+      authorizationFence: () => broker.authorizationFence(),
+      refreshConnState: () => broker.refreshConnState(),
       isConnectionLive: (connectionId, siteSessionId) => broker.isConnectionLive(connectionId, siteSessionId),
       redeemStartTicket: (ticket) => broker.redeemStartTicket(ticket),
     },
@@ -632,6 +651,8 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated recovery over the live socket, revokeKe
       amr: ['hwk', 'user', 'mfa'],
       authTime: Math.floor(clock.now() / 1000),
       issuedAtMs: clock.now(),
+      meshId: 'remote-preprod',
+      tenantId: 'sentropic',
     });
     return app.fetch(new Request(origin + path, {
       method: 'POST',
@@ -719,7 +740,7 @@ test('SAT-07, SAT-09 & SAT-11: 2FA-gated recovery over the live socket, revokeKe
   const rev = await requestRecoveryChallenge('reactivate');
   const revBlocked = await executeRecovery('reactivate', rev.ws, rev.chal, jti3, '/api/v1/reactivate');
   assert.equal(revBlocked.status, 409);
-  assert.equal((await revBlocked.json() as { code: string }).code, 'public-key-revoked');
+  assert.equal((await revBlocked.json() as { code: string }).code, 'key-rotation-required');
   assert.equal(controlState.isOperational(), false);
   // No transition ever removes the fingerprint.
   assert.equal(controlState.snapshot().revokedNodeFingerprints.includes(keyFingerprint), true);
@@ -771,9 +792,10 @@ test('r4 §2.4 frozen recovery HTTP contract: challenge refused before the barri
     now: () => clock.now(),
     initial: { brokerGeneration: 1, bootId: 'boot-test', runState: 'running', fencedThroughGeneration: 1 },
   });
+  const auditRows: BrokerReceipt[] = [];
   const audit = new BrokerAudit({
     log: () => {}, metric: () => {},
-    audit: { isReady: () => true, append: async () => {} },
+    audit: { isReady: () => true, append: async (r) => { auditRows.push(r); } },
   });
   let barrier = true;
   const broker = new RemoteBroker(clock, audit, {
@@ -832,6 +854,9 @@ test('r4 §2.4 frozen recovery HTTP contract: challenge refused before the barri
       reserveRecoveryChallenge: (id) => broker.reserveRecoveryChallenge(id),
       releaseRecoveryChallenge: (id) => broker.releaseRecoveryChallenge(id),
       completeRecoveryChallenge: (id, outcome) => broker.completeRecoveryChallenge(id, outcome),
+      isRecoveryChallengeContended: (id) => broker.isRecoveryChallengeContended(id),
+      authorizationFence: () => broker.authorizationFence(),
+      refreshConnState: () => broker.refreshConnState(),
       isConnectionLive: (connectionId, siteSessionId) => broker.isConnectionLive(connectionId, siteSessionId),
       redeemStartTicket: (ticket) => broker.redeemStartTicket(ticket),
     },
@@ -917,6 +942,8 @@ test('r4 §2.4 frozen recovery HTTP contract: challenge refused before the barri
     amr: ['hwk', 'user', 'mfa'],
     authTime: Math.floor(clock.now() / 1000),
     issuedAtMs: clock.now(),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
   });
   const okRes = await post('/api/v1/reactivate', c1.chal.recoveryChallengeId!);
   assert.equal(okRes.status, 200);
@@ -925,6 +952,15 @@ test('r4 §2.4 frozen recovery HTTP contract: challenge refused before the barri
   assert.deepEqual(okBody.latches, []);
   assert.equal(typeof okBody.stateGeneration, 'string', 'stateGeneration is a decimal string, never a JSON number');
   assert.equal(controlState.snapshot().recoveryRequired, false, 'the targeted latch is cleared');
+  // BLOCKER-2: the recovery intent and its outcome carry the claimed generation and boot identity.
+  const reactivateIntent = auditRows.find((r) => r.event === 'site-reactivate' && r.phase === 'intent');
+  assert.equal(reactivateIntent?.brokerGeneration, 1);
+  assert.equal(reactivateIntent?.bootId, 'boot-test');
+  const reactivateOutcome = auditRows.find(
+    (r) => r.event === 'site-reactivate' && r.phase === 'outcome' && r.opId === reactivateIntent?.opId,
+  );
+  assert.equal(reactivateOutcome?.brokerGeneration, 1);
+  assert.equal(reactivateOutcome?.bootId, 'boot-test');
 
   // Stale state: a fresh challenge is captured, then a kill lands before execution.
   // The proof is spent, the answer is 409 refused-state-changed, and the kill stands.
@@ -943,6 +979,8 @@ test('r4 §2.4 frozen recovery HTTP contract: challenge refused before the barri
     amr: ['hwk', 'user', 'mfa'],
     authTime: Math.floor(clock.now() / 1000),
     issuedAtMs: clock.now(),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
   });
   await controlState.restrict('killed', { reason: 'owner-kill' });
   const stale = await post('/api/v1/reactivate', c2.chal.recoveryChallengeId!);
@@ -950,8 +988,165 @@ test('r4 §2.4 frozen recovery HTTP contract: challenge refused before the barri
   assert.equal((await stale.json() as { code: string }).code, 'refused-state-changed');
   assert.equal(controlState.snapshot().killed, true, 'the newer restriction is never cleared by the stale CAS');
 
+  // MINOR-1: the ceremony start order — Sec-Fetch-Site, initiation gate, burn once.
+  const postStart = (startTicket: unknown, headers: Record<string, string> = {}) =>
+    app.fetch(new Request(origin + '/auth/step-up/start', {
+      method: 'POST',
+      headers: { origin, cookie: validCookie, 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ startTicket }),
+    }));
+  const c3 = mint('resume-after-unclean');
+  const crossSite = await postStart(c3.chal.startTicket, { 'sec-fetch-site': 'cross-site' });
+  assert.equal(crossSite.status, 400, 'cross-site fetch metadata refuses the start');
+  // The cross-site refusal happens before the burn: the same ticket starts same-origin.
+  const started = await postStart(c3.chal.startTicket, { 'sec-fetch-site': 'same-origin' });
+  assert.equal(started.status, 503, 'stub beginStepUp forwards its 503 only after a successful redeem');
+  const replay = await postStart(c3.chal.startTicket, { 'sec-fetch-site': 'same-origin' });
+  assert.equal(replay.status, 400, 'the ticket burns on first redeem');
+
+  // MAJOR-5: a concurrent execution holding the challenge answers 202 pending,
+  // not 403 — the double-click race stays retryable.
+  const c4 = mint('resume-after-unclean');
+  assert.ok(broker.reserveRecoveryChallenge(c4.chal.recoveryChallengeId!));
+  const raced = await post('/api/v1/reactivate', c4.chal.recoveryChallengeId!);
+  assert.equal(raced.status, 202);
+  assert.equal((await raced.json() as { code: string }).code, 'step-up-pending');
+  broker.releaseRecoveryChallenge(c4.chal.recoveryChallengeId!);
+
+  // MAJOR-5: an invalidation landing between reservation and CAS is a 409.
+  // The proof consumption is held mid-flight so the fence moves after the
+  // reserve succeeded; the step-7 recheck then fires even though the snapshot
+  // generation still matches.
+  const c5 = mint('resume-after-unclean');
+  const jti4 = '44444444-4444-4444-8444-555555555554';
+  proofSource.put({
+    jti: jti4,
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'anomaly-step-up',
+    targetId: buildRecoveryTargetId('remote-preprod', 'resume-after-unclean', c5.ws.conn.connectionId, c5.chal.recoveryChallengeId!, c5.chal.stateGeneration!),
+    binding: { kind: 'connection', value: c5.ws.conn.connectionId },
+    expiresAtMs: clock.now() + 300_000,
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: Math.floor(clock.now() / 1000),
+    issuedAtMs: clock.now(),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+  });
+  let releaseProof!: () => void;
+  const proofHeld = new Promise<void>((resolve) => { releaseProof = resolve; });
+  const readProof = proofSource.readProof.bind(proofSource);
+  proofSource.readProof = (async (request: StepUpConsumeRequest) => {
+    await proofHeld;
+    return readProof(request);
+  }) as typeof proofSource.readProof;
+  const fencedFlight = post('/api/v1/reactivate', c5.chal.recoveryChallengeId!);
+  await new Promise((r) => setTimeout(r, 10));
+  broker.invalidateAuthorizations('probe-fence');
+  releaseProof();
+  const fencedRace = await fencedFlight;
+  proofSource.readProof = readProof;
+  assert.equal(fencedRace.status, 409);
+  assert.equal((await fencedRace.json() as { code: string }).code, 'refused-state-changed');
+
   await broker.drain();
   clock.advance(5_000);
+});
+
+test('MINOR-2: the phase-1 predicate refuses recovery on a revoked pinned key', async () => {
+  const pinned = computeKeyFingerprint(generateKeyPairSync('ed25519').publicKey);
+  // Control: with the pinned key eligible, the challenge is issued.
+  const good = makeBrokerHarness({ pinnedKeyFingerprint: pinned });
+  await good.controlState.restrict('killed', { reason: 'owner-kill' });
+  const ga = good.connectBrowser();
+  ga.conn.receive({ t: 'ctl.recover', ch: 0, op: 'reactivate' });
+  const issued = ga.frames.findLast((f) => f.t === 'ctl.recover.state');
+  assert.ok(issued && issued.t === 'ctl.recover.state' && issued.state === 'step-up-required' && issued.recoveryChallengeId);
+  const drainedGood = good.broker.drain();
+  good.clock.advance(5_000);
+  await drainedGood;
+  // The only delta is the revocation: the challenge is refused.
+  const h = makeBrokerHarness({ pinnedKeyFingerprint: pinned });
+  await h.controlState.restrict('killed', { reason: 'owner-kill', revokeKeyFingerprint: pinned });
+  const a = h.connectBrowser();
+  a.conn.receive({ t: 'ctl.recover', ch: 0, op: 'reactivate' });
+  const refused = a.frames.findLast((f) => f.t === 'ctl.recover.state');
+  assert.ok(refused && refused.t === 'ctl.recover.state');
+  assert.equal(refused.state, 'refused');
+  const drained = h.broker.drain();
+  h.clock.advance(5_000);
+  await drained;
+});
+
+test('MAJOR-2: a workstation granted arriving after invalidation installs no lease', async () => {
+  const h = makeBrokerHarness();
+  const a = h.connectBrowser();
+  const trunkCh = h.openChannel(a.conn)!;
+
+  // Mint the challenge and arm the matching proof.
+  a.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  const chal = a.frames.findLast((f) => f.t === 'term.ctl.state' && f.state === 'refused-step-up-required');
+  assert.ok(chal && chal.t === 'term.ctl.state' && chal.acquireChallengeId);
+  const targetId = buildOperateAcquireTargetId('remote-preprod', a.conn.connectionId, chal.acquireChallengeId);
+  const nowSec = Math.floor(h.clock.now() / 1000);
+  h.proofSource.put({
+    jti: jti1,
+    siteSessionId: h.session.siteSessionId,
+    userId: h.session.userId,
+    purpose: 'operate-acquire',
+    targetId,
+    binding: { kind: 'connection', value: a.conn.connectionId },
+    expiresAtMs: h.clock.now() + 300_000,
+    authorizationExpiresAtMs: h.session.expiresAt,
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: nowSec,
+    issuedAtMs: h.clock.now(),
+    meshId: h.session.meshId,
+    tenantId: h.session.tenantId,
+  });
+  a.conn.receive({
+    t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    action: 'acquire', acquireChallengeId: chal.acquireChallengeId,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length, 1);
+
+  // An invalidation lands while the workstation acknowledgement is in flight
+  // (grant revoked, ceremony cancelled, fence advanced).
+  h.broker.invalidateAuthorizations('probe-revocation');
+  h.trunk.receive({
+    t: 'term.ctl.state', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    state: 'granted', epoch: 1,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // No lease, no fake "in control": the browser answers with a loss state and
+  // the workstation epoch is released for the next legitimate acquire.
+  assert.equal(a.frames.some((f) => f.t === 'term.ctl.state' && f.state === 'granted'), false);
+  const loss = a.frames.findLast((f) => f.t === 'term.ctl.state');
+  assert.ok(loss && loss.t === 'term.ctl.state');
+  assert.equal(loss.state, 'released');
+  const release = h.trunkFrames.findLast((f) => f.t === 'term.ctl' && f.action === 'release');
+  assert.ok(release && release.t === 'term.ctl');
+  assert.equal(release.epoch, 1);
+
+  // The terminal receives nothing: typing is refused and zero bytes forward.
+  const before = h.trunkFrames.filter((f) => f.t === 'term.in').length;
+  a.conn.receive({
+    t: 'term.in', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    epoch: 1, inSeq: 1, ackThrough: 0, origin: 'user', dataB64: Buffer.from('id\n').toString('base64'),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.in').length, before);
+  const ack = a.frames.findLast((f) => f.t === 'term.in.ack');
+  assert.ok(ack && ack.t === 'term.in.ack');
+  assert.equal(ack.result, 'refused');
+
+  const drained = h.broker.drain();
+  h.clock.advance(5_000);
+  await drained;
 });
 
 test('r4 M2 / SAT-01: polling before the callback keeps the SAME challenge pending — nothing consumed, no grant, no lease, zero forwards', async () => {
@@ -1026,6 +1221,8 @@ test('r4 M2/M8: a proof consumption completing after the ceremony was cancelled 
     amr: ['hwk', 'user', 'mfa'],
     authTime: Math.floor(h.clock.now() / 1000),
     issuedAtMs: h.clock.now(),
+    meshId: h.session.meshId,
+    tenantId: h.session.tenantId,
   });
   a.conn.receive({
     t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',

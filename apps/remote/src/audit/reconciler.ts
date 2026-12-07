@@ -4,12 +4,14 @@ import pg from 'pg';
  * Writes the missing outcome rows of a crashed or superseded broker
  * (MONDAY.md §4.3.5 / SAT-18).
  *
- * The restricted `SECURITY DEFINER` function inserts one `outcome = 'uncertain'`
- * row with `reason = 'reconciled-no-outcome'` for every intent that has no
- * outcome row and either belongs to an earlier broker generation or is older
- * than the function's staleness window. It inserts nothing else and updates or
- * deletes nothing, so a second run over the same intents inserts nothing: the
- * `unique (op_id, phase)` index makes reconciliation idempotent.
+ * The restricted two-argument `SECURITY DEFINER` function validates the caller
+ * against the current generation/boot row and inserts one `outcome =
+ * 'uncertain'` row with `reason = 'reconciled-no-outcome'` for every intent
+ * that has no outcome row and belongs to a strictly earlier fenced generation
+ * (at or below the committed watermark). It inserts nothing else and updates
+ * or deletes nothing, so a second run over the same intents inserts nothing:
+ * the `unique (op_id, phase)` index makes reconciliation idempotent. There is
+ * no age-based rule: the predecessor barrier guard lives inside the function.
  *
  * This module is audit-only by design: it never forwards, replays or re-sends a
  * mutating frame. A crashed operation stays unknown to the browser, and any new

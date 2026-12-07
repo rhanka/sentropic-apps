@@ -38,6 +38,7 @@ function mondayEnv(overrides: Record<string, string | undefined> = {}) {
     REMOTE_V1_EXPIRES_AT: validExpiresAt,
     REMOTE_PUBLIC_PORT: '0',
     REMOTE_HEALTH_PORT: '0',
+    REMOTE_UTC_ERROR_BOUND_MS: '100',
     ...overrides,
   };
 }
@@ -169,6 +170,41 @@ test('should enforce mandatory REMOTE_V1_EXPIRES_AT within 14 days, reject calen
       now: () => nowMs,
     }),
     /REMOTE_TENANT_ID/,
+  );
+});
+
+test('should require the operator UTC bound and pin the live-auth allowlists (BLOCKER-5/6)', () => {
+  const credential = { readCredential: readFakeCredential, now: () => nowMs };
+  const config = readMondayServerConfig(mondayEnv(), credential);
+  assert.equal(config.utcErrorBoundMs, 100);
+  assert.deepEqual(config.auth.allowedUserIds, ['owner-sub']);
+  assert.deepEqual(config.auth.allowedStepUpReturnPaths, ['/auth/step-up/done']);
+
+  for (const bound of [undefined, '0', '251', 'abc', '10.5']) {
+    assert.throws(
+      () => readMondayServerConfig(mondayEnv({ REMOTE_UTC_ERROR_BOUND_MS: bound }), credential),
+      /REMOTE_UTC_ERROR_BOUND_MS/,
+      `bound ${String(bound)} must be refused`,
+    );
+  }
+  assert.throws(
+    () => readMondayServerConfig(mondayEnv({ REMOTE_AUTH_ALLOWED_USER_IDS: 'someone-else' }), credential),
+    /REMOTE_AUTH_ALLOWED_USER_IDS/,
+  );
+  assert.throws(
+    () => readMondayServerConfig(
+      mondayEnv({ REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS: '/elsewhere' }), credential,
+    ),
+    /REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS/,
+  );
+  const multi = readMondayServerConfig(mondayEnv({
+    REMOTE_AUTH_ALLOWED_USER_IDS: 'owner-sub,second-sub',
+    REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS: '/auth/step-up/done,/auth/step-up/blank',
+  }), credential);
+  assert.deepEqual(multi.auth.allowedUserIds, ['owner-sub', 'second-sub']);
+  assert.deepEqual(
+    multi.auth.allowedStepUpReturnPaths,
+    ['/auth/step-up/done', '/auth/step-up/blank'],
   );
 });
 
@@ -580,6 +616,8 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
     amr: ['hwk', 'user', 'mfa'],
     authTime: Math.floor(clock.now() / 1000),
     issuedAtMs: clock.now(),
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
   };
   sendBrowser({
     t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1',

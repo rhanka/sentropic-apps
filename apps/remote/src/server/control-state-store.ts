@@ -166,6 +166,8 @@ export const controlStateSelectSql =
 /**
  * Restrictive transition. No condition on any generation, so it is commutative
  * and idempotent, and an array union so a fingerprint is only ever added.
+ * BLOCKER-4: the statement returns the durable generation and the store
+ * adopts it on commit — the generation is never invented locally.
  */
 export const controlStateRestrictSql =
   'update remote.v1_control_state set ' +
@@ -177,7 +179,8 @@ export const controlStateRestrictSql =
   'from unnest(remote.v1_control_state.revoked_node_fingerprints || $5::text[]) as fp), ' +
   'state_generation = state_generation + 1, ' +
   'updated_at = $6::timestamptz ' +
-  'where singleton_id = true';
+  'where singleton_id = true ' +
+  'returning state_generation';
 
 /**
  * r4 §4.3.8 permissive transition. The SQL predicate is necessary but not
@@ -345,17 +348,23 @@ export class InMemoryControlStateStore implements ControlStateStore {
   }
 
   mergeRow(row: DurableControlRow): void {
-    this.#latches.killed = Boolean(row.killed) || this.#latches.killed;
-    this.#latches.quarantined = Boolean(row.quarantined) || this.#latches.quarantined;
-    this.#latches.recovery_required = Boolean(row.recovery_required) || this.#latches.recovery_required;
-    if (row.overlap_observed) this.#overlapObserved = true;
+    // BLOCKER-3: same guarded union as the PostgreSQL store — a row older
+    // than the accepted snapshot never sets a latch (stale heartbeat after a
+    // permit), and the single clearing path is a committed `permit()` CAS.
+    const rowGen = toNumber(row.state_generation);
+    if (rowGen >= this.#stateGeneration) {
+      this.#latches.killed = Boolean(row.killed) || this.#latches.killed;
+      this.#latches.quarantined = Boolean(row.quarantined) || this.#latches.quarantined;
+      this.#latches.recovery_required = Boolean(row.recovery_required) || this.#latches.recovery_required;
+      if (row.overlap_observed) this.#overlapObserved = true;
+      this.#stateGeneration = rowGen;
+      this.#fencedThroughGeneration = Math.max(this.#fencedThroughGeneration, toNumber(row.fenced_through_generation));
+      this.#brokerGeneration = Math.max(this.#brokerGeneration, toNumber(row.broker_generation));
+      this.#bootId = row.boot_id ?? this.#bootId;
+      this.#runState = row.run_state ?? this.#runState;
+      this.#updatedAtMs = toNumber(row.updated_at_ms) || this.#now();
+    }
     for (const fp of row.revoked_node_fingerprints ?? []) this.#revoked.add(fp);
-    this.#stateGeneration = Math.max(this.#stateGeneration, toNumber(row.state_generation));
-    this.#fencedThroughGeneration = Math.max(this.#fencedThroughGeneration, toNumber(row.fenced_through_generation));
-    this.#brokerGeneration = Math.max(this.#brokerGeneration, toNumber(row.broker_generation));
-    this.#bootId = row.boot_id ?? this.#bootId;
-    this.#runState = row.run_state ?? this.#runState;
-    this.#updatedAtMs = toNumber(row.updated_at_ms) || this.#now();
   }
 
   async schemaCompatible(): Promise<boolean> {
@@ -560,13 +569,15 @@ export class PgControlStateStore implements ControlStateStore {
 
   async restrict(latch: ControlLatch, options: RestrictOptions = {}): Promise<RestrictResult> {
     // 0 ms local fence, before any await: the latch is effective immediately.
+    // BLOCKER-4: the generation is NOT invented here. It stays at the last
+    // durable value until the flush below commits and the `RETURNING
+    // state_generation` row is adopted — so the snapshot never advertises a
+    // generation PostgreSQL has not confirmed.
     this.#latches[latch] = true;
     if (latch === 'quarantined' && options.overlapObserved) this.#overlapObserved = true;
     const fingerprint = options.revokeKeyFingerprint;
     if (fingerprint) this.#revoked.add(fingerprint);
-    this.#stateGeneration += 1;
     this.#updatedAtMs = this.#now();
-    const generation = this.#stateGeneration;
 
     const binding = this.#pending;
     if (latch === 'killed') binding.kill = true;
@@ -576,7 +587,7 @@ export class PgControlStateStore implements ControlStateStore {
     if (fingerprint && !binding.revoked.includes(fingerprint)) binding.revoked.push(fingerprint);
 
     const persisted = await this.#flush();
-    return { fenced: true, persisted, stateGeneration: generation };
+    return { fenced: true, persisted, stateGeneration: this.#stateGeneration };
   }
 
   async permit(
@@ -615,6 +626,10 @@ export class PgControlStateStore implements ControlStateStore {
         if (refreshed && this.#latches[target]) return { ok: false, reason: 'refused-state-changed' };
         return { ok: false, reason: 'invalid-state' };
       }
+      // BLOCKER-3: the single clearing path. The latch is cleared locally only
+      // on a committed CAS; a later stale row can never resurrect it because
+      // merges refuse latch flags older than the adopted generation.
+      this.#latches[target] = false;
       // Reload so the cleared latch and the new generation are both durable facts.
       const refreshed = await this.#read();
       if (!refreshed) return { ok: false, reason: 'store-unavailable' };
@@ -657,34 +672,55 @@ export class PgControlStateStore implements ControlStateStore {
   }
 
   /**
-   * Merges a durable row with local state. A latch is the union of the durable
-   * flag and the pending local one, so a latch that is still unpersisted is
-   * never cleared by a stale read, and a latch set by another broker is picked
-   * up here.
+   * BLOCKER-3: merges a durable row with local state as a guarded union —
+   * `local || durable || pending` — applied ONLY when the row's
+   * `state_generation` is at least the accepted snapshot generation. A row
+   * read before a restrictive transition committed, but processed after that
+   * transition's flush cleared the pending bitmap, must never clear the live
+   * latch (§4.3.8 rule 1). The single clearing path is a committed
+   * `permit()` CAS, never a merge. Revoked fingerprints are additive and
+   * always unioned: no operation ever removes one.
    */
   #mergeRow(row: DurableControlRow): void {
     const pending = this.#pending;
-    this.#latches.killed = Boolean(row.killed) || pending.kill;
-    this.#latches.quarantined = Boolean(row.quarantined) || pending.quarantine;
-    this.#latches.recovery_required = Boolean(row.recovery_required) || pending.recovery;
-    this.#overlapObserved = Boolean(row.overlap_observed) || pending.overlap;
+    const rowGen = toNumber(row.state_generation);
+    if (rowGen >= this.#stateGeneration) {
+      this.#latches.killed = this.#latches.killed || Boolean(row.killed) || pending.kill;
+      this.#latches.quarantined = this.#latches.quarantined || Boolean(row.quarantined) || pending.quarantine;
+      this.#latches.recovery_required =
+        this.#latches.recovery_required || Boolean(row.recovery_required) || pending.recovery;
+      this.#overlapObserved = this.#overlapObserved || Boolean(row.overlap_observed) || pending.overlap;
+      this.#stateGeneration = rowGen;
+      this.#fencedThroughGeneration = Math.max(this.#fencedThroughGeneration, toNumber(row.fenced_through_generation));
+      this.#brokerGeneration = Math.max(this.#brokerGeneration, toNumber(row.broker_generation));
+      this.#bootId = row.boot_id ?? this.#bootId;
+      this.#runState = row.run_state ?? this.#runState;
+      this.#updatedAtMs = toNumber(row.updated_at_ms) || this.#now();
+    } else {
+      // Stale row: it can add nothing but fingerprints. Unpersisted local
+      // transitions stay fenced regardless of what it claims.
+      this.#latches.killed = this.#latches.killed || pending.kill;
+      this.#latches.quarantined = this.#latches.quarantined || pending.quarantine;
+      this.#latches.recovery_required = this.#latches.recovery_required || pending.recovery;
+      this.#overlapObserved = this.#overlapObserved || pending.overlap;
+    }
     for (const fp of row.revoked_node_fingerprints ?? []) this.#revoked.add(fp);
     for (const fp of pending.revoked) this.#revoked.add(fp);
-    this.#stateGeneration = Math.max(this.#stateGeneration, toNumber(row.state_generation));
-    this.#fencedThroughGeneration = Math.max(this.#fencedThroughGeneration, toNumber(row.fenced_through_generation));
-    this.#brokerGeneration = Math.max(this.#brokerGeneration, toNumber(row.broker_generation));
-    this.#bootId = row.boot_id ?? this.#bootId;
-    this.#runState = row.run_state ?? this.#runState;
-    this.#updatedAtMs = toNumber(row.updated_at_ms) || this.#now();
   }
 
-  /** Persists every outstanding restrictive transition; `true` when none remain. */
+  /**
+   * BLOCKER-4: persists every outstanding restrictive transition and adopts
+   * the durable `state_generation` from `RETURNING` — never an invented
+   * local value. Coalesced transitions commit as one durable increment, so a
+   * double restrict during an outage advances both sides together and the
+   * post-recovery CAS matches the snapshot generation. `true` when none remain.
+   */
   async #flush(): Promise<boolean> {
     if (this.#closed) return !this.pendingRestrictive();
     if (!this.pendingRestrictive()) return true;
     const pending = this.#pending;
     try {
-      await this.#pool.query(controlStateRestrictSql, [
+      const result = await this.#pool.query<{ state_generation: number | string }>(controlStateRestrictSql, [
         pending.kill,
         pending.quarantine,
         pending.recovery,
@@ -692,8 +728,18 @@ export class PgControlStateStore implements ControlStateStore {
         pending.revoked,
         new Date(this.#updatedAtMs).toISOString(),
       ]);
-      // Only clear the bindings this statement carried; a transition issued
-      // during the await keeps its own flag and is retried.
+      const adopted = result.rows[0] !== undefined ? toNumber(result.rows[0].state_generation) : NaN;
+      if (!Number.isSafeInteger(adopted)) {
+        // The singleton row is missing: without a durable generation the
+        // transition stays pending and is retried, never invented.
+        this.#dbReachable = false;
+        this.#scheduleRetry();
+        return false;
+      }
+      // Adopt the durable generation, then clear only the bindings this
+      // statement carried; a transition issued during the await keeps its own
+      // flag and is retried.
+      this.#stateGeneration = Math.max(this.#stateGeneration, adopted);
       pending.kill = false;
       pending.quarantine = false;
       pending.recovery = false;

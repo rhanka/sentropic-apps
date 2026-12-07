@@ -256,6 +256,11 @@ begin
     from information_schema.role_usage_grants
     where object_schema = 'remote' and object_type = 'SCHEMA'
       and grantee <> all (array['remote_owner', 'remote_app'] || platform_roles)
+      -- MINOR-8: audit_owner holds exactly schema USAGE on remote (granted
+      -- above when it already exists) so the SECURITY DEFINER reconciler can
+      -- read the caller guard and the fencing watermark — symmetric to its
+      -- single table SELECT exemption above. Anything more is a leak.
+      and not (grantee = 'audit_owner' and privilege_type = 'USAGE')
   loop
     raise exception 'unexpected privilege on % for %', leaking.object, leaking.grantee;
   end loop;

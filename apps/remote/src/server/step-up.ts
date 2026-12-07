@@ -231,13 +231,37 @@ function validBinding(binding: StepUpBinding | undefined): binding is StepUpBind
  * equality. The bare word `passkey-fresh` is a prose nickname: a proof
  * carrying it is refused like any other non-matching value.
  */
-function isPasskeyFresh(proof: StepUpProof): boolean {
-  if (!isPasskeyFreshAcr(proof.acr)) {
-    return false;
+/**
+ * MAJOR-6 / SAT-03 §2.4: the exact ACR wire value AND the hardware/user/MFA
+ * methods are mandatory. A proof carrying a wrong value — or no value at all —
+ * is a definitive refusal, never a pending poll: waiting can never make it
+ * valid, and the library always surfaces both claims (verified at login and at
+ * the step-up callback), so absence means a defective proof source.
+ */
+function proofAssurance(proof: StepUpProof): 'ok' | 'refused' {
+  if (!isPasskeyFreshAcr(proof.acr)) return 'refused';
+  const amr = proof.amr;
+  if (!Array.isArray(amr)) return 'refused';
+  const set = new Set(amr);
+  if (!set.has('hwk') || !set.has('user') || !set.has('mfa')) return 'refused';
+  return 'ok';
+}
+
+/**
+ * MAJOR-6: tenant, mesh and binding presence is mandatory. Either side
+ * defining the claim requires both sides to carry the same value; a proof
+ * that cannot say which tenant, mesh or connection it authorizes is refused.
+ */
+function proofScopeMatches(proof: StepUpProof, request: StepUpConsumeRequest): boolean {
+  if (proof.tenantId !== undefined || request.tenantId !== undefined) {
+    if (proof.tenantId === undefined || proof.tenantId !== request.tenantId) return false;
   }
-  if (proof.amr !== undefined) {
-    const set = new Set(proof.amr);
-    if (!set.has('hwk') || !set.has('user') || !set.has('mfa')) return false;
+  if (proof.meshId !== undefined || request.meshId !== undefined) {
+    if (proof.meshId === undefined || proof.meshId !== request.meshId) return false;
+  }
+  if (proof.binding !== undefined &&
+      (proof.binding.kind !== request.binding.kind || proof.binding.value !== request.binding.value)) {
+    return false;
   }
   return true;
 }
@@ -249,14 +273,18 @@ export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
 
     async consumeStepUpProof(request: StepUpConsumeRequest): Promise<StepUpConsumeResult> {
       const effectiveBinding = request.binding;
+      // The binding is server-derived on every call site: without it the gate
+      // cannot say what the proof would authorize, so it refuses outright.
       if (!validBinding(effectiveBinding)) {
-        return { ok: false, reason: 'step-up-required' };
+        return { ok: false, reason: 'step-up-target-mismatch' };
       }
       let proof: StepUpProof | null;
       try {
         proof = await options.proofSource.readProof(request);
       } catch {
-        return { ok: false, reason: 'step-up-required' };
+        // MAJOR-6: a dead proof store is a terminal fail-closed outcome, never
+        // an endless pending poll (§2.4 store unavailability).
+        return { ok: false, reason: 'step-up-store-unavailable' };
       }
       if (!proof || !uuidPattern.test(proof.jti)) {
         return { ok: false, reason: 'step-up-required' };
@@ -267,8 +295,10 @@ export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
       if (loginJti && normalizedJti === loginJti.toLowerCase()) {
         return { ok: false, reason: 'step-up-already-consumed' };
       }
-      if (!isPasskeyFresh(proof)) {
-        return { ok: false, reason: 'step-up-required' };
+      // MAJOR-6: assurance and scope are mandatory and terminal. A present
+      // proof with a wrong or absent claim can never become valid by waiting.
+      if (proofAssurance(proof) !== 'ok') {
+        return { ok: false, reason: 'step-up-target-mismatch' };
       }
       if (proof.purpose !== request.purpose ||
           proof.targetId !== request.targetId ||
@@ -276,21 +306,19 @@ export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
           proof.userId !== request.userId) {
         return { ok: false, reason: 'step-up-target-mismatch' };
       }
-      if (proof.binding &&
-          (proof.binding.kind !== effectiveBinding.kind || proof.binding.value !== effectiveBinding.value)) {
-        return { ok: false, reason: 'step-up-target-mismatch' };
-      }
-      if (proof.tenantId !== undefined && request.tenantId !== undefined && proof.tenantId !== request.tenantId) {
-        return { ok: false, reason: 'step-up-target-mismatch' };
-      }
-      if (proof.meshId !== undefined && request.meshId !== undefined && proof.meshId !== request.meshId) {
+      if (!proofScopeMatches(proof, request)) {
         return { ok: false, reason: 'step-up-target-mismatch' };
       }
       const nowMs = clock.now();
       if (!Number.isFinite(proof.expiresAtMs) || proof.expiresAtMs <= nowMs) {
         return { ok: false, reason: 'step-up-expired' };
       }
-      if (proof.authTime !== undefined) {
+      // MAJOR-6: `auth_time` presence is mandatory — a proof that cannot say
+      // when the user authenticated is refused, not waited on.
+      if (proof.authTime === undefined) {
+        return { ok: false, reason: 'step-up-target-mismatch' };
+      }
+      {
         const nowSec = Math.floor(nowMs / 1000);
         if (!Number.isFinite(proof.authTime) ||
             proof.authTime > nowSec + authTimeClockSlackSec ||

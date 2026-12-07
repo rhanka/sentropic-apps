@@ -66,6 +66,8 @@ interface Options<Router> {
   barrierComplete?: () => boolean;
   /** r4 §4.3.9: the (generation, boot) identity this broker claimed. */
   brokerIdentity?: () => { readonly brokerGeneration: number; readonly bootId: string } | undefined;
+  /** MINOR-2: the pinned workstation key fingerprint for predicate completeness. */
+  pinnedKeyFingerprint?: string;
   /** M8: auth-hono 0.19.0 `revokeStepUpAuthorizations`, called on restrictive transitions. */
   revokeStepUpAuthorizations?: (siteSessionId: string) => void;
 }
@@ -80,6 +82,12 @@ export function createRemoteServer<Router>(options: Options<Router>) {
   const { audit, browser, cookieName, origin, root, siteLogin, trunk } = options;
   if (!/^__Host-[A-Za-z0-9_-]+$/.test(cookieName) || new URL(origin).origin !== origin || !origin.startsWith('https://')) {
     throw new Error('Invalid Remote browser upgrade configuration');
+  }
+  // MAJOR-7 (server item 12): a step-up gate without durable write-ahead
+  // audit would expose the alternate unguarded forward path. Refuse it here
+  // (and in the broker constructor) instead of silently disabling S1+S5.
+  if (options.stepUpGate !== undefined && options.durableAudit !== true) {
+    throw new Error('Invalid Remote server configuration: durableAudit is required with a step-up gate');
   }
   const broker = new RemoteBroker(options.clock ?? systemClock, audit, {
     stepUpGate: options.stepUpGate,
@@ -96,6 +104,7 @@ export function createRemoteServer<Router>(options: Options<Router>) {
     authorityExpiresAtMs: options.authorityExpiresAtMs,
     barrierComplete: options.barrierComplete,
     brokerIdentity: options.brokerIdentity,
+    pinnedKeyFingerprint: options.pinnedKeyFingerprint,
     revokeStepUpAuthorizations: options.revokeStepUpAuthorizations,
   });
   siteLogin.mount(root, remoteMounts.siteLogin);
@@ -140,6 +149,8 @@ export function createRemoteServer<Router>(options: Options<Router>) {
     releaseRecoveryChallenge: (id: string): void => broker.releaseRecoveryChallenge(id),
     completeRecoveryChallenge: (id: string, outcome: 'consumed' | 'cancelled'): void =>
       broker.completeRecoveryChallenge(id, outcome),
+    isRecoveryChallengeContended: (id: string): boolean => broker.isRecoveryChallengeContended(id),
+    authorizationFence: (): number => broker.authorizationFence(),
     isConnectionLive: (connectionId: string, siteSessionId: string): boolean =>
       broker.isConnectionLive(connectionId, siteSessionId),
     redeemStartTicket: (ticket: unknown): RedeemResult => broker.redeemStartTicket(ticket),

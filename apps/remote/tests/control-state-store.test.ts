@@ -59,7 +59,9 @@ function createFakeControlPool() {
           state_generation: Number(row.state_generation) + 1,
           updated_at_ms: Date.parse(updatedAt),
         };
-        return { rows: [], rowCount: 1 };
+        // BLOCKER-4: the shipped statement returns the durable generation and
+        // the store adopts it — the fake emulates that exact shape.
+        return { rows: [{ state_generation: row.state_generation }], rowCount: 1 };
       }
       if (sql.startsWith('update remote.v1_control_state set ') && sql.includes('= false')) {
         if (!tableExists) throw new Error('relation does not exist');
@@ -133,17 +135,20 @@ test('should fence in 0 ms during a DB outage, persist on recovery, CAS per latc
   assert.equal(store.snapshot().mode, 'active');
   const gen0 = store.snapshot().stateGeneration;
 
-  // DB outage during kill: the local fence is 0 ms, persistence is pending.
+  // DB outage during kill: the local fence is 0 ms, persistence is pending, and
+  // BLOCKER-4: the snapshot generation stays at the last durable value — it is
+  // never invented locally while the transition is unpersisted.
   fake.setDbDown(true);
   const restricted = await store.restrict('killed', { reason: 'emergency', revokeKeyFingerprint: keyA });
-  assert.deepEqual(restricted, { fenced: true, persisted: false, stateGeneration: gen0 + 1 });
+  assert.deepEqual(restricted, { fenced: true, persisted: false, stateGeneration: gen0 });
+  assert.equal(store.snapshot().stateGeneration, gen0);
   assert.equal(store.isOperational(), false);
   assert.equal(store.snapshot().mode, 'killed');
   assert.equal(store.snapshot().persisted, false);
   assert.equal(store.pendingRestrictive(), true);
   assert.equal(store.isKeyRevoked(keyA), true);
   // A permissive transition is refused while the restrictive one is unpersisted.
-  assert.deepEqual(await store.permit('reactivate', gen0 + 1, keyB, caller), { ok: false, reason: 'recovery-unavailable' });
+  assert.deepEqual(await store.permit('reactivate', gen0, keyB, caller), { ok: false, reason: 'recovery-unavailable' });
 
   // DB recovers: the background retry commits the latch and the revocation.
   fake.setDbDown(false);
@@ -214,4 +219,86 @@ test('should fence in 0 ms during a DB outage, persist on recovery, CAS per latc
   await restarted.restrict('killed', { reason: 'owner-kill' });
   const gen3 = restarted.snapshot().stateGeneration;
   assert.deepEqual(await restarted.permit('unquarantine', gen3, keyC, caller), { ok: false, reason: 'invalid-state' });
+});
+
+test('BLOCKER-3: a stale heartbeat row never clears a persisted kill', async (t) => {
+  const fake = createFakeControlPool();
+  fake.setTableExists(true);
+  const store = new PgControlStateStore({ pool: fake.pool, now: () => 1_700_000_000_000, retryMs: 25 });
+  t.after(() => store.close());
+  assert.equal(await store.load(), true);
+  const gen0 = store.snapshot().stateGeneration;
+
+  // A heartbeat response read BEFORE the kill commits, processed after the
+  // flush below cleared the pending bitmap — the exact interleaving that
+  // used to erase the latch until the next heartbeat re-merged it.
+  const preKillRow = { ...fake.getRow() };
+  assert.equal(preKillRow.killed, false);
+  const restricted = await store.restrict('killed', { reason: 'owner-kill' });
+  assert.equal(restricted.persisted, true);
+  assert.equal(store.snapshot().killed, true);
+  store.mergeRow(preKillRow);
+  assert.equal(store.snapshot().killed, true, 'stale row keeps the live latch');
+  assert.equal(store.snapshot().mode, 'killed');
+  assert.equal(store.snapshot().stateGeneration, gen0 + 1);
+
+  // The merged pre-kill row is strictly older: a refresh converges on the
+  // durable truth instead of downgrading to it.
+  assert.equal(await store.refresh(), true);
+  assert.equal(store.snapshot().killed, true);
+});
+
+test('BLOCKER-3: a stale row never resurrects a latch cleared by permit', async (t) => {
+  const fake = createFakeControlPool();
+  fake.setTableExists(true);
+  const key = computeKeyFingerprint(generateKeyPairSync('ed25519').publicKey);
+  const store = new PgControlStateStore({ pool: fake.pool, now: () => 1_700_000_000_000, retryMs: 25 });
+  t.after(() => store.close());
+  assert.equal(await store.load(), true);
+  const caller = { brokerGeneration: 1, bootId: 'boot-1' };
+  const killedRow = { ...fake.getRow(), killed: true, state_generation: 0 };
+
+  await store.restrict('killed', { reason: 'owner-kill' });
+  const gen = store.snapshot().stateGeneration;
+  assert.deepEqual(await store.permit('reactivate', gen, key, caller), { ok: true, stateGeneration: gen + 1 });
+  assert.equal(store.snapshot().killed, false);
+  // A delayed row from before the CAS, still showing the latch set.
+  store.mergeRow(killedRow);
+  assert.equal(store.snapshot().killed, false, 'stale row cannot resurrect a cleared latch');
+});
+
+test('BLOCKER-4: two restrictive transitions during an outage converge and recovery succeeds', async (t) => {
+  const fake = createFakeControlPool();
+  fake.setTableExists(true);
+  const key = computeKeyFingerprint(generateKeyPairSync('ed25519').publicKey);
+  const store = new PgControlStateStore({ pool: fake.pool, now: () => 1_700_000_000_000, retryMs: 25 });
+  t.after(() => store.close());
+  assert.equal(await store.load(), true);
+  const caller = { brokerGeneration: 1, bootId: 'boot-1' };
+  const gen0 = store.snapshot().stateGeneration;
+
+  // Kill plus quarantine while PostgreSQL is down coalesce into one retry.
+  fake.setDbDown(true);
+  assert.deepEqual(
+    await store.restrict('killed', { reason: 'owner-kill' }),
+    { fenced: true, persisted: false, stateGeneration: gen0 },
+  );
+  assert.deepEqual(
+    await store.restrict('quarantined', { reason: 'owner-quarantine' }),
+    { fenced: true, persisted: false, stateGeneration: gen0 },
+  );
+  assert.equal(store.snapshot().stateGeneration, gen0, 'no invented generation while down');
+
+  // The database returns: one durable increment for both transitions, and the
+  // snapshot adopts exactly it — the post-recovery CAS matches first try.
+  fake.setDbDown(false);
+  assert.equal(await store.flushPending(), true);
+  assert.equal(fake.getRow().state_generation, gen0 + 1);
+  assert.equal(store.snapshot().stateGeneration, gen0 + 1);
+  assert.equal(store.pendingRestrictive(), false);
+  assert.deepEqual(
+    await store.permit('reactivate', gen0 + 1, key, caller),
+    { ok: true, stateGeneration: gen0 + 2 },
+    'post-recovery CAS succeeds with the snapshot generation',
+  );
 });

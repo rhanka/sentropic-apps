@@ -72,6 +72,18 @@ export interface WriteAheadAuditGateOptions {
   readonly termInBatchMs?: number;
   /** Called whenever a durable audit write fails or times out. */
   readonly onAuditUnavailable?: () => void;
+  /**
+   * BLOCKER-2 (M6, SAT-18): the claimed (generation, boot) identity stamped on
+   * every intent and outcome at this single choke point, so crash
+   * reconciliation can select intents by an earlier generation. Absent
+   * identity stamps nothing — a row never carries a fabricated generation.
+   */
+  readonly brokerIdentity?: () => BrokerIdentity | undefined;
+}
+
+export interface BrokerIdentity {
+  readonly brokerGeneration: number;
+  readonly bootId: string;
 }
 
 interface PendingBatchItem {
@@ -89,6 +101,7 @@ export class WriteAheadAuditGate {
   readonly #timeoutMs: number;
   readonly #termInBatchMs: number;
   readonly #onAuditUnavailable?: () => void;
+  readonly #brokerIdentity?: () => BrokerIdentity | undefined;
   #batch: PendingBatchItem[] = [];
   #batchTimer: ReturnType<typeof setTimeout> | undefined;
   #healthy = true;
@@ -98,6 +111,12 @@ export class WriteAheadAuditGate {
     this.#timeoutMs = options.timeoutMs ?? 500;
     this.#termInBatchMs = options.termInBatchMs ?? 5;
     this.#onAuditUnavailable = options.onAuditUnavailable;
+    this.#brokerIdentity = options.brokerIdentity;
+  }
+
+  /** The claimed identity stamped on every intent and outcome (or nothing). */
+  #stamp(): BrokerIdentity | Record<string, never> {
+    return this.#brokerIdentity?.() ?? {};
   }
 
   isHealthy(): boolean {
@@ -117,7 +136,9 @@ export class WriteAheadAuditGate {
     meta: BrokerReceiptMeta,
     options: { readonly batch?: boolean } = {},
   ): Promise<boolean> {
-    const intentMeta: BrokerReceiptMeta = { ...meta, phase: 'intent' };
+    // The choke point owns the identity fields: a caller-supplied generation
+    // can never override the claimed one.
+    const intentMeta: BrokerReceiptMeta = { ...meta, ...this.#stamp(), phase: 'intent' };
     if (options.batch && this.#termInBatchMs > 0) {
       return new Promise<boolean>((resolve) => {
         this.#batch.push({ event, meta: intentMeta, resolve });
@@ -139,7 +160,11 @@ export class WriteAheadAuditGate {
     event: BrokerEvent,
     meta: BrokerReceiptMeta & { readonly outcome: 'applied' | 'refused' | 'uncertain' },
   ): void {
-    this.#audit.record(event, 1, { ...meta, phase: 'outcome' });
+    this.#audit.record(event, 1, { ...meta, ...this.#stamp(), phase: 'outcome' });
+    // MAJOR-4: a shed outcome fences write control through the same
+    // transition as a failed intent — mutations stop instead of running
+    // without their outcomes.
+    if (this.#audit.isSaturated()) this.#recordHealth(false);
   }
 
   close(): void {

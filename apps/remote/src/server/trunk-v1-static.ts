@@ -1016,7 +1016,9 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
         }
         const trunkId = link.trunkId;
         if (!trunkId) continue;
-        link.authorityExpiresAtMs = authority.authorityExpiresAtMs;
+        // MINOR-4: the recorded deadline advances only when the frame was
+        // actually written — a failed emit must not pretend the workstation
+        // holds a renewal it never received.
         if (emit(link, {
           t: 'authority.renew',
           ch: 0,
@@ -1026,6 +1028,7 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
           trunkId,
           authorityExpiresAtMs: authority.authorityExpiresAtMs,
         })) {
+          link.authorityExpiresAtMs = authority.authorityExpiresAtMs;
           renewed += 1;
         }
       }
