@@ -18,6 +18,7 @@ import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
 import { publishedIcon } from './favicon.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
+import type { McpAuth } from '@sentropic/mcp-auth';
 import { createPagesArtifactRoutes, pagesMcpPath, type PagesArtifactHost } from './v1/artifact-routes.ts';
 import type { createPagesReader } from './v1/reader.ts';
 import type { createPagesSharing } from './v1/sharing.ts';
@@ -322,6 +323,7 @@ type ArtifactSite = {
   countUpload: NonNullable<ReturnType<typeof openPagesArtifacts>>['countUpload'];
   publishUploadedFiles: NonNullable<ReturnType<typeof openPagesArtifacts>>['publishUploadedFiles'];
   readOnly: boolean;
+  mcpAuth?: McpAuth | null;
 };
 
 type SiteOptions = {
@@ -378,7 +380,7 @@ export function createSiteRouter(options: SiteOptions) {
   const readOnly = v1?.readOnly ?? legacy!.readOnly;
   const countLegacyUpload = hourlyBudget(legacy?.uploadAttemptsPerHour ?? 0);
   const countLegacyLookup = hourlyBudget(legacy?.lookupAttemptsPerHour ?? 0);
-  const artifactsRoute = v1 && createPagesArtifactRoutes(v1.artifacts, readOnly, v1.browserUpload);
+  const artifactsRoute = v1 && createPagesArtifactRoutes(v1.artifacts, readOnly, v1.browserUpload, v1.mcpAuth ?? null);
   const readOnlyResponse = () => errorResponse(503, 'pages_read_only');
 
   async function loadPage(id: string) {
@@ -698,6 +700,15 @@ export function createSiteRouter(options: SiteOptions) {
     const path = route.path;
     if (!method || unsupportedRequestMethods.has(method) || (!v1 && path === pagesMcpPath)) return notFound();
     const isComments = path === '/api/comments' || path.startsWith('/api/comments/');
+    if (v1?.mcpAuth) {
+      const wellKnown = await v1.mcpAuth.handle(webRequest(route));
+      if (wellKnown) return wellKnown;
+      if (method === 'GET' && path === '/.well-known/oauth-protected-resource') {
+        return Response.json(v1.mcpAuth.metadata(), {
+          headers: { 'Cache-Control': 'public, max-age=300' },
+        });
+      }
+    }
     if (artifactsRoute) {
       const canPublish = path === pagesMcpPath || /^\/api\/artifacts_publish(?:_bundle(?:_v2)?)?$/.test(path);
       const result = await artifactsRoute(webRequest(route), () => json(route.req, canPublish ? publicationJsonLimit : jsonLimit));

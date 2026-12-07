@@ -14,6 +14,7 @@ import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPol
 import { artifactStorageEnv, openPagesArtifacts, pagesArtifactsMode, policyRevision } from './v1/artifacts.ts';
 import { createArtifactCommentsAuthority } from './v1/comments-authority.ts';
 import { approvedV0Import } from './v1/cutover.ts';
+import { createPagesMcpAuth } from './v1/mcp-auth.ts';
 import { createPagesModeration } from './v1/moderation.ts';
 import { createPagesReader, revokeReaderSession } from './v1/reader.ts';
 import { createPagesSharing } from './v1/sharing.ts';
@@ -114,7 +115,8 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
             shell, auth, zip, comments,
             v1: { artifacts: { ...artifacts, actor: auth.artifactsActor }, reader, sharing, browserUpload: artifacts.browserUpload,
               moderation: createPagesModeration(host), countUpload: artifacts.countUpload,
-              publishUploadedFiles: artifacts.publishUploadedFiles, readOnly },
+              publishUploadedFiles: artifacts.publishUploadedFiles, readOnly,
+              mcpAuth: createPagesMcpAuth({ siteOrigin: site, oidcIssuer: env.OIDC_ISSUER as string, env }).mcp },
             ready: artifacts.ready,
           }),
           rawRoute: createRawRouter(site, { artifactReader: reader, commentsEnabled: pagesCommentsConfigured(env) }),
