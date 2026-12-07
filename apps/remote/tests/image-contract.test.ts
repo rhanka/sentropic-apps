@@ -44,18 +44,27 @@ test('Remote image layout contains every repo file read at module load (BLOCKER-
       const sources = parts.slice(0, -1).filter((part) => !part.startsWith('--'));
       return { dest: dest.replace(/^\.\//u, ''), sources };
     });
-  const imageHas = (repoRelative: string): boolean =>
-    copies.some(({ dest, sources }) =>
-      sources.some((source) => {
-        if (!repoRelative.startsWith(source)) return false;
-        void dest;
-        return true;
-      }));
+  const destOf = (source: string): string | undefined =>
+    copies.find(({ sources }) => sources.includes(source))?.dest.replace(/^\.\//u, '');
   // `src/server/step-up.ts` reads `../../deploy/sql/step-up-schema.sql` at
   // module load: the image must carry it at the same relative location or the
   // entrypoint crash-loops with ENOENT before reading any configuration.
+  // Assert the destination mapping, not just the source: a COPY to a wrong
+  // destination would otherwise pass.
   const ddl = 'apps/remote/deploy/sql/step-up-schema.sql';
-  assert.ok(imageHas(ddl), `Dockerfile must copy ${ddl} into the image`);
+  assert.equal(destOf('apps/remote/deploy/sql'), 'deploy/sql', 'deploy SQL must land at ./deploy/sql');
+  assert.equal(destOf('apps/remote/src'), 'src', 'app source must land at ./src');
+  const imagePath = 'deploy/sql/' + ddl.split('/').pop();
+  assert.equal(imagePath, 'deploy/sql/step-up-schema.sql');
+  // From the image loader `src/server/step-up.ts`, `../../deploy/sql/…`
+  // resolves to exactly that path (up twice from `src/server/`).
+  const fromLoader = 'src/server/../../deploy/sql/step-up-schema.sql'.split('/');
+  const resolved: string[] = [];
+  for (const part of fromLoader) {
+    if (part === '..') resolved.pop();
+    else if (part !== '.') resolved.push(part);
+  }
+  assert.equal(resolved.join('/'), imagePath);
   assert.ok(
     (() => { try { readFileSync(new URL('../deploy/sql/step-up-schema.sql', import.meta.url), 'utf8'); return true; } catch { return false; } })(),
     'deploy SQL must exist in the repo at the copied location',
