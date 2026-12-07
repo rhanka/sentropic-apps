@@ -60,47 +60,15 @@ function find(docs: Manifest[], kind: string, name?: string): Manifest {
   return found;
 }
 
-function hostOf(match: string): string {
-  const host = /Host\(`([^`]+)`\)/u.exec(match);
-  assert.ok(host, 'route must pin an exact host: ' + match);
-  return host[1];
-}
-
-function assertIngress(docs: Manifest[], tier: keyof typeof tiers) {
-  const { host, tls } = tiers[tier];
-  const routes = docs.filter((doc) => doc.kind === 'IngressRoute');
-  assert.equal(routes.length, 1, 'one IngressRoute carries every Remote path');
-  const [ingress] = routes;
-  assert.deepEqual(ingress.spec?.entryPoints, ['websecure']);
-  assert.deepEqual(ingress.spec?.tls, { secretName: tls, domains: [{ main: host }] });
-
-  const rules = (ingress.spec?.routes ?? []) as {
-    match: string; middlewares?: { name: string }[]; services: { name: string; port: number; passHostHeader?: boolean }[];
-  }[];
-  for (const rule of rules) {
-    // An exact host only: no wildcard, no catch-all.
-    assert.equal(hostOf(rule.match), host);
-    assert.deepEqual(rule.services, [{ name: 'remote', port: 8080, passHostHeader: true }]);
-    assert.ok(!rule.match.includes('9090'), 'the admin port never reaches the edge');
-    // The private control-health plane (`/healthz/control`, MONDAY r4 §3.5 D6:
-    // pg, audit, clockQualified, brokerGeneration, fences, latches, runState)
-    // is never routed: it stays kubelet/pod-local on 9090.
-    assert.ok(!rule.match.includes('/healthz'), 'the control-health path never reaches the edge');
-    // Only the two WebSocket/stream mounts disable compression: negotiation
-    // headers travel on `/trunk/v1` and `/ws/v1` only.
-    const websocket = /Path\(`(?:\^)?\/(?:trunk|ws)\/v1/u.test(rule.match);
-    assert.deepEqual(rule.middlewares ?? [], websocket ? [{ name: middleware }] : []);
-  }
-  const matches = rules.map((rule) => rule.match);
-  for (const path of ['/trunk/v1', '/ws/v1', '/auth/', '/api/v1/kill', '/enrolment/v1']) {
-    assert.ok(matches.some((match) => match.includes(path)), 'missing route for ' + path);
-  }
-}
-
-function assertMiddleware(docs: Manifest[]) {
-  assert.deepEqual(docs.filter((doc) => doc.kind === 'Middleware').map((doc) => doc.metadata.name), [middleware]);
-  assert.deepEqual(find(docs, 'Middleware', middleware).spec?.headers?.customRequestHeaders,
-    { 'Sec-WebSocket-Extensions': '' });
+function assertNoRouteObjects(docs: Manifest[]) {
+  // The edge IngressRoute and its middleware are owned and authored by the
+  // k8s platform team from the rule list in the platform request: this lot
+  // stages rules only, never objects. A repo-owned route object under the
+  // same name could overwrite the platform-authored one at apply time (or be
+  // overwritten by it), and a partial draft would serve edge 404s — so the
+  // render must carry none at all.
+  assert.ok(!docs.some((doc) => doc.kind === 'IngressRoute'), 'no repo-owned IngressRoute may render');
+  assert.ok(!docs.some((doc) => doc.kind === 'Middleware'), 'no repo-owned Middleware may render');
 }
 
 function assertWorkload(docs: Manifest[], tier: keyof typeof tiers, namespace: string) {
@@ -171,8 +139,10 @@ function assertCredentials(docs: Manifest[]) {
 
 function assertNetworkPolicy(docs: Manifest[]) {
   const policies = docs.filter((doc) => doc.kind === 'NetworkPolicy');
-  assert.equal(policies.length, 1, 'one pod perimeter policy');
-  const [policy] = policies;
+  assert.equal(policies.length, 2, 'two pod perimeter policies: application and migration Job');
+  const [policy] = policies.filter((candidate) =>
+    candidate.metadata.name === 'remote');
+  assert.ok(policy, 'the application perimeter policy exists');
   assert.deepEqual(policy.spec?.podSelector, { matchLabels: { 'app.kubernetes.io/name': 'remote' } });
   assert.deepEqual(policy.spec?.policyTypes, ['Ingress', 'Egress']);
   const ingress = policy.spec?.ingress ?? [];
@@ -197,39 +167,68 @@ function assertNetworkPolicy(docs: Manifest[]) {
   assert.ok(!ingress.some((rule) => !rule.from || rule.from.length === 0), 'no catch-all ingress peer');
 }
 
+function assertJobNetworkPolicy(docs: Manifest[]) {
+  // The migration Job pod holds the only copy of the schema-owning
+  // credential, so it gets its own egress-only policy: nothing may open a
+  // connection to it, and it may resolve names and reach the tier database
+  // only. The selectors must match the placement answer the platform receipt
+  // gives (see the platform request).
+  const [policy] = docs.filter((doc) => doc.kind === 'NetworkPolicy' && doc.metadata.name === 'remote-migration');
+  assert.ok(policy, 'the migration Job perimeter policy exists');
+  assert.deepEqual(policy.spec?.podSelector, { matchLabels: { 'app.kubernetes.io/name': 'remote-migration' } });
+  assert.deepEqual(policy.spec?.policyTypes, ['Egress']);
+  assert.ok(!policy.spec?.ingress, 'the Job policy carries no ingress rules at all');
+  const egress = policy.spec?.egress ?? [];
+  assert.equal(egress.length, 2, 'two egress rules: DNS and the tier database');
+  assert.deepEqual(egress[0].to, [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } } }]);
+  assert.deepEqual(egress[0].ports, [{ protocol: 'UDP', port: 53 }, { protocol: 'TCP', port: 53 }]);
+  assert.deepEqual(egress[1].to, [{ podSelector: { matchLabels: { 'app.kubernetes.io/component': 'postgres' } } }]);
+  assert.deepEqual(egress[1].ports, [{ protocol: 'TCP', port: 5432 }]);
+  const text = JSON.stringify(policy.spec);
+  assert.ok(!text.includes('9090'), 'the admin port never appears in the Job perimeter');
+  assert.ok(!text.includes('443'), 'the Job opens no OIDC or public connection');
+}
+
 for (const tier of Object.keys(tiers) as (keyof typeof tiers)[]) {
   const namespace = 'sentropic-apps-remote-' + tier;
-  test(tier + ' overlay routes the Remote mounts through Traefik without compression', () => {
+  test(tier + ' overlay stages no route object and keeps the workload and pod perimeters', () => {
     const docs = resources(tier, namespace);
-    assertIngress(docs, tier);
-    assertMiddleware(docs);
+    assertNoRouteObjects(docs);
     assertWorkload(docs, tier, namespace);
     assertCredentials(docs);
     assertNetworkPolicy(docs);
+    assertJobNetworkPolicy(docs);
   });
 }
 
-test('base holds the host-neutral IngressRoute, middleware and workload sources', () => {
+test('base stages workload sources only: the edge rules live in the platform request', () => {
   // Kustomization fields are top-level, not nested under `spec`.
   assert.deepEqual((read('base/kustomization.yaml') as unknown as { resources: string[] }).resources,
-    ['deployment.yaml', 'service.yaml', 'ingress.yaml', 'middleware.yaml',
-      'networkpolicy.yaml', 'migration-job.yaml', '../../sql']);
+    ['deployment.yaml', 'service.yaml', 'networkpolicy.yaml',
+      'networkpolicy-job.yaml', 'migration-job.yaml', '../../sql']);
   for (const tier of Object.keys(tiers) as (keyof typeof tiers)[]) {
-    // The ingress patch is applied, not listed as a resource: a resource would
-    // add a second host-neutral IngressRoute instead of replacing the base one.
+    // No overlay patch may reintroduce a route object: the platform team
+    // authors the IngressRoute and its middleware from the request rule list.
     assert.deepEqual(read('overlays/' + tier + '/kustomization.yaml'),
       { apiVersion: 'kustomize.config.k8s.io/v1beta1', kind: 'Kustomization',
         namespace: 'sentropic-apps-remote-' + tier,
-        resources: ['../../base', 'config.yaml'], patches: [{ path: 'ingress-patch.yaml' }] });
-    assert.equal(read('overlays/' + tier + '/ingress-patch.yaml').spec?.tls.secretName, tiers[tier].tls);
+        resources: ['../../base', 'config.yaml'] });
   }
-  assert.ok(JSON.stringify(read('base/ingress.yaml')).includes('Host(`remote.invalid`)'), 'base routes stay host-neutral');
-  assert.deepEqual(read('base/middleware.yaml').spec?.headers?.customRequestHeaders, { 'Sec-WebSocket-Extensions': '' });
+  for (const path of ['base/ingress.yaml', 'base/middleware.yaml',
+    'overlays/preprod/ingress-patch.yaml', 'overlays/prod/ingress-patch.yaml']) {
+    assert.ok(!existsSync(new URL(path, k8s)), path + ' must not exist: route objects are platform-authored');
+  }
+  // The source graph and both renders carry no route object either.
+  for (const tier of Object.keys(tiers) as (keyof typeof tiers)[]) {
+    assertNoRouteObjects(resources(tier, 'sentropic-apps-remote-' + tier));
+  }
 });
 
 test('every projected credential and per-tier TLS name is inventoried in the platform request', () => {
   // Provisioning exactly the request's inventory must satisfy every projected
   // item: a missing Secret reference leaves the pod in container-creating.
+  // The edge TLS names live in the request text (the route object that would
+  // reference them is platform-authored, never rendered here).
   const requestDir = new URL('../deploy/requests/', import.meta.url);
   const requests = readdirSync(requestDir);
   assert.equal(requests.length, 1, 'exactly one platform request is staged');
@@ -261,10 +260,10 @@ test('every projected credential and per-tier TLS name is inventoried in the pla
       assert.ok(inventory.get(secret)?.has(key),
         secret + '/' + key + ' is projected by the manifests but missing from the platform request inventory');
     }
-    const ingress = docs.find((doc) => doc.kind === 'IngressRoute');
-    const tlsName = ingress?.spec?.tls.secretName as string;
-    assert.ok(inventory.has(tlsName) || request.includes('`' + tlsName + '`'),
-      'the per-tier TLS Secret ' + tlsName + ' is missing from the request');
+    // The per-tier TLS Secret is referenced by the platform-authored route,
+    // so it can only be checked against the request text.
+    assert.ok(request.includes('`' + tiers[tier].tls + '`'),
+      'the per-tier TLS Secret ' + tiers[tier].tls + ' is missing from the request');
   }
   // The pinned workstation key and the audit DSN key are required keys, not
   // optional extras.
@@ -275,10 +274,11 @@ test('every projected credential and per-tier TLS name is inventoried in the pla
 });
 
 test('the platform request stages the complete required edge rule list for the k8s team', () => {
-  // The IngressRoute itself is owned by the k8s team, so this lot stages the
-  // required rules in the platform request instead of editing the route
-  // object: the recovery endpoints and the browser shell must not 404 at the
-  // edge once the candidate is behind the manifests.
+  // The edge route objects are owned by the k8s team and never render from
+  // this lot, so the platform request is the single source for the rules:
+  // the recovery endpoints and the browser shell must not 404 at the edge
+  // once the candidate is behind the manifests, and the operator must know
+  // which artifact wins.
   const requestDir = new URL('../deploy/requests/', import.meta.url);
   const requests = readdirSync(requestDir);
   assert.equal(requests.length, 1, 'exactly one platform request is staged');
@@ -289,9 +289,22 @@ test('the platform request stages the complete required edge rule list for the k
   }
   assert.ok(request.includes('Path(`/`)'), 'the request must stage the browser shell entry');
   assert.ok(request.includes('PathPrefix(`/assets/`)'), 'the request must stage the shell asset paths');
-  assert.ok(request.includes('remote-trunk-no-compression'), 'the stream mounts keep the no-compression middleware');
+  assert.ok(request.includes(middleware), 'the stream mounts keep the no-compression middleware');
+  assert.ok(request.includes('Sec-WebSocket-Extensions'), 'the request must pin the middleware header spec the k8s team authors');
   assert.ok(/Service on port 8080/u.test(request), 'every rule targets the Service on 8080');
   assert.ok(/9090/.test(request) && /unrouted/u.test(request), 'the request keeps 9090 and the control-health path unrouted');
+  // Exactly one artifact wins: the platform team authors the route from this
+  // list, nothing in the render competes with it, and the receipt says so.
+  assert.ok(/single source/u.test(request), 'the request must declare the single-source authorship');
+  assert.ok(/no repo-owned route object exists/u.test(request), 'the receipt must confirm no repo-owned route object exists');
+  // A rerun after a SQL change deletes the finished Job first: Job templates
+  // are immutable and the generated ConfigMap name changes every time.
+  assert.ok(/deleting/u.test(request) && /remote-migration/u.test(request),
+    'the request must carry the delete-before-rerun instruction next to the Job ownership');
+  // The migration image digest is pinned in-repo; bumps have a named owner.
+  assert.ok(/Digest bumps are owned by the/u.test(request), 'the request must name the migration image digest owner');
+  // The candidate must serve the shell before the rule list counts as done.
+  assert.ok(/confirm the candidate serves them/u.test(request), 'the receipt must confirm the shell asset mount');
 });
 
 test('the rollback runbook gates session invalidation on a verified mechanism', () => {
@@ -305,24 +318,65 @@ test('the rollback runbook gates session invalidation on a verified mechanism', 
   assert.match(runbook, /old-cookie-must-fail/u);
   assert.ok(!/stateless-cookie based, so rollback rotates/u.test(runbook),
     'the runbook must not declare the stateless-cookie mechanism as fact');
+  // The pre-apply capture set is the comparison baseline step 7 depends on:
+  // workload, identity-provider and API digests, the client policy dump and
+  // list, the sync configuration with suspension state and last successful
+  // Job, DNS records and the NetworkPolicy baseline — hashed SHA-256 over a
+  // canonical form, never with secret values.
+  for (const row of ['identity-provider and API image digests', 'suspension state and last successful Job',
+    'NetworkPolicy baseline', 'neighboring Pages policy list', 'SHA-256', 'Canonical form',
+    'never secret values']) {
+    assert.ok(runbook.includes(row), 'the runbook capture set must pin ' + row);
+  }
 });
 
 test('the migration Job probes are executed end to end by a real-database witness', () => {
   // The r4 D4 privilege matrix and barrier must run against a real database,
-  // not only be matched as text in the Job script.
+  // not only be matched as text in the Job script. The witness is two
+  // layers: the recipe extracts the Job's REAL script from the rendered
+  // manifests and executes it end to end (real sh, real psql, replicated SQL
+  // mount), then the node witness runs the per-role probes on real
+  // connections. A TypeScript mirror of the shell probes would let a wrong
+  // column or a display-text predicate pass unnoticed, as happened before.
   const witness = new URL('./migration-job-pg.test.ts', import.meta.url);
   assert.ok(existsSync(witness), 'the real-database Job probe witness exists');
+  const runner = new URL('./fixtures/migration-job-runner.ts', import.meta.url);
+  assert.ok(existsSync(runner), 'the Job-script setup runner exists');
+  const runnerText = readFileSync(runner, 'utf8');
+  // The runner extracts the Job script from the tier renders (both tiers
+  // carry the identical script), unescapes the kubelet variable syntax,
+  // writes file-backed credentials, and creates the script-phase database
+  // with the canonical platform roles and exactly the stated grants.
+  for (const marker of ['REMOTE_JOB_RUN_DIR', 'renders', 'preprod.yaml', 'prod.yaml',
+    'identical migration script', "replaceAll('$$', '$')", 'REMOTE_DB_MIGRATION_URL', '127.0.0.1',
+    'remote_migration_job_run', 'grant create on database']) {
+    assert.ok(runnerText.includes(marker), 'the runner covers ' + marker);
+  }
   const makefile = readFileSync(new URL('../Makefile', import.meta.url), 'utf8');
+  assert.ok(makefile.includes('fixtures/migration-job-runner.ts'),
+    'make test-remote-db runs the Job-script setup runner');
+  assert.ok(makefile.includes('sh /jobrun/job.sh'),
+    'make test-remote-db executes the extracted Job script in the database container');
+  assert.ok(makefile.includes('renders/preprod.yaml') && makefile.includes('renders/prod.yaml'),
+    'make test-remote-db renders both tiers before extraction');
   assert.ok(makefile.includes('apps/remote/tests/migration-job-pg.test.ts'),
     'make test-remote-db runs the Job probe witness');
+  assert.ok(makefile.includes("grep -q '^# pass [1-9][0-9]*$$'"),
+    'an all-skipped database run cannot read green');
   const witnessText = readFileSync(witness, 'utf8');
-  // The witness applies both reviewed files in the Job's order and executes
-  // the writer/app probes plus the barrier guard on real connections.
-  for (const marker of ['step-up-schema.sql', 'audit-schema.sql', 'reconcile_unmatched_intents',
+  // The witness applies both reviewed files in the Job's order as the
+  // non-superuser migration login and executes the per-role probes plus the
+  // barrier guard on real connections.
+  for (const marker of ['step-up-schema.sql', 'audit-schema.sql', 'asMigration',
+    'ensurePlatformRoles', 'reconcile_unmatched_intents',
     'remote_purge_expired_stepup_jtis', "payload->>'reason' = 'reconciled-no-outcome'",
-    'reconciliation caller rejected']) {
+    'reconciliation caller rejected', 'extractFingerprintSql']) {
     assert.ok(witnessText.includes(marker), 'the witness covers ' + marker);
   }
+  // The database witness is a CI suite for the remote scope, next to the
+  // manifest step, not a local-only helper.
+  const ci = readFileSync(new URL('../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  assert.ok(ci.includes('make test-remote-db'), 'CI runs the real-database witness for the remote scope');
 });
 
 test('the migration Job is the single executable owner of both reviewed SQL files', () => {
@@ -361,12 +415,15 @@ test('the migration Job is the single executable owner of both reviewed SQL file
   assert.ok(script.indexOf('/sql/step-up-schema.sql') < script.indexOf('/sql/audit-schema.sql'),
     'the step-up migration is applied before the audit schema');
   // The Job fails closed when the server-side objects are missing, and the
-  // presence check requires a distinct count of two, not "at least one".
+  // presence check requires a distinct count of two, not "at least one". The
+  // pg_tables column is `tablename`: `table_name` belongs to the
+  // information_schema views and would fail every rollout.
   assert.match(script, /step_up_jti/u);
   assert.match(script, /v1_control_state/u);
-  assert.match(script, /select count\(\*\) from pg_tables where schemaname = 'remote'/u);
+  assert.match(script, /select count\(\*\) from pg_tables where schemaname = 'remote' and tablename in \('step_up_jti', 'v1_control_state'\)/u);
   assert.match(script, /\[ "\$\$present" = "2" \]/u);
   assert.ok(!/\| grep -q 1/u.test(script), 'the presence check must not accept half the schema');
+  assert.ok(!/table_name/u.test(script), 'the Job must not query the nonexistent table_name column');
   // remote_audit_writer stays INSERT-only: the forbidden statements are
   // probed on the writer DSN, not on the app DSN.
   for (const statement of ['UPDATE audit.events', 'DELETE FROM audit.events', 'TRUNCATE audit.events', 'SELECT count(*) FROM audit.events']) {
@@ -386,9 +443,14 @@ test('the migration Job proves the r4 D4 privilege matrix and the reconciliation
   // Five-second lock timeout on every session of the Job.
   assert.match(script, /lock_timeout=5s/u);
   // The corrected two-argument reconciler exists, the obsolete one-argument
-  // overload is gone.
-  assert.match(script, /'bigint, text'/u);
-  assert.match(script, /'bigint'/u);
+  // overload is gone. Identity is tested by argument TYPE list via
+  // regprocedure: the display-text form includes parameter names and can
+  // never match a bare type list, which is how the old predicate failed
+  // every rollout on a correct database.
+  assert.match(script, /to_regprocedure\('audit\.reconcile_unmatched_intents\(bigint, text\)'\)/u);
+  assert.match(script, /to_regprocedure\('audit\.reconcile_unmatched_intents\(bigint\)'\)/u);
+  assert.ok(!/pg_get_function_identity_arguments\(p\.oid\) = /u.test(script),
+    'no identity predicate may compare the display-arguments text');
   assert.match(script, /obsolete one-argument reconciler still exists/u);
   // No effective EXECUTE for PUBLIC or an unrelated role on either
   // maintenance function: a null proacl keeps the execute-for-all default, so
@@ -401,12 +463,27 @@ test('the migration Job proves the r4 D4 privilege matrix and the reconciliation
   assert.match(script, /remote_purge_expired_stepup_jtis/u);
   // Zero Pages objects: no public-schema table owned by a Remote/audit role,
   // plus a pre/post catalog fingerprint over every neighboring schema so an
-  // altered or added neighbor object cannot pass unnoticed.
+  // altered or added neighbor object cannot pass unnoticed. The fingerprint
+  // covers definition-level components (columns, owners, ACLs, routine
+  // sources), not just names and kinds.
   assert.match(script, /schemaname = 'public'/u);
   assert.match(script, /neighbor_before=/u);
   assert.match(script, /neighbor_after=/u);
   assert.match(script, /\[ "\$\$neighbor_before" = "\$\$neighbor_after" \]/u);
   assert.match(script, /pg_get_function_identity_arguments/u);
+  assert.match(script, /\/\* neighbor-fingerprint \*\//u);
+  assert.match(script, /format_type\(a\.atttypid, a\.atttypmod\)/u);
+  assert.match(script, /:owner=' \|\| o\.rolname/u);
+  // No membership for the audit owner: membership would carry effective
+  // UPDATE/DELETE/TRUNCATE on the control-state tables through inheritance
+  // while staying invisible to the direct-grant guards, so the Job probes
+  // the effective privilege matrix instead.
+  assert.match(script, /pg_has_role\('audit_owner', 'remote_owner', 'member'\)/u);
+  assert.match(script, /has_table_privilege\('audit_owner', 'remote\.v1_control_state', 'SELECT'\)/u);
+  assert.match(script, /has_table_privilege\('audit_owner', 'remote\.v1_control_state', 'UPDATE'\)/u);
+  assert.match(script, /has_table_privilege\('audit_owner', 'remote\.v1_control_state', 'DELETE'\)/u);
+  assert.match(script, /has_table_privilege\('audit_owner', 'remote\.step_up_jti', 'SELECT'\)/u);
+  assert.match(script, /pg_get_userbyid\(c\.relowner\) <> 'remote_owner'/u);
   // The audit writer is probed on a real connection: table mutations, reads and
   // both maintenance functions are refused.
   assert.match(script, /SELECT count\(\*\) FROM audit\.events/u);
@@ -430,4 +507,43 @@ test('the migration Job proves the r4 D4 privilege matrix and the reconciliation
   assert.match(script, /reconciled_after=/u);
   assert.match(script, /\[ "\$\$reconciled_after" = "\$\$reconciled_before" \]/u);
   assert.ok(!/\[ "\$\$reconciled" = "0" \]/u.test(script), 'never assert a global zero on a reused database');
+});
+
+test('the platform request states the migration-role preconditions', () => {
+  // The reviewed SQL creates the schemas and objects as the migration login
+  // and grants as an inheriting member of the owners: a plain login without
+  // exactly these grants fails the first file with a permission error after
+  // tier secrets and namespaces are already in place. The request must name
+  // every grant so provisioning exactly the request satisfies the Job.
+  const requestDir = new URL('../deploy/requests/', import.meta.url);
+  const requests = readdirSync(requestDir);
+  assert.equal(requests.length, 1, 'exactly one platform request is staged');
+  const request = readFileSync(new URL(requests[0], requestDir), 'utf8');
+  for (const grant of ['`remote_migration`', '`remote_owner`', '`audit_owner`',
+    '`remote_app`', '`remote_audit_writer`', 'membership', 'no superuser',
+    '`CREATE` on the tier database', 'The receipt must confirm each of these grants']) {
+    assert.ok(request.includes(grant), 'the request must state the migration precondition: ' + grant);
+  }
+});
+
+test('the migration Job is bounded and its image is digest-pinned', () => {
+  const job = read('base/migration-job.yaml');
+  // A Job whose database is unreachable at connect time must stop by itself:
+  // the overall deadline bounds the whole run and the connect timeout bounds
+  // the initial connection the same way the lock timeout bounds each lock.
+  assert.equal(job.spec?.activeDeadlineSeconds, 600, 'the Job carries an overall deadline');
+  const script = (job.spec?.template.spec.containers[0].args[0] as string);
+  assert.match(script, /export PGCONNECT_TIMEOUT=10/u);
+  assert.match(script, /lock_timeout=5s/u);
+  // No zero digest: the Job image is pinned to the reviewed postgres digest
+  // (the same digest the remote database suites pin in apps/remote/Makefile),
+  // so the Job never fails closed on image pull.
+  assert.ok(!/0000000000000000/u.test(script), 'the Job image must not be the zero placeholder');
+  const makefile = readFileSync(new URL('../../Makefile', k8s), 'utf8');
+  const digest = /REMOTE_PG_IMAGE := postgres:17-alpine@(sha256:[0-9a-f]{64})/u.exec(makefile)?.[1];
+  assert.ok(digest, 'the Makefile pins the reviewed postgres digest');
+  const [container] = job.spec?.template.spec.containers;
+  assert.equal(container.image, 'postgres:17-alpine@' + digest, 'the Job image matches the reviewed digest');
+  assert.equal(job.spec?.backoffLimit, 0, 'a failed Job never retries blindly');
+  assert.equal(job.spec?.ttlSecondsAfterFinished, 86400, 'the finished Job stays inspectable for a day');
 });

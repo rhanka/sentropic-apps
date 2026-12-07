@@ -15,6 +15,21 @@ Destination for conductor review `poc-k8s:requests/`. This draft is staged in
 - Allocate one private PostgreSQL database with backups per tier and separate
   application and migration roles. Supply an append-only audit writer identity
   and endpoint per tier. No persistent volume claim is requested.
+- Migration precondition (the Job applies the reviewed SQL as this identity,
+  never as a superuser). Before the first Job run the platform pre-creates,
+  per tier: the `NOLOGIN` owner roles `remote_owner` and `audit_owner`; the
+  `LOGIN` roles `remote_migration` (migration identity named by
+  `remote-db-migration`), `remote_app` and `remote_audit_writer` (credentials
+  through the Secrets below); membership of `remote_migration` in both owner
+  roles with inheritance (no admin option: the reviewed SQL grants no role
+  membership); and `CREATE` on the tier database for `remote_migration` (it
+  creates the `remote` and `audit` schemas itself). `remote_migration` holds
+  no superuser, no `CREATEROLE`, and no other privilege: every remaining grant
+  the SQL needs is an object grant the migration issues as inheriting member
+  of the owning role. Provisioning exactly this (and nothing less) is what the
+  pre-install Job was reviewed against; with less, the first Job run fails on
+  its first file with a permission error after tier secrets and namespaces are
+  already in place. The receipt must confirm each of these grants.
 - Provision the named Secret bindings below. Return each reference name and
   immutable version through the platform receipt. The staged Deployment projects
   only the application bindings as read-only files; the migration binding is
@@ -48,29 +63,48 @@ host, both issued by cert-manager with `letsencrypt-prod` DNS-01.
   confirm database admission for that identity and for the Job pod.
 - Before the rehearsal wave, the receipt must state the database placement
   (same-namespace pod or external), the database pod labels, and the admission
-  rules for the migration Job pod identity. The pod egress policy targets the
-  same-namespace postgres component label; align the selectors with this
-  answer before any apply.
+  rules for the migration Job pod identity. The application and Job pod egress
+  policies target the same-namespace postgres component label; align the
+  selectors of both policies with this answer before any apply, and the
+  receipt must confirm the Job egress selectors match placement.
+- A SQL change rewrites the generated ConfigMap name, and Job pod templates
+  are immutable: rerunning the migration after a SQL change requires deleting
+  the finished `remote-migration` Job first, then re-applying. Never apply a
+  second `remote-migration` Job alongside the first.
+- The migration Job image is pinned in-repo to the reviewed postgres digest
+  (same digest as the remote database suites). Digest bumps are owned by the
+  conductor with the reviewed-database change, not by the platform team.
 
-- Prepare exact-host Traefik `websecure` routing and cert-manager DNS-01 with a
+- Edge route authorship (single source). The k8s platform team authors the
+  tier IngressRoute and its middleware from the rule list below; this lot
+  stages no route object (no `IngressRoute`, no `Middleware` renders from
+  `deploy/k8s/**`), so there is exactly one artifact to apply and no
+  same-name draft that could overwrite the platform-authored object (or be
+  overwritten by it). The receipt must name the applied route object per tier
+  and confirm no repo-owned route object exists in the tier namespace.
+  Prepare exact-host Traefik `websecure` routing and cert-manager DNS-01 with a
   separate solver identity. Verify `letsencrypt-staging` first and require a
   browser-trusted `letsencrypt-prod` certificate per tier (`remote-preprod-tls`,
   `remote-prod-tls`) before functional acceptance. The preprod route can target the named Service ahead of
   workload rollout. Keep the production route staged for RM-Q prod.
-- Required edge rules (the IngressRoute itself is owned by the k8s team; this
-  lot stages the complete required rule list here): for each tier host, exact-host
+- Required edge rules: for each tier host, exact-host
   `websecure` rules to the `remote` Service on port 8080 for
   ``Path(`/trunk/v1`)``, ``Path(`/ws/v1`)`` (both with the
   `remote-trunk-no-compression` middleware), ``PathPrefix(`/auth/`)``,
   ``Path(`/api/v1/kill`)``, ``Path(`/api/v1/reactivate`)``,
   ``Path(`/api/v1/quarantine/recover`)``, ``PathPrefix(`/enrolment/v1/`)``, and
   the browser shell entry ``Path(`/`)`` plus its assets
-  ``PathPrefix(`/assets/`)``. The specific mounts keep precedence over the
+  ``PathPrefix(`/assets/`)``. The middleware strips the compression
+  negotiation headers the two stream mounts must not see:
+  `customRequestHeaders: { Sec-WebSocket-Extensions: '' }`, applied to the
+  stream mounts only. The specific mounts keep precedence over the
   shell rules. Port 9090 and the private control-health path
   (`/healthz/control`) stay unrouted: the admin listener is kubelet-local
   only. Without the two recovery endpoints and the shell rules, the owner UI
   gets an edge 404 and post-kill recovery through the public host is
-  impossible.
+  impossible. The shell entry and asset prefix front the candidate image: the
+  receipt must confirm the candidate serves them before the rule list is
+  treated as complete.
 - Record the verified Traefik load-balancer IPv4 and the authorized zone
   operator in the receipt. The cutover uses DNS-only Cloudflare A records with
   TTL 300. Record the prior target or absence, then verify authoritative and

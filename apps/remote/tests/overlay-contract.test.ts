@@ -28,12 +28,11 @@ function stagedResources(tier: string, namespace: string) {
   // resource list and namespace transform; the manifest target runs Kustomize.
   assert.deepEqual(base, {
     ...kustomization,
-    resources: ['deployment.yaml', 'service.yaml', 'ingress.yaml', 'middleware.yaml',
-      'networkpolicy.yaml', 'migration-job.yaml', '../../sql'],
+    resources: ['deployment.yaml', 'service.yaml',
+      'networkpolicy.yaml', 'networkpolicy-job.yaml', 'migration-job.yaml', '../../sql'],
   });
   assert.deepEqual(overlay, {
     ...kustomization, namespace, resources: ['../../base', 'config.yaml'],
-    patches: [{ path: 'ingress-patch.yaml' }],
   });
 
   const resources = [
@@ -142,15 +141,24 @@ function checkOverlay(resources, tier: string, namespace: string, origin: string
   // to the workload. The shared SQL ConfigMap is generated from `deploy/sql`
   // and only reaches the Job, never the app container, so it is absent from the
   // source-graph pass that cannot walk a sibling kustomization.
-  const kinds = ['ConfigMap', 'Deployment', 'IngressRoute', 'Job', 'Middleware', 'NetworkPolicy', 'Service'];
-  // Kustomize appends a content hash to the generated name, so the Job rolls
-  // whenever a reviewed SQL file changes.
+  const kinds = ['ConfigMap', 'Deployment', 'Job', 'NetworkPolicy', 'NetworkPolicy', 'Service'];
+  // Kustomize appends a content hash to the generated name, so a SQL change
+  // renames the generated ConfigMap instead of updating it in place. Jobs
+  // never roll: the pod template is immutable, so rerunning the migration
+  // after a SQL change requires deleting the finished Job first (see the
+  // platform request), then re-applying.
   const hasSql = resources.some(({ kind, metadata }) => kind === 'ConfigMap' && /^remote-sql(?:-[a-z0-9]+)?$/u.test(metadata.name));
   assert.deepEqual(resources.map(({ kind }) => kind).sort(),
     (hasSql ? [...kinds, 'ConfigMap'] : kinds).sort());
-  for (const kind of ['IngressRoute', 'Middleware', 'NetworkPolicy']) {
-    assert.equal(resources.filter((resource) => resource.kind === kind).length, 1, 'one ' + kind);
-  }
+  assert.deepEqual(resources
+    .filter((resource) => resource.kind === 'NetworkPolicy')
+    .map((resource) => resource.metadata.name).sort(),
+    ['remote', 'remote-migration']);
+  // The edge route objects are platform-authored from the platform request:
+  // nothing in the render may compete with them.
+  assert.ok(!resources.some((resource) =>
+    resource.kind === 'IngressRoute' || resource.kind === 'Middleware'),
+    'no repo-owned route object may render');
   const { deployment, service, config } = workload(resources);
   const { spec: pod } = deployment.spec.template;
   assert.equal(pod.containers.length, 1);

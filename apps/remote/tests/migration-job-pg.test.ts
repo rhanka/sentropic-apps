@@ -5,12 +5,16 @@ import pg from 'pg';
 
 /**
  * Disposable-database witness for the migration Job probes (r4 review MAJOR-4:
- * the privilege and barrier evidence was text matching only). This file
- * applies both reviewed SQL files in the Job's order as the owner-applying
- * role, then executes the Job's probe statements end to end on real
- * connections as each runtime role — including the barrier guard's specific
- * error and the positive control (a valid caller after the predecessor
- * barrier inserts only `uncertain` outcomes).
+ * the privilege and barrier evidence was text matching only). The reviewed
+ * files are applied in the Job's order as the NON-SUPERUSER migration login
+ * holding exactly the platform-stated grants (both owners pre-created, the
+ * migration login a member of each, CREATE on the database) — the superuser
+ * only creates the database and roles and inspects. The Job's REAL script
+ * runs end to end in `make test-remote-db` (see
+ * fixtures/migration-job-runner.ts); this file keeps the per-role connection
+ * probes as the second layer, including the barrier guard's specific error
+ * and the positive control (a valid caller after the predecessor barrier
+ * inserts only `uncertain` outcomes).
  *
  * `make test-remote-db` starts a pinned PostgreSQL 17 container and exports
  * DATABASE_URL for the superuser. The file runs in its own database with its
@@ -32,6 +36,8 @@ const writer = 'remote_audit_writer_' + suffix;
 const app = 'remote_app_' + suffix;
 const auditOwner = 'audit_owner_' + suffix;
 const remoteOwner = 'remote_owner_' + suffix;
+const migration = 'remote_migration_' + suffix;
+const neighborSchema = 'fp_neighbor_' + suffix;
 
 function bind(source: string): string {
   return source
@@ -87,6 +93,11 @@ async function asRole<T>(role: string, run: (client: pg.Client) => Promise<T>): 
   }
 }
 
+/** The migration login: a non-superuser holding exactly the platform-stated grants. */
+async function asMigration<T>(run: (client: pg.Client) => Promise<T>): Promise<T> {
+  return asRole(migration, run);
+}
+
 function expectDenied(error: unknown, capability: string): true {
   const failure = error as { code?: string; message?: string };
   assert.ok(failure instanceof Error);
@@ -100,41 +111,98 @@ function expectDenied(error: unknown, capability: string): true {
 async function resetDatabase(): Promise<void> {
   await admin(async (client) => {
     await client.query(`drop database if exists ${dbName} with (force)`);
-    for (const role of [writer, app, auditOwner, remoteOwner]) {
+    for (const role of [writer, app, auditOwner, remoteOwner, migration]) {
       await client.query(`drop role if exists ${role}`);
     }
     await client.query(`create database ${dbName}`);
   });
 }
 
-/** The Job's apply order, on a fresh database with the two login roles. */
+/**
+ * The platform preconditions (see the platform request): both NOLOGIN owner
+ * roles and the three LOGIN roles exist before the Job runs, the migration
+ * login is a member of each owner (inherit, no admin option) and may create
+ * schemas. No superuser, no CREATEROLE.
+ */
+async function ensurePlatformRoles(): Promise<void> {
+  await admin(async (client) => {
+    await client.query(`do $$ begin
+      if not exists (select 1 from pg_roles where rolname = '${remoteOwner}') then
+        create role ${remoteOwner} nologin;
+      end if;
+      if not exists (select 1 from pg_roles where rolname = '${auditOwner}') then
+        create role ${auditOwner} nologin;
+      end if;
+      if not exists (select 1 from pg_roles where rolname = '${migration}') then
+        create role ${migration} login password '${password}';
+      end if;
+      if not exists (select 1 from pg_roles where rolname = '${writer}') then
+        create role ${writer} login password '${password}';
+      end if;
+      if not exists (select 1 from pg_roles where rolname = '${app}') then
+        create role ${app} login password '${password}';
+      end if;
+    end $$;`);
+    await client.query(`grant ${remoteOwner} to ${migration}`);
+    await client.query(`grant ${auditOwner} to ${migration}`);
+    await client.query(`grant create on database ${dbName} to ${migration}`);
+  });
+}
+
+/** A seeded neighbor schema for the fingerprint sensitivity control. */
+async function seedNeighbor(): Promise<void> {
+  await inspect(async (client) => {
+    await client.query(`create schema if not exists ${neighborSchema}`);
+    await client.query(`create table if not exists ${neighborSchema}.t (id bigint primary key, note text)`);
+    await client.query(`create or replace function ${neighborSchema}.f() returns integer language sql immutable as $$ select 1 $$`);
+  });
+}
+
+/**
+ * The Job's apply order, on a fresh database. The reviewed files are applied
+ * as the non-superuser migration login — the same grant posture the Job runs
+ * with — so a missing platform grant fails here, not in production.
+ */
 async function setup(): Promise<void> {
   await resetDatabase();
-  await inspect(async (client) => {
-    await client.query(`do $$ begin
-      create role ${writer} login password '${password}';
-      create role ${app} login password '${password}';
-    end $$;`);
+  await ensurePlatformRoles();
+  await seedNeighbor();
+  await asMigration(async (client) => {
     await client.query(boundStepUp);
     await client.query(boundAudit);
   });
 }
 
-/** The Job's neighbor fingerprint: every object outside the two owned schemas. */
+/**
+ * The exact neighbor-fingerprint query from the Job script, anchored by its
+ * marker comment. The negative control runs the Job's own query rather than
+ * a copy, so a typo in the Job fingerprint cannot pass unnoticed.
+ */
+function extractFingerprintSql(): string {
+  const job = readFileSync(new URL('../deploy/k8s/base/migration-job.yaml', import.meta.url), 'utf8');
+  const marker = '/* neighbor-fingerprint */';
+  const at = job.indexOf(marker);
+  assert.ok(at >= 0, 'the Job script carries the neighbor-fingerprint marker');
+  const lineStart = job.lastIndexOf('\n', at) + 1;
+  const lineEnd = job.indexOf('\n', at);
+  assert.ok(lineEnd > lineStart, 'the fingerprint query fits on its marker line');
+  const line = job.slice(lineStart, lineEnd);
+  const first = line.indexOf('"');
+  const last = line.lastIndexOf('"');
+  assert.ok(first >= 0 && last > first, 'the fingerprint query is a quoted psql argument');
+  const sql = line.slice(first + 1, last);
+  assert.ok(sql.startsWith(marker) && sql.includes('string_agg'), 'the extracted text is the fingerprint query');
+  return sql;
+}
+
+/** The Job's neighbor fingerprint: the exact query from the Job script. */
 async function neighborFingerprint(): Promise<string> {
+  const sql = extractFingerprintSql();
   return inspect(async (client) => {
-    const { rows } = await client.query<{ fp: string }>(`
-      select md5(coalesce(string_agg(x, ',' order by x), '')) as fp from (
-        select n.nspname || '.' || c.relname || ':' || c.relkind::text as x
-        from pg_class c join pg_namespace n on n.oid = c.relnamespace
-        where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit')
-          and c.relkind in ('r', 'v', 'm', 'S', 'f')
-        union all
-        select n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
-        from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-        where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit')
-      ) t`);
-    return rows[0].fp;
+    // The Job's query selects the hash without an alias.
+    const { rows } = await client.query<Record<string, string>>(sql);
+    const [fp] = Object.values(rows[0]);
+    return fp;
   });
 }
 
@@ -148,12 +216,11 @@ async function reconciledCount(): Promise<number> {
 
 test('the merged migrations apply in the Job order and touch zero neighboring objects', { skip }, async () => {
   await resetDatabase();
+  await ensurePlatformRoles();
+  await seedNeighbor();
   const before = await neighborFingerprint();
-  await inspect(async (client) => {
-    await client.query(`do $$ begin
-      create role ${writer} login password '${password}';
-      create role ${app} login password '${password}';
-    end $$;`);
+  // Applied as the migration login, never as the superuser.
+  await asMigration(async (client) => {
     await client.query(boundStepUp);
     await client.query(boundAudit);
   });
@@ -171,16 +238,21 @@ test('the merged migrations apply in the Job order and touch zero neighboring ob
 test('the Job probes hold end to end on real connections as each runtime role', { skip }, async () => {
   await setup();
 
-  // The corrected two-argument reconciler exists; the obsolete overload is gone.
+  // The corrected two-argument reconciler exists; the obsolete overload is
+  // gone. Identity is tested by argument TYPE list via regprocedure, never by
+  // the display text (which includes parameter names): the same predicate
+  // the Job script itself uses.
   const overloads = await inspect(async (client) => {
-    const { rows } = await client.query<{ args: string; n: string }>(
-      `select pg_get_function_identity_arguments(p.oid) as args, count(*)::text as n
+    const { rows } = await client.query<{ name: string; n: string }>(
+      `select p.oid::regprocedure::text as name, count(*)::text as n
        from pg_proc p join pg_namespace n on n.oid = p.pronamespace
        where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents'
+         and (p.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint, text)')
+           or p.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint)'))
        group by 1 order by 1`);
-    return rows.map((row) => row.args + ':' + row.n);
+    return rows.map((row) => row.name + ':' + row.n);
   });
-  assert.deepEqual(overloads, ['p_current_generation bigint, p_boot_id text:1']);
+  assert.deepEqual(overloads, ['audit.reconcile_unmatched_intents(bigint, text):1']);
 
   // Effective EXECUTE privilege per role: the ACL is materialized (no default
   // PUBLIC grant left as a null proacl), PUBLIC holds no entry, and an
@@ -241,10 +313,70 @@ test('the Job probes hold end to end on real connections as each runtime role', 
   const pages = await inspect(async (client) => {
     const { rows } = await client.query<{ n: string }>(
       `select count(*)::text as n from pg_tables t join pg_roles r on r.rolname = t.tableowner
-       where t.schemaname = 'public' and r.rolname in ('${remoteOwner}', 'remote_migration', '${auditOwner}')`);
+       where t.schemaname = 'public' and r.rolname in ('${remoteOwner}', '${migration}', '${auditOwner}')`);
     return Number(rows[0].n);
   });
   assert.equal(pages, 0, 'a Remote/audit role owns a public-schema table');
+
+  // No effective ownership for the audit owner: membership in the state owner
+  // would carry UPDATE/DELETE/TRUNCATE through inheritance while staying
+  // invisible to the direct-grant guards. The reconciler needs exactly
+  // SELECT + UPDATE on the control row (the lock) and nothing else anywhere.
+  const violations = await inspect(async (client) => {
+    const { rows } = await client.query<{ name: string; holds: boolean }>(
+      `select * from (values
+         ('member', pg_has_role('${auditOwner}', '${remoteOwner}', 'member')),
+         ('select', not has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'SELECT')),
+         ('update', not has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'UPDATE')),
+         ('insert', has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'INSERT')),
+         ('delete', has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'DELETE')),
+         ('truncate', has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'TRUNCATE')),
+         ('jti-select', has_table_privilege('${auditOwner}', 'remote.step_up_jti', 'SELECT')),
+         ('jti-insert', has_table_privilege('${auditOwner}', 'remote.step_up_jti', 'INSERT')),
+         ('jti-update', has_table_privilege('${auditOwner}', 'remote.step_up_jti', 'UPDATE')),
+         ('jti-delete', has_table_privilege('${auditOwner}', 'remote.step_up_jti', 'DELETE')),
+         ('jti-truncate', has_table_privilege('${auditOwner}', 'remote.step_up_jti', 'TRUNCATE'))) checks(name, holds)
+       where holds`);
+    return rows.map((row) => row.name);
+  });
+  assert.deepEqual(violations, [], 'the audit owner holds only SELECT + UPDATE on the control row');
+
+  // The state owner still owns both state tables: the matrix above is only
+  // meaningful if ownership itself did not move.
+  const misowned = await inspect(async (client) => {
+    const { rows } = await client.query<{ n: string }>(
+      `select count(*)::text as n from pg_class c join pg_namespace n on n.oid = c.relnamespace
+       where n.nspname = 'remote' and c.relname in ('step_up_jti', 'v1_control_state')
+         and pg_get_userbyid(c.relowner) <> '${remoteOwner}'`);
+    return Number(rows[0].n);
+  });
+  assert.equal(misowned, 0, 'a state table is not owned by the state owner');
+});
+
+test('the neighbor fingerprint is sensitive to definition-level changes', { skip }, async () => {
+  await setup();
+  const fingerprintSql = extractFingerprintSql();
+  const fingerprint = () => inspect(async (client) => {
+    const { rows } = await client.query<Record<string, string>>(fingerprintSql);
+    const [fp] = Object.values(rows[0]);
+    return fp;
+  });
+  const before = await fingerprint();
+  await inspect(async (client) => {
+    await client.query(`alter table ${neighborSchema}.t add column extra text`);
+  });
+  const afterColumn = await fingerprint();
+  assert.notEqual(afterColumn, before, 'a neighbor column change flips the fingerprint');
+  await inspect(async (client) => {
+    await client.query(`create or replace function ${neighborSchema}.f() returns integer language sql immutable as $$ select 2 $$`);
+  });
+  const afterBody = await fingerprint();
+  assert.notEqual(afterBody, afterColumn, 'a neighbor routine change flips the fingerprint');
+  await inspect(async (client) => {
+    await client.query(`grant select on ${neighborSchema}.t to ${writer}`);
+  });
+  const afterGrant = await fingerprint();
+  assert.notEqual(afterGrant, afterBody, 'a neighbor grant change flips the fingerprint');
 });
 
 test('positive control: a valid caller after the barrier inserts only uncertain outcomes', { skip }, async () => {

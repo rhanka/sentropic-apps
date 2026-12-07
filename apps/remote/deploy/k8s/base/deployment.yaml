@@ -103,7 +103,9 @@ spec:
       volumes:
         - name: remote-credentials
           projected:
-            defaultMode: 0440
+            # Decimal 288 = 0o440. Written decimal so the YAML 1.1
+            # (kustomize) and 1.2 (test parser) readings agree exactly.
+            defaultMode: 288
             sources:
               - secret:
                   name: remote-oidc

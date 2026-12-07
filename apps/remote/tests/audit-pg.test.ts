@@ -165,9 +165,13 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+sequence[^;]*remote_app/i);
   // Both maintenance functions lose PUBLIC EXECUTE.
   assert.match(schema, /revoke execute on function audit\.reconcile_unmatched_intents\(bigint, text\) from public/i);
-  // The SECURITY DEFINER reconciler reads and locks the control row: role
-  // membership in remote_owner carries USAGE + UPDATE without new ACL rows.
-  assert.match(schema, /grant remote_owner to audit_owner;/);
+  // The SECURITY DEFINER reconciler reads and locks the control row through
+  // explicit USAGE + SELECT + UPDATE, never through membership in
+  // remote_owner: membership would carry effective DELETE and TRUNCATE
+  // through inheritance while staying invisible to the direct-grant guards.
+  assert.match(schema, /grant usage on schema remote to audit_owner/i);
+  assert.match(schema, /grant select, update on remote\.v1_control_state to audit_owner/i);
+  assert.doesNotMatch(schema, /grant\s+remote_owner\s+to\s+audit_owner/i);
   // The sequence REVOKE lives inside the remote_app guard, so the DDL applies
   // before that role exists.
   assert.match(schema,

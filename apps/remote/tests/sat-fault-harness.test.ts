@@ -12,7 +12,14 @@ import {
 test('every fault-driven SAT case maps to harness fault points', () => {
   // The harness provides fault points for the 11 fault-driven cases. The
   // remaining cases (SAT-02, SAT-03, SAT-05, SAT-08, SAT-10, SAT-11, SAT-12,
-  // SAT-15) intentionally need no deploy-side fault point.
+  // SAT-15) have no harness entry yet: six need none (predicate, fixture or
+  // live-only cases), but the clean-restart/generation-loss and
+  // stolen-cookie cases still need entries — kill-point, second-instance,
+  // clean-shutdown and recovery-before-watermark faults for the restart case,
+  // the attacker-browser-context fault for the stolen-cookie case — once the
+  // server-lane SAT catalog confirms their case IDs. No ID is mapped here:
+  // inventing the mapping would fabricate traceability the second deploy
+  // sub-lot cannot rely on.
   const expected = [
     'SAT-01', 'SAT-04', 'SAT-06', 'SAT-07', 'SAT-09', 'SAT-13', 'SAT-14',
     'SAT-16', 'SAT-17', 'SAT-18', 'SAT-19',

@@ -142,11 +142,16 @@ begin
     grant execute on function remote.remote_purge_expired_stepup_jtis() to remote_app;
   end if;
   -- The SECURITY DEFINER reconciliation function (audit schema) reads the
-  -- control row to validate its caller and obtain the fencing watermark; it
-  -- needs SELECT and nothing else. Granted here when audit_owner already exists;
-  -- audit-schema.sql holds the mirrored grant for the opposite apply order.
+  -- control row to validate its caller and obtain the fencing watermark, and
+  -- locks it FOR UPDATE: it needs USAGE on the schema plus SELECT and UPDATE
+  -- on the control row, and nothing else. Never membership in remote_owner
+  -- (see audit-schema.sql): membership would carry effective DELETE and
+  -- TRUNCATE through inheritance. Granted here when audit_owner already
+  -- exists; audit-schema.sql holds the mirrored grants for the opposite
+  -- apply order.
   if exists (select 1 from pg_roles where rolname = 'audit_owner') then
-    grant select on remote.v1_control_state to audit_owner;
+    grant usage on schema remote to audit_owner;
+    grant select, update on remote.v1_control_state to audit_owner;
   end if;
 end
 $$;
@@ -242,25 +247,30 @@ begin
     where table_schema = 'remote'
       and table_name in ('step_up_jti', 'v1_control_state')
       and grantee <> all (array['remote_owner', 'remote_app'] || platform_roles)
-      -- audit_owner holds exactly one SELECT on the control row: the SECURITY
-      -- DEFINER reconciler reads the caller guard and the fencing watermark
-      -- from it. Anything more is a leak.
-      and not (grantee = 'audit_owner' and table_name = 'v1_control_state' and privilege_type = 'SELECT')
+      -- audit_owner holds exactly SELECT and UPDATE on the control row: the
+      -- SECURITY DEFINER reconciler reads the caller guard and the fencing
+      -- watermark from it and locks it FOR UPDATE. Anything more is a leak,
+      -- and anything on the consumed-proof table is a leak.
+      and not (grantee = 'audit_owner' and table_name = 'v1_control_state'
+        and privilege_type in ('SELECT', 'UPDATE'))
     union all
+    -- audit_owner holds USAGE on schema remote (name resolution for the
+    -- control-row grants above); only the owner and the app hold more.
     select distinct grantee, 'schema remote' as object
     from information_schema.role_usage_grants
     where object_schema = 'remote' and object_type = 'SCHEMA'
-      and grantee <> all (array['remote_owner', 'remote_app'] || platform_roles)
+      and grantee <> all (array['remote_owner', 'remote_app', 'audit_owner'] || platform_roles)
   loop
     raise exception 'unexpected privilege on % for %', leaking.object, leaking.grantee;
   end loop;
 
-  -- audit_owner may hold only that one SELECT, never more.
+  -- audit_owner may hold only that SELECT and UPDATE on the control row,
+  -- never more and never on the consumed-proof table.
   for leaking in
     select distinct privilege_type, table_name
     from information_schema.role_table_grants
     where table_schema = 'remote' and grantee = 'audit_owner'
-      and not (table_name = 'v1_control_state' and privilege_type = 'SELECT')
+      and not (table_name = 'v1_control_state' and privilege_type in ('SELECT', 'UPDATE'))
   loop
     raise exception 'unexpected privilege % on remote.% for audit_owner', leaking.privilege_type, leaking.table_name;
   end loop;

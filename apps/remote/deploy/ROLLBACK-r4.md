@@ -29,21 +29,26 @@ bypassing a gate; the absolute v1 expiry stays `2026-12-21T00:00:00Z`.
 Steps 4, 5 and 7 restore or compare "captured" state. That baseline must
 exist before rehearsal starts, or step 7 has nothing to compare against.
 Capture once per tier, store with the rehearsal transcript, and hash policy
-columns only — never secret values.
+columns only — never secret values. Hash algorithm is SHA-256 everywhere a
+hash rule applies. Canonical form: table rows sorted by the key columns named
+in "What to capture", policy dumps sorted by (namespace, name) with rules in
+declared order — two operators capturing the same state must produce the
+same digest.
 
 | # | Artifact | What to capture | Storage | Hash rule |
 |---|----------|-----------------|---------|-----------|
-| 1 | Image digests | Resolved workload image digest per tier | Rehearsal transcript appendix | Digest string compare |
-| 2 | Client policy dump | Remote OAuth client policy rows for the exact tier client | Rehearsal transcript appendix | Hash of policy columns only, no secret values |
-| 3 | Sync configuration | Identity-sync configuration hash and suspension state | Rehearsal transcript appendix | Hash of configuration columns only, no secret values |
-| 4 | Policy list | Full OAuth client list with hashes to prove unrelated clients are unchanged | Rehearsal transcript appendix | Hash of policy columns only, no secret values |
+| 1 | Image digests | Resolved workload, identity-provider and API image digests per tier | Rehearsal transcript appendix | Digest string compare |
+| 2 | Client policy dump | Remote OAuth client policy rows for the exact tier client | Rehearsal transcript appendix | SHA-256 of policy columns only, no secret values |
+| 3 | Sync configuration | Identity-sync configuration hash, suspension state and last successful Job | Rehearsal transcript appendix | SHA-256 of configuration columns plus the Job name and completion time, no secret values |
+| 4 | Policy list | Full OAuth client list with hashes to prove unrelated clients are unchanged | Rehearsal transcript appendix | SHA-256 of policy columns only, no secret values |
 | 5 | DNS records | Authoritative and recursive answers for the tier host before cutover | Rehearsal transcript appendix | Exact record compare |
+| 6 | NetworkPolicy baseline | Canonical dumps of both Remote NetworkPolicies (application and migration Job) plus the neighboring Pages policy list | Rehearsal transcript appendix | SHA-256 over the canonical sorted dump (namespace, name, podSelector, sorted rules) |
 
 ## Rollback sequence (r4 §3.6, seven units, in order)
 
 | # | Unit | stp-apps-side actions and evidence |
 |---|---|---|
-| 1 | Remote access and sessions | Fence Remote control, disconnect the workstation, revoke application sessions, clear pending ceremonies/proofs; remove the `apps/remote` workload, IngressRoute, Middleware and DNS record from `deploy/k8s/**` renders. Prove old Remote cookies cannot authorize a redeployed workload. |
+| 1 | Remote access and sessions | Fence Remote control, disconnect the workstation, revoke application sessions, clear pending ceremonies/proofs; remove the `apps/remote` workload and DNS record from `deploy/k8s/**` renders. This lot stages no route objects (the edge rules are platform-authored from the request), so there is no repo-owned IngressRoute or Middleware to remove; verify none renders before detachment. Prove old Remote cookies cannot authorize a redeployed workload. |
 | 2 | Remote OAuth client | Governed disablement + URI neutralization, or governed deletion of the exact client; revoke applicable grants. Verify old client credentials/codes cannot obtain tokens and authorization requests for old Remote redirects fail. |
 | 3 | Registration artifacts | Remove the `make oauth-register-client-job` Job, its Secret and the local temporary secret file; verify absence. |
 | 4 | Identity synchronization | Only after client neutralization is verified: restore the captured host-map row and identity-sync ConfigMap, restore the captured `suspend` state, run the sync once if previously enabled. Require success and unchanged unrelated OAuth client hashes. The Remote host-map row is not reverted until the retained OAuth row is proven policy-valid and safe under the restored map, or has been removed through the governed path. |

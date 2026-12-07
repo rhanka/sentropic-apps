@@ -30,6 +30,13 @@ metadata:
     monday.sentropic/stepup-migration: apps/remote/deploy/sql/step-up-schema.sql (verbatim from feat/remote-monday-server)
 spec:
   backoffLimit: 0
+  # A bounded overall deadline: the probes are local catalog reads and the
+  # apply is two small files, so ten minutes is generous. Without it a Job
+  # whose database is unreachable at connect time would retry forever.
+  activeDeadlineSeconds: 600
+  # The finished Job and its credential-projecting pod spec persist for 24
+  # hours so the rollout transcript (apply order, probe results) stays
+  # inspectable after the rollout before the object is garbage-collected.
   ttlSecondsAfterFinished: 86400
   template:
     metadata:
@@ -47,9 +54,10 @@ spec:
           type: RuntimeDefault
       containers:
         - name: migrate
-          # Overlays pin the reviewed postgres digest; this placeholder fails
-          # closed until they do.
-          image: postgres:17-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          # Pinned to the reviewed postgres digest (the same digest the
+          # remote database suites pin in apps/remote/Makefile). Digest bumps
+          # are owned by the conductor with the reviewed-database change.
+          image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -71,8 +79,10 @@ spec:
             - |
               # MONDAY r4 §3.5 D4: every session in this Job holds a five-second
               # lock timeout, so a stuck lock stops the rollout instead of
-              # hanging the Job.
+              # hanging the Job. The connect timeout bounds the initial
+              # connection the same way the deadline bounds the whole Job.
               export PGOPTIONS='-c lock_timeout=5s'
+              export PGCONNECT_TIMEOUT=10
               migration_url="$$(cat "$$MIGRATION_URL_FILE")"
               # expect_denied <url> <statement>: the statement must fail with
               # `permission denied` on that connection.
@@ -103,12 +113,19 @@ spec:
                 esac
               }
               # Snapshot the neighboring catalog (every object outside the two
-              # owned schemas, tables and functions alike) so the Job proves it
-              # touched zero Pages or other neighbor objects — not merely zero
-              # public-schema tables owned by Remote roles.
+              # owned schemas) so the Job proves it touched zero Pages or
+              # other neighbor objects — not merely zero public-schema tables
+              # owned by Remote roles. The fingerprint covers names and kinds
+              # plus one definition-level component per object (table columns,
+              # owners, ACL text, routine argument types and source), so an
+              # altered column, body, owner or grant flips it even when no
+              # object is created or removed. The identity-arguments display
+              # text is hashed here, never compared: renames flip the
+              # fingerprint, which is the point. The `neighbor-fingerprint`
+              # marker anchors the witness extraction of this exact query.
               neighbor_fingerprint() {
                 psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
-                  "select md5(coalesce(string_agg(x, ',' order by x), '')) from (select n.nspname || '.' || c.relname || ':' || c.relkind::text as x from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit') and c.relkind in ('r', 'v', 'm', 'S', 'f') union all select n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit')) t"
+                  "/* neighbor-fingerprint */ select md5(coalesce(string_agg(x, ',' order by x), '')) from (select n.nspname || '.' || c.relname || ':' || c.relkind::text as x from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit') and c.relkind in ('r', 'v', 'm', 'S', 'f') union all select n.nspname || '.' || c.relname || '.' || a.attname || ':' || format_type(a.atttypid, a.atttypmod) from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit') and c.relkind in ('r', 'v', 'm', 'S', 'f') and a.attnum > 0 and not a.attisdropped union all select n.nspname || '.' || c.relname || ':owner=' || o.rolname || ':acl=' || coalesce(c.relacl::text, '-') from pg_class c join pg_namespace n on n.oid = c.relnamespace join pg_roles o on o.oid = c.relowner where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit') and c.relkind in ('r', 'v', 'm', 'S', 'f') union all select n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit') union all select n.nspname || '.' || p.proname || ':owner=' || o.rolname || ':acl=' || coalesce(p.proacl::text, '-') || ':args=' || p.proargtypes::text || ':argnames=' || coalesce(array_to_string(p.proargnames, ','), '-') || ':src=' || md5(coalesce(p.prosrc, '')) || ':bin=' || md5(coalesce(p.probin::text, '')) from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_roles o on o.oid = p.proowner where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'remote', 'audit')) t"
               }
               neighbor_before="$$(neighbor_fingerprint)"
               # One executable owner: this Job applies both reviewed files in
@@ -127,16 +144,20 @@ spec:
               # so a half-applied migration cannot pass with misleading later
               # permission errors.
               present="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
-                  "select count(*) from pg_tables where schemaname = 'remote' and table_name in ('step_up_jti', 'v1_control_state')")"
+                  "select count(*) from pg_tables where schemaname = 'remote' and tablename in ('step_up_jti', 'v1_control_state')")"
               [ "$$present" = "2" ] || { printf 'step-up/control-state migration incomplete: %s of 2 objects present\n' "$$present" >&2; exit 1; }
 
               # r4 D4: the corrected two-argument reconciliation function exists
-              # and the obsolete one-argument overload is gone.
+              # and the obsolete one-argument overload is gone. Identity is
+              # tested by argument TYPE list via regprocedure, never by the
+              # display text: pg_get_function_identity_arguments includes the
+              # parameter names (`p_current_generation bigint, ...`), so a
+              # display-text comparison can never match.
               two_arg="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
-                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents' and pg_get_function_identity_arguments(p.oid) = 'bigint, text'")"
+                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents' and p.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint, text)')")"
               [ "$$two_arg" = "1" ] || { printf 'audit.reconcile_unmatched_intents(bigint, text) missing\n' >&2; exit 1; }
               one_arg="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
-                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents' and pg_get_function_identity_arguments(p.oid) = 'bigint'")"
+                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents' and p.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint)')")"
               [ "$$one_arg" = "0" ] || { printf 'obsolete one-argument reconciler still exists\n' >&2; exit 1; }
 
               # r4 D4: no effective EXECUTE for PUBLIC or an unrelated role on
@@ -156,6 +177,23 @@ spec:
               pages="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
                 "select count(*) from pg_tables t join pg_roles r on r.rolname = t.tableowner where t.schemaname = 'public' and r.rolname in ('remote_owner', 'remote_migration', 'audit_owner')")"
               [ "$$pages" = "0" ] || { printf 'a Remote/audit role owns a public-schema table\n' >&2; exit 1; }
+
+              # r4 D4: the audit owner holds no effective ownership of the
+              # control-state tables. Membership in the state owner would
+              # carry effective UPDATE/DELETE/TRUNCATE through inheritance
+              # while staying invisible to direct-grant guards, so the grant
+              # is forbidden and the effective privilege is probed instead:
+              # SELECT + UPDATE on the control row (the lock needs UPDATE),
+              # nothing else anywhere on either state table.
+              owner_matrix="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from (values ('member', pg_has_role('audit_owner', 'remote_owner', 'member')), ('select', not has_table_privilege('audit_owner', 'remote.v1_control_state', 'SELECT')), ('update', not has_table_privilege('audit_owner', 'remote.v1_control_state', 'UPDATE')), ('insert', has_table_privilege('audit_owner', 'remote.v1_control_state', 'INSERT')), ('delete', has_table_privilege('audit_owner', 'remote.v1_control_state', 'DELETE')), ('truncate', has_table_privilege('audit_owner', 'remote.v1_control_state', 'TRUNCATE')), ('jti-select', has_table_privilege('audit_owner', 'remote.step_up_jti', 'SELECT')), ('jti-insert', has_table_privilege('audit_owner', 'remote.step_up_jti', 'INSERT')), ('jti-update', has_table_privilege('audit_owner', 'remote.step_up_jti', 'UPDATE')), ('jti-delete', has_table_privilege('audit_owner', 'remote.step_up_jti', 'DELETE')), ('jti-truncate', has_table_privilege('audit_owner', 'remote.step_up_jti', 'TRUNCATE'))) violations(name, holds) where holds")"
+              [ "$$owner_matrix" = "0" ] || { printf 'audit_owner holds an unexpected effective privilege on the control-state tables\n' >&2; exit 1; }
+
+              # The state owner still owns both state tables: the matrix above
+              # is only meaningful if ownership itself did not move.
+              owner_check="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'remote' and c.relname in ('step_up_jti', 'v1_control_state') and pg_get_userbyid(c.relowner) <> 'remote_owner'")"
+              [ "$$owner_check" = "0" ] || { printf 'a state table is not owned by remote_owner\n' >&2; exit 1; }
 
               # remote_audit_writer is INSERT-only. Probe the forbidden
               # statements; each must be refused with `permission denied`.
@@ -228,7 +266,9 @@ spec:
       volumes:
         - name: remote-credentials
           projected:
-            defaultMode: 0440
+            # Decimal 288 = 0o440. Written decimal so the YAML 1.1
+            # (kustomize) and 1.2 (test parser) readings agree exactly.
+            defaultMode: 288
             sources:
               - secret:
                   name: remote-db-migration

@@ -193,20 +193,25 @@ alter function audit.reconcile_unmatched_intents(bigint, text) owner to audit_ow
 revoke all on function audit.reconcile_unmatched_intents(bigint, text) from public;
 revoke execute on function audit.reconcile_unmatched_intents(bigint, text) from public;
 
--- The SECURITY DEFINER body reads the control row as its owner; the grant is
--- mirrored here (audit_owner is created above) for the apply order where the
--- remote schema already exists. step-up-schema.sql holds the mirrored grant.
+-- The SECURITY DEFINER body reads the control row as its owner; the grants
+-- are mirrored here (audit_owner is created above) for the apply order where
+-- the remote schema already exists. step-up-schema.sql holds the mirrored
+-- grants. Membership in remote_owner is forbidden on purpose: with default
+-- inheritance it would carry effective UPDATE, DELETE and TRUNCATE on the
+-- control-state tables while staying invisible to the direct-grant guards, so
+-- the reconciler gets exactly the three object grants its body needs — USAGE
+-- on the schema (name resolution), SELECT (caller guard and watermark) and
+-- UPDATE (the FOR UPDATE row lock) — and nothing else.
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'remote_owner')
      and exists (select 1 from pg_roles where rolname = 'audit_owner')
      and to_regclass('remote.v1_control_state') is not null then
-    grant select on remote.v1_control_state to audit_owner;
-    -- The reconciler also locks that row FOR UPDATE (MONDAY §4.3.5), which
-    -- needs USAGE on schema remote plus UPDATE on the table. Role membership
-    -- carries both without adding object ACL rows, so the step-up guard keeps
-    -- witnessing exactly the one SELECT on the control row.
-    grant remote_owner to audit_owner;
+    if pg_has_role('audit_owner', 'remote_owner', 'member') then
+      raise exception 'audit_owner must not be a member of remote_owner: use the explicit control-row grants';
+    end if;
+    grant usage on schema remote to audit_owner;
+    grant select, update on remote.v1_control_state to audit_owner;
   end if;
 end
 $$;
@@ -372,12 +377,15 @@ begin
 
   -- The obsolete one-argument overload must be gone, including any remaining
   -- grants: only the two-argument (generation, boot) signature may exist.
+  -- Identity is tested by argument type list via regprocedure, never by the
+  -- display text, which includes the parameter names and can never match a
+  -- bare type list.
   if exists (
     select 1 from pg_proc procedures
     join pg_namespace namespaces on namespaces.oid = procedures.pronamespace
     where namespaces.nspname = 'audit'
       and procedures.proname = 'reconcile_unmatched_intents'
-      and pg_get_function_identity_arguments(procedures.oid) = 'bigint'
+      and procedures.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint)')
   ) then
     raise exception 'the one-argument reconcile_unmatched_intents(bigint) overload still exists';
   end if;
