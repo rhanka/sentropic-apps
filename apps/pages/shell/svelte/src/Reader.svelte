@@ -156,10 +156,26 @@
       if (kind === 'reopen') return t('La réouverture a échoué.', 'Reopening the thread failed.');
       return t('Le commentaire n’a pas pu être publié.', 'The comment could not be posted.');
     }
-    if (cause.status === 401) return t('Reconnectez-vous pour publier un commentaire.', 'Sign in to post a comment.');
-    if (cause.status === 403) return t('Votre accord est nécessaire pour publier un commentaire.', 'Your consent is required to post a comment.');
+    // Auth and shape faults name the failed action (post, resolve, reopen) so a
+    // Resolve failing with 401 does not read as a publish failure (R2 residual
+    // of PR #53 MINOR 2). The 413 path stays action-independent: it names the
+    // whole 64 Kio request, whatever the action.
+    if (cause.status === 401) {
+      if (kind === 'resolve') return t('Reconnectez-vous pour résoudre le fil.', 'Sign in to resolve the thread.');
+      if (kind === 'reopen') return t('Reconnectez-vous pour rouvrir le fil.', 'Sign in to reopen the thread.');
+      return t('Reconnectez-vous pour publier un commentaire.', 'Sign in to post a comment.');
+    }
+    if (cause.status === 403) {
+      if (kind === 'resolve') return t('Votre accord est nécessaire pour résoudre le fil.', 'Your consent is required to resolve the thread.');
+      if (kind === 'reopen') return t('Votre accord est nécessaire pour rouvrir le fil.', 'Your consent is required to reopen the thread.');
+      return t('Votre accord est nécessaire pour publier un commentaire.', 'Your consent is required to post a comment.');
+    }
     if (cause.status === 413) return t('La requête dépasse la limite de 64 Kio.', 'The request exceeds the 64 KiB limit.');
-    if (cause.status === 400) return t('La demande de commentaire est invalide.', 'The comment request is invalid.');
+    if (cause.status === 400) {
+      if (kind === 'resolve') return t('La demande de résolution est invalide.', 'The resolve request is invalid.');
+      if (kind === 'reopen') return t('La demande de réouverture est invalide.', 'The reopen request is invalid.');
+      return t('La demande de commentaire est invalide.', 'The comment request is invalid.');
+    }
     if (kind === 'resolve') return t('La résolution a échoué.', 'Resolving the thread failed.');
     if (kind === 'reopen') return t('La réouverture a échoué.', 'Reopening the thread failed.');
     return t('Le commentaire n’a pas pu être publié.', 'The comment could not be posted.');
@@ -167,46 +183,47 @@
 
   // A failed write rejects with the localized message so the design system
   // keeps the draft, shows its inline error, and never announces a success
-  // that did not happen (PR #53 M2). A failed relist after a successful write
-  // only records the listing error: the write itself must not read as failed.
+  // that did not happen (PR #53 M2). The message surfaces inline only — the
+  // top Alert stays for load failures (context/list) — so a write failure no
+  // longer reads twice, with the Alert buried under the Drawer at 360 px
+  // (R2-N1). A failed relist after a successful write only records the
+  // listing error: the write itself must not read as failed.
   async function writeComment(run: () => Promise<void>, kind: 'post' | 'resolve' | 'reopen' = 'post') {
     commentError = '';
     commentErrorSignIn = false;
     try {
       await run();
     } catch (cause) {
-      const message = commentsWriteError(cause, kind);
-      if (!disposed) {
-        commentError = message;
-        commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
-      }
-      throw new Error(message);
+      throw new Error(commentsWriteError(cause, kind));
     }
     await reloadComments();
   }
 
+  // Without a comments client the callbacks below are unreachable (they are
+  // exposed only under canWrite/canLifecycle, granted in the same tick as the
+  // client), but a missing client must still reject — never read as success
+  // with a cleared draft — so it routes through the same localized inline
+  // path (R2-N5).
+  const missingClient = () => Promise.reject(new CommentsRequestError(503));
+
   function createComment(payload: CommentLayerCreatePayload) {
     const client = commentsClient;
-    if (!client) return;
-    return writeComment(() => client.create(payload), 'post');
+    return writeComment(() => client ? client.create(payload) : missingClient(), 'post');
   }
 
   function replyComment(threadId: string, body: string) {
     const client = commentsClient;
-    if (!client) return;
-    return writeComment(() => client.reply(threadId, body), 'post');
+    return writeComment(() => client ? client.reply(threadId, body) : missingClient(), 'post');
   }
 
   function closeThread(threadId: string) {
     const client = commentsClient;
-    if (!client) return;
-    return writeComment(() => client.setClosed(threadId, true), 'resolve');
+    return writeComment(() => client ? client.setClosed(threadId, true) : missingClient(), 'resolve');
   }
 
   function reopenThread(threadId: string) {
     const client = commentsClient;
-    if (!client) return;
-    return writeComment(() => client.setClosed(threadId, false), 'reopen');
+    return writeComment(() => client ? client.setClosed(threadId, false) : missingClient(), 'reopen');
   }
 
   async function reviewLoaded(event: Event) {
