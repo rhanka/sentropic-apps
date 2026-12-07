@@ -24,79 +24,91 @@ import { v0ImportInstallScript } from '../server/v1/migrations/v0-import.ts';
 // This witness builds exactly that state with the v1 migration modules and
 // then drives the comments runtime through the same routes the mount serves:
 // POST annotations, POST threads, GET threads, lifecycle close/reopen.
+
+const requireNested = createRequire(new URL('../server/comments/package.json', import.meta.url).href);
+
+const V1_LEDGER_ROWS = [
+  'artifact_host/0001_activation.sql',
+  'artifacts/0001_artifacts.sql',
+  'artifacts/0002_lifecycle.sql',
+  'artifacts/0003_coordinator.sql',
+  'artifacts/0004_terminal_controls.sql',
+  'artifacts/0005_metadata.sql',
+  'artifacts/0006_sharing.sql',
+  'artifacts/0007_uploads.sql',
+  'artifacts/0008_reader_consent.sql',
+  'artifacts/0009_upload_pages.sql',
+  'artifacts/0014_db_blob_placement.sql',
+  'pages_app/0004_artifacts_policy.sql',
+  'pages_app/0005_delete_confirmations.sql',
+  'pages_app/0006_sharing_reader.sql',
+  'pages_app/0007_v0_import.sql',
+  'pages_app/0008_cutover.sql',
+  'pages_app/0009_cutover_identity.sql',
+].sort();
+
+// Build a database in the exact unhealed v1-deployed state through the real
+// v1 modules the prepare job runs: applyPagesArtifactsMigrations plus the
+// delete-confirmation, sharing-reader and v0-import install scripts
+// (v0ImportInstallScript journals pages_app 0007..0009, the 0008/0009 cutover
+// pair included). Deliberately NO applyCommentsMigrations and no 0002/0003
+// journaling.
+async function createUnhealedV1Database(adminUrl: string, name: string) {
+  const { Pool } = requireNested('pg') as typeof import('pg');
+  const admin = new Pool({ connectionString: adminUrl, max: 1, connectionTimeoutMillis: 2000 });
+  try { await admin.query(`DROP DATABASE IF EXISTS ${name}`); await admin.query(`CREATE DATABASE ${name}`); }
+  finally { await admin.end(); }
+  const databaseUrl = new URL(`/${name}`, adminUrl).href;
+  const db = new pg.Pool({ connectionString: databaseUrl, max: 2, connectionTimeoutMillis: 2000 });
+  await applyPagesArtifactsMigrations(db);
+  {
+    const client = await db.connect();
+    try {
+      await client.query(deleteConfirmationInstallScript());
+      for (const script of sharingReaderInstallScripts()) await client.query(script);
+      await client.query(v0ImportInstallScript());
+    } finally { client.release(); }
+  }
+  return { databaseUrl, db };
+}
+
+// The unhealed v1 state: the exact 17-row ledger of the live databases (cross-
+// checked against the captured ledgers when present), no receipts table and
+// no cluster_mesh schemas.
+async function assertUnhealedV1State(db: pg.Pool) {
+  const ledger = await db.query<{ package: string; filename: string }>(
+    'SELECT package, filename FROM pages_app.schema_migrations');
+  const ledgerRows = ledger.rows.map((row) => `${row.package}/${row.filename}`).sort();
+  assert.deepEqual(ledgerRows, V1_LEDGER_ROWS);
+  for (const tier of ['preprod', 'prod']) {
+    const ledgerFile = new URL(`../../../.h2a/ledgers/${tier}-ledger.txt`, import.meta.url);
+    if (!existsSync(ledgerFile)) continue;
+    const captured = readFileSync(ledgerFile, 'utf8').trim().split('\n')
+      .map((line) => line.replace('|', '/')).sort();
+    assert.deepEqual(ledgerRows, captured, `${tier} ledger drifted from the witness fixture`);
+  }
+  const receiptsTable = await db.query<{ present: boolean }>(
+    "SELECT to_regclass('pages_app.migration_receipts') IS NOT NULL AS present");
+  assert.equal(receiptsTable.rows[0].present, false, 'v1 deploy never created the receipts table');
+  const meshSchemas = await db.query(
+    "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'cluster_mesh%'");
+  assert.equal(meshSchemas.rows.length, 0, 'v1 deploy never created the cluster_mesh schemas');
+}
+
+const witnessPorts = { capabilities: { check: async () => true }, resolver: { resolve: async () => 'exact' as const },
+  decisions: { resolve: async () => null } };
+const witnessEnv = (databaseUrl: string) =>
+  ({ PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl, COMMENTS_CURSOR_KEY: '03'.repeat(32) });
+
 test('comments runtime heals a v1-deployed database missing the host migrations',
   { skip: process.env.DATABASE_URL ? false : 'needs DATABASE_URL' }, async (t) => {
     const url = process.env.DATABASE_URL!;
-    const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('pg');
-    const admin = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
-    try { await admin.query('DROP DATABASE IF EXISTS pages_comments_v1'); await admin.query('CREATE DATABASE pages_comments_v1'); }
-    finally { await admin.end(); }
-    const databaseUrl = new URL('/pages_comments_v1', url).href;
-    const db = new pg.Pool({ connectionString: databaseUrl, max: 2, connectionTimeoutMillis: 2000 });
+    const { databaseUrl, db } = await createUnhealedV1Database(url, 'pages_comments_v1');
     t.after(() => db.end());
-
-    // The exact v1 deploy migration path, through the real modules the v1
-    // prepare job runs: applyPagesArtifactsMigrations plus the
-    // delete-confirmation, sharing-reader and v0-import install scripts
-    // (v0ImportInstallScript journals pages_app 0007..0009, the 0008/0009
-    // cutover pair included). Deliberately NO applyCommentsMigrations and
-    // no 0002/0003 journaling.
-    await applyPagesArtifactsMigrations(db);
-    {
-      const client = await db.connect();
-      try {
-        await client.query(deleteConfirmationInstallScript());
-        for (const script of sharingReaderInstallScripts()) await client.query(script);
-        await client.query(v0ImportInstallScript());
-      } finally { client.release(); }
-    }
-
-    // The ledger matches the live preprod/prod databases exactly (17 rows):
-    // pages_app 0004..0009, artifacts 0001..0009 and 0014, artifact_host
-    // 0001. The host migrations 0001..0003 were never recorded.
-    const ledger = await db.query<{ package: string; filename: string }>(
-      'SELECT package, filename FROM pages_app.schema_migrations');
-    const ledgerRows = ledger.rows.map((row) => `${row.package}/${row.filename}`).sort();
-    assert.deepEqual(ledgerRows, [
-      'artifact_host/0001_activation.sql',
-      'artifacts/0001_artifacts.sql',
-      'artifacts/0002_lifecycle.sql',
-      'artifacts/0003_coordinator.sql',
-      'artifacts/0004_terminal_controls.sql',
-      'artifacts/0005_metadata.sql',
-      'artifacts/0006_sharing.sql',
-      'artifacts/0007_uploads.sql',
-      'artifacts/0008_reader_consent.sql',
-      'artifacts/0009_upload_pages.sql',
-      'artifacts/0014_db_blob_placement.sql',
-      'pages_app/0004_artifacts_policy.sql',
-      'pages_app/0005_delete_confirmations.sql',
-      'pages_app/0006_sharing_reader.sql',
-      'pages_app/0007_v0_import.sql',
-      'pages_app/0008_cutover.sql',
-      'pages_app/0009_cutover_identity.sql',
-    ].sort());
-    // Cross-check against the captured live ledgers when they are present
-    // (h2a worktree only; CI runs without them).
-    for (const tier of ['preprod', 'prod']) {
-      const ledgerFile = new URL(`../../../.h2a/ledgers/${tier}-ledger.txt`, import.meta.url);
-      if (!existsSync(ledgerFile)) continue;
-      const captured = readFileSync(ledgerFile, 'utf8').trim().split('\n')
-        .map((line) => line.replace('|', '/')).sort();
-      assert.deepEqual(ledgerRows, captured, `${tier} ledger drifted from the witness fixture`);
-    }
-    const receiptsTable = await db.query<{ present: boolean }>(
-      "SELECT to_regclass('pages_app.migration_receipts') IS NOT NULL AS present");
-    assert.equal(receiptsTable.rows[0].present, false, 'v1 deploy never created the receipts table');
-    const meshSchemas = await db.query(
-      "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'cluster_mesh%'");
-    assert.equal(meshSchemas.rows.length, 0, 'v1 deploy never created the cluster_mesh schemas');
+    await assertUnhealedV1State(db);
 
     // Opening the comments runtime on that state used to reject with 42P01.
-    const ports = { capabilities: { check: async () => true }, resolver: { resolve: async () => 'exact' as const },
-      decisions: { resolve: async () => null } };
-    const env = { PAGES_COMMENTS: 'on', DATABASE_URL: databaseUrl, COMMENTS_CURSOR_KEY: '03'.repeat(32) };
-    const comments = openPagesComments(env, ports, { clock: { now: () => 1717000000123 } });
+    const comments = openPagesComments(witnessEnv(databaseUrl), witnessPorts, { clock: { now: () => 1717000000123 } });
     t.after(comments.close);
     const opened = comments.opened;
     assert.ok(opened, 'enabled comments must retain the opened runtime');
@@ -179,13 +191,35 @@ test('comments runtime heals a v1-deployed database missing the host migrations'
         assert.equal(row.sha256, sha256Hex(sql));
       }
     } finally { await close(); }
+  });
 
-    // Two pods opening at once both heal the same database safely.
-    const first = openPagesComments(env, ports, { clock: { now: () => 1717000000123 } });
-    const second = openPagesComments(env, ports, { clock: { now: () => 1717000000123 } });
+// Two pods first-opening the same UNHEALED v1 database at once: under
+// serializable isolation the loser's snapshot predates the winner's commit,
+// so without a retry its ledger insert hits the (package, filename) unique
+// key or a serialization failure and its open rejects. Both opens must
+// resolve, and the host migrations must be journaled exactly once.
+test('two pods opening an unhealed v1 database at once both heal it exactly once',
+  { skip: process.env.DATABASE_URL ? false : 'needs DATABASE_URL' }, async (t) => {
+    const url = process.env.DATABASE_URL!;
+    const { databaseUrl, db } = await createUnhealedV1Database(url, 'pages_comments_v1_race');
+    t.after(() => db.end());
+    await assertUnhealedV1State(db);
+
+    const first = openPagesComments(witnessEnv(databaseUrl), witnessPorts, { clock: { now: () => 1717000000123 } });
+    const second = openPagesComments(witnessEnv(databaseUrl), witnessPorts, { clock: { now: () => 1717000000123 } });
     try {
       const [one, two] = await Promise.all([first.opened, second.opened]);
-      assert.ok(one && two);
       assert.ok(one.storageRoot && two.storageRoot);
     } finally { await first.close(); await second.close(); }
+
+    const hostRows = await db.query<{ filename: string }>(
+      `SELECT filename FROM pages_app.schema_migrations WHERE package = 'pages_app'
+       AND filename IN ('0002_receipts.sql', '0003_comments_layout.sql') ORDER BY filename`);
+    assert.deepEqual(hostRows.rows.map((row) => row.filename), ['0002_receipts.sql', '0003_comments_layout.sql']);
+    const receipts = await db.query<{ count: string }>(
+      'SELECT count(*)::int AS count FROM pages_app.migration_receipts');
+    assert.equal(Number(receipts.rows[0].count), 15);
+    const meshSchemas = await db.query(
+      "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'cluster_mesh%' ORDER BY 1");
+    assert.deepEqual(meshSchemas.rows.map((row) => row.schema_name), ['cluster_mesh', 'cluster_mesh_outbox']);
   });
