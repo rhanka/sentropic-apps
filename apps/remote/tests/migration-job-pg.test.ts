@@ -240,19 +240,26 @@ test('the Job probes hold end to end on real connections as each runtime role', 
 
   // The corrected two-argument reconciler exists; the obsolete overload is
   // gone. Identity is tested by argument TYPE list via regprocedure, never by
-  // the display text (which includes parameter names): the same predicate
-  // the Job script itself uses.
+  // the display text: regprocedure renders without the space after the comma
+  // (bigint,text), so a display-text comparison can never match the spaced
+  // type list. These are the same to_regprocedure predicates the Job script
+  // itself uses.
   const overloads = await inspect(async (client) => {
-    const { rows } = await client.query<{ name: string; n: string }>(
-      `select p.oid::regprocedure::text as name, count(*)::text as n
-       from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-       where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents'
-         and (p.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint, text)')
-           or p.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint)'))
-       group by 1 order by 1`);
-    return rows.map((row) => row.name + ':' + row.n);
+    const { rows } = await client.query<{ two: string; one: string; total: string }>(
+      `select
+         (select count(*)::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+          where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents'
+            and p.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint, text)')) as two,
+         (select count(*)::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+          where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents'
+            and p.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint)')) as one,
+         (select count(*)::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+          where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents') as total`);
+    return rows[0];
   });
-  assert.deepEqual(overloads, ['audit.reconcile_unmatched_intents(bigint, text):1']);
+  assert.equal(overloads.two, '1', 'the corrected two-argument reconciler exists');
+  assert.equal(overloads.one, '0', 'the obsolete one-argument overload is gone');
+  assert.equal(overloads.total, '1', 'no other reconciler overload exists');
 
   // Effective EXECUTE privilege per role: the ACL is materialized (no default
   // PUBLIC grant left as a null proacl), PUBLIC holds no entry, and an
