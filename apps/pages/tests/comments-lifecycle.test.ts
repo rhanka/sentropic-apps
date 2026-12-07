@@ -185,7 +185,44 @@ test('thread lifecycle open/close/reopen and per-block anchoring on the v1 mount
     // R2-M1: a forged cursor answers 400 invalid-request through the mount's
     // fault contract, not 500 internal_error through the app router.
     assert.equal((await call(`${chainOf}?cursor=forged`, { headers: { Cookie: owner } })).status, 400);
+    // R3-M1: out-of-range limits fail closed as 400, not 503: the mount
+    // forwards the digit string and the runtime read bounds check refuses
+    // it with invalid-command, which the mount maps like invalid-request.
+    assert.equal((await call(`${chainOf}?limit=0`, { headers: { Cookie: owner } })).status, 400);
+    assert.equal((await call(`${chainOf}?limit=101`, { headers: { Cookie: owner } })).status, 400);
     // R2-N4: duplicated paging keys are refused like on the listing gate.
     assert.equal((await call(`${chainOf}?limit=100&limit=100`, { headers: { Cookie: owner } })).status, 400);
     assert.equal((await call(`${chainOf}?cursor=a&cursor=b`, { headers: { Cookie: owner } })).status, 400);
+
+    // R3-M1: a sibling page's thread stays denied through this mount — with
+    // no bytes, and as 403 rather than 503. The refusal is thrown inside
+    // services.targets (before the handler's own 403 branches can run), so
+    // the mount catch maps the denied code.
+    const second = await publishAndRead(call, owner, testHtml, commentedHtml);
+    const mount2 = `/api/comments/${second.artifactId}`;
+    const resource2 = { scope, namespace: 'artifacts', kind: 'artifact', id: second.artifactId };
+    const source2 = { variant: 'observed', sourceVersion: second.releaseId, evidence: 'reader-consent' };
+    const annotationId2 = randomUUID();
+    assert.equal((await send(`${mount2}/annotations`, owner, {
+      scope, content: { annotationId: annotationId2, primary: { resource: resource2, source: source2 }, secondary: [],
+        visualAnchors: [{ anchor: { kind: 'ui', resource: resource2, source: source2, surfaceKey: blockKey, renderVersion: second.releaseId },
+          frame: { width: 800, height: 600, digest: 'd' }, shape: { kind: 'box', x: 0, y: 0, width: 100000, height: 100000 }, shapeId: 'pick' }],
+        body: { text: 'sibling pin', codec: BODY_CODEC }, provenance: { attribution: ATTRIBUTION } },
+      decisionRef: '', expected: { kind: 'creation', aggregateVersion: 0 }, idempotencyKey: annotationId2,
+    })).status, 200);
+    const threadId2 = randomUUID();
+    const created2 = await send(`${mount2}/threads`, owner, {
+      scope, content: { threadId: threadId2, trigger: 'initial-registration', annotationId: annotationId2,
+        primary: { resource: resource2, source: source2 }, provenance: { attribution: ATTRIBUTION } },
+      decisionRef: '', expected: { kind: 'creation', aggregateVersion: 0 }, idempotencyKey: threadId2,
+    });
+    assert.equal(created2.status, 200, created2.body);
+    // R3-N3: a fresh thread with no lifecycle events yet reads as an empty
+    // chain (200 { records: [], nextCursor: null }), so list() can render
+    // its pin — pinned here at the API level, not just end-to-end.
+    const fresh2 = await call(`${mount2}/threads/${threadId2}/lifecycle`, { headers: { Cookie: owner } });
+    assert.equal(fresh2.status, 200, fresh2.body);
+    assert.deepEqual(JSON.parse(fresh2.body), { records: [], nextCursor: null });
+    const sibling = await call(`${mount}/threads/${threadId2}/lifecycle`, { headers: { Cookie: owner } });
+    assert.equal(sibling.status, 403, sibling.body);
   });
