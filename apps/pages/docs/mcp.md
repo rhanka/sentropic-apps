@@ -42,6 +42,8 @@ token for another audience is refused with `invalid_token`.
 After the single passkey sign-in, publishing needs no browser: the client
 uses the refresh grant to mint new access tokens automatically, and a
 restarted session reconnects with the stored credentials and no new passkey.
+Refresh tokens rotate on every use and the whole family expires after 15
+days, so a passkey sign-in is needed at most once every 15 days.
 If a call answers 401, refresh the access token and retry the same call.
 
 ## Troubleshooting
