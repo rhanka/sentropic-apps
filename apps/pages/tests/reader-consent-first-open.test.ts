@@ -5,6 +5,7 @@ import type { TestContext } from 'node:test';
 import { test } from 'node:test';
 import { createPagesServer } from '../server/app.ts';
 import { pageMetaKey } from '../server/adapters/s3.ts';
+import { openPagesBrowser } from './fixtures/v0/browser.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { client, cookie, rawBase, sameOrigin, signIn, site, testHtml } from './fixtures/v0/server-http.ts';
@@ -22,6 +23,14 @@ const STALE_READS = 2;
 class LaggyS3Store extends FakeS3Store {
   private readonly previous = new Map<string, StoredObject | null>();
   private readonly readsSincePut = new Map<string, number>();
+  private readonly freshReads: number;
+  private readonly staleReads: number;
+
+  constructor(freshReads = 1, staleReads = STALE_READS) {
+    super();
+    this.freshReads = freshReads;
+    this.staleReads = staleReads;
+  }
 
   override async put(key: string, object: StoredObject): Promise<void> {
     this.previous.set(key, this.objects.get(key) ?? null);
@@ -34,7 +43,7 @@ class LaggyS3Store extends FakeS3Store {
     const reads = this.readsSincePut.get(key);
     if (reads === undefined) return super.get(key);
     this.readsSincePut.set(key, reads + 1);
-    if (reads === 0 || reads > STALE_READS) return super.get(key);
+    if (reads < this.freshReads || reads >= this.freshReads + this.staleReads) return super.get(key);
     const stale = this.previous.get(key) ?? null;
     return stale ? { contentType: stale.contentType, bytes: stale.bytes.slice() } : null;
   }
@@ -180,4 +189,25 @@ test('a grant for a release that was never published is refused as a mismatch, n
   assert.equal(refusal.mode, 'legacy');
   assert.match(refusal.actor, /^[0-9a-f]{64}$/);
   assert.ok(!('cookie' in refusal) && !('secret' in refusal));
+});
+
+test('browser e2e: create then open immediately, consent then the published frame opens', { timeout: 180_000 }, async (t) => {
+  // The document and gate reads are served fresh; the grant's re-read hits the
+  // lagging replica, exactly the first-opening window from production.
+  const { call, idp, port } = await start(t, new LaggyS3Store(2, STALE_READS));
+  const session = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'owner', email: 'owner@example.test', name: 'owner' },
+  }));
+  const html = '<!doctype html><h1>Browser first open</h1>';
+  const created = await publish(call, session, 'title=Browser+first+open', html);
+  assert.equal(created.status, 201, created.body);
+  const { url } = JSON.parse(created.body);
+  const page = await openPagesBrowser(t, port, session);
+  await page.goto(url);
+  const consent = page.getByRole('button', { name: 'Allow reader' });
+  await consent.waitFor();
+  await consent.click();
+  const reader = page.frameLocator('iframe.published-page');
+  await reader.getByRole('heading', { name: 'Browser first open' }).waitFor();
+  assert.equal(await page.locator('.reader-error').count(), 0);
 });
