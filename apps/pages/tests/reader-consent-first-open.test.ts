@@ -49,7 +49,7 @@ class LaggyS3Store extends FakeS3Store {
   }
 }
 
-async function start(t: TestContext, storage = new LaggyS3Store()) {
+async function start(t: TestContext, storage: FakeS3Store = new LaggyS3Store()) {
   const idp = await startFakeIdp(t, site);
   const s3 = createFakeS3Fetch(storage, {
     endpoint: 'https://s3.example.test', bucket: 'pages', writerKey: 'writer', readerKey: 'reader',
@@ -189,6 +189,95 @@ test('a grant for a release that was never published is refused as a mismatch, n
   assert.equal(refusal.mode, 'legacy');
   assert.match(refusal.actor, /^[0-9a-f]{64}$/);
   assert.ok(!('cookie' in refusal) && !('secret' in refusal));
+});
+
+test('a grant for a superseded but still-committed release is a mismatch, not lag', async (t) => {
+  // M2 witness: the stale gate snapshot names a release that is committed
+  // under the prefix but no longer current. The server waits out the lag
+  // window, sees the new current release stable throughout, and answers 403
+  // `release_mismatch` (reload) instead of 409 `release_not_visible` (retry).
+  // A fresh (non-lagging) store keeps the classification deterministic.
+  const { call, idp, logs } = await start(t, new FakeS3Store());
+  const session = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'owner', email: 'owner@example.test', name: 'owner' },
+  }));
+  const created = await publish(call, session, 'title=Stale+gate');
+  assert.equal(created.status, 201, created.body);
+  const { artifactId } = JSON.parse(created.body);
+  const gate = await call(`/reader-gate?pageId=${artifactId}`, { headers: { Cookie: session } });
+  assert.equal(gate.status, 200, gate.body);
+  const { releaseId: superseded } = JSON.parse(gate.body);
+  const replacement = '<!doctype html><h1>Second edition</h1>';
+  const republished = await publish(call, session, 'pageId=' + artifactId, replacement);
+  assert.equal(republished.status, 201, republished.body);
+  const grant = await call('/reader-consents/grant', {
+    method: 'POST',
+    headers: { ...sameOrigin(site), Cookie: session, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pageId: artifactId, releaseId: superseded }),
+  });
+  assert.equal(grant.status, 403, grant.body);
+  assert.equal(JSON.parse(grant.body).code, 'release_mismatch');
+  const lines = logs.map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+  const refusal = lines.find((entry) => entry.route === 'POST /reader-consents/grant');
+  assert.ok(refusal, `no structured refusal log in ${JSON.stringify(logs)}`);
+  assert.equal(refusal.status, 403);
+  assert.equal(refusal.code, 'release_mismatch');
+  assert.equal(refusal.requestedReleaseId, superseded);
+  assert.ok(typeof refusal.seenReleaseId === 'string' && refusal.seenReleaseId !== superseded);
+});
+
+test('a signed-in account with no read access is refused before the lag backoff', async (t) => {
+  // M2 witness: access is checked against the first visible snapshot, so a
+  // revoked reader replaying a superseded release gets the same 404 without
+  // the committed-release probe (the LIST that arms the backoff), the
+  // re-reads, the delay, or the per-page lock hold.
+  const storage = new FakeS3Store();
+  const { call, idp } = await start(t, storage);
+  const session = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'owner', email: 'owner@example.test', name: 'owner' },
+  }));
+  const created = await publish(call, session, 'title=Revoked+replay');
+  assert.equal(created.status, 201, created.body);
+  const { artifactId } = JSON.parse(created.body);
+  const gate = await call(`/reader-gate?pageId=${artifactId}`, { headers: { Cookie: session } });
+  const { releaseId: superseded } = JSON.parse(gate.body);
+  const republished = await publish(call, session, 'pageId=' + artifactId, '<!doctype html><h1>Second</h1>');
+  assert.equal(republished.status, 201, republished.body);
+  const stranger = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'stranger', email: 'stranger@example.test', name: 'stranger' },
+  }));
+  const before = storage.ops.length;
+  const grant = await call('/reader-consents/grant', {
+    method: 'POST',
+    headers: { ...sameOrigin(site), Cookie: stranger, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pageId: artifactId, releaseId: superseded }),
+  });
+  assert.equal(grant.status, 404, grant.body);
+  assert.equal(JSON.parse(grant.body).code, 'page_not_found');
+  const during = storage.ops.slice(before);
+  const probes = during.filter((op) => op.op === 'list' && op.key.includes('/releases/'));
+  assert.deepEqual(probes, [], `grant ran the committed-release probe: ${JSON.stringify(during)}`);
+});
+
+test('a grant for a malformed releaseId is refused as a mismatch', async (t) => {
+  const { call, idp, logs } = await start(t, new FakeS3Store());
+  const session = await signIn(call, (url) => idp.authorize(url, {
+    claims: { sub: 'owner', email: 'owner@example.test', name: 'owner' },
+  }));
+  const created = await publish(call, session, 'title=Malformed+release');
+  assert.equal(created.status, 201, created.body);
+  const { artifactId } = JSON.parse(created.body);
+  const grant = await call('/reader-consents/grant', {
+    method: 'POST',
+    headers: { ...sameOrigin(site), Cookie: session, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pageId: artifactId, releaseId: 'not-a-release' }),
+  });
+  assert.equal(grant.status, 403, grant.body);
+  assert.equal(JSON.parse(grant.body).code, 'release_mismatch');
+  const lines = logs.map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+  const refusal = lines.find((entry) => entry.route === 'POST /reader-consents/grant');
+  assert.ok(refusal, `no structured refusal log in ${JSON.stringify(logs)}`);
+  assert.equal(refusal.code, 'release_mismatch');
 });
 
 test('browser e2e: create then open immediately, consent then the published frame opens', { timeout: 180_000 }, async (t) => {

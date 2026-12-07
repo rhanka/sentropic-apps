@@ -16,6 +16,10 @@ async function check(response: Response) {
   throw new RequestError(response.status, error?.code ?? error?.error?.code);
 }
 
+export function requestCode(cause: unknown): string | undefined {
+  return cause instanceof RequestError ? cause.code : undefined;
+}
+
 async function send(path: string, body?: object, signal?: AbortSignal): Promise<Response> {
   return fetch(path, {
     credentials: 'same-origin',

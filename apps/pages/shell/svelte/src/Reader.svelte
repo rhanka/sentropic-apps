@@ -3,7 +3,7 @@
   import { Alert, Button, CommentLayer, type CommentLayerFrameSource } from '@sentropic/design-system-svelte';
   import type { ReviewComment } from '@sentropic/design-system-review-core';
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
-  import { artifactId, grantPageConsent, loginUrl, pageError, pages, siteLogin } from './api.ts';
+  import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
   import { controlReaderBridge } from './reader-bridge.ts';
   import { connectReviewFrame } from './review-frame.ts';
@@ -155,6 +155,17 @@
       gate.consentRequired = false;
       renew();
     } catch (cause) {
+      // A release refusal means the gate snapshot may be stale (republished
+      // while the consent screen was open) or the store lagging: refresh the
+      // gate so the next attempt uses the current release instead of looping
+      // on the refused one.
+      const code = requestCode(cause);
+      if (artifactId && (code === 'release_not_visible' || code === 'release_mismatch')) {
+        try {
+          const access = await pages.readerGate();
+          if (!disposed) openRelease(artifactId, access);
+        } catch { /* Fall through to the refusal message below. */ }
+      }
       error = artifactId ? pageError(cause, 'Impossible d’enregistrer votre accord.') : 'Reader consent could not be saved.';
     } finally {
       saving = false;

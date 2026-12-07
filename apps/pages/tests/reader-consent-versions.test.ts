@@ -138,3 +138,30 @@ test('reader consent is keyed on the pages.read scope version and survives relea
     // The owner is never exempt: no author bypass was added.
     assert.equal((await reader.evaluateGate(artifactId, principalOf(owner))).allowed, false);
   });
+
+test('v1 grant distinguishes unknown pages, unready releases and foreign releases',
+  { skip: !databaseUrl && 'Run test-pages-db' }, async (t) => {
+    // M1 witness at the service boundary: each non-granted outcome has its
+    // own result (the router maps them to distinct status+code pairs, pinned
+    // in reader-grant-codes.test.ts).
+    const { pool, reader, viewer } = await fixture(t);
+    const unknown = 'c0000000-0000-4000-8000-000000000009';
+    assert.equal(await reader.grant(unknown, releaseA, viewer), 'page_not_found');
+    // A release committed to a different artifact is a mismatch, even though
+    // it is ready.
+    assert.equal(await reader.grant(artifactId, siblingRelease, viewer), 'release_mismatch');
+    // An artifact whose current release is not ready yet is not visible.
+    const pendingArtifact = 'c0000000-0000-4000-8000-000000000004';
+    const pendingRelease = 'd0000000-0000-4000-8000-000000000004';
+    await pool.query(
+      `INSERT INTO artifacts.artifacts (id,storage_scope_id,owner_id,binding_name,metadata)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [pendingArtifact, storageScopeId, principalOf(viewer), 'pending', JSON.stringify({ title: 'Pending' })]);
+    const manifest = JSON.stringify({ files: [] });
+    await pool.query('INSERT INTO artifacts.releases (id,artifact_id,manifest,manifest_digest) VALUES ($1,$2,$3,$4)',
+      [pendingRelease, pendingArtifact, manifest, createHash('sha256').update(manifest).digest('hex')]);
+    await pool.query(`UPDATE artifacts.releases SET state='retired' WHERE id=$1`, [pendingRelease]);
+    await pool.query('INSERT INTO artifacts.artifact_current (artifact_id,release_id) VALUES ($1,$2)',
+      [pendingArtifact, pendingRelease]);
+    assert.equal(await reader.grant(pendingArtifact, pendingRelease, viewer), 'release_not_visible');
+  });

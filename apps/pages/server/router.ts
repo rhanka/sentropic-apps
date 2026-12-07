@@ -19,7 +19,7 @@ import { publishedIcon } from './favicon.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 import { createPagesArtifactRoutes, pagesMcpPath, type PagesArtifactHost } from './v1/artifact-routes.ts';
-import type { createPagesReader } from './v1/reader.ts';
+import type { createPagesReader, ReaderGrantResult } from './v1/reader.ts';
 import type { createPagesSharing } from './v1/sharing.ts';
 import type { openPagesArtifacts } from './v1/artifacts.ts';
 import type { createPagesModeration } from './v1/moderation.ts';
@@ -71,6 +71,14 @@ if (response.ok) {
 
 const errorResponse = (status: number, code: string) => Response.json({ code }, { status });
 const notFound = () => errorResponse(404, 'not_found');
+
+/** Machine-readable v1 consent-grant outcome mapped to its HTTP status+code. */
+export function readerGrantResponse(result: ReaderGrantResult): Response {
+  if (result === 'granted') return noContent();
+  if (result === 'page_not_found') return errorResponse(404, 'page_not_found');
+  if (result === 'release_not_visible') return errorResponse(409, 'release_not_visible');
+  return errorResponse(403, 'release_mismatch');
+}
 const unauthorized = () => errorResponse(401, 'unauthorized');
 const forbidden = () => errorResponse(403, 'forbidden');
 const noContent = () => new Response(null, { status: 204 });
@@ -79,7 +87,9 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Bounded re-read window for reader routes when the object store lags its own
 // writes: the publish 201 can be answered while a replica still serves the
-// previous page metadata (or none at all for a fresh page).
+// previous page metadata (or none at all for a fresh page). Worst case is the
+// full window of sleeps (50+100+200+400x5, about 2.4 s) plus store round
+// trips; the happy path pays nothing (see readRelease).
 const RELEASE_WAIT_MS = 2_000;
 const RELEASE_RETRY_BASE_MS = 50;
 const RELEASE_RETRY_CAP_MS = 400;
@@ -454,11 +464,32 @@ export function createSiteRouter(options: SiteOptions) {
     return { page, accessGrantId };
   }
 
+  // Refuse a signed-in account with no read access from the first visible
+  // metadata snapshot, before the bounded lag backoff below. Without this, a
+  // revoked reader replaying a superseded release would force a LIST, up to 8
+  // re-reads and about 2.4 s of delay (inside the per-page write lock for the
+  // grant) before the same 404. When the page is not visible yet, ownership
+  // cannot be established and the order stays as-is. Returns the snapshot so
+  // the backoff below reuses it instead of spending a second initial read.
+  async function requireEarlyAccess(id: string, actor: SiteActor, note: ReaderNote) {
+    const first = await loadPage(id);
+    note.seenReleaseId = first?.releaseId;
+    if (first && await accessFor(first, actor, id) === undefined) {
+      throw new RequestError(404, 'page_not_found');
+    }
+    return first;
+  }
+
   // Re-read the page metadata with a short bounded backoff when the requested
   // release is committed but not yet visible as current: the object store can
-  // lag the publish 201 that the gate answered from.
-  async function readRelease(id: string, requested: string | null, note: ReaderNote) {
-    let page = await loadPage(id);
+  // lag the publish 201 that the gate answered from. When a different current
+  // release stayed visible for the whole window, the gate snapshot is stale
+  // (the page was republished while the consent screen was open), not
+  // lagging: answer a mismatch so the reader reloads instead of retrying a
+  // release that will never become current again.
+  async function readRelease(id: string, requested: string | null, note: ReaderNote, first: PageMetadata | null) {
+    const firstReleaseId = first?.releaseId;
+    let page = first;
     note.seenReleaseId = page?.releaseId;
     if (page && (requested === null || page.releaseId === requested)) return { page, lagging: false };
     if (requested !== null && await legacy!.hasRelease(id, requested)) {
@@ -468,6 +499,9 @@ export function createSiteRouter(options: SiteOptions) {
         page = await loadPage(id);
         note.seenReleaseId = page?.releaseId;
         if (page && page.releaseId === requested) return { page, lagging: false };
+      }
+      if (firstReleaseId !== undefined && page?.releaseId === firstReleaseId) {
+        return { page, lagging: false };
       }
       return { page, lagging: true };
     }
@@ -628,7 +662,8 @@ export function createSiteRouter(options: SiteOptions) {
     note.pageId = id;
     if (requested !== null) note.requestedReleaseId = requested;
     return writePage(store, input.pageId, async () => {
-      const { page, lagging } = await readRelease(id, requested, note);
+      const first = await requireEarlyAccess(id, actor, note);
+      const { page, lagging } = await readRelease(id, requested, note, first);
       const accessGrantId = page ? await accessFor(page, actor, id) : undefined;
       if (!page || accessGrantId === undefined) throw new RequestError(404, 'page_not_found');
       if (requested === null || page.releaseId !== requested) {
@@ -645,7 +680,8 @@ export function createSiteRouter(options: SiteOptions) {
     const requested = typeof input.releaseId === 'string' && pageIdPattern.test(input.releaseId) ? input.releaseId : null;
     note.pageId = id;
     if (requested !== null) note.requestedReleaseId = requested;
-    const { page, lagging } = await readRelease(id, requested, note);
+    const first = await requireEarlyAccess(id, actor, note);
+    const { page, lagging } = await readRelease(id, requested, note, first);
     const accessGrantId = page ? await accessFor(page, actor, id) : undefined;
     if (!page || accessGrantId === undefined) throw new RequestError(404, 'page_not_found');
     const targetOrigin = shell.rawOrigin(page.id);
@@ -752,10 +788,7 @@ export function createSiteRouter(options: SiteOptions) {
         note.pageId = id;
         note.requestedReleaseId = releaseId;
         const result = await reader.grant(id, releaseId, actor, note);
-        if (result === 'granted') return noContent();
-        if (result === 'page_not_found') return notFound();
-        if (result === 'release_not_visible') return errorResponse(409, 'release_not_visible');
-        return errorResponse(403, 'release_mismatch');
+        return readerGrantResponse(result);
       }
       case 'POST /reader-consents/revoke': {
         if (readOnly) return readOnlyResponse();
@@ -766,8 +799,8 @@ export function createSiteRouter(options: SiteOptions) {
       case 'POST /reader-activation': {
         if (!actor) return unauthorized();
         const input = await json(route.req);
-        if (typeof input.artifactId === 'string') note.pageId = input.artifactId;
-        if (typeof input.releaseId === 'string') note.requestedReleaseId = input.releaseId;
+        if (typeof input.artifactId === 'string' && pageIdPattern.test(input.artifactId)) note.pageId = input.artifactId;
+        if (typeof input.releaseId === 'string' && pageIdPattern.test(input.releaseId)) note.requestedReleaseId = input.releaseId;
         if (typeof input.targetOrigin !== 'string' || typeof input.nonce !== 'string' ||
           (input.channel !== 'stable' && input.channel !== 'pinned')) return forbidden();
         const ticket = await reader.issue({ artifactId: pageId(input.artifactId), releaseId: pageId(input.releaseId),
