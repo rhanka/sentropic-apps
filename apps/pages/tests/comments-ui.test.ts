@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import type { TestContext } from 'node:test';
+import { test } from 'node:test';
+import pg from 'pg';
+import { createPagesServer } from '../server/app.ts';
+import { createCommentsPgDriver } from '../server/comments/driver.ts';
+import { applyCommentsMigrations } from '../server/comments/migrate.ts';
+import { buildInstallScript } from '../server/v1/migrations/runner.ts';
+import { openPagesBrowser } from './fixtures/v0/browser.ts';
+import { importEmptyPreprod } from './fixtures/v0/empty-import.ts';
+import { startFakeIdp } from './fixtures/v0/oidc.ts';
+import { startStorage } from './fixtures/v0/storage-http.ts';
+import { client, publishAndRead, readPublishedPage, signIn, site } from './fixtures/v0/server-http.ts';
+
+const databaseUrl = process.env.DATABASE_URL;
+const agentTag = '<script defer src="/_reader/agent.js"></script>';
+const pageHtml = '<!doctype html><title>Comments UI</title>' +
+  '<h1 data-anchor-id="heading">Published page</h1><p data-anchor-id="intro">Intro paragraph</p>';
+const commentedHtml = pageHtml.replace('<!doctype html>', '<!doctype html>' + agentTag);
+
+test('reader creates, displays, closes and reopens a thread on a published page block, with no 5xx',
+  { skip: !databaseUrl && 'Run test-pages-db', timeout: 240_000 }, async (t) => {
+    const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof pg;
+    const admin = new Pool({ connectionString: databaseUrl });
+    try {
+      await admin.query('DROP DATABASE IF EXISTS pages_comments_ui');
+      await admin.query('CREATE DATABASE pages_comments_ui');
+    } finally {
+      await admin.end();
+    }
+    const dbUrl = new URL('/pages_comments_ui', databaseUrl).href;
+    const db = new Pool({ connectionString: dbUrl });
+    t.after(() => db.end());
+    const entries = ['0001_ledger.sql', '0002_receipts.sql', '0003_comments_layout.sql'].map((filename) =>
+      ({ filename, sql: readFileSync(new URL(`../server/v1/migrations/${filename}`, import.meta.url), 'utf8') }));
+    await db.query(entries[0].sql);
+    await db.query(buildInstallScript('pages_app', entries));
+    const { driver, close } = createCommentsPgDriver(dbUrl);
+    try { await applyCommentsMigrations(driver); } finally { await close(); }
+    const importEnv = await importEmptyPreprod(db);
+
+    const idp = await startFakeIdp(t, site);
+    const storage = await startStorage(t);
+    const server = createPagesServer({ env: {
+      PUBLIC_URL: site, PAGES_RAW_BASE: new URL(site).host, OIDC_ISSUER: idp.issuer,
+      S3_ENDPOINT: storage.endpoint, S3_REGION: 'test', S3_BUCKET: 'pages', S3_PREFIX: 'preprod',
+      S3_WRITER_ACCESS_KEY: 'writer', S3_READER_ACCESS_KEY: 'reader', S3_WRITER_SECRET_KEY: 'writer-signing-test-value',
+      S3_READER_SECRET_KEY: 'reader-signing-test-value',
+      PAGES_V1_S3_ENDPOINT: storage.endpoint, PAGES_V1_S3_REGION: 'test', PAGES_V1_S3_BUCKET: 'pages',
+      PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_WRITER_SECRET_KEY: 'writer-secret',
+      PAGES_V1_S3_READER_ACCESS_KEY: 'reader', PAGES_V1_S3_READER_SECRET_KEY: 'reader-secret',
+      SESSION_ENCRYPTION_KEY: '01'.repeat(32), READER_TICKET_HMAC_KEY: '02'.repeat(32),
+      ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on',
+      DATABASE_URL: dbUrl, ...importEnv, COMMENTS_CURSOR_KEY: '03'.repeat(32),
+    } });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    }));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const call = client(address.port);
+    const sign = (sub: string) => signIn(call, (u) => idp.authorize(u, { claims: { sub, name: sub, email: `${sub}@example.test` } }));
+    const owner = await sign('owner');
+    const commenter = await sign('commenter');
+
+    // Publish a page with one anchorable block; the raw host injects the reader agent.
+    const { artifactId, post } = await publishAndRead(call, owner, pageHtml, commentedHtml);
+    assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'commenter@example.test', role: 'commenter' })).status, 204);
+    // The commenter is a consenting reader of the published page.
+    await readPublishedPage(call, commenter, artifactId, { grantConsent: true, expectedHtml: commentedHtml });
+
+    // CPf3 witness, before any human submit: no comment row exists.
+    const payloadsOf = async (kind: string) =>
+      Number((await db.query(`SELECT count(*)::int AS n FROM cluster_mesh.payloads WHERE convert_from(bytes, 'UTF8') LIKE $1`,
+        [`%${kind}%`])).rows[0].n);
+    assert.equal(await payloadsOf('comment-revision'), 0);
+    assert.equal(await payloadsOf('annotation-revision'), 0);
+
+    const page = await openPagesBrowser(t, address.port, commenter);
+    const commentPosts: { path: string; status: number }[] = [];
+    const serverErrors: { url: string; status: number }[] = [];
+    page.context().on('response', (response) => {
+      const url = new URL(response.url());
+      if (url.pathname.startsWith('/api/comments/') && response.request().method() === 'POST') {
+        commentPosts.push({ path: url.pathname, status: response.status() });
+      }
+      if (response.status() >= 500) serverErrors.push({ url: response.url(), status: response.status() });
+    });
+    const frame = page.frameLocator('iframe.published-page');
+    const heading = frame.getByRole('heading', { name: 'Published page' });
+    const pin = page.locator('.st-review-layer__pins [data-pin-section-key] button').first();
+
+    await page.goto(`${site}/p/${artifactId}`);
+    await heading.waitFor({ timeout: 30_000 });
+    const addComment = page.getByRole('button', { name: 'Add comment' });
+    await addComment.waitFor({ timeout: 30_000 });
+
+    // Create a thread on the heading block from the composer (human submit).
+    await addComment.click();
+    await heading.click();
+    const composer = page.getByRole('dialog', { name: 'Add comment' });
+    await composer.getByRole('textbox').waitFor({ timeout: 15_000 });
+    await composer.getByRole('textbox').fill('Great heading');
+    await composer.getByRole('button', { name: 'Comment', exact: true }).click();
+    await pin.waitFor({ timeout: 30_000 });
+
+    // Display after a full reload: the thread is listed from the mount and pinned on its block.
+    await page.reload();
+    await heading.waitFor({ timeout: 30_000 });
+    await pin.waitFor({ timeout: 30_000 });
+
+    // Open the thread panel on the pin, then close (archive) and reopen (restore) it.
+    await pin.click();
+    await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Resolve', exact: true }).click();
+    await page.getByRole('button', { name: 'Reopen', exact: true }).waitFor({ timeout: 15_000 });
+    await page.getByRole('button', { name: 'Reopen', exact: true }).click();
+    await page.getByRole('button', { name: 'Resolve', exact: true }).waitFor({ timeout: 15_000 });
+
+    // Framecheck evidence: create (3 posts), close and reopen (2 lifecycle posts), all 200, no 5xx anywhere.
+    assert.deepEqual(serverErrors, []);
+    const tails = commentPosts.map(({ path }) => path.slice(`/api/comments/${artifactId}`.length)).sort();
+    assert.deepEqual(tails, ['/', '/annotations', '/threads', `/threads/${commentThreadOf(commentPosts)}/lifecycle`,
+      `/threads/${commentThreadOf(commentPosts)}/lifecycle`].sort());
+    assert.ok(commentPosts.length === 5 && commentPosts.every(({ status }) => status === 200),
+      JSON.stringify(commentPosts));
+    // CPf3 witness, after exactly one human submit: one comment row, one pin, one thread, two lifecycle events.
+    assert.equal(await payloadsOf('comment-revision'), 1);
+    assert.equal(await payloadsOf('annotation-revision'), 1);
+    assert.equal(await payloadsOf('thread-structure-revision'), 1);
+    assert.equal(await payloadsOf('lifecycle-event'), 2);
+
+    function commentThreadOf(posts: { path: string }[]): string {
+      const lifecycle = posts.map(({ path }) => /^\/api\/comments\/[^/]+\/threads\/([^/]+)\/lifecycle$/.exec(path)?.[1]);
+      const found = lifecycle.find((id) => id !== undefined);
+      assert.ok(found, JSON.stringify(posts));
+      return found;
+    }
+  });
