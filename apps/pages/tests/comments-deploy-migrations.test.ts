@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import pg from 'pg';
@@ -11,11 +11,12 @@ import { ATTRIBUTION, BODY_CODEC } from '../server/comments/validate-d12.ts';
 import { deleteConfirmationInstallScript } from '../server/v1/delete-confirmation.ts';
 import { applyPagesArtifactsMigrations } from '../server/v1/migrations/artifacts.ts';
 import { readReceipts, type HostSession } from '../server/v1/migrations/host-history.ts';
-import { buildInstallScript, sha256Hex } from '../server/v1/migrations/runner.ts';
+import { sha256Hex } from '../server/v1/migrations/runner.ts';
 import { sharingReaderInstallScripts } from '../server/v1/migrations/sharing-reader.ts';
+import { v0ImportInstallScript } from '../server/v1/migrations/v0-import.ts';
 
 // A v1-deployed database (a restore of prod) never ran the comments host
-// migrations: the v1 deploy path journals pages_app 0004..0007 plus the
+// migrations: the v1 deploy path journals pages_app 0004..0009 plus the
 // artifacts and artifact_host packages, but pages_app 0002_receipts and
 // 0003_comments_layout were never recorded or applied. There is no
 // migration_receipts table and no cluster_mesh schema, so the comments
@@ -34,29 +35,29 @@ test('comments runtime heals a v1-deployed database missing the host migrations'
     const db = new pg.Pool({ connectionString: databaseUrl, max: 2, connectionTimeoutMillis: 2000 });
     t.after(() => db.end());
 
-    // v1 deploy migration path, pre-cutover: the v1 migrate job/runner pieces
-    // under apps/pages/server/v1/migrations (0008/0009 cutover excluded).
-    // Deliberately NO applyCommentsMigrations and no 0002/0003 journaling.
+    // The exact v1 deploy migration path, through the real modules the v1
+    // prepare job runs: applyPagesArtifactsMigrations plus the
+    // delete-confirmation, sharing-reader and v0-import install scripts
+    // (v0ImportInstallScript journals pages_app 0007..0009, the 0008/0009
+    // cutover pair included). Deliberately NO applyCommentsMigrations and
+    // no 0002/0003 journaling.
     await applyPagesArtifactsMigrations(db);
     {
       const client = await db.connect();
       try {
         await client.query(deleteConfirmationInstallScript());
         for (const script of sharingReaderInstallScripts()) await client.query(script);
-        const filename = '0007_v0_import.sql';
-        await client.query(buildInstallScript('pages_app', [{
-          filename,
-          sql: readFileSync(new URL(`../server/v1/migrations/${filename}`, import.meta.url), 'utf8'),
-        }]));
+        await client.query(v0ImportInstallScript());
       } finally { client.release(); }
     }
 
-    // The ledger matches the preprod state: pages_app 0004..0007, artifacts
-    // 0001..0009 and 0014, artifact_host 0001. The host migrations 0001..0003
-    // were never recorded.
+    // The ledger matches the live preprod/prod databases exactly (17 rows):
+    // pages_app 0004..0009, artifacts 0001..0009 and 0014, artifact_host
+    // 0001. The host migrations 0001..0003 were never recorded.
     const ledger = await db.query<{ package: string; filename: string }>(
-      'SELECT package, filename FROM pages_app.schema_migrations ORDER BY package, filename');
-    assert.deepEqual(ledger.rows.map((row) => `${row.package}/${row.filename}`), [
+      'SELECT package, filename FROM pages_app.schema_migrations');
+    const ledgerRows = ledger.rows.map((row) => `${row.package}/${row.filename}`).sort();
+    assert.deepEqual(ledgerRows, [
       'artifact_host/0001_activation.sql',
       'artifacts/0001_artifacts.sql',
       'artifacts/0002_lifecycle.sql',
@@ -72,7 +73,18 @@ test('comments runtime heals a v1-deployed database missing the host migrations'
       'pages_app/0005_delete_confirmations.sql',
       'pages_app/0006_sharing_reader.sql',
       'pages_app/0007_v0_import.sql',
-    ]);
+      'pages_app/0008_cutover.sql',
+      'pages_app/0009_cutover_identity.sql',
+    ].sort());
+    // Cross-check against the captured live ledgers when they are present
+    // (h2a worktree only; CI runs without them).
+    for (const tier of ['preprod', 'prod']) {
+      const ledgerFile = new URL(`../../../.h2a/ledgers/${tier}-ledger.txt`, import.meta.url);
+      if (!existsSync(ledgerFile)) continue;
+      const captured = readFileSync(ledgerFile, 'utf8').trim().split('\n')
+        .map((line) => line.replace('|', '/')).sort();
+      assert.deepEqual(ledgerRows, captured, `${tier} ledger drifted from the witness fixture`);
+    }
     const receiptsTable = await db.query<{ present: boolean }>(
       "SELECT to_regclass('pages_app.migration_receipts') IS NOT NULL AS present");
     assert.equal(receiptsTable.rows[0].present, false, 'v1 deploy never created the receipts table');
