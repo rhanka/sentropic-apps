@@ -207,7 +207,7 @@ test('thread lifecycle open/close/reopen and per-block anchoring on the v1 mount
       scope, content: { annotationId: annotationId2, primary: { resource: resource2, source: source2 }, secondary: [],
         visualAnchors: [{ anchor: { kind: 'ui', resource: resource2, source: source2, surfaceKey: blockKey, renderVersion: second.releaseId },
           frame: { width: 800, height: 600, digest: 'd' }, shape: { kind: 'box', x: 0, y: 0, width: 100000, height: 100000 }, shapeId: 'pick' }],
-        body: { text: 'sibling pin', codec: BODY_CODEC }, provenance: { attribution: ATTRIBUTION } },
+        body: { text: 'pin', codec: BODY_CODEC }, provenance: { attribution: ATTRIBUTION } },
       decisionRef: '', expected: { kind: 'creation', aggregateVersion: 0 }, idempotencyKey: annotationId2,
     })).status, 200);
     const threadId2 = randomUUID();
