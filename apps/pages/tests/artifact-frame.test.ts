@@ -33,7 +33,7 @@ const id = 'b0000000-0000-4000-8000-000000000001';
 const raw = `https://${id}.${rawBase}`;
 const attackerUrl = `${raw}/attacker.html`;
 
-async function openReviewPage(t: TestContext, inlineScript = '') {
+async function openReviewPage(t: TestContext, inlineScript = '', head = '') {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -60,7 +60,7 @@ async function openReviewPage(t: TestContext, inlineScript = '') {
     if (request.url() === attackerUrl) return route.fulfill({ contentType: 'text/html',
       body: await readFile(new URL('./fixtures/review/attacker.html', import.meta.url)) });
     if (origin === raw && pathname === '/index.html') return route.fulfill({ contentType: 'text/html', body:
-      `<h1 data-anchor-id="heading">Published page</h1>${inlineScript}<script defer src="/_reader/agent.js"></script>`,
+      `<head>${head}</head><h1 data-anchor-id="heading">Published page</h1>${inlineScript}<script defer src="/_reader/agent.js"></script>`,
       headers: { 'Content-Security-Policy': rawCsp(site) } });
     const response = await shell.render(pathname, id);
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
@@ -90,6 +90,14 @@ test('the visible review frame opens a composer and rebinds after navigation', {
   changeRelease();
   await Promise.all([page.waitForResponse(raw + '/index.html'), page.clock.fastForward(40_000)]);
   await pick();
+  assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture.').count(), 0);
+});
+
+test('a page whose meta CSP blocks the agent shows the comments-unavailable message', { timeout: 60_000 }, async (t) => {
+  const { page } = await openReviewPage(t, '',
+    `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`);
+  await page.clock.fastForward(5_000);
+  await page.getByText('Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture.').waitFor();
 });
 
 test('a same-realm ready and forged picks can only open an empty composer for an in-viewport anchor', { timeout: 60_000 }, async (t) => {
