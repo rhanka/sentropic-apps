@@ -36,13 +36,23 @@ bypassing a gate; the absolute v1 expiry stays `2026-12-21T00:00:00Z`.
 | 6 | NetworkPolicies | Remove only the two Monday Remote-specific policies and their additive kustomization entry; verify the Pages policies are unchanged. |
 | 7 | Final verification | Repeat the three Pages canaries (HTTP 200, OIDC discovery + authorize smoke, PG-AUTH-1 full login as the canary identity plus unauthenticated 401/redirect) and compare every pre-apply capture. Verify Remote endpoints remain disabled and old Remote sessions remain invalid. |
 
-Session invalidation uses the actual application session mechanism. The staged
-workload is stateless-cookie based, so rollback rotates or retires the
-Remote-only, tier-specific verification material (`remote-session` Secret,
-`REMOTE_SESSION_KEY_REF`) and proves old cookies fail after restart and
-reapplication. Shared Pages material is never rotated. Reapplication uses
-newly valid Remote session material and cannot revive previously invalidated
-sessions.
+Session invalidation uses the actual application session mechanism. That
+mechanism is an unverified source gap (MONDAY r4 §3.6): the session-key
+reference (`REMOTE_SESSION_KEY_REF`) is only named, never consumed, because
+session verification is delegated to the still-unpinned auth library (see the
+TODO(pin) marker in `src/ports/remote.ts`). **Pre-rehearsal verification gate:**
+before the Wave 3 rehearsal, resolve the session storage of the pinned library
+from its actual code and record the answer in the platform receipt. Until then
+this runbook states no mechanism as fact: if the pinned library keeps stateless
+cookies, rotate or retire the Remote-only, tier-specific verification material
+(`remote-session` Secret, `REMOTE_SESSION_KEY_REF`); if it keeps server-side or
+otherwise differently keyed sessions, use the server-side revocation path
+instead. Either way the gate evidence is the same and is mandatory: an
+old-cookie-must-fail test proving a cookie issued before the rollback cannot
+authorize the redeployed workload after restart and reapplication, attached to
+the rehearsal transcript. Shared Pages session/signing material is never
+rotated. Reapplication uses newly valid Remote session material and cannot
+revive previously invalidated sessions.
 
 Additive Remote database objects may remain after rollback; they must not
 retain any authority to activate Remote.

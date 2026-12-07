@@ -218,6 +218,19 @@ test('the platform request stages the complete required edge rule list for the k
   assert.ok(/9090/.test(request) && /unrouted/u.test(request), 'the request keeps 9090 and the control-health path unrouted');
 });
 
+test('the rollback runbook gates session invalidation on a verified mechanism', () => {
+  // The session mechanism is an unverified source gap: the runbook must not
+  // state it as fact and must require the old-cookie-must-fail gate evidence.
+  const runbook = readFileSync(new URL('../deploy/ROLLBACK-r4.md', import.meta.url), 'utf8');
+  assert.match(runbook, /unverified source gap/u);
+  assert.match(runbook, /Pre-rehearsal verification gate/u);
+  assert.match(runbook, /from its actual code/u);
+  assert.match(runbook, /server-side revocation path/u);
+  assert.match(runbook, /old-cookie-must-fail/u);
+  assert.ok(!/stateless-cookie based, so rollback rotates/u.test(runbook),
+    'the runbook must not declare the stateless-cookie mechanism as fact');
+});
+
 test('the migration Job probes are executed end to end by a real-database witness', () => {
   // The r4 D4 privilege matrix and barrier must run against a real database,
   // not only be matched as text in the Job script.
