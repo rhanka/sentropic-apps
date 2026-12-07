@@ -9,6 +9,7 @@ import type { MessageTarget, StepUpSchedule } from '../src/ui/step-up/client.ts'
 import {
   STEP_UP_BLANK_PATH,
   STEP_UP_DONE_MESSAGE,
+  STEP_UP_CONTINUE_LABEL,
   STEP_UP_START_MESSAGE,
   stepUpMessages,
 } from '../src/ui/step-up/port.ts';
@@ -103,6 +104,7 @@ interface HarnessOptions {
   quarantineResponse?: { status: number; body?: unknown };
   reactivateSequence?: { status: number; body?: unknown }[];
   quarantineSequence?: { status: number; body?: unknown }[];
+  popupOpens?: boolean;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -111,6 +113,7 @@ function harness(options: HarnessOptions = {}) {
   const bus = new FakeBus();
   const popups: FakePopup[] = [];
   const calls: RecordedCall[] = [];
+  let allowPopup = options.popupOpens !== false;
   const routes: Record<string, { status: number; body?: unknown } | { status: number; body?: unknown }[]> = {
     'POST /api/v1/kill': options.killResponse ?? { status: 200, body: { fenced: true, persisted: true, workstationAcked: true, stateGeneration: '7' } },
     'POST /api/v1/reactivate': options.reactivateSequence ?? options.reactivateResponse ?? { status: 200, body: { control: 'active', latches: [], stateGeneration: '43' } },
@@ -139,6 +142,7 @@ function harness(options: HarnessOptions = {}) {
     baseHref: 'https://remote.example/',
     messageTarget: fixture.window as unknown as MessageTarget,
     openPopup(url) {
+      if (!allowPopup) return null;
       const popup = new FakePopup(url);
       popups.push(popup);
       return popup;
@@ -146,7 +150,7 @@ function harness(options: HarnessOptions = {}) {
     createChannel: bus.create,
     schedule: scheduler.schedule,
   });
-  return { fixture, scheduler, bus, popups, calls, fetchImpl, stepUp };
+  return { fixture, scheduler, bus, popups, calls, fetchImpl, stepUp, allowNextPopup() { allowPopup = true; } };
 }
 
 function latchSet(names: readonly string[]) {
@@ -390,6 +394,47 @@ test('should clear a pending recovery ceremony when a restrictive latch lands on
   // r4 (M1/M2): the poll started when the challenge was held — only that pre-kill POST ran.
   assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 1, 'only the initiation poll hit the endpoint');
   assert.equal(socket.sent.filter((record: BrowserRecord) => record.t === 'term.ctl').length, 0);
+});
+
+test('should keep the blocked-popup recovery fallback across re-renders and reopen with the held ticket', async (t) => {
+  const h = harness({
+    popupOpens: false,
+    reactivateSequence: [{ status: 202, body: { code: 'step-up-pending', retryAfterMs: 2_000 } }],
+  });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+  const socket = h.fixture.sockets[0];
+  const esc = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  socket.emit(connState(recoveryRequired));
+  button(h.fixture.root, recoveryButtonLabels['resume-after-unclean']).click();
+  assert.equal(h.popups.length, 0, 'window.open returned null');
+  assert.match(h.fixture.root.textContent!, new RegExp(esc(stepUpMessages.popupBlocked)));
+  const recoverFrames = () => socket.sent.filter((record: BrowserRecord) => record.t === 'ctl.recover');
+  assert.equal(recoverFrames().length, 1, 'one challenge request went out');
+
+  // The challenge arrives while no popup is open: it is held, not dropped, and the persistent
+  // second-gesture button is offered.
+  socket.emit(recoverState('resume-after-unclean'));
+  const fallback = button(h.fixture.root, STEP_UP_CONTINUE_LABEL);
+  assert.equal(fallback.hidden, false, 'the second gesture is offered while blocked');
+
+  // A conn.state re-render replaces the banner children but must not wipe the fallback button,
+  // and a re-emit of the same latched state must not cancel the pending recovery.
+  socket.emit(connState(recoveryRequired));
+  assert.ok(fallback.isConnected, 'a conn.state re-render does not wipe the fallback button');
+  assert.equal(recoverFrames().length, 1, 'no second challenge was minted on re-render');
+
+  // The second gesture opens a fresh popup synchronously and hands it the held ticket.
+  h.allowNextPopup();
+  fallback.click();
+  assert.equal(h.popups.length, 1, 'the second gesture opened a fresh popup synchronously');
+  sendReady(h.fixture, h.popups[0]);
+  assert.deepEqual(h.popups[0].posted, [{
+    message: { t: STEP_UP_START_MESSAGE, startTicket: ticket }, targetOrigin: 'https://remote.example',
+  }]);
+  assert.equal(recoverFrames().length, 1, 'the fallback gesture minted no second challenge');
+  assert.equal(h.calls.filter((call) => call.url === '/api/v1/reactivate').length, 1, 'the poll started once, from the held challenge');
 });
 
 test('should show the predecessor-barrier state and keep recovery controls disabled while recoveryAvailable is false', async (t) => {

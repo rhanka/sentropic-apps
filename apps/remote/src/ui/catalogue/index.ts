@@ -218,9 +218,18 @@ export function mountRemote(root: HTMLElement, options: RemoteOptions = {}) {
             // Every hint re-evaluates the write controls (grant held / lease expiry).
             active?.hintUpdated();
             if (hasRestrictiveLatch(hint.latches)) {
-              // A restrictive transition clears any pending step-up ceremony and acquire challenge.
               active?.restrict();
-              options.onRestrictiveTransition?.(hint);
+              // r4 (M8), edge-detected: a re-emit of the same latched state (e.g. an unrelated
+              // relevant change in the same latched state) is not a transition and must not
+              // cancel a pending recovery targeting that latch. Cancel only when a latch
+              // newly sets or the captured state generation changes under a pending record.
+              const latchChanged = !previous || !hasRestrictiveLatch(previous.latches) ||
+                previous.latches.killed !== hint.latches.killed ||
+                previous.latches.quarantined !== hint.latches.quarantined ||
+                previous.latches.recoveryRequired !== hint.latches.recoveryRequired;
+              const generationChanged = previous?.stateGeneration != null && hint.stateGeneration != null &&
+                previous.stateGeneration !== hint.stateGeneration;
+              if (latchChanged || generationChanged) options.onRestrictiveTransition?.(hint);
               return;
             }
             // r4 (M8): a state-generation change or a dropped controlGrant invalidates grants,

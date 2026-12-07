@@ -293,6 +293,7 @@ export async function bootstrapRemoteShell(
     recoveryCeremony = undefined;
     recoveryChallenge = undefined;
     recoveryPollStarted = false;
+    recoveryFallback.hidden = true;
     recoveryPollCancel?.();
     recoveryPollCancel = undefined;
     request?.abort();
@@ -302,6 +303,7 @@ export async function bootstrapRemoteShell(
     recoveryPollCancel?.();
     recoveryPollCancel = undefined;
     recoveryPollStarted = false;
+    recoveryFallback.hidden = true;
     if (recoveryRequest === request) {
       recoveryRequest = undefined;
       recoveryChallenge = undefined;
@@ -323,6 +325,7 @@ export async function bootstrapRemoteShell(
     recoveryRequest = request;
     currentRecoveryOp = op;
     recoveryChallenge = undefined;
+    recoveryFallback.hidden = true;
     status.textContent = stepUpMessages.inProgress;
     // The blank popup opens synchronously inside this click, before any await and before
     // ctl.recover leaves the tab.
@@ -335,12 +338,33 @@ export async function bootstrapRemoteShell(
     remote?.requestRecovery(op);
   }
 
-  function offerRecoveryFallback(op: RecoveryOp) {
+  // One persistent second-gesture button, rendered outside the replaced banner children so a
+  // conn.state re-render never wipes it. The gesture reopens a fresh popup with the held
+  // ticket — it never mints a second challenge.
+  const recoveryFallback = action(container, STEP_UP_CONTINUE_LABEL, () => { reopenRecovery(); });
+  recoveryFallback.hidden = true;
+
+  function offerRecoveryFallback(_op: RecoveryOp) {
     if (disposed || signedOut) return;
-    const again = action(latchBanner, STEP_UP_CONTINUE_LABEL, () => {
-      again.remove();
-      startRecovery(op);
-    });
+    recoveryFallback.hidden = false;
+  }
+
+  function reopenRecovery() {
+    const request = recoveryRequest;
+    const challenge = recoveryChallenge;
+    if (disposed || signedOut || !request || !challenge || request.signal.aborted) return;
+    recoveryFallback.hidden = true;
+    status.textContent = stepUpMessages.inProgress;
+    // A fresh blank popup, opened synchronously inside this second click gesture.
+    const ceremony = stepUp.openCeremony(request.signal, {});
+    recoveryCeremony = ceremony;
+    void ceremony.done().then((outcome) => onRecoveryCeremonyDone(request, currentRecoveryOp ?? 'reactivate', outcome));
+    if (ceremony.popup === null) {
+      status.textContent = stepUpMessages.popupBlocked;
+      offerRecoveryFallback(currentRecoveryOp ?? 'reactivate');
+      return;
+    }
+    if (!ceremony.started) ceremony.start(challenge.startTicket, challenge.ticketExpiresAtMs);
   }
 
   function onRecoverChallenge(challenge: RecoveryChallenge) {
@@ -371,6 +395,13 @@ export async function bootstrapRemoteShell(
       startRecoveryPoll(request, op);
       return;
     }
+    if (outcome.status === 'failed' && outcome.reason === 'popup-blocked') {
+      // Blocked popup: hold the request and the challenge so the late ctl.recover.state is
+      // kept; the persistent second-gesture button reopens a popup with the held ticket.
+      status.textContent = stepUpMessages.popupBlocked;
+      offerRecoveryFallback(op);
+      return;
+    }
     if (recoveryRequest === request) recoveryRequest = undefined;
     if (disposed || signedOut || request.signal.aborted) return;
     if (outcome.status === 'cancelled') {
@@ -379,14 +410,12 @@ export async function bootstrapRemoteShell(
       return;
     }
     const message = outcome.status === 'failed'
-      ? (outcome.reason === 'popup-blocked' ? stepUpMessages.popupBlocked
-        : outcome.reason === 'ticket-expired' ? stepUpMessages.ticketExpired
+      ? (outcome.reason === 'ticket-expired' ? stepUpMessages.ticketExpired
         : outcome.reason === 'unavailable' ? stepUpMessages.unavailable
         : stepUpMessages.channelError)
       : outcome.status === 'timeout' ? stepUpMessages.timeout
       : stepUpMessages.popupClosed;
     status.textContent = message;
-    if (outcome.status === 'failed' && outcome.reason === 'popup-blocked') offerRecoveryFallback(op);
   }
 
   // Executes on the frozen endpoint with the challenge id only; the op comes from the stored
