@@ -26,6 +26,10 @@ export const readerScope = 'pages.read';
 // of the same artifact until revoked. Bump this only when the pages.read data
 // class widens; a new artifact still requires its own consent.
 export const readerScopeVersion = '1';
+
+/** Machine-readable outcome of a consent grant, mapped to status+code by the router. */
+export type ReaderGrantResult = 'granted' | 'page_not_found' | 'release_not_visible' | 'release_mismatch';
+
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 export async function revokeReaderSession(db: Pick<PoolClient, 'query'>, storageScopeId: string, policyRevision: string,
@@ -86,6 +90,16 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
     const acl = await readable(selection.artifactId, principal);
     if (acl) return { ...selection, acl };
   }
+
+  // A release of this artifact that is committed (ready), even when the current
+  // pointer has already moved on: the gate may have answered from a fresher
+  // snapshot than the grant's own re-read.
+  const committedRelease = async (artifactId: string, releaseId: string) => {
+    const [pinned, state] = await Promise.all([
+      content.publication.getRelease(releaseId), content.lifecycle.getReleaseState(releaseId),
+    ]);
+    return state === 'ready' && !!pinned && pinned.artifactId === artifactId;
+  };
 
   async function liveSession(db: Pick<PoolClient, 'query'>, id: string, principal: string, lock = false) {
     return (await db.query(`SELECT 1 FROM pages_app.reader_sessions
@@ -204,22 +218,31 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
           createdAt: acl.createdAt ?? '', canDelete: isYou },
       };
     },
-    async grant(selector: string, releaseId: string, actor: SiteActor) {
-      if (!actor.emailVerified) return false;
+    async grant(selector: string, releaseId: string, actor: SiteActor,
+      note?: { seenReleaseId?: string }): Promise<ReaderGrantResult> {
+      if (!actor.emailVerified) return 'release_mismatch';
       const readerAccountId = principalOf(actor);
       const page = await select(selector, readerAccountId);
-      if (!page || page.releaseId !== releaseId) return false;
+      if (page && note) note.seenReleaseId = page.releaseId;
+      if (!page) {
+        const selection = await resolve(selector);
+        if (!selection) return 'page_not_found';
+        if (await content.lifecycle.getReleaseState(selection.releaseId) !== 'ready') return 'release_not_visible';
+        return 'page_not_found';
+      }
+      if (page.releaseId !== releaseId && !await committedRelease(page.artifactId, releaseId)) return 'release_mismatch';
       try {
         await consent.grantWithFreshRights({ artifactId: page.artifactId, scopeId: readerScope,
           scopeVersion: readerScopeVersion, readerAccountId }, async () => {
           const fresh = await select(selector, readerAccountId);
-          return fresh?.releaseId === releaseId && fresh.artifactId === page.artifactId;
+          if (!fresh || fresh.artifactId !== page.artifactId) return false;
+          return fresh.releaseId === releaseId || await committedRelease(page.artifactId, releaseId);
         });
       } catch (error) {
-        if (error instanceof Error && error.message === 'access_denied') return false;
+        if (error instanceof Error && error.message === 'access_denied') return 'release_mismatch';
         throw error;
       }
-      return true;
+      return 'granted';
     },
     async revoke(selector: string, actor: SiteActor) {
       if (!actor.emailVerified) return false;
