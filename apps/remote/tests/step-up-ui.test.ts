@@ -403,7 +403,10 @@ test('should retry on the 2 s timer while the challenge is pending, then stop at
 
   assert.equal(popups[0].closed, true);
   assert.equal(popups[0].closeCalls, 1);
-  assert.match(fixture.root.textContent!, /60 secondes/);
+  // MINOR-1: the copy names no duration — the same timeout fires at the 60 s ticket
+  // wait and at the challenge expiry, which is usually 300 s.
+  assert.match(fixture.root.textContent!, /La confirmation passkey a expiré\. Réessaie\./);
+  assert.doesNotMatch(fixture.root.textContent!, /60 secondes/);
   assert.equal(fixture.root.querySelector<HTMLElement>('[data-step-up-error]')!.dataset.stepUpError, 'timeout');
   assert.equal(scheduler.pendingCount, 0);
   assert.equal(bus.closedCount, bus.openedCount);
@@ -644,9 +647,17 @@ test('should handle closed popup cleanly and preserve the wake-up during the clo
 
   assert.equal(acquireCount(socket), 2, 'the wake-up still retries inside the grace window');
   assert.ok(scheduler.pendingCount > 0, 'the wake-up never settles: the grace timer still runs');
+  // BLOCKER-2: the ticket was handed over and the wake-up was seen, so the close is the
+  // expected done-page self-close — the ceremony keeps polling and never settles on it.
   scheduler.advance(1_000);
   await flushMicrotasks();
-  assert.equal(scheduler.pendingCount, 0, 'the closed popup settles the ceremony after the grace');
+  assert.ok(scheduler.pendingCount > 0, 'no settle on a close after handoff and wake-up');
+  assert.doesNotMatch(fixture.root.textContent!, new RegExp(stepUpMessages.popupClosed));
+  // Only a broker outcome settles now: the pending proof lands the grant.
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 5 });
+  await flushMicrotasks();
+  assert.match(fixture.root.textContent!, /You have control/);
+  assert.equal(scheduler.pendingCount, 0, 'the broker grant releases every timer');
 });
 
 test('should offer the second gesture when the popup was blocked, and open it synchronously on that click', async (t) => {

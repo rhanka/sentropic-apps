@@ -67,6 +67,9 @@ export function openTerminal(parent: HTMLElement, options: Options) {
   let ended = false;
   let disposed = false;
   let uncertain = false;
+  // MINOR-5: fires when the held grant lease lapses with no fresh `conn.state` frame,
+  // so a stale in-control display cannot outlive the lease while the tab sits idle.
+  let grantExpiryCancel: (() => void) | undefined;
   // r4 (M8): set when the connection's grant is invalidated (controlGrant false, lease expiry,
   // restrictive transition, state-generation change). Write controls stay disabled until a
   // fresh acquire grants a new epoch — recovery success never re-enables an old grant.
@@ -152,11 +155,11 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     stepUpRequest = request;
     const active = stepUp.openCeremony(request.signal, { onRetry: retryAcquire });
     ceremony = active;
-    void active.done().then((outcome) => onCeremonyDone(request, outcome));
+    void active.done().then((outcome) => onCeremonyDone(request, active, outcome));
     return active;
   }
 
-  function onCeremonyDone(request: AbortController, outcome: StepUpFlowOutcome) {
+  function onCeremonyDone(request: AbortController, finished: StepUpCeremony, outcome: StepUpFlowOutcome) {
     if (stepUpRequest === request) stepUpRequest = undefined;
     if (disposed || ended || request.signal.aborted) return;
     if (outcome.status === 'completed') {
@@ -172,12 +175,23 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       refresh();
       return;
     }
-    // failed / timeout / popup-closed: the single-use ticket may be spent, but a fresh
-    // « Take control » mints a new one, and the fallback gesture can re-open this one.
+    // failed / timeout / popup-closed: a fresh « Take control » mints a new ticket, and
+    // the fallback gesture can re-hand the held one — but only when it was never posted.
+    // A handed-off ticket may already be spent by the popup's POST, an expired ticket or
+    // challenge is dead by definition: drop the held challenge so « Continuer la
+    // vérification » stays disabled until a fresh acquire mints a new ticket.
+    if (finished.handedOff || outcome.status === 'timeout' ||
+      (outcome.status === 'failed' && outcome.reason === 'ticket-expired')) {
+      // The dropped challenge can never be answered late (spent or expired by definition),
+      // so stop waiting for it: only a fresh gesture starts a new ceremony afterwards.
+      challenge = undefined;
+      waiting = false;
+    }
     const message = stepUpOutcomeMessage(outcome);
     status.dataset.stepUpError = outcome.status === 'failed' ? outcome.reason : outcome.status;
     status.textContent = message;
     stepUpPrompt.show(message);
+    stepUpPrompt.setBusy(!challenge?.startTicket);
     refresh();
   }
 
@@ -407,6 +421,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       // The grant may have arrived on a stale hint: the popup opened by the click is not needed.
       cancelStepUp();
       clearStepUpError();
+      armGrantExpiry();
     } else if (frame.epoch !== undefined) {
       if (epoch !== frame.epoch) return;
       clearPending();
@@ -424,23 +439,27 @@ export function openTerminal(parent: HTMLElement, options: Options) {
       const held = challenge?.acquireChallengeId;
       const namesHeld = pending !== null && held !== undefined && pending.acquireChallengeId === held;
       const live = pending !== null && pending.expiresAtMs > Date.now();
-      if (held !== undefined && (!namesHeld || !live)) {
-        // Fail closed and settle the current ceremony locally: only an explicit fresh
-        // gesture starts a new one.
-        cancelStepUp();
-        challenge = undefined;
-        waiting = false;
-        const message = pending !== null && namesHeld
-          ? stepUpMessages['acquire-challenge-expired']
-          : stepUpMessages.noChallenge;
-        status.dataset.stepUpError = pending !== null && namesHeld ? 'acquire-challenge-expired' : 'no-challenge';
-        status.textContent = message;
-        stepUpPrompt.show(message);
-        stepUpPrompt.setBusy(true);
-        refresh();
+      if (!namesHeld || !live) {
+        // Fail closed whenever this connection is waiting for a proof or holds a
+        // challenge this frame contradicts — including an unnamed or unparseable
+        // pending with nothing held (MINOR-3: no more stuck "Requesting control…").
+        // Only an explicit fresh gesture starts a new ceremony afterwards.
+        if (waiting || held !== undefined) {
+          cancelStepUp();
+          challenge = undefined;
+          waiting = false;
+          const message = pending !== null && namesHeld
+            ? stepUpMessages['acquire-challenge-expired']
+            : stepUpMessages.noChallenge;
+          status.dataset.stepUpError = pending !== null && namesHeld ? 'acquire-challenge-expired' : 'no-challenge';
+          status.textContent = message;
+          stepUpPrompt.show(message);
+          stepUpPrompt.setBusy(true);
+          refresh();
+        }
         return;
       }
-      if (!waiting || epoch !== undefined || !namesHeld) return;
+      if (!waiting || epoch !== undefined) return;
       waiting = false;
       clearStepUpError();
       status.textContent = stepUpMessages.pending;
@@ -480,6 +499,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
 
   function finish(message: string) {
     ended = true;
+    cancelGrantExpiry();
     clearPending();
     challenge = undefined;
     cancelStepUp();
@@ -488,10 +508,34 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     refresh();
   }
 
+  function cancelGrantExpiry() {
+    grantExpiryCancel?.();
+    grantExpiryCancel = undefined;
+  }
+
+  function armGrantExpiry() {
+    cancelGrantExpiry();
+    // Only a live grant epoch with a future lease expiry needs a timer: at expiry the
+    // lease lapses even with no fresh `conn.state` frame, so fence with the revoked
+    // copy instead of leaving a stale in-control display until the next keystroke.
+    const expiresAtMs = options.getConnState?.()?.grantExpiresAtMs;
+    if (epoch === undefined || expiresAtMs === undefined || expiresAtMs <= Date.now()) return;
+    const timer = setTimeout(() => {
+      grantExpiryCancel = undefined;
+      if (disposed || ended || epoch === undefined) return;
+      fenceWrites();
+      status.textContent = grantInvalidatedCopy;
+      refresh();
+    }, Math.min(expiresAtMs - Date.now(), 2_147_483_647));
+    (timer as unknown as { unref?: () => void }).unref?.();
+    grantExpiryCancel = () => clearTimeout(timer);
+  }
+
   // r4 (M8): the shared core of every authorization invalidation on this connection. Queued
   // mutations are cancelled (never resent automatically), the lease epoch is dropped and
   // write controls stay disabled until a fresh acquire grants a new epoch.
   function fenceWrites() {
+    cancelGrantExpiry();
     waiting = false;
     clearPending();
     syncing = false;
@@ -621,6 +665,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     // A new conn.state hint arrived: re-evaluate the write controls (grant / lease expiry).
     hintUpdated() {
       if (disposed || ended) return;
+      armGrantExpiry();
       refresh();
     },
     suspend() {
@@ -677,6 +722,7 @@ export function openTerminal(parent: HTMLElement, options: Options) {
     disconnected() { finish('Connection closed'); },
     dispose() {
       disposed = true;
+      cancelGrantExpiry();
       challenge = undefined;
       clearConfirmations();
       cancelStepUp();

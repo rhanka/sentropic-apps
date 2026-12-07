@@ -53,7 +53,9 @@ export interface BrowserStepUpClientOptions {
 }
 
 const defaultSchedule: StepUpSchedule = (delayMs, callback) => {
-  const timer = setTimeout(callback, delayMs);
+  // A far-future expiry (broker clock skew, malformed challenge) must not overflow the
+  // 32-bit timer and fire at once: clamp like `systemClock` does and let the expiry win.
+  const timer = setTimeout(callback, Math.min(Math.max(0, delayMs), 2_147_483_647));
   (timer as { unref?: () => void }).unref?.();
   return () => clearTimeout(timer);
 };
@@ -187,6 +189,11 @@ export function createBrowserStepUpClient(
       const ticket = pendingTicket;
       pendingTicket = undefined; // the ticket leaves this tab exactly once
       posted = true;
+      // The ticket is on the popup: a closed window from here on is the expected done-page
+      // self-close (or a user close after the handoff), never a settle. Drop any armed
+      // close grace so it cannot cancel the retry chain.
+      cancelGrace?.();
+      cancelGrace = undefined;
       try {
         popup.postMessage({ t: STEP_UP_START_MESSAGE, startTicket: ticket }, origin());
       } catch {
@@ -214,10 +221,14 @@ export function createBrowserStepUpClient(
     }
 
     // One wake-up triggers exactly one retry and never settles the ceremony; repeated
-    // broadcasts do nothing. Only a broker outcome settles.
+    // broadcasts do nothing. Only a broker outcome settles. The wake-up proves the done
+    // page ran, so a closed popup afterwards is its self-close: drop any armed close
+    // grace so it cannot settle the ceremony either.
     function wakeOnce() {
       if (wakeRetried) return;
       wakeRetried = true;
+      cancelGrace?.();
+      cancelGrace = undefined;
       handlers.onRetry?.();
     }
 
@@ -236,6 +247,14 @@ export function createBrowserStepUpClient(
       let isClosed = false;
       try { isClosed = Boolean(popup?.closed); } catch { isClosed = false; }
       if (isClosed) {
+        // Once the ticket has been handed over — and in particular once a wake-up has
+        // been seen — a closed popup is the expected done-page self-close, never a
+        // settle: only broker/endpoint outcomes, challenge expiry, connection loss or
+        // explicit cancel settle the ceremony from here. Keep watching without settling.
+        if (posted || wakeRetried) {
+          cancelPoll = schedule(pollIntervalMs, checkClosed);
+          return;
+        }
         if (!cancelGrace) {
           cancelGrace = schedule(closedGraceMs, () => {
             cancelGrace = undefined;
@@ -273,6 +292,7 @@ export function createBrowserStepUpClient(
     return {
       popup,
       get started() { return started; },
+      get handedOff() { return posted; },
       start(ticket: string, ticketExpiresAtMs?: number, challengeExpiresAtMs?: number) {
         if (settled || blocked || posted) return;
         if (typeof ticket !== 'string' || !START_TICKET.test(ticket)) {
@@ -298,7 +318,8 @@ export function createBrowserStepUpClient(
         // (fallback: the 300 s challenge TTL) — never closed inside the challenge lifetime.
         cancelTimeout?.();
         const deadlineMs = challengeExpiresAtMs ?? now() + STEP_UP_CHALLENGE_TTL_MS;
-        cancelTimeout = schedule(Math.max(0, deadlineMs - now()), () => {
+        // Clamp: a far-future expiry must arm the full wait, never overflow to an at-once timeout.
+        cancelTimeout = schedule(Math.min(Math.max(0, deadlineMs - now()), 2_147_483_647), () => {
           cancelTimeout = undefined;
           settle({ status: 'timeout' }, true);
         });

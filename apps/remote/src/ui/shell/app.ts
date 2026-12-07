@@ -41,7 +41,8 @@ const stateLabels: Record<ConnectionState, string> = {
 };
 
 const defaultSchedule = (delayMs: number, callback: () => void) => {
-  const timer = setTimeout(callback, delayMs);
+  // Clamp like `systemClock`: a far-future `retryAfterMs` must wait, never overflow to an at-once fire.
+  const timer = setTimeout(callback, Math.min(Math.max(0, delayMs), 2_147_483_647));
   (timer as { unref?: () => void }).unref?.();
   return () => clearTimeout(timer);
 };
@@ -133,6 +134,9 @@ export async function bootstrapRemoteShell(
   // r4 (M2): one scheduled recovery poll per pending challenge; cancelled on any terminal
   // answer, connection loss or restrictive transition.
   let recoveryPollCancel: (() => void) | undefined;
+  // Single-flight guard for the frozen execution POST: a wake-up arriving while a poll
+  // is in flight is dropped (like the acquire `waiting` guard), never doubled.
+  let recoveryFetchInFlight = false;
   const schedule = options.schedule ?? defaultSchedule;
 
   function failClosedToSignIn() {
@@ -177,14 +181,20 @@ export async function bootstrapRemoteShell(
       killInFlight = false;
       if (disposed || signedOut) return;
       if (!res.ok) { stopAll.disabled = false; status.textContent = 'Stop all request failed'; return; }
-      killed = true;
       // fenced / persisted / workstationAcked are three distinct facts: render them separately.
       const result = readKillResult(await res.json().catch(() => null));
+      if (!result) {
+        // An unparseable 200 body is a failed, unconfirmed stop: the one control that
+        // can retry it stays usable, exactly like the `!res.ok` path.
+        stopAll.disabled = false;
+        status.textContent = killUnconfirmedCopy;
+        return;
+      }
+      killed = true;
       renderKillFacts(result, revokeKey);
       pulse.textContent = 'Stopped';
-      // r4 three stop facts: the status line is derived from the facts only; an unparseable
-      // 200 body is a failed, unconfirmed stop, never an announced one.
-      status.textContent = result ? killStatusCopy(result) : killUnconfirmedCopy;
+      // r4 three stop facts: the status line is derived from the facts only.
+      status.textContent = killStatusCopy(result);
     }, () => {
       killInFlight = false;
       if (!disposed && !signedOut) { stopAll.disabled = false; status.textContent = 'Stop all request failed'; }
@@ -280,11 +290,17 @@ export async function bootstrapRemoteShell(
     }).then(async (res) => {
       if (disposed || signedOut) return;
       if (!res.ok) { status.textContent = 'Stop all request failed'; return; }
-      killed = true;
       const result = readKillResult(await res.json().catch(() => null));
+      if (!result) {
+        // Same fail-closed rule as the banner path: an unparseable 200 never latches
+        // `killed`, so a reconnect still re-enables the stop control for a retry.
+        status.textContent = killUnconfirmedCopy;
+        return;
+      }
+      killed = true;
       renderKillFacts(result, revokeKey);
       pulse.textContent = 'Stopped';
-      status.textContent = result ? killStatusCopy(result) : killUnconfirmedCopy;
+      status.textContent = killStatusCopy(result);
     }, () => {
       if (!disposed && !signedOut) status.textContent = 'Stop all request failed';
     });
@@ -306,12 +322,17 @@ export async function bootstrapRemoteShell(
     recoveryPollCancel?.();
     recoveryPollCancel = undefined;
     recoveryPollStarted = false;
+    recoveryFetchInFlight = false;
     recoveryFallback.hidden = true;
     if (recoveryRequest === request) {
       recoveryRequest = undefined;
       recoveryChallenge = undefined;
       recoveryCeremony = undefined;
     }
+    // Release the ceremony timers now that the endpoint has answered terminally: the
+    // abort settles the client ceremony as cancelled, which `onRecoveryCeremonyDone`
+    // ignores once the request is cleared above.
+    if (!request.signal.aborted) request.abort();
   }
 
   // The recovery path is explicit 2FA: same blank popup + start ticket + /auth/step-up/start,
@@ -331,9 +352,13 @@ export async function bootstrapRemoteShell(
     recoveryFallback.hidden = true;
     status.textContent = stepUpMessages.inProgress;
     // The blank popup opens synchronously inside this click, before any await and before
-    // ctl.recover leaves the tab.
-    recoveryCeremony = stepUp.openCeremony(request.signal, {});
-    void recoveryCeremony.done().then((outcome) => onRecoveryCeremonyDone(request, op, outcome));
+    // ctl.recover leaves the tab. The wake-up is an execution accelerator (same as the
+    // acquire `onRetry`): an immediate execution POST once the challenge is held.
+    recoveryCeremony = stepUp.openCeremony(request.signal, {
+      onRetry: () => accelerateRecoveryPoll(request),
+    });
+    const ceremony = recoveryCeremony;
+    void ceremony.done().then((outcome) => onRecoveryCeremonyDone(request, ceremony, op, outcome));
     if (recoveryCeremony.popup === null) {
       status.textContent = stepUpMessages.popupBlocked;
       offerRecoveryFallback(op);
@@ -359,9 +384,11 @@ export async function bootstrapRemoteShell(
     recoveryFallback.hidden = true;
     status.textContent = stepUpMessages.inProgress;
     // A fresh blank popup, opened synchronously inside this second click gesture.
-    const ceremony = stepUp.openCeremony(request.signal, {});
+    const ceremony = stepUp.openCeremony(request.signal, {
+      onRetry: () => accelerateRecoveryPoll(request),
+    });
     recoveryCeremony = ceremony;
-    void ceremony.done().then((outcome) => onRecoveryCeremonyDone(request, currentRecoveryOp ?? 'reactivate', outcome));
+    void ceremony.done().then((outcome) => onRecoveryCeremonyDone(request, ceremony, currentRecoveryOp ?? 'reactivate', outcome));
     if (ceremony.popup === null) {
       status.textContent = stepUpMessages.popupBlocked;
       offerRecoveryFallback(currentRecoveryOp ?? 'reactivate');
@@ -391,7 +418,19 @@ export async function bootstrapRemoteShell(
     void executeRecovery(op, request);
   }
 
-  function onRecoveryCeremonyDone(request: AbortController, op: RecoveryOp, outcome: StepUpFlowOutcome) {
+  // Wake-up accelerator: once the challenge is held, a done-page wake-up fires an
+  // immediate execution POST instead of waiting for the `retryAfterMs` timer. A wake-up
+  // before the challenge, during an in-flight POST, or after the poll chain stopped is
+  // dropped — the poll loop is the only POST path.
+  function accelerateRecoveryPoll(request: AbortController) {
+    if (disposed || signedOut || recoveryRequest !== request || !recoveryPollStarted) return;
+    if (recoveryFetchInFlight) return;
+    recoveryPollCancel?.();
+    recoveryPollCancel = undefined;
+    void executeRecovery(currentRecoveryOp ?? 'reactivate', request);
+  }
+
+  function onRecoveryCeremonyDone(request: AbortController, ceremony: StepUpCeremony, op: RecoveryOp, outcome: StepUpFlowOutcome) {
     if (recoveryRequest !== request) return;
     if (outcome.status === 'completed') {
       // The wake-up never settles a ceremony; the poll started when the challenge was held.
@@ -404,6 +443,14 @@ export async function bootstrapRemoteShell(
       status.textContent = stepUpMessages.popupBlocked;
       offerRecoveryFallback(op);
       return;
+    }
+    // MAJOR-1: a handed-off single-use ticket may already be spent by the popup's POST.
+    // Never re-hand it: drop the held challenge and keep the fallback hidden until a
+    // fresh `ctl.recover` mints a new ticket. The never-posted cases (blocked popup,
+    // beacon never arrived) keep the current fallback above.
+    if (ceremony.handedOff) {
+      recoveryChallenge = undefined;
+      recoveryFallback.hidden = true;
     }
     if (recoveryRequest === request) recoveryRequest = undefined;
     if (disposed || signedOut || request.signal.aborted) return;
@@ -436,6 +483,10 @@ export async function bootstrapRemoteShell(
     const poll = async (): Promise<void> => {
       recoveryPollCancel = undefined;
       if (!stillPending()) return;
+      // Single-flight with the wake-up accelerator: a wake-up racing an in-flight POST
+      // is dropped here, and the flag is released as soon as this POST answers.
+      if (recoveryFetchInFlight) return;
+      recoveryFetchInFlight = true;
       let res: Response;
       try {
         res = await fetchFn(path, {
@@ -446,12 +497,14 @@ export async function bootstrapRemoteShell(
           signal: request.signal,
         });
       } catch {
+        recoveryFetchInFlight = false;
         // r4: a network failure is reported independently of finishing the request — the
         // status must not stay on the pending text forever.
         if (stillPending()) status.textContent = recoveryErrorCopy.generic;
         finishRecovery(request);
         return;
       }
+      recoveryFetchInFlight = false;
       if (!stillPending()) return;
       if (res.status === 202) {
         // Non-terminal only as `202 { code: 'step-up-pending', retryAfterMs }`: any other body

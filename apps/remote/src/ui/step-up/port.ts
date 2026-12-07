@@ -180,6 +180,12 @@ export interface StepUpCeremony {
   readonly popup: StepUpPopupWindow | null;
   /** True once the single-use ticket has been handed to the popup. */
   readonly started: boolean;
+  /**
+   * True once the single-use ticket has actually been posted to the popup (after its
+   * checked ready beacon). A handed-off ticket may already be spent: only a fresh
+   * acquire or `ctl.recover` mints a new one, never a re-hand of this ceremony.
+   */
+  readonly handedOff: boolean;
   /** Hands the ticket over exactly once, then erases the opener's copy. */
   start(ticket: string, ticketExpiresAtMs?: number, challengeExpiresAtMs?: number): void;
   /** Resolves when the ceremony completes, fails, times out, or is cancelled. */
@@ -215,7 +221,7 @@ export const stepUpMessages = {
   popupPending: STEP_UP_BLANK_PENDING_COPY,
   popupClosed: 'La fenêtre de confirmation a été fermée avant la fin. Réessaie.',
   popupBlocked: 'La fenêtre de confirmation a été bloquée par le navigateur. Autorise les popups puis clique sur « Continuer la vérification ».',
-  timeout: 'La confirmation passkey a expiré après 60 secondes. Réessaie.',
+  timeout: 'La confirmation passkey a expiré. Réessaie.',
   handoffFailed: 'La fenêtre de confirmation n’a pas répondu. Ferme-la et clique sur « Continuer la vérification ».',
   ticketExpired: 'Le laissez-passer de confirmation a expiré. Clique de nouveau sur « Take control ».',
   channelError: 'La confirmation passkey a échoué ou a été annulée. Réessaie.',

@@ -557,3 +557,127 @@ test('should clear the pending ceremony and acquire challenge when a restrictive
   assert.equal(popups.length, 2, 'a new click opens a new popup');
   assert.equal(acquireFrames(socket).length, acquiresBefore + 1);
 });
+
+test('should survive the done-page self-close after handoff and settle on the broker grant', async (t) => {
+  const { fixture, scheduler, bus, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  challenge(socket, 'ch_FFFFFFFFFFFFFFFFFFF', ticketA);
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1, 'the ticket was handed over');
+
+  // The identity-provider round trip finishes: wake-up first, then the done page closes itself.
+  bus.complete();
+  await flushMicrotasks();
+  assert.equal(acquireFrames(socket).length, 2, 'the wake-up retried the held challenge');
+  popups[0].closed = true;
+  scheduler.advance(1_000);
+  await flushMicrotasks();
+
+  // BLOCKER-2: the close after handoff and wake-up is the expected self-close — the
+  // ceremony keeps polling, settles nothing, and offers no fallback gesture.
+  assert.equal(acquireFrames(socket).length, 2, 'no settle, no extra retry from the close itself');
+  assert.doesNotMatch(fixture.root.textContent!, /fermée avant la fin/, 'no popup-closed copy after a successful passkey');
+  assert.equal(fixture.root.querySelector<HTMLElement>('.remote-step-up')!.hidden, true, 'no fallback while the ceremony is alive');
+  assert.equal(popups.length, 1, 'no second popup is opened');
+
+  // A pending broker answer after the close still re-arms the chain, and the grant lands control.
+  socket.emit({
+    ...address, t: 'term.ctl.state', state: 'step-up-pending',
+    acquireChallengeId: 'ch_FFFFFFFFFFFFFFFFFFF', expiresAtMs: 1_900_000_300_000,
+  } as unknown as ControlState);
+  scheduler.advance(2_000);
+  assert.equal(acquireFrames(socket).length, 3, 'the pending reply after the close retries once more');
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 7 });
+  assert.match(fixture.root.textContent!, /You have control/);
+});
+
+test('should drop a handed-off ticket at the timeout instead of re-handing it', async (t) => {
+  const { fixture, scheduler, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  // A short-lived challenge: the ceremony is bounded by its expiry.
+  socket.emit({
+    ...address, t: 'term.ctl.state', state: 'refused-step-up-required',
+    acquireChallengeId: 'ch_HHHHHHHHHHHHHHHHHHH', startTicket: ticketA,
+    ticketExpiresAtMs: 1_900_000_060_000, expiresAtMs: Date.now() + 5_000,
+  } as unknown as ControlState);
+  sendReady(fixture, popups[0]);
+  assert.equal(popups[0].posted.length, 1, 'the ticket was handed over');
+  // The proof never arrives: the ceremony runs until the short challenge expiry.
+  scheduler.advance(6_000);
+  await flushMicrotasks();
+
+  // MAJOR-1: the timeout settles, and the possibly-spent ticket is dropped — the fallback
+  // stays disabled until a fresh acquire mints a new ticket.
+  assert.equal(fixture.root.querySelector<HTMLElement>('[data-step-up-error]')!.dataset.stepUpError, 'timeout');
+  assert.equal(button(fixture.root, STEP_UP_CONTINUE_LABEL).disabled, true, 'no re-hand of a handed-off ticket');
+
+  // A fresh explicit gesture starts over with a new popup and a bare acquire.
+  button(fixture.root, 'Take control').click();
+  assert.equal(popups.length, 2, 'a fresh click opens a new popup');
+  assert.deepEqual(acquireFrames(socket).at(-1), { ...address, t: 'term.ctl', action: 'acquire' });
+});
+
+test('should fail closed on a pending reply that names nothing held instead of sticking', async (t) => {
+  const { fixture, bus, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  assert.equal(acquireFrames(socket).length, 1, 'the initial bare acquire went out');
+  assert.match(fixture.root.textContent!, /Requesting control/);
+
+  // MINOR-3: a malformed or unheld `step-up-pending` while waiting must not leave
+  // "Requesting control…" stuck with « Take control » disabled.
+  socket.emit({
+    ...address, t: 'term.ctl.state', state: 'step-up-pending',
+    acquireChallengeId: 'ch_XXXXXXXXXXXXXXXXXXX', expiresAtMs: 1_900_000_300_000,
+  } as unknown as ControlState);
+  assert.match(fixture.root.textContent!, /Aucun défi de confirmation/);
+  assert.equal(button(fixture.root, 'Take control').disabled, false, 'the gesture is usable again');
+  assert.equal(button(fixture.root, STEP_UP_CONTINUE_LABEL).disabled, true, 'nothing held, nothing to confirm');
+
+  const acquiresBefore = acquireFrames(socket).length;
+  bus.complete();
+  await flushMicrotasks();
+  assert.equal(acquireFrames(socket).length, acquiresBefore, 'no retry after the fail-closed pending');
+
+  // The operator starts over explicitly with a fresh ceremony.
+  button(fixture.root, 'Take control').click();
+  assert.equal(popups.length, 2, 'a fresh click opens a new popup');
+  assert.equal(acquireFrames(socket).length, acquiresBefore + 1, 'a fresh bare acquire went out');
+});
+
+test('should fence writes when the grant lease lapses with no fresh hint', async (t) => {
+  const { fixture, bus, popups, app } = harness();
+  t.after(async () => { app.dispose(); await fixture.window.happyDOM.close(); });
+
+  const socket = openSession(fixture);
+  button(fixture.root, 'Take control').click();
+  challenge(socket, 'ch_GGGGGGGGGGGGGGGGGGG', ticketA);
+  sendReady(fixture, popups[0]);
+  bus.complete();
+  await flushMicrotasks();
+  socket.emit({ ...address, t: 'term.ctl.state', state: 'granted', epoch: 7 });
+  const input = fixture.root.querySelector<HTMLInputElement>('input[aria-label="Send prompt or reply"]')!;
+  assert.equal(input.disabled, false, 'typing enabled while the grant is held');
+
+  // MINOR-5: the lease lapses while the tab sits idle and the broker sends no fresh
+  // `conn.state` — the display must fence at expiry, not on the next keystroke.
+  const hint = (extra: Record<string, unknown>) => ({
+    t: 'conn.state', ch: 0, mode: 'full', control: 'active', controlGrant: true,
+    latches: [] as string[], recoveryAvailable: true, brokerFencePending: false,
+    persisted: true, stateGeneration: '20', ...extra,
+  });
+  socket.emit(hint({ grantExpiresAtMs: Date.now() + 40 }));
+  assert.equal(input.disabled, false, 'still enabled before the lease lapses');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(input.disabled, true, 'write controls fenced at the lease expiry');
+  assert.match(fixture.root.textContent!, /Autorisation de contrôle révoquée/);
+  assert.equal(socket.sent.filter((record) => record.t === 'term.in').length, 0, 'no mutation is sent past expiry');
+});
