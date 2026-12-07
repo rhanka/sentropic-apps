@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { applyPgMigrations, loadPgAssets } from '@sentropic/cluster-mesh/storage/postgres';
 import type { InjectedPgDriver, PgHostHistory, PgLayout, PgMigrationReceipt, PgSession } from '@sentropic/cluster-mesh/storage/postgres';
 import { appendReceipt, readReceipts, type HostSession } from '../v1/migrations/host-history.ts';
-import { sha256Hex } from '../v1/migrations/runner.ts';
+import { buildInstallStatements, type LedgerEntry, sha256Hex } from '../v1/migrations/runner.ts';
 
 // CP0 D6: two schemas, no "v0" name so v1 reuses the same database.
 export const COMMENTS_LAYOUT: PgLayout = Object.freeze({
@@ -44,6 +44,30 @@ export const commentsHostHistory = (): PgHostHistory => ({
   complete: (session, receipt) => appendReceipt(asHost(session), receipt),
 });
 
+// The v1 deploy migration path journals pages_app 0004..0007 plus the
+// artifacts and artifact_host packages, but never the comments host
+// migrations 0002_receipts and 0003_comments_layout. On such a database there
+// is no migration_receipts table and no cluster_mesh schemas, so the asset
+// migration below fails with 42P01. Heal that here, in the same serializable
+// transaction and under the same advisory lock: idempotent journal blocks
+// (skip on matching sha, drift on mismatch), then the asset migrations.
+const HOST_JOURNAL_FILES = ['0002_receipts.sql', '0003_comments_layout.sql'] as const;
+
+const hostJournalEntries = (): LedgerEntry[] => HOST_JOURNAL_FILES.map((filename) => ({
+  filename,
+  sql: readFileSync(new URL(`../v1/migrations/${filename}`, import.meta.url), 'utf8'),
+}));
+
+async function ensureCommentsHostMigrations(session: PgSession): Promise<void> {
+  await session.execute({
+    text: readFileSync(new URL('../v1/migrations/0001_ledger.sql', import.meta.url), 'utf8'),
+    values: [],
+  });
+  for (const statement of buildInstallStatements('pages_app', hostJournalEntries())) {
+    await session.execute({ text: statement, values: [] });
+  }
+}
+
 export async function applyCommentsMigrations(driver: InjectedPgDriver, deadlineMs = 30000): Promise<void> {
   const assets = await loadPgAssets({ comments: true });
   const history: PgHostHistory = {
@@ -56,6 +80,7 @@ export async function applyCommentsMigrations(driver: InjectedPgDriver, deadline
   const host = commentsHostIdentity();
   await driver.transaction({ isolation: 'serializable', readOnly: false, deadlineMs }, async (session) => {
     await session.execute({ text: `SELECT pg_advisory_xact_lock(hashtext('pages_app/pages_app'))`, values: [] });
+    await ensureCommentsHostMigrations(session);
     await applyPgMigrations(session, COMMENTS_LAYOUT, assets, history, host);
   });
 }
