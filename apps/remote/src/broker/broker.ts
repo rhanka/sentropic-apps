@@ -131,6 +131,8 @@ const offlineCatalogue = { rows: [], truncatedRows: 0 };
 interface Identity {
   generation: number;
   incarnation: string;
+  /** r4 §4.3.4: the share revision captured from the live catalogue row at open time. */
+  shareRevision?: string;
 }
 
 interface Cursor {
@@ -757,6 +759,19 @@ export class RemoteBroker {
   }
 
   /**
+   * r4 §4.3.4: the `shareRevision` of the live catalogue row naming exactly
+   * this `(sid, generation, incarnation)`, captured at authorization time so
+   * every forwarded session operation carries the current share revision.
+   */
+  #shareRevisionOf(
+    attachment: CatalogueAttachment, sid: string, generation: number | string, incarnation: string,
+  ): string | undefined {
+    const row = this.#readModel.read(attachment)?.rows.find((r) =>
+      r.sid === sid && String(r.generation ?? '') === String(generation) && (r.incarnation ?? '') === incarnation);
+    return row?.shareRevision;
+  }
+
+  /**
    * Opt-in lookup bound to the exact `(sid, generation, incarnation)` of the
    * live catalogue row (§4.3.4). A `sid` present under another incarnation or
    * generation is `stale`, never a match.
@@ -1085,7 +1100,11 @@ export class RemoteBroker {
       channel.browserReady = true;
     }
     if (resume) {
-      channel.identity = { generation: resume.generation, incarnation: resume.incarnation };
+      channel.identity = {
+        generation: resume.generation,
+        incarnation: resume.incarnation,
+        shareRevision: this.#shareRevisionOf(node.attachment, sid, resume.generation, resume.incarnation),
+      };
       channel.resume = { epoch: resume.epoch, lastAckedInSeq: resume.lastAckedInSeq };
     }
     browser.channels.set(ch, channel);
@@ -1175,7 +1194,11 @@ export class RemoteBroker {
       this.#remove(channel);
       return;
     }
-    channel.identity = { generation: record.generation, incarnation: record.incarnation };
+    channel.identity = {
+      generation: record.generation,
+      incarnation: record.incarnation,
+      shareRevision: this.#shareRevisionOf(channel.node.attachment, channel.sid, record.generation, record.incarnation),
+    };
     channel.epochFloor = Math.max(channel.epochFloor, record.controllerEpoch);
     channel.size = { ...record.size };
     mapping.opened = true;
@@ -1318,6 +1341,7 @@ export class RemoteBroker {
     }
     const terminal: TerminalTarget = {
       sid: channel.sid, generation: record.generation, incarnation: record.incarnation,
+      shareRevision: channel.identity?.shareRevision,
     };
     const optIn = evaluateOptIn(this.#optInOf(channel.node.attachment), terminal);
     if (!optIn.ok) {
@@ -1431,9 +1455,14 @@ export class RemoteBroker {
 
     if (!needsStepUp && this.#canMutate === undefined && !this.#durableAudit) {
       channel.acquireUntil = this.#clock.now() + graceMs;
+      const identity = channel.identity;
       const forward: Extract<TrunkFrame, { t: 'term.ctl' }> = {
-        t: 'term.ctl', ch: mapping.ch, sid: record.sid, generation: record.generation,
-        incarnation: record.incarnation, action: 'acquire',
+        t: 'term.ctl', ch: mapping.ch, sid: record.sid,
+        generation: identity?.generation ?? record.generation,
+        incarnation: identity?.incarnation ?? record.incarnation,
+        // r4 §4.3.4: the forwarded op carries the captured current share revision.
+        ...(identity?.shareRevision !== undefined ? { shareRevision: identity.shareRevision } : {}),
+        action: 'acquire',
         ...(leaseExpiresAtMs !== undefined ? { leaseExpiresAtMs } : {}),
       };
       this.#sendTrunk(mapping.link, forward);
@@ -1474,6 +1503,7 @@ export class RemoteBroker {
     if (!allowed) return { ok: false, reason: 'timebox-expired' };
     const optIn = evaluateOptIn(this.#optInOf(channel.node.attachment), {
       sid: channel.sid, generation: channel.identity?.generation ?? 0, incarnation: channel.identity?.incarnation ?? '',
+      shareRevision: channel.identity?.shareRevision,
     });
     if (!optIn.ok) return optIn;
     // Re-read the grant synchronously: if it was revoked during the audit wait,
@@ -1721,8 +1751,9 @@ export class RemoteBroker {
       t: 'term.ctl',
       ch: mapping.ch,
       sid: record.sid,
-      generation: record.generation,
-      incarnation: record.incarnation,
+      generation: channel.identity?.generation ?? record.generation,
+      incarnation: channel.identity?.incarnation ?? record.incarnation,
+      ...(channel.identity?.shareRevision !== undefined ? { shareRevision: channel.identity.shareRevision } : {}),
       action: 'acquire',
       leaseExpiresAtMs,
     });
@@ -1867,8 +1898,9 @@ export class RemoteBroker {
       t: 'term.in',
       ch: mapping.ch,
       sid: record.sid,
-      generation: record.generation,
-      incarnation: record.incarnation,
+      generation: channel.identity?.generation ?? record.generation,
+      incarnation: channel.identity?.incarnation ?? record.incarnation,
+      ...(channel.identity?.shareRevision !== undefined ? { shareRevision: channel.identity.shareRevision } : {}),
       epoch: record.epoch,
       inSeq: record.inSeq,
       ackThrough: record.ackThrough,
@@ -2024,6 +2056,7 @@ export class RemoteBroker {
       sid: channel.sid,
       generation: channel.identity?.generation ?? 0,
       incarnation: channel.identity?.incarnation ?? '',
+      shareRevision: channel.identity?.shareRevision,
     };
     const optIn = evaluateOptIn(this.#optInOf(channel.node.attachment), terminal);
     if (!optIn.ok) return optIn;
@@ -2094,7 +2127,17 @@ export class RemoteBroker {
       return;
     }
     const mapping = channel.mapping;
-    const outbound: Resize = { t: 'term.resize', ch: mapping.ch, sid: record.sid, cols: record.cols, rows: record.rows };
+    const outbound: Resize = {
+      t: 'term.resize', ch: mapping.ch, sid: record.sid, cols: record.cols, rows: record.rows,
+      // r4 §4.3.4: forwarded session operations carry the captured native identity.
+      ...(channel.identity !== undefined
+        ? {
+          generation: channel.identity.generation,
+          incarnation: channel.identity.incarnation,
+          ...(channel.identity.shareRevision !== undefined ? { shareRevision: channel.identity.shareRevision } : {}),
+        }
+        : {}),
+    };
     if (!this.#auditGate && !this.#canMutate) {
       channel.size = { cols: record.cols, rows: record.rows };
       this.#sendTrunk(mapping.link, outbound);
@@ -2132,8 +2175,9 @@ export class RemoteBroker {
       t: 'term.stop',
       ch: mapping.ch,
       sid: record.sid,
-      generation: record.generation,
-      incarnation: record.incarnation,
+      generation: channel.identity?.generation ?? record.generation,
+      incarnation: channel.identity?.incarnation ?? record.incarnation,
+      ...(channel.identity?.shareRevision !== undefined ? { shareRevision: channel.identity.shareRevision } : {}),
     };
     if (!this.#auditGate && !this.#canMutate) {
       this.#sendTrunk(mapping.link, outbound);

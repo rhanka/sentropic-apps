@@ -35,6 +35,13 @@ export interface CatalogueRow {
    */
   readonly generation?: number | string;
   readonly incarnation?: string;
+  /**
+   * r4 §4.3.4 — the fresh opaque `shareRevision` of the current opt-in
+   * (128-bit base64url, regenerated on each successful `h2a remote on`). An old
+   * queued frame, channel or lease carrying a previous revision is never valid
+   * again for this session incarnation.
+   */
+  readonly shareRevision?: string;
 }
 
 interface CatalogueEnvelope {
@@ -121,6 +128,7 @@ function copyRow(row: CatalogueRow): CatalogueRow {
     instanceStatus: row.instanceStatus,
     generation: row.generation,
     incarnation: row.incarnation,
+    shareRevision: row.shareRevision,
   });
 }
 

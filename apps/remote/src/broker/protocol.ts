@@ -39,6 +39,13 @@ interface ChannelAddress {
 interface TerminalAddress extends ChannelAddress {
   generation: number;
   incarnation: string;
+  /**
+   * r4 §4.3.4: the fresh opaque share revision of the current opt-in, captured
+   * by the broker from the live catalogue row at authorization time and carried
+   * on every forwarded session operation. On browser-originated records this
+   * field is never trusted — the broker always forwards its captured value.
+   */
+  shareRevision?: string;
 }
 
 export interface Credit {
@@ -123,6 +130,10 @@ export interface Resize extends ChannelAddress {
   t: 'term.resize';
   cols: number;
   rows: number;
+  /** r4 §4.3.4: forwarded resizes carry the captured native identity and share revision. */
+  generation?: number;
+  incarnation?: string;
+  shareRevision?: string;
 }
 export interface Stop extends TerminalAddress {
   t: 'term.stop';

@@ -115,12 +115,16 @@ export interface CatalogueRowState {
   readonly operable: boolean;
   readonly generation?: number | string;
   readonly incarnation?: string;
+  /** r4 §4.3.4: the fresh share revision of the current opt-in, when the agent reports one. */
+  readonly shareRevision?: string;
 }
 
 export interface TerminalTarget {
   readonly sid: string;
   readonly generation: number | string;
   readonly incarnation: string;
+  /** r4 §4.3.4: the broker-captured share revision; a stale one is `excluded`. */
+  readonly shareRevision?: string;
 }
 
 export type OptInLookup =
@@ -135,7 +139,9 @@ export type OptInResolver = (target: TerminalTarget) => OptInLookup;
  * The opt-in predicate: the exact `(sid, generation, incarnation)` must be
  * opted in and operable. A CLI restarted under the same `sid` (new incarnation)
  * or a restarted terminal host (new generation) is not shared until a new
- * `h2a remote on` (§4.3.4).
+ * `h2a remote on` (§4.3.4). r4: `SHARED` also requires the exact current
+ * `shareRevision` — a stale share authorization is `excluded` (wire), never
+ * `stale-incarnation`.
  */
 export function evaluateOptIn(resolve: OptInResolver, target: TerminalTarget): PredicateDecision {
   const lookup = resolve(target);
@@ -144,6 +150,10 @@ export function evaluateOptIn(resolve: OptInResolver, target: TerminalTarget): P
   if (!lookup.row.operable) return deny('not-opted-in');
   const sameGeneration = String(lookup.row.generation ?? '') === String(target.generation);
   if (!sameGeneration || (lookup.row.incarnation ?? '') !== target.incarnation) return deny('stale-incarnation');
+  if (lookup.row.shareRevision !== undefined && target.shareRevision !== undefined &&
+      lookup.row.shareRevision !== target.shareRevision) {
+    return deny('not-opted-in');
+  }
   return allow;
 }
 
