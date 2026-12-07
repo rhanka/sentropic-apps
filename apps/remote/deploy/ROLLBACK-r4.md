@@ -24,6 +24,21 @@ bypassing a gate; the absolute v1 expiry stays `2026-12-21T00:00:00Z`.
 - If neither mechanism is available and tested, shared-infrastructure
   activation is blocked.
 
+## Pre-apply capture set (before the first apply in each tier)
+
+Steps 4, 5 and 7 restore or compare "captured" state. That baseline must
+exist before rehearsal starts, or step 7 has nothing to compare against.
+Capture once per tier, store with the rehearsal transcript, and hash policy
+columns only — never secret values.
+
+| # | Artifact | What to capture | Storage | Hash rule |
+|---|----------|-----------------|---------|-----------|
+| 1 | Image digests | Resolved workload image digest per tier | Rehearsal transcript appendix | Digest string compare |
+| 2 | Client policy dump | Remote OAuth client policy rows for the exact tier client | Rehearsal transcript appendix | Hash of policy columns only, no secret values |
+| 3 | Sync configuration | Identity-sync configuration hash and suspension state | Rehearsal transcript appendix | Hash of configuration columns only, no secret values |
+| 4 | Policy list | Full OAuth client list with hashes to prove unrelated clients are unchanged | Rehearsal transcript appendix | Hash of policy columns only, no secret values |
+| 5 | DNS records | Authoritative and recursive answers for the tier host before cutover | Rehearsal transcript appendix | Exact record compare |
+
 ## Rollback sequence (r4 §3.6, seven units, in order)
 
 | # | Unit | stp-apps-side actions and evidence |
