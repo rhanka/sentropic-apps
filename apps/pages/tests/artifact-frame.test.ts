@@ -387,6 +387,30 @@ test('a resolved thread stays reachable at desktop width after reload', { timeou
   await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
 });
 
+test('a resolved thread stays reachable at phone width through the header button', { timeout: 90_000 }, async (t) => {
+  // 360 px witness for the header entry point: the anchored block is
+  // off-screen on a tall page, so no pin renders and the header button is
+  // the only entry point — the phone counterpart of the desktop leg above.
+  const { page } = await openCommentsProbe(t, {
+    anchor: 'aid', lifecycle: 'closed', tall: true, viewport: { width: 360, height: 800 } });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('button.st-review-pin').count(), 0);
+  await page.getByRole('button', { name: /Commentaires/ }).click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click();
+  const reopen = page.getByRole('button', { name: 'Reopen', exact: true }).first();
+  await reopen.waitFor({ timeout: 15_000 });
+  const answer = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return response.request().method() === 'POST' && url.pathname.endsWith('/lifecycle');
+  });
+  await reopen.click();
+  assert.equal((await answer).status(), 200);
+  await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
+});
+
 test('the header Commentaires button opens the comments panel', { timeout: 60_000 }, async (t) => {
   const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open' });
   const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
@@ -396,8 +420,10 @@ test('the header Commentaires button opens the comments panel', { timeout: 60_00
   await button.waitFor({ timeout: 15_000 });
   // One open thread: the DS badge carries the count into the button name.
   assert.match((await button.textContent()) ?? '', /1/);
+  assert.equal(await button.getAttribute('aria-expanded'), 'false');
   await button.click();
   await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  assert.equal(await button.getAttribute('aria-expanded'), 'true');
 
   const { page: plain } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', commentsEnabled: false });
   await plain.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' })

@@ -162,6 +162,8 @@ test('reader creates, displays, closes and reopens a thread on a published page 
 
     // Polish (c): resolve again and reload with the panel closed: the header
     // button still reaches the closed thread and reopens it at desktop width.
+    // This context runs the shell in English (openPagesBrowser defaults to
+    // locale 'en'), so the header reads "Comments", not « Commentaires ».
     answer = lifecycleAnswer('archive');
     await page.getByRole('button', { name: 'Resolve', exact: true }).first().click();
     assert.equal((await answer).status(), 200);
@@ -171,7 +173,7 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     await pin.waitFor({ timeout: 30_000 });
     assert.ok(!/orphan/i.test((await page.locator('.st-review-layer__sr-live').textContent()) ?? ''),
       'resolved thread announced as orphan after reload');
-    await page.getByRole('button', { name: /Commentaires/ }).click();
+    await page.getByRole('button', { name: /Comments/ }).click();
     await page.getByText('Great heading').waitFor({ timeout: 15_000 });
     await page.locator('button.st-review-panel__thread-card').first().click();
     answer = lifecycleAnswer('restore');
@@ -202,7 +204,7 @@ test('reader creates, displays, closes and reopens a thread on a published page 
     // Polish (d): the header button opens the same panel without a pin.
     await page.getByRole('button', { name: 'Close comments panel' }).click();
     assert.equal(await page.getByText('Second thought').count(), 0);
-    await page.getByRole('button', { name: /Commentaires/ }).click();
+    await page.getByRole('button', { name: /Comments/ }).click();
     await page.getByText('Second thought').waitFor({ timeout: 15_000 });
     await page.getByRole('button', { name: 'Close comments panel' }).click();
     assert.equal(await page.getByText('Second thought').count(), 0);
@@ -374,6 +376,8 @@ test('reader composer on a block without data-anchor-id shows a human label, not
     await frame.getByText('Plain block').click();
     const composer = page.getByRole('dialog', { name: 'Add comment' });
     await composer.getByRole('textbox').waitFor({ timeout: 15_000 });
-    await composer.getByText('Bloc sélectionné', { exact: true }).waitFor({ timeout: 15_000 });
+    // English shell locale (openPagesBrowser defaults to 'en'): the neutral
+    // anchor label reads "Selected block", not « Bloc sélectionné ».
+    await composer.getByText('Selected block', { exact: true }).waitFor({ timeout: 15_000 });
     assert.equal(await composer.getByText(/nth-of-type/).count(), 0);
   });
