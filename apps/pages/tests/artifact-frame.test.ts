@@ -33,7 +33,7 @@ const id = 'b0000000-0000-4000-8000-000000000001';
 const raw = `https://${id}.${rawBase}`;
 const attackerUrl = `${raw}/attacker.html`;
 
-async function openReviewPage(t: TestContext, inlineScript = '') {
+async function openReviewPage(t: TestContext, inlineScript = '', head = '') {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -60,7 +60,7 @@ async function openReviewPage(t: TestContext, inlineScript = '') {
     if (request.url() === attackerUrl) return route.fulfill({ contentType: 'text/html',
       body: await readFile(new URL('./fixtures/review/attacker.html', import.meta.url)) });
     if (origin === raw && pathname === '/index.html') return route.fulfill({ contentType: 'text/html', body:
-      `<h1 data-anchor-id="heading">Published page</h1>${inlineScript}<script defer src="/_reader/agent.js"></script>`,
+      `<head>${head}</head><h1 data-anchor-id="heading">Published page</h1>${inlineScript}<script defer src="/_reader/agent.js"></script>`,
       headers: { 'Content-Security-Policy': rawCsp(site) } });
     const response = await shell.render(pathname, id);
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
@@ -90,6 +90,52 @@ test('the visible review frame opens a composer and rebinds after navigation', {
   changeRelease();
   await Promise.all([page.waitForResponse(raw + '/index.html'), page.clock.fastForward(40_000)]);
   await pick();
+  assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture.').count(), 0);
+});
+
+test('a page whose meta CSP blocks the agent shows the comments-unavailable message', { timeout: 60_000 }, async (t) => {
+  const { page } = await openReviewPage(t, '',
+    `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`);
+  const frame = page.locator('iframe.published-page');
+  await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
+  const before = await frame.boundingBox();
+  await page.clock.fastForward(5_000);
+  await page.getByText('Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture.').waitFor();
+  const banner = page.locator('.reader-agent-missing');
+  assert.equal(await banner.count(), 1);
+  // The wrapper must win the cascade so the banner overlays the reader
+  // instead of entering the grid flow and shrinking the published page.
+  assert.equal(await banner.evaluate((element) => getComputedStyle(element).position), 'absolute');
+  const checkOverlay = async (frameBefore: { height: number } | null) => {
+    const readerBox = await page.locator('.reader').boundingBox();
+    const bannerBox = await banner.boundingBox();
+    const frameAfter = await frame.boundingBox();
+    assert.ok(readerBox && bannerBox && frameBefore && frameAfter);
+    assert.ok(bannerBox.y - readerBox.y < 64, `banner should sit near the reader top (offset ${bannerBox.y - readerBox.y}px)`);
+    assert.ok(Math.abs(frameAfter.height - frameBefore.height) <= 8,
+      `published frame height should not shrink (${frameBefore.height}px -> ${frameAfter.height}px)`);
+  };
+  await checkOverlay(before);
+  // Same overlay contract on a narrow phone viewport: the banner stays an
+  // overlay near the reader top and the published frame still fills the reader.
+  await page.setViewportSize({ width: 360, height: 800 });
+  assert.equal(await banner.evaluate((element) => getComputedStyle(element).position), 'absolute');
+  const phoneReader = await page.locator('.reader').boundingBox();
+  const phoneBanner = await banner.boundingBox();
+  const phoneFrame = await frame.boundingBox();
+  assert.ok(phoneReader && phoneBanner && phoneFrame);
+  assert.ok(phoneBanner.y - phoneReader.y < 64,
+    `banner should sit near the reader top on a phone viewport (offset ${phoneBanner.y - phoneReader.y}px)`);
+  // The comment layer always reserves space below the frame for its flow row
+  // (empty on a blocked page, but its margin still sizes the grid `auto` row).
+  // Read that reservation from the DOM instead of hard-coding its size.
+  const reserved = await page.locator('.reader-review .st-review-layer__flow').evaluate((element) => {
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return rect.height + (Number.parseFloat(style.marginTop) || 0) + (Number.parseFloat(style.marginBottom) || 0);
+  });
+  assert.ok(Math.abs(phoneFrame.height - (phoneReader.height - reserved)) <= 8,
+    `published frame should fill the reader minus the comment layer's reserved space (${phoneFrame.height}px vs ${phoneReader.height}px - ${reserved}px)`);
 });
 
 test('a same-realm ready and forged picks can only open an empty composer for an in-viewport anchor', { timeout: 60_000 }, async (t) => {

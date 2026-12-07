@@ -6,6 +6,7 @@
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
   import { controlReaderBridge } from './reader-bridge.ts';
+  import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
   let { gate = $bindable(), accountReady, onLegacyAccount, comments = [] }: {
@@ -25,6 +26,8 @@
   let error = $state('');
   let handleMessage: ((event: MessageEvent) => Promise<void>) | undefined;
   let renewal: ReturnType<typeof setTimeout> | undefined;
+  let agentMissing = $state(false);
+  const agentPresence = createReaderAgentPresence((missing) => { agentMissing = missing; });
   let disposed = false;
   const sandbox = 'allow-scripts allow-same-origin';
   const readerError = artifactId ? 'Impossible d’ouvrir la page.' : 'The reader could not open this page.';
@@ -36,6 +39,7 @@
     return () => {
       disposed = true;
       stopReview?.();
+      agentPresence.reset();
       clearTimeout(renewal);
       window.removeEventListener('message', onMessage);
     };
@@ -98,6 +102,7 @@
     stopReview = undefined;
     anchorSource = null;
     reviewAccess = undefined;
+    agentPresence.reset();
   }
 
   async function reviewLoaded(event: Event) {
@@ -105,9 +110,11 @@
     const access = gate;
     const id = access?.artifactId ?? artifactId;
     if (disposed || !reading || !access?.commentsEnabled || !id) return;
-    const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; });
+    const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; },
+      { onHandshake: () => agentPresence.noteHandshake() });
     if (!close) return;
     stopReview = close;
+    agentPresence.arm();
     try {
       const response = await fetch(`/api/comments/${id}/context`, { headers: { 'x-pages-release': access.releaseId } });
       if (!response.ok) return;
@@ -197,6 +204,9 @@
     {/key}
     {#if reading}
       {@const { targetOrigin } = gate}
+      {#if agentMissing && gate?.commentsEnabled}
+        <div class="reader-agent-missing"><Alert title="Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture." /></div>
+      {/if}
       {#snippet frame()}
         <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={targetOrigin + '/index.html'} {sandbox} allow="clipboard-write" onload={reviewLoaded}></iframe>
       {/snippet}

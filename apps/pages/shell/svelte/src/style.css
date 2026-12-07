@@ -171,13 +171,13 @@ p { margin: 0; }
   background: #fff;
 }
 .reader-review { display: grid; grid-template-rows: minmax(0, 1fr) auto; place-self: stretch; min-height: 0; }
-.reader-error, .header-feedback {
+.reader-error, .reader-agent-missing, .header-feedback {
   position: absolute;
   inset-inline: var(--st-spacing-4);
   justify-self: center;
   z-index: 1;
 }
-.reader-error { top: var(--st-spacing-4); }
+.reader-error, .reader-agent-missing { top: var(--st-spacing-4); }
 .reader-surface .header-feedback { bottom: var(--st-spacing-4); }
 .header-feedback { z-index: 31; }
 
