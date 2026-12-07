@@ -107,14 +107,13 @@ spec:
                 psql "$$migration_url" -v ON_ERROR_STOP=1 -q -f "$$script"
               done
 
-              # Both migrations ran above; fail closed unless the server-side
-              # objects they must have created are present.
-              if ! psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
-                  "select 1 from pg_tables where schemaname = 'remote' and table_name in ('step_up_jti', 'v1_control_state')" \
-                  | grep -q 1; then
-                printf 'server-branch step-up/control-state migration missing (feat/remote-monday-server)\n' >&2
-                exit 1
-              fi
+              # Both migrations ran above; fail closed unless BOTH server-side
+              # objects exist — a distinct count of two, never "at least one",
+              # so a half-applied migration cannot pass with misleading later
+              # permission errors.
+              present="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                  "select count(*) from pg_tables where schemaname = 'remote' and table_name in ('step_up_jti', 'v1_control_state')")"
+              [ "$$present" = "2" ] || { printf 'step-up/control-state migration incomplete: %s of 2 objects present\n' "$$present" >&2; exit 1; }
 
               # r4 D4: the corrected two-argument reconciliation function exists
               # and the obsolete one-argument overload is gone.

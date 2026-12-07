@@ -331,9 +331,13 @@ test('the migration Job is the single executable owner of both reviewed SQL file
   assert.ok(script.includes('/sql/audit-schema.sql'), 'the Job applies the audit schema');
   assert.ok(script.indexOf('/sql/step-up-schema.sql') < script.indexOf('/sql/audit-schema.sql'),
     'the step-up migration is applied before the audit schema');
-  // The Job fails closed when the server-side objects are missing.
+  // The Job fails closed when the server-side objects are missing, and the
+  // presence check requires a distinct count of two, not "at least one".
   assert.match(script, /step_up_jti/u);
   assert.match(script, /v1_control_state/u);
+  assert.match(script, /select count\(\*\) from pg_tables where schemaname = 'remote'/u);
+  assert.match(script, /\[ "\$\$present" = "2" \]/u);
+  assert.ok(!/\| grep -q 1/u.test(script), 'the presence check must not accept half the schema');
   // remote_audit_writer stays INSERT-only: the forbidden statements are
   // probed on the writer DSN, not on the app DSN.
   for (const statement of ['UPDATE audit.events', 'DELETE FROM audit.events', 'TRUNCATE audit.events', 'SELECT count(*) FROM audit.events']) {
