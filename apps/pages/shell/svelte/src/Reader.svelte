@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { get } from 'svelte/store';
-  import { Alert, Button, CommentLayer, type CommentLayerCreatePayload, type CommentLayerFrameSource } from '@sentropic/design-system-svelte';
+  import { Alert, Button, CommentLayer, Notification, type CommentLayerCreatePayload, type CommentLayerFrameSource } from '@sentropic/design-system-svelte';
   import type { ReviewComment } from '@sentropic/design-system-review-core';
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, siteLogin } from './api.ts';
@@ -45,6 +45,10 @@
   let renewal: ReturnType<typeof setTimeout> | undefined;
   let agentMissing = $state(false);
   const agentPresence = createReaderAgentPresence((missing) => { agentMissing = missing; });
+  // Dismissed banner stays dismissed for this page view: only a new gate
+  // (openRelease) clears it, never a re-arm within the same view.
+  let agentBannerDismissed = $state(false);
+  let frameKey = $state(0);
   let disposed = false;
   const sandbox = 'allow-scripts allow-same-origin';
   const readerError = artifactId ? 'Impossible d’ouvrir la page.' : 'The reader could not open this page.';
@@ -96,6 +100,7 @@
 
   function openRelease(id: string, access: ReaderGate) {
     resetReview();
+    agentBannerDismissed = false;
     handleMessage = controlReaderBridge(
       () => bridge,
       { artifactId: access.artifactId ?? id, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: access.channel ?? 'stable' },
@@ -231,6 +236,18 @@
     return writeComment(() => client ? client.setClosed(threadId, false) : missingClient(), 'reopen');
   }
 
+  function dismissAgentBanner() {
+    agentBannerDismissed = true;
+  }
+
+  function reloadPublishedFrame() {
+    // Reload only the published page frame: remounting it replays
+    // reviewLoaded, and arm() covers a load whose event never fires.
+    agentBannerDismissed = false;
+    frameKey += 1;
+    agentPresence.arm();
+  }
+
   async function reviewLoaded(event: Event) {
     resetReview();
     const access = gate;
@@ -338,14 +355,24 @@
     {/key}
     {#if reading}
       {@const { targetOrigin } = gate}
-      {#if agentMissing && gate?.commentsEnabled}
-        <div class="reader-agent-missing"><Alert title="Les commentaires ne sont pas disponibles sur cette page : elle bloque le script de lecture." /></div>
+      {#if agentMissing && gate?.commentsEnabled && !agentBannerDismissed}
+        <!-- Neutral copy: from the cross-origin parent a failed frame load and a CSP-blocked agent are indistinguishable. -->
+        <div class="reader-agent-missing"><Notification title="Les commentaires ne sont pas disponibles sur cette page." dismissible dismissLabel="Fermer" onDismiss={dismissAgentBanner}>
+          {#snippet actions()}
+            <Button variant="secondary" onclick={reloadPublishedFrame}>Recharger</Button>
+          {/snippet}
+        </Notification></div>
       {/if}
       {#snippet frame()}
-        <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={targetOrigin + '/index.html'} {sandbox} allow="clipboard-write" onload={reviewLoaded}></iframe>
+        {#key frameKey}
+          <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={targetOrigin + '/index.html'} {sandbox} allow="clipboard-write" onload={reviewLoaded}></iframe>
+        {/key}
       {/snippet}
       {#if gate.commentsEnabled}
-        {#if commentError}
+        {#if commentError && !agentMissing}
+          <!-- While the agent is missing the banner above already says comments
+            are unavailable (and stays authoritative through dismiss): a second
+            in-flow Alert would double the signal and shrink the published page. -->
           <Alert class="reader-error" tone="error" title={commentError}>
             {#if commentErrorSignIn}
               {#snippet actions()}
