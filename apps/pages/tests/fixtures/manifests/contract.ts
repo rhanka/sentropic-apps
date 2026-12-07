@@ -38,6 +38,8 @@ export const routes = {
     ['POST', '/admin/artifacts/takedown', 'pages-api'],
     ['POST', '/api/v1/mcp/apps/pages/tools', 'pages-api'],
     ['POST', '/api/v1/mcp/apps/pages', 'pages-api'],
+    ['GET', '/.well-known/oauth-protected-resource', 'pages-api'],
+    ['GET', '/.well-known/oauth-protected-resource/api/v1/mcp/apps/pages', 'pages-api'],
     ['POST', '/api/v1/mcp/apps/pages-other/tools', 404],
     ['POST', '/enrolment/v1/refresh', 'pages-api'],
     ['GET', trunk.path, 'pages-api'],
