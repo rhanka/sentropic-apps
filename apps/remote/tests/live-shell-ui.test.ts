@@ -131,7 +131,8 @@ test('should reconnect with bounded backoff, confirm Stop all, and build CSP-cle
   button(fixture.root, 'Confirm stop all').click();
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.ok(calls.some((call) => call.method === 'POST' && call.url === '/api/v1/kill' && call.credentials === 'same-origin'));
-  assert.match(fixture.root.textContent!, /Remote control stopped/i);
+  // The status line is derived from the three stop facts, not an absolute claim.
+  assert.match(fixture.root.textContent!, /Arrêt actif sur ce broker\. Arrêt enregistré\. Poste de travail confirmé\./);
   // The three kill facts render as separate lines, with the generation as a decimal string.
   const facts = [...fixture.root.querySelectorAll<HTMLElement>('.remote-kill-facts p')].map((p) => p.textContent);
   assert.ok(facts.includes('Arrêt actif sur ce broker.'));

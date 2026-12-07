@@ -12,7 +12,7 @@ import {
 } from '../catalogue/conn-state.ts';
 import type { RecoveryOp } from '../catalogue/conn-state.ts';
 import { action, confirmation } from '../session-controls/view.ts';
-import { KILL_PATH, killConfirmCopy, killFactCopy, readKillResult, revokeKeyLabel } from '../session-controls/kill.ts';
+import { KILL_PATH, killConfirmCopy, killFactCopy, killStatusCopy, killUnconfirmedCopy, readKillResult, revokeKeyLabel } from '../session-controls/kill.ts';
 import type { StopIfIncarnation } from '../session-controls/view.ts';
 import { createBrowserStepUpClient } from '../step-up/client.ts';
 import type { RecoveryChallenge, StepUpCeremony, StepUpClientPort, StepUpFlowOutcome } from '../step-up/port.ts';
@@ -182,7 +182,9 @@ export async function bootstrapRemoteShell(
       const result = readKillResult(await res.json().catch(() => null));
       renderKillFacts(result, revokeKey);
       pulse.textContent = 'Stopped';
-      status.textContent = 'Remote control stopped across all workstations.';
+      // r4 three stop facts: the status line is derived from the facts only; an unparseable
+      // 200 body is a failed, unconfirmed stop, never an announced one.
+      status.textContent = result ? killStatusCopy(result) : killUnconfirmedCopy;
     }, () => {
       killInFlight = false;
       if (!disposed && !signedOut) { stopAll.disabled = false; status.textContent = 'Stop all request failed'; }
@@ -279,9 +281,10 @@ export async function bootstrapRemoteShell(
       if (disposed || signedOut) return;
       if (!res.ok) { status.textContent = 'Stop all request failed'; return; }
       killed = true;
-      renderKillFacts(readKillResult(await res.json().catch(() => null)), revokeKey);
+      const result = readKillResult(await res.json().catch(() => null));
+      renderKillFacts(result, revokeKey);
       pulse.textContent = 'Stopped';
-      status.textContent = 'Remote control stopped across all workstations.';
+      status.textContent = result ? killStatusCopy(result) : killUnconfirmedCopy;
     }, () => {
       if (!disposed && !signedOut) status.textContent = 'Stop all request failed';
     });
@@ -364,14 +367,14 @@ export async function bootstrapRemoteShell(
       offerRecoveryFallback(currentRecoveryOp ?? 'reactivate');
       return;
     }
-    if (!ceremony.started) ceremony.start(challenge.startTicket, challenge.ticketExpiresAtMs);
+    if (!ceremony.started) ceremony.start(challenge.startTicket, challenge.ticketExpiresAtMs, challenge.expiresAtMs);
   }
 
   function onRecoverChallenge(challenge: RecoveryChallenge) {
     if (disposed || signedOut || !recoveryRequest) return;
     recoveryChallenge = challenge;
     if (recoveryCeremony && recoveryCeremony.popup && !recoveryCeremony.started) {
-      recoveryCeremony.start(challenge.startTicket, challenge.ticketExpiresAtMs);
+      recoveryCeremony.start(challenge.startTicket, challenge.ticketExpiresAtMs, challenge.expiresAtMs);
       status.textContent = stepUpMessages.inProgress;
     } else if (recoveryCeremony && recoveryCeremony.popup === null) {
       offerRecoveryFallback(currentRecoveryOp ?? 'reactivate');

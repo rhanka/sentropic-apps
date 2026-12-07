@@ -224,7 +224,24 @@ test('should render fenced, persisted and workstationAcked as three distinct fac
   assert.ok(facts.some((line) => line === "Génération d'état : 9007199254740993"), 'stateGeneration stays an exact decimal string');
   assert.match(h.fixture.root.textContent!, new RegExp(latchBannerCopy.persistedPending.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
     'a red banner while the stop is not yet persisted');
-  assert.match(h.fixture.root.textContent!, /Remote control stopped/i);
+  // The status line derives from the three facts: unpersisted stop is not announced as saved.
+  assert.match(h.fixture.root.textContent!, /Arrêt actif sur ce broker\. Arrêt pas encore enregistré\. Poste de travail confirmé\./);
+});
+
+test('should treat an unparseable 200 kill body as a failed, unconfirmed stop', async (t) => {
+  const h = harness({ killResponse: { status: 200, body: 'not-a-kill-result' } });
+  const shell = await mountShell(h);
+  t.after(async () => { shell.dispose(); await h.fixture.window.happyDOM.close(); });
+
+  button(h.fixture.root, 'Stop all remote control').click();
+  button(h.fixture.root, 'Confirm stop all').click();
+  await flush();
+  await flush();
+  assert.ok(h.calls.some((call) => call.url === '/api/v1/kill'), 'the kill was posted');
+  // No fact lines and no absolute claim: the stop is unconfirmed.
+  assert.equal(h.fixture.root.querySelector('.remote-kill-facts')!.hidden, true, 'no facts are rendered for an unparseable body');
+  assert.match(h.fixture.root.textContent!, /Arrêt non confirmé/);
+  assert.doesNotMatch(h.fixture.root.textContent!, /Remote control stopped/i);
 });
 
 test('should keep the unconfirmed stop facts distinct and never infer workstation ack from socket closure', async (t) => {

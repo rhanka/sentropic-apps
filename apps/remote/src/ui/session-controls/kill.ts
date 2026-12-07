@@ -42,7 +42,17 @@ export const killFactCopy = {
   ackedNo: 'Poste de travail non confirmé.',
 } as const;
 
+// The status line is derived from the three facts only — never an absolute claim.
+export function killStatusCopy(result: KillResult): string {
+  return killFactCopy.fenced + ' ' +
+    (result.persisted ? killFactCopy.persistedYes : killFactCopy.persistedNo) + ' ' +
+    (result.workstationAcked ? killFactCopy.ackedYes : killFactCopy.ackedNo);
+}
+
+// An unparseable 200 body is a failed, unconfirmed stop.
+export const killUnconfirmedCopy = 'Arrêt non confirmé : la réponse du service est illisible. Réessaie.';
+
 export const killConfirmCopy =
-  'Arrête l’accès distant et pose le verrou d’arrêt sur le poste. Les processus CLI locaux ' +
-  '(claude, codex, gemini) continuent de tourner sur ton poste.';
+  'Arrête l’accès distant et pose le verrou d’arrêt sur le poste. ' +
+  'Les processus locaux continuent de tourner sur ton poste.';
 export const revokeKeyLabel = 'Révoquer définitivement la clé du poste (à utiliser si elle est compromise)';
