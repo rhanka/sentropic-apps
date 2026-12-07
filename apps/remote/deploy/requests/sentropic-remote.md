@@ -42,6 +42,20 @@ Destination for conductor review `poc-k8s:requests/`. This draft is staged in
   browser-trusted `letsencrypt-prod` certificate in `remote-ingress-tls` before
   functional acceptance. The preprod route can target the named Service ahead of
   workload rollout. Keep the production route staged for RM-Q prod.
+- Required edge rules (the IngressRoute itself is owned by the k8s team; this
+  lot stages the complete required rule list here): for each tier host, exact-host
+  `websecure` rules to the `remote` Service on port 8080 for
+  ``Path(`/trunk/v1`)``, ``Path(`/ws/v1`)`` (both with the
+  `remote-trunk-no-compression` middleware), ``PathPrefix(`/auth/`)``,
+  ``Path(`/api/v1/kill`)``, ``Path(`/api/v1/reactivate`)``,
+  ``Path(`/api/v1/quarantine/recover`)``, ``PathPrefix(`/enrolment/v1/`)``, and
+  the browser shell entry ``Path(`/`)`` plus its assets
+  ``PathPrefix(`/assets/`)``. The specific mounts keep precedence over the
+  shell rules. Port 9090 and the private control-health path
+  (`/healthz/control`) stay unrouted: the admin listener is kubelet-local
+  only. Without the two recovery endpoints and the shell rules, the owner UI
+  gets an edge 404 and post-kill recovery through the public host is
+  impossible.
 - Record the verified Traefik load-balancer IPv4 and the authorized zone
   operator in the receipt. The cutover uses DNS-only Cloudflare A records with
   TTL 300. Record the prior target or absence, then verify authoritative and

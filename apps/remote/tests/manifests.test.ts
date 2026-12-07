@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -196,6 +196,26 @@ test('base holds the host-neutral IngressRoute, middleware and workload sources'
   }
   assert.ok(JSON.stringify(read('base/ingress.yaml')).includes('Host(`remote.invalid`)'), 'base routes stay host-neutral');
   assert.deepEqual(read('base/middleware.yaml').spec?.headers?.customRequestHeaders, { 'Sec-WebSocket-Extensions': '' });
+});
+
+test('the platform request stages the complete required edge rule list for the k8s team', () => {
+  // The IngressRoute itself is owned by the k8s team, so this lot stages the
+  // required rules in the platform request instead of editing the route
+  // object: the recovery endpoints and the browser shell must not 404 at the
+  // edge once the candidate is behind the manifests.
+  const requestDir = new URL('../deploy/requests/', import.meta.url);
+  const requests = readdirSync(requestDir);
+  assert.equal(requests.length, 1, 'exactly one platform request is staged');
+  const request = readFileSync(new URL(requests[0], requestDir), 'utf8');
+  for (const path of ['/trunk/v1', '/ws/v1', '/auth/', '/api/v1/kill',
+    '/api/v1/reactivate', '/api/v1/quarantine/recover', '/enrolment/v1/']) {
+    assert.ok(request.includes('`' + path + '`'), 'the request must stage an exact-host rule for ' + path);
+  }
+  assert.ok(request.includes('Path(`/`)'), 'the request must stage the browser shell entry');
+  assert.ok(request.includes('PathPrefix(`/assets/`)'), 'the request must stage the shell asset paths');
+  assert.ok(request.includes('remote-trunk-no-compression'), 'the stream mounts keep the no-compression middleware');
+  assert.ok(/Service on port 8080/u.test(request), 'every rule targets the Service on 8080');
+  assert.ok(/9090/.test(request) && /unrouted/u.test(request), 'the request keeps 9090 and the control-health path unrouted');
 });
 
 test('the migration Job is the single executable owner of both reviewed SQL files', () => {
