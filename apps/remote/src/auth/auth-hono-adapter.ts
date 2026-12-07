@@ -2,8 +2,8 @@ import type { StepUpBinding, StepUpPurpose } from '../ports/remote.ts';
 import { passkeyFreshAcr } from '../ports/remote.ts';
 
 /**
- * Local adapter for the `@sentropic/auth-hono` 0.19.0 r3 names (PR #1148,
- * unpublished). The server codes against these exact names and nothing else:
+ * Local adapter for the `@sentropic/auth-hono` 0.19.0 names. The server codes
+ * against these exact names and nothing else:
  *
  * - `beginStepUp(request, { purpose, targetId, returnTo })` starts the step-up
  *   server-side and answers the `303` to the IdP plus the step-up cookie;
@@ -15,11 +15,11 @@ import { passkeyFreshAcr } from '../ports/remote.ts';
  * - `revokeStepUpAuthorizations(...)` is called by kill, key revocation and
  *   `h2a remote off`.
  *
- * TODO(auth-hono-0.19.0): when 0.19.0 is published, replace this module's
- * re-exports with
- * `export { beginStepUp, PASSKEY_FRESH_ACR, revokeStepUpAuthorizations } from '@sentropic/auth-hono/site-login'`
- * and delete the stub. Until then the stub fails closed: it starts no ceremony
- * and records every revocation call instead of dropping it silently.
+ * The production backends live in `./site-login-live.ts` and are built on the
+ * pinned package at the composition root (`useLiveAuth`). This module's stub
+ * stays for tests: it starts no ceremony and records every revocation call
+ * instead of dropping it silently, so any non-live composition keeps `/readyz`
+ * red.
  */
 
 /** The only `acr` accepted at login and at step-up (§2.4, SAT-03). */
@@ -58,9 +58,10 @@ export interface StubStepUpCeremonyBackendOptions {
 }
 
 /**
- * Typed fail-closed stub standing in for the unpublished package: it never
+ * Typed fail-closed stub used by tests and any non-live composition: it never
  * starts a ceremony (503, and the placeholder backend keeps `/readyz` red
- * anyway) and records every revocation call.
+ * anyway) and records every revocation call. Production uses the live
+ * ceremony backend from `./site-login-live.ts`.
  */
 export function createStubStepUpCeremonyBackend(
   options: StubStepUpCeremonyBackendOptions = {},
@@ -68,16 +69,12 @@ export function createStubStepUpCeremonyBackend(
   return {
     initiation: stepUpInitiation,
     async beginStepUp() {
-      // TODO(auth-hono-0.19.0): the real beginStepUp answers
-      // `303` to `${issuer}/api/v1/auth/oauth/authorize?...&prompt=login` plus
-      // `Set-Cookie: __Host-remote_session_stepup`.
       return new Response(JSON.stringify({ ok: false, code: 'step_up_backend_unavailable' }), {
         status: 503,
         headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
       });
     },
     async revokeStepUpAuthorizations(siteSessionId, binding) {
-      // TODO(auth-hono-0.19.0): forward to the library's revokeStepUpAuthorizations.
       options.onRevoke?.(siteSessionId, binding);
     },
   };
