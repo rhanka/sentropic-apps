@@ -197,11 +197,11 @@ export function openPagesComments<Actor>(
       return run(runtime, grant);
     };
     try {
-      // PR #53 B1 / R2-M1: the lifecycle chain read runs inside the same
-      // fault contract as every other tail — `invalid-request` answers 400,
-      // anything else 503 with the structured log line — instead of leaking
-      // 500 `internal_error` through the app router on forged cursors, bad
-      // limits, or a storage outage mid-read.
+      // PR #53 B1 / R2-M1 / R3-M1: the lifecycle chain read runs inside the
+      // same fault contract as every other tail — client faults answer
+      // 400/403, only genuine storage/grant outages 503 with the structured
+      // log line — instead of leaking 500 `internal_error` through the app
+      // router on forged cursors, bad limits, or a storage outage mid-read.
       if (lifecycleRead) {
         const [, threadId] = lifecycleRead;
         const params = new URLSearchParams(query);
@@ -281,13 +281,29 @@ export function openPagesComments<Actor>(
       const request = new Request(origin + tail + query, { method: req.method, headers, body });
       return await withGrant(capability, (runtime, grant) => runtime.fetch(grant, request)) ?? Response.json({ code: 'denied' }, { status: 403 });
     } catch (error) {
+      // R3-M1: this tail calls module.services directly, bypassing the
+      // canonical router's HTTP boundary, so it mirrors that boundary's
+      // split here (comments/http-boundary.js): `invalid-command` — the
+      // code the storage page reader and the read bounds check actually
+      // throw (StorageInvalidCommandError re-thrown as
+      // CanonicalCommandError) — answers 400 like `invalid-request`, and
+      // `denied` — thrown by services.targets for a sibling page's thread
+      // before the handler's own 403 branches run — answers 403. Matched
+      // on the error code (and class for SyntaxError), never on message
+      // strings. Only real storage/grant outages reach 503, and only a
+      // 503 is logged, so hand-crafted requests can no longer mint
+      // `comments_route_error` lines at will.
       const code = (error as { code?: string } | null)?.code;
-      if (code !== 'invalid-request') {
-        // Structured cause only — error class and code, never messages, bodies,
-        // tokens or user data — so a 503 stays diagnosable from the pod logs.
-        console.error(JSON.stringify({ event: 'comments_route_error', errorClass: error instanceof Error ? error.constructor.name : typeof error, errorCode: code ?? null }));
+      if (code === 'denied') return Response.json({ code: 'denied' }, { status: 403 });
+      if (code === 'invalid-request' || code === 'invalid-command' || error instanceof SyntaxError ||
+        (typeof (error as { name?: unknown })?.name === 'string' &&
+          (error as { name: string }).name.endsWith('ValidationError'))) {
+        return invalid();
       }
-      return code === 'invalid-request' ? invalid() : commentsUnavailable();
+      // Structured cause only — error class and code, never messages, bodies,
+      // tokens or user data — so a 503 stays diagnosable from the pod logs.
+      console.error(JSON.stringify({ event: 'comments_route_error', errorClass: error instanceof Error ? error.constructor.name : typeof error, errorCode: code ?? null }));
+      return commentsUnavailable();
     }
   }
 }
