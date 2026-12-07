@@ -128,13 +128,17 @@ spec:
                 "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'audit' and p.proname = 'reconcile_unmatched_intents' and pg_get_function_identity_arguments(p.oid) = 'bigint'")"
               [ "$$one_arg" = "0" ] || { printf 'obsolete one-argument reconciler still exists\n' >&2; exit 1; }
 
-              # r4 D4: no PUBLIC EXECUTE remains on either maintenance function
-              # (grantee 0 is PUBLIC in aclexplode). The unrelated-role denial
-              # is proven by this ACL check together with the writer probes
-              # below: real connections, no mocks.
+              # r4 D4: no effective EXECUTE for PUBLIC or an unrelated role on
+              # either maintenance function. A never-materialized ACL keeps the
+              # database default of execute-for-all while an explicit-entry
+              # count reads zero, so test the effective privilege: a null proacl
+              # means the default still applies, grantee 0 is PUBLIC, and
+              # has_function_privilege covers the writer (an unrelated role)
+              # including defaults. The writer connection probes below backstop
+              # the real denial.
               leaks="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
-                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace cross join lateral aclexplode(p.proacl) a where n.nspname in ('audit', 'remote') and p.proname in ('reconcile_unmatched_intents', 'remote_purge_expired_stepup_jtis') and a.grantee = 0")"
-              [ "$$leaks" = "0" ] || { printf 'PUBLIC still holds EXECUTE on a maintenance function\n' >&2; exit 1; }
+                "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname in ('audit', 'remote') and p.proname in ('reconcile_unmatched_intents', 'remote_purge_expired_stepup_jtis') and (p.proacl is null or exists (select 1 from aclexplode(p.proacl) a where a.grantee = 0) or has_function_privilege('remote_audit_writer', p.oid, 'EXECUTE'))")"
+              [ "$$leaks" = "0" ] || { printf 'a maintenance function is still executable by PUBLIC or an unrelated role\n' >&2; exit 1; }
 
               # r4 D4: the migration touches zero Pages objects — no table in
               # `public` is owned by a Remote/audit role.

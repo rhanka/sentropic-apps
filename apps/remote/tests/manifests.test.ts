@@ -361,8 +361,13 @@ test('the migration Job proves the r4 D4 privilege matrix and the reconciliation
   assert.match(script, /'bigint, text'/u);
   assert.match(script, /'bigint'/u);
   assert.match(script, /obsolete one-argument reconciler still exists/u);
-  // No PUBLIC EXECUTE remains on either maintenance function (grantee 0).
-  assert.match(script, /a\.grantee = 0/u);
+  // No effective EXECUTE for PUBLIC or an unrelated role on either
+  // maintenance function: a null proacl keeps the execute-for-all default, so
+  // the check must test effective privilege, not only explicit ACL entries.
+  assert.match(script, /p\.proacl is null/u);
+  assert.match(script, /aclexplode\(p\.proacl\) a where a\.grantee = 0/u);
+  assert.match(script, /has_function_privilege\('remote_audit_writer', p\.oid, 'EXECUTE'\)/u);
+  assert.ok(!/cross join lateral aclexplode/u.test(script), 'the leak check must not count explicit ACL entries only');
   assert.match(script, /reconcile_unmatched_intents/u);
   assert.match(script, /remote_purge_expired_stepup_jtis/u);
   // Zero Pages objects: no public-schema table owned by a Remote/audit role.
