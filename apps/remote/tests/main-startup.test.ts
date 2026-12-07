@@ -630,3 +630,90 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
     'zero new acquire forwarded after the audit-unavailable transition',
   );
 });
+
+test('r4 §3.5 D6: /healthz/control carries the full r4 control-plane fields (decimal-string generations) and the clean-stop marker is forbidden while a restriction is unpersisted', async (t) => {
+  const clock = new Clock();
+  clock.advance(nowMs);
+  const okPool = {
+    query: (async (sql: string) => {
+      if (sql === stepUpJtiSchemaCheckSql) return { rows: [{ exists: true }], rowCount: 1 };
+      return { rows: [{ '?column?': 1 }], rowCount: 1 };
+    }) as never,
+  };
+  const auditSink = new AuditPgSink<BrokerReceipt>({ now: () => clock.now(), pool: okPool });
+  const jtiStore = new PgStepUpJtiStore({ now: () => clock.now(), pool: okPool });
+  const config = readMondayServerConfig(mondayEnv(), {
+    readCredential: readFakeCredential,
+    now: () => clock.now(),
+  });
+
+  let cleanMarkers = 0;
+  const spiedGeneration = (): BrokerGeneration => {
+    const inner = fakeClaimedBrokerGeneration(clock);
+    return {
+      ...inner,
+      markCleanStop: async () => {
+        cleanMarkers += 1;
+        return true;
+      },
+    };
+  };
+  const qualifiedClock = {
+    sample: () => ({ bootTimeMs: 1_000, utcMs: clock.now(), utcErrorBoundMs: 10 }),
+  };
+  const makeRuntime = (controlStateStore: InMemoryControlStateStore) => createMondayRemoteRuntime(config, {
+    readCredential: readFakeCredential,
+    clock,
+    siteLoginBackend: readySiteLoginBackend,
+    stepUpProofSource: readyProofSource,
+    auditSink,
+    stepUpJtiStore: jtiStore,
+    controlStateStore,
+    brokerGeneration: spiedGeneration(),
+    qualifiedClock,
+    host: '127.0.0.1',
+  });
+
+  // 1. A claimed, barrier-complete generation: /healthz/control reports every
+  //    r4 field, with all generations as canonical decimal strings.
+  const store1 = new InMemoryControlStateStore({ now: () => clock.now() });
+  const runtime1 = makeRuntime(store1);
+  t.after(() => runtime1.stop());
+  const ports1 = await runtime1.start();
+  const control = await (await fetch(`http://127.0.0.1:${ports1.healthPort}/healthz/control`)).json() as Record<string, unknown>;
+  assert.equal(control.pg, true);
+  assert.equal(control.audit, true);
+  assert.equal(control.clockQualified, true);
+  assert.equal(typeof control.brokerGenerationConfirmedAgeMs, 'number');
+  assert.equal(control.brokerGeneration, '1', 'brokerGeneration is a decimal string');
+  assert.equal(typeof control.stateGeneration, 'string', 'stateGeneration is a decimal string');
+  assert.equal(typeof control.fencedThroughGeneration, 'string', 'fencedThroughGeneration is a decimal string');
+  assert.equal(control.brokerFencePending, false);
+  assert.deepEqual(control.latches, []);
+  assert.equal(control.pendingRestrictive, false);
+  assert.equal(control.runState, 'running');
+  assert.equal(control.superseded, false);
+
+  // 2. Clean drain with zero pending restriction writes the marker exactly once.
+  const stopping1 = runtime1.stop();
+  clock.advance(5_000);
+  await stopping1;
+  assert.equal(cleanMarkers, 1, 'a clean drain writes the conditional clean-stop marker');
+
+  // 3. A pending/unpersisted restrictive transition forbids the marker: the
+  //    replacement must start locked (fail-closed), never clean.
+  const store2 = new InMemoryControlStateStore({ now: () => clock.now() });
+  store2.setDbAvailable(false);
+  await store2.restrict('killed', { reason: 'owner-kill' });
+  assert.equal(store2.pendingRestrictive(), true);
+  const runtime2 = makeRuntime(store2);
+  t.after(() => runtime2.stop());
+  const ports2 = await runtime2.start();
+  const control2 = await (await fetch(`http://127.0.0.1:${ports2.healthPort}/healthz/control`)).json() as Record<string, unknown>;
+  assert.deepEqual(control2.latches, ['killed']);
+  assert.equal(control2.pendingRestrictive, true);
+  const stopping2 = runtime2.stop();
+  clock.advance(5_000);
+  await stopping2;
+  assert.equal(cleanMarkers, 1, 'no clean-stop marker while restrictive persistence is pending or ambiguous');
+});
