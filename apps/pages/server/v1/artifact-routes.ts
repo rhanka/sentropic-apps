@@ -6,7 +6,7 @@ import { userKeyFor } from '../adapters/s3.ts';
 import type { SiteActor } from '../ports.ts';
 import type { createPagesArtifactApplication } from './artifact-application.ts';
 import { deleteConfirmationPath } from './delete-confirmation.ts';
-import { pagesMcpActor } from './mcp-auth.ts';
+import { verifyPagesMcpActor } from './mcp-auth.ts';
 
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const uploadPath = new RegExp(`^/api/v1/artifacts/upload/(${uuid})(/exchange|/files|/files/(${uuid})/commit)?$`);
@@ -191,7 +191,7 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = fa
     if (path === pagesMcpPath && mcpAuth) {
       let actor: Actor;
       try {
-        actor = pagesMcpActor(await mcpAuth.verify(request));
+        actor = await verifyPagesMcpActor(mcpAuth, request);
       } catch (challengeError) {
         return mcpAuth.challenge(challengeError);
       }

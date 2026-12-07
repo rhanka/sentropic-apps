@@ -1,5 +1,6 @@
-import { createMcpAuth, type McpAuth, type McpAuthContext } from '@sentropic/mcp-auth';
+import { createMcpAuth, McpAuthError, type McpAuth, type McpAuthContext } from '@sentropic/mcp-auth';
 import { fromRemoteJwks, type TokenKeySource } from '@sentropic/oauth-verify';
+import { decodeProtectedHeader } from 'jose';
 import { ARTIFACT_READ_SCOPE, ARTIFACT_WRITE_SCOPE, type ArtifactActor } from '../ports.ts';
 
 // The two scopes the Pages MCP resource server recognizes. They are the same
@@ -47,6 +48,33 @@ export function createPagesMcpAuth({ siteOrigin, oidcIssuer, env = {}, keySource
     ...(source ? { keySource: source } : {}),
   });
   return { mcp, resource, issuer };
+}
+
+// Verify a Pages MCP request and map the claims onto the artifact actor.
+// Besides the kit checks (signature, iss, aud), the Pages layer requires a
+// numeric exp in the future and a non-empty sub, and pins the token algorithm
+// to the issuer's EdDSA — the same posture as the site bearer path in
+// server/adapters/oidc.ts. Failures throw McpAuthError so the caller answers
+// 401 with the RFC 9728 WWW-Authenticate challenge.
+export async function verifyPagesMcpActor(mcp: McpAuth, request: Request): Promise<ArtifactActor> {
+  const auth = await mcp.verify(request);
+  const token = /^Bearer\s+(.+)$/iu.exec(request.headers.get('authorization') ?? '')?.[1] ?? '';
+  let alg: string | undefined;
+  try {
+    alg = decodeProtectedHeader(token).alg;
+  } catch {
+    throw new McpAuthError(401, 'invalid_token', 'Access token header is invalid.');
+  }
+  if (alg !== 'EdDSA') throw new McpAuthError(401, 'invalid_token', 'Unsupported token algorithm.');
+  const exp = auth.claims.exp as unknown;
+  if (typeof exp !== 'number' || !Number.isFinite(exp) || exp <= Date.now() / 1000) {
+    throw new McpAuthError(401, 'invalid_token', 'Token exp must be a number in the future.');
+  }
+  if (typeof auth.sub !== 'string' || !auth.sub ||
+      typeof auth.claims.sub !== 'string' || !auth.claims.sub) {
+    throw new McpAuthError(401, 'invalid_token', 'Token sub is required.');
+  }
+  return pagesMcpActor(auth);
 }
 
 // Map verified MCP claims onto the artifact actor the tool executor gates on.
