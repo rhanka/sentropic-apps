@@ -832,7 +832,10 @@ test('the audit owner holds exactly SELECT plus UPDATE on the inert lock column 
       table_insert: boolean;
       table_delete: boolean;
     }>(
-      `select (select array_agg(privilege_type order by privilege_type)
+      // information_schema columns are domains over varchar; the cast makes the
+      // aggregate a real text[] that node-postgres parses into ['SELECT'], not the
+      // raw '{SELECT}' literal of an array OID it has no parser for.
+      `select (select array_agg(privilege_type::text order by privilege_type::text)
                  from information_schema.role_table_grants
                 where table_schema = 'remote' and table_name = 'v1_control_state'
                   and grantee = 'audit_owner') as table_privileges,
