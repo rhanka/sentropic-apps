@@ -103,6 +103,12 @@ p { margin: 0; }
    the shell-wide 2.75rem touch target so it matches the 2.25rem header
    controls beside it. */
 .pages-chrome .st-appChrome__extraSelectors .st-button { min-height: 2.25rem; }
+/* Icon-first comments entry: the text label never wraps mid-word at any
+   width (the shell body allows anywhere-wrapping). */
+.pages-chrome .st-appChrome__extraSelectors .comments-button {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
 .pages-chrome .st-appHeader__nav--center { max-width: calc(100% - 30rem); }
 .pages-chrome .st-appChrome__navLink {
   display: block;
@@ -135,6 +141,16 @@ p { margin: 0; }
   /* The language control keeps its globe icon and accessible name; the code and chevron go. */
   .pages-chrome .st-appChrome__localeWrap > button > span,
   .pages-chrome .st-appChrome__localeWrap > button > .st-appChrome__chevron { display: none; }
+  /* The comments entry collapses to icon + badge at this same narrow-header
+     breakpoint — where the bar becomes a grid and brand copy and locale
+     already collapse — so no width between phones and 52rem shows the label
+     and retakes the title column. The button keeps its height and its
+     accessible name carries the count. */
+  .pages-chrome .comments-button .comments-label { display: none; }
+  /* Share leaves the bar below this breakpoint: the same action lives in the
+     header overflow menu, so the standalone text control hides even before
+     the narrow-header state applies and can never squeeze the title. */
+  .pages-chrome .share-button { display: none; }
 }
 
 @media (max-width: 25rem) {
