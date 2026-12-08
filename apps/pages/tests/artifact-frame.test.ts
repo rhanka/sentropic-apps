@@ -842,10 +842,13 @@ test('the publish dialog returns focus to the page actions trigger', { timeout: 
 });
 
 // Home listing probe: the site shell at `/` for an approved account. The
-// route fallback serves the shell exactly like the reader probes.
+// route fallback renders the shell without a page id on purpose: passing the
+// reader id sets data-mode=artifact and mounts the reader instead of the
+// home listing, so no page card ever appears.
 async function openPagesHomeProbe(t: TestContext, options: {
   artifacts?: boolean;
   admin?: boolean;
+  browserUpload?: boolean;
   viewport?: { width: number; height: number };
 }) {
   const browser = await chromium.launch(await browserOptions(t));
@@ -859,7 +862,8 @@ async function openPagesHomeProbe(t: TestContext, options: {
     const request = route.request();
     const { pathname } = new URL(request.url());
     if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', email: 'camille@example.test', approved: true,
-      admin: options.admin ?? false, ...(options.artifacts ? { artifacts: true } : {}) } });
+      admin: options.admin ?? false, ...(options.artifacts ? { artifacts: true } : {}),
+      ...(options.browserUpload ? { browserUpload: true } : {}) } });
     if (pathname === '/api/pages') return route.fulfill({ json: [entry] });
     if (pathname === '/admin/pages') return route.fulfill({ json: [entry] });
     if (pathname === '/api/artifacts_list') return route.fulfill({ json: [entry] });
@@ -867,7 +871,7 @@ async function openPagesHomeProbe(t: TestContext, options: {
       return route.fulfill({ json: { output: { currentReleaseId: id, versions: [], nextCursor: null } } });
     }
     if (pathname === '/api/artifacts_list_access') return route.fulfill({ json: [] });
-    const response = await shell.render(pathname, id);
+    const response = await shell.render(pathname);
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
   });
   await page.goto(site);
@@ -934,6 +938,31 @@ test('the home manage-access dialog returns focus to its card button', { timeout
     assert.equal(await button.evaluate((element) => element === document.activeElement), true,
       `focus did not return to the manage-access button (${escape ? 'Escape' : 'close button'})`);
   };
+  await page.setViewportSize({ width: 414, height: 640 });
+  await close(true);
+  await close(false);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await close(true);
+  await close(false);
+});
+
+test('the home upload-files dialog returns focus to its opener', { timeout: 120_000 }, async (t) => {
+  const { page } = await openPagesHomeProbe(t, { artifacts: true, browserUpload: true });
+  const dialog = page.getByRole('dialog', { name: 'Publier une page' });
+  const button = page.getByRole('button', { name: 'Envoyer des fichiers séparés', exact: true });
+  const close = async (escape: boolean) => {
+    await button.click();
+    await dialog.waitFor({ timeout: 15_000 });
+    if (escape) await page.keyboard.press('Escape');
+    else await dialog.getByRole('button', { name: 'Fermer', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+    assert.equal(await button.evaluate((element) => element === document.activeElement), true,
+      `focus did not return to the upload-files button (${escape ? 'Escape' : 'close button'})`);
+  };
+  await page.setViewportSize({ width: 414, height: 640 });
+  await close(true);
+  await close(false);
+  await page.setViewportSize({ width: 1440, height: 900 });
   await close(true);
   await close(false);
 });
