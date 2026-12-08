@@ -48,10 +48,41 @@ test('should POST each receipt as JSON with the bearer credential', async () => 
   const request = requests[0];
   assert.equal(request.method, 'POST');
   assert.equal(request.url, appendUrl);
+  assert.equal(request.redirect, 'error', 'a redirect must not re-target the append');
   assert.equal(request.headers.get('content-type'), 'application/json');
   assert.equal(request.headers.get('authorization'), 'Bearer ' + credential);
   assert.deepEqual(await request.json(), { event: 'control-granted', count: 2 });
 });
+
+test('should fence readiness after a failed append until a later append succeeds', async () => {
+  let fail = true;
+  const { instance } = sink(async () => {
+    if (fail) return new Response(null, { status: 503 });
+    return new Response(null, { status: 204 });
+  });
+  assert.equal(instance.isReady(), true);
+  await assert.rejects(instance.append({ event: 'released', count: 1 }), /append was refused/u);
+  assert.equal(instance.isReady(), false, 'a failed append must fence readiness');
+  fail = false;
+  await instance.append({ event: 'released', count: 1 });
+  assert.equal(instance.isReady(), true, 'a later success restores readiness');
+});
+
+test('should fail closed on an unusable url or empty credential', async () => {
+  for (const url of ['not-a-url', '/relative', '', 'https://', 'http://audit.example.org/receipts']) {
+    assert.throws(() => new AuditHttpSink<BrokerReceipt>({ url, credential }),
+      (error: unknown) => error instanceof Error && expectNoLeakOk(error, url), url);
+  }
+  assert.throws(() => new AuditHttpSink<BrokerReceipt>({ url: appendUrl, credential: '' }),
+    /canonical HTTPS url and credential/u);
+});
+
+function expectNoLeakOk(error: Error, url: string): boolean {
+  assert.equal(error.message, 'Remote audit sink requires a canonical HTTPS url and credential');
+  assert.ok(!error.message.includes(credential));
+  if (url) assert.ok(!error.message.includes(url));
+  return true;
+}
 
 test('should reject a non-2xx response without exposing the target or credential', async () => {
   for (const status of [400, 401, 403, 409, 429, 500, 503]) {
@@ -111,26 +142,21 @@ test('should report audit-unavailable through BrokerAudit when an append is refu
   assert.deepEqual(events, ['browser-connected', 'audit-unavailable']);
 });
 
-test('should reject an invalid url with the sanitized error, not the TypeError', async () => {
-  // `new Request` throws a TypeError quoting the url; the sink must not forward it.
-  // A url with a space is normalized by the WHATWG parser, so it is not invalid.
+test('should reject an invalid url at construction, not the TypeError', async () => {
+  // An unusable url fails closed at construction with a fixed message, before
+  // `new Request` could quote the url in a TypeError.
   for (const url of ['not-a-url', '/relative', '', 'https://']) {
     const requests: Request[] = [];
-    const instance = new AuditHttpSink<BrokerReceipt>({
+    assert.throws(() => new AuditHttpSink<BrokerReceipt>({
       url,
       credential,
       fetch: async (request) => {
         requests.push(request);
         return new Response(null, { status: 204 });
       },
-    });
-    await assert.rejects(instance.append({ event: 'released', count: 1 }), (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.equal(error.message, 'Remote audit append failed');
-      assert.ok(!(error as { cause?: unknown }).cause, 'the TypeError must not be attached as a cause');
-      expectNoLeak(error.message);
-      return true;
-    });
+    }), (error: unknown) => error instanceof Error
+      && error.message === 'Remote audit sink requires a canonical HTTPS url and credential'
+      && !(error as { cause?: unknown }).cause);
     assert.equal(requests.length, 0, 'an invalid url must not reach the transport');
   }
 });

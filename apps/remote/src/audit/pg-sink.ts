@@ -5,6 +5,14 @@ import type { AuditSinkPort } from '../ports/remote.ts';
 export const auditInsertSql =
   'insert into audit.events (event, count, payload) values ($1, $2, $3)';
 
+/**
+ * Readiness must prove append capability, not connectivity: `select 1` stays
+ * green after an INSERT revocation, a schema USAGE loss, or a dropped table.
+ * `has_table_privilege` returns false in each of those cases.
+ */
+export const auditReadinessProbeSql =
+  "select has_table_privilege('audit.events', 'INSERT')";
+
 const readinessCacheMs = 10_000;
 
 /** Bounds a stalled query so one hung append cannot saturate `BrokerAudit`. */
@@ -43,25 +51,34 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
   readonly #now: () => number;
   readonly #pool: AuditPool;
   #readiness: { at: number; ready: Promise<boolean> } | undefined;
+  #failed = false;
 
   constructor(options: AuditPgSinkOptions<Receipt>) {
+    // Fail closed: with neither pool nor DSN the driver would silently build a
+    // pool from ambient environment defaults and append to the wrong database.
+    if ((options.pool === undefined) === (options.connectionString === undefined)) {
+      throw new Error('Remote audit sink requires exactly one of pool or connectionString');
+    }
     this.#pool = options.pool ?? new pg.Pool({
       ...(options.connectionString === undefined ? {} : { connectionString: options.connectionString }),
       max: 4,
       connectionTimeoutMillis: 2000,
-      // An idle backend disconnect emits 'error' on the pool; without a
-      // listener Node treats it as an uncaught exception and exits.
       query_timeout: queryTimeoutMs,
       statement_timeout: queryTimeoutMs,
     });
     const log = options.log ?? (() => {});
-    // The pool error object is discarded: it can carry the DSN.
+    // An idle backend disconnect emits 'error' on the pool; without a
+    // listener Node treats it as an uncaught exception and exits. The pool
+    // error object is discarded: it can carry the DSN.
     this.#pool.on?.('error', () => log('Remote audit pool error'));
     this.#now = options.now ?? Date.now;
     this.#serialize = options.serialize ?? ((receipt) => receipt);
   }
 
   isReady(): boolean | Promise<boolean> {
+    // After a failed append the trail is lost until a later append succeeds,
+    // even when the privilege probe below would still succeed.
+    if (this.#failed) return false;
     const cached = this.#readiness;
     if (cached && this.#now() - cached.at < readinessCacheMs) return cached.ready;
     const ready = this.#probe();
@@ -75,11 +92,14 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
       await this.#pool.query(auditInsertSql, [
         receipt.event, receipt.count, JSON.stringify(this.#serialize(receipt)),
       ]);
-    } catch (error) {
-      // A failed append invalidates the cached readiness, so the next probe
-      // fences mutations immediately instead of trusting a stale `true`.
+      this.#failed = false;
+    } catch {
+      // A failed append fences readiness until a later append succeeds. The
+      // driver error is discarded: it can carry the DSN, the host and the
+      // role, so both backends share one fixed message with no `cause`.
       this.#readiness = undefined;
-      throw error;
+      this.#failed = true;
+      throw new Error('Remote audit append failed');
     }
   }
 
@@ -89,8 +109,10 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
 
   async #probe(): Promise<boolean> {
     try {
-      await this.#pool.query('select 1');
-      return true;
+      const result: unknown = await this.#pool.query(auditReadinessProbeSql);
+      const rows = (result as { rows?: Array<Record<string, unknown>> })?.rows;
+      if (!rows || rows.length === 0) return false;
+      return Object.values(rows[0])[0] === true;
     } catch {
       return false;
     }

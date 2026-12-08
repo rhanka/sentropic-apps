@@ -43,7 +43,7 @@ test-remote-db: check-env
 		--user "$$(id -u):$$(id -g)" \
 		--mount "type=bind,source=$(REPO_ROOT),target=/repo" \
 		--workdir /repo "$(NODE_IMAGE)" \
-		node --disable-warning=ExperimentalWarning --test --test-timeout=300000 -- $$present 2>&1) || status=$$?; \
+		sh -ec 'cd apps/remote && npm ci; node --disable-warning=ExperimentalWarning --test --test-timeout=300000 -- "$$@"' sh $$present 2>&1) || status=$$?; \
 	printf '%s\n' "$$out"; \
 	[ $$status -eq 0 ]; printf '%s\n' "$$out" | grep -q '^# pass [1-9][0-9]*$$'
 endif

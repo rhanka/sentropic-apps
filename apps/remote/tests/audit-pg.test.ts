@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import pg from 'pg';
-import { AuditPgSink } from '../src/audit/pg-sink.ts';
+import { AuditPgSink, auditReadinessProbeSql } from '../src/audit/pg-sink.ts';
 import type { BrokerReceipt } from '../src/audit/broker.ts';
 
 /**
@@ -153,6 +153,11 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   assert.match(schema, /cross join lateral aclexplode\(sequences\.relacl\)/i);
   assert.match(schema, /object_type = 'SEQUENCE'/i);
   assert.match(schema, /acl\.privilege_type = 'CREATE'/i);
+  // Column grants come from the column ACLs: none may exist on audit.events.
+  assert.match(schema, /aclexplode\(attrs\.attacl\)/i);
+  assert.match(schema, /unexpected column privilege .* on audit\.events/u);
+  // Schema USAGE with the grant option would allow re-granting the namespace.
+  assert.match(schema, /unexpected schema USAGE grant option on audit/u);
   // The platform allowlist hook is declared and empty: no role is added today.
   assert.match(schema, /platform_roles text\[\] := '\{\}'/i);
 });
@@ -214,6 +219,30 @@ test('the guard rejects a writer privilege beyond INSERT', { skip }, async () =>
     await grantAsOwner(statement);
     assert.match(String(await replayGuard()), /unexpected privilege .* for remote_audit_writer/u, statement);
   }
+  await ensureDatabase();
+});
+
+test('the guard rejects a column grant on audit.events', { skip }, async () => {
+  await ensureDatabase();
+  await inspect(async (client) => {
+    await client.query(`do $$ begin if not exists (select 1 from pg_roles where rolname = 'audit_probe') then
+      create role audit_probe nologin; end if; end $$;`);
+  });
+  for (const statement of [
+    'grant select (payload) on audit.events to remote_audit_writer',
+    'grant update (event) on audit.events to remote_audit_writer',
+    'grant select (payload) on audit.events to audit_probe',
+  ]) {
+    await ensureDatabase();
+    assert.equal(await replayGuard(), undefined, 'the clean DDL must pass the guard');
+    await grantAsOwner(statement);
+    assert.match(String(await replayGuard()),
+      /unexpected column privilege .* on audit\.events/u, statement);
+  }
+  await grantAsOwner('revoke all on audit.events (payload) from audit_probe');
+  await grantAsOwner('revoke all on audit.events (payload) from remote_audit_writer');
+  await grantAsOwner('revoke all on audit.events (event) from remote_audit_writer');
+  await inspect(async (client) => client.query('drop role if exists audit_probe'));
   await ensureDatabase();
 });
 
@@ -388,16 +417,17 @@ test('the sink reports readiness from its probe and caches it for ten seconds', 
   const queries: string[] = [];
   // A recording pool proves a cache hit without a real sleep: the fake clock
   // advances past the window, and only an expired cache probes again.
+  const readyRows = [{ has_table_privilege: true }];
   const sink = new AuditPgSink<BrokerReceipt>({
     now: () => now,
     pool: {
       query: async (text: string) => {
         queries.push(text);
-        return { rows: [], rowCount: 1 };
+        return { rows: readyRows, rowCount: 1 };
       },
     },
   });
-  const probes = () => queries.filter((text) => text === 'select 1').length;
+  const probes = () => queries.filter((text) => text === auditReadinessProbeSql).length;
 
   assert.equal(await sink.isReady(), true);
   assert.equal(probes(), 1);
@@ -412,25 +442,45 @@ test('the sink reports readiness from its probe and caches it for ten seconds', 
   now += 9_000;
   assert.equal(await sink.isReady(), true);
   assert.equal(probes(), 2);
-  assert.equal(queries.filter((text) => text !== 'select 1').length, 0, 'readiness must not insert');
+  assert.equal(queries.filter((text) => text !== auditReadinessProbeSql).length, 0, 'readiness must not insert');
 
-  // A failed append clears the cache, so the next readiness call probes even
-  // though the 10 s window has not elapsed.
+  // A revoked INSERT keeps connectivity but loses append capability: the probe
+  // reports false even though select 1 would succeed.
+  const revoked = new AuditPgSink<BrokerReceipt>({
+    now: () => now,
+    pool: {
+      query: async (text: string) => {
+        if (text === auditReadinessProbeSql) return { rows: [{ has_table_privilege: false }], rowCount: 1 };
+        return { rows: [], rowCount: 1 };
+      },
+    },
+  });
+  assert.equal(await revoked.isReady(), false, 'a revoked INSERT must not report ready');
+
+  // A failed append fences readiness until a later append succeeds, even when
+  // the privilege probe would succeed. The pool accepts the probe but refuses
+  // the insert, so connectivity-only readiness would stay true.
+  let inserts = 0;
   const failing = new AuditPgSink<BrokerReceipt>({
     now: () => now,
     pool: {
       query: async (text: string) => {
         queries.push(text);
-        if (text === 'select 1') return { rows: [], rowCount: 1 };
-        throw new Error('audit append failed');
+        if (text === auditReadinessProbeSql) return { rows: readyRows, rowCount: 1 };
+        inserts += 1;
+        if (inserts === 1) throw new Error('audit append failed');
+        return { rows: [], rowCount: 1 };
       },
     },
   });
   assert.equal(await failing.isReady(), true);
   assert.equal(probes(), 3);
-  await assert.rejects(failing.append({ event: 'draining', count: 1 }), /audit append failed/u);
-  assert.equal(await failing.isReady(), true);
-  assert.equal(probes(), 4, 'a rejected append must invalidate the readiness cache');
+  await assert.rejects(failing.append({ event: 'draining', count: 1 }), /Remote audit append failed/u);
+  assert.equal(await failing.isReady(), false, 'a rejected append must fence readiness');
+  assert.equal(probes(), 3, 'no synthetic probe may recover readiness');
+  await failing.append({ event: 'draining', count: 1 });
+  assert.equal(await failing.isReady(), true, 'a later success restores readiness');
+  assert.equal(probes(), 4);
 
   const unreachable = new AuditPgSink<BrokerReceipt>({
     connectionString: 'postgres://remote_audit_writer:' + password + '@127.0.0.1:1/audit',
@@ -438,10 +488,40 @@ test('the sink reports readiness from its probe and caches it for ten seconds', 
   });
   try {
     assert.equal(await unreachable.isReady(), false);
-    await assert.rejects(unreachable.append({ event: 'draining', count: 1 }));
+    await assert.rejects(unreachable.append({ event: 'draining', count: 1 }), /Remote audit append failed/u);
   } finally {
     await unreachable.close();
   }
+});
+
+test('the sink sanitizes append failures and fails closed without a pool or DSN', { skip }, async () => {
+  await ensureDatabase();
+  const dsnShaped = 'postgres://remote_audit_writer:' + password + '@db.example.org/audit';
+  const leaky = new AuditPgSink<BrokerReceipt>({
+    pool: {
+      query: async (text: string) => {
+        if (text === auditReadinessProbeSql) return { rows: [{ has_table_privilege: true }], rowCount: 1 };
+        throw new Error('password authentication failed for user remote_audit_writer: ' + dsnShaped);
+      },
+    },
+  });
+  await assert.rejects(leaky.append({ event: 'draining', count: 1 }), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, 'Remote audit append failed');
+    assert.ok(!(error as { cause?: unknown }).cause, 'the driver error must not be attached');
+    assert.ok(!error.message.includes(dsnShaped));
+    assert.ok(!error.message.includes(password));
+    assert.ok(!error.message.includes('remote_audit_writer'));
+    return true;
+  });
+  assert.equal(await leaky.isReady(), false, 'a failed append must fence readiness');
+
+  assert.throws(() => new AuditPgSink<BrokerReceipt>({}),
+    /exactly one of pool or connectionString/u);
+  assert.throws(() => new AuditPgSink<BrokerReceipt>({
+    connectionString: 'postgres://example',
+    pool: { query: async () => ({ rows: [], rowCount: 0 }) },
+  }), /exactly one of pool or connectionString/u);
 });
 
 test('the pool error listener logs a fixed label and a stalled query rejects', { skip }, async () => {
@@ -490,4 +570,13 @@ test('the pool error listener logs a fixed label and a stalled query rejects', {
   } finally {
     await sink.close();
   }
+});
+
+test('the sink internal pool carries query and statement timeouts', () => {
+  const sinkSource = readFileSync(new URL('../src/audit/pg-sink.ts', import.meta.url), 'utf8');
+  // The stalled-insert bound lives on the sink's own pool, not only on the
+  // pool a test injects: deleting either line must fail this test.
+  assert.match(sinkSource, /query_timeout: queryTimeoutMs/u);
+  assert.match(sinkSource, /statement_timeout: queryTimeoutMs/u);
+  assert.match(sinkSource, /queryTimeoutMs = 5000/u);
 });
