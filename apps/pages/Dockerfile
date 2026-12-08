@@ -4,6 +4,9 @@ COPY apps/pages/package.json apps/pages/package-lock.json ./
 RUN npm ci
 COPY apps/pages/server/comments/package.json apps/pages/server/comments/package-lock.json ./server/comments/
 RUN cd server/comments && npm ci
+# The shell bundle imports the browser-safe assembler (no node builtins) from
+# server/comments; without these sources `npm run build` cannot resolve it.
+COPY apps/pages/server/comments/assemble.ts apps/pages/server/comments/validate-d12.ts ./server/comments/
 COPY apps/pages/core ./core
 COPY apps/pages/shell/svelte ./shell/svelte
 RUN npm run build && npm prune --omit=dev

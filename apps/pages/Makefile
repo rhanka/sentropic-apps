@@ -12,7 +12,7 @@ test-pages-dossiers: TEST_PATTERN := dossiers
 test-pages-frame: TEST_PATTERN := artifact-frame
 test-pages-frame: build-pages
 test-pages-manifests: TEST_FILES := apps/pages/tests/manifests.test.ts apps/pages/tests/v1-manifests.test.ts
-test-pages-manifests: TEST_ENV = --env PAGES_RENDERED_MANIFESTS="/repo/$$render_dir"
+test-pages-manifests: TEST_ENV = --env PAGES_RENDERED_MANIFESTS="/repo/$$render_dir" --env PAGES_EGRESS_STRICT
 test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 	render_dir=$$(mktemp -d .tmp/pages-manifests.XXXXXX); trap 'rm -rf -- "$$render_dir"' EXIT; \
 	cp -R apps/pages/deploy/k8s "$$render_dir/runtime"; \

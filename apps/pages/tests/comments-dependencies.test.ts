@@ -37,8 +37,8 @@ test('clean nested install resolves the three runtime imports, with H2 peer shap
     assert.ok(resolveFromHere('pg').startsWith('file://'));
     const installed = (name: string): Installed =>
       JSON.parse(readFileSync(join(dir, 'node_modules', name, 'package.json'), 'utf8'));
-    assert.equal(installed('@sentropic/cluster-mesh').version, '0.28.0');
-    assert.equal(installed('@sentropic/comments').version, '0.3.3');
+    assert.equal(installed('@sentropic/cluster-mesh').version, '0.28.4');
+    assert.equal(installed('@sentropic/comments').version, '0.4.0');
     assert.equal(installed('pg').version, '8.23.1');
     assert.ok(!existsSync(join(dir, 'node_modules/@sentropic/design-system-svelte')));
     assert.ok(!existsSync(join(dir, 'node_modules/@sentropic/cluster-mesh/node_modules/jose')));

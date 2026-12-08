@@ -114,9 +114,9 @@
     void run(async () => { access = await sharing.listAccess(pageId); }, $translate('Impossible de charger les accès.', 'Access could not be loaded.'));
   });
 
-  // The Combobox writes the chosen label into the input before calling onchange, which
-  // already invalidates `options` (the lookup no longer matches the query); select from
-  // the list the user actually saw.
+  // Select from the list the user actually saw: writing the chosen label into the
+  // input invalidates `options` (the lookup no longer matches the query), whatever
+  // order the pinned Combobox notifies in.
   let shownOptions: Suggestion[] = [];
   $effect(() => { shownOptions = options; });
 

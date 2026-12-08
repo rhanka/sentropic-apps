@@ -59,6 +59,9 @@ export type SignedS3Request = {
   authorization: string;
 };
 
+const formatAmzDate = (date: Date): string =>
+  date.toISOString().replace(/[-:]|\.\d{3}/g, '');
+
 /**
  * Sign one S3 request with SigV4 (header auth, `s3` service). The query is
  * supplied as explicit pairs so canonical encoding never round-trips
@@ -82,7 +85,7 @@ export function signS3Request(input: {
   const url = new URL(base);
   const body = toBytes(input.payload);
   const payloadHash = sha256Hex(body);
-  const amzDate = input.amzDate ?? new Date().toISOString().replace(/[-:]|\.\d{3}/g, '');
+  const amzDate = input.amzDate ?? formatAmzDate(new Date());
   const values: Record<string, string> = {
     host: url.host,
     'x-amz-content-sha256': payloadHash,
@@ -128,6 +131,13 @@ export function signS3Request(input: {
 
 export type FetchFn = typeof fetch;
 
+export type S3RetryOptions = {
+  /** Maximum attempts in total per request (default: 4). */
+  attempts?: number;
+  /** Delay function between attempts (default: setTimeout). */
+  sleep?: (ms: number) => Promise<void>;
+};
+
 export type S3StoreConfig = {
   endpoint: string;
   region: string;
@@ -137,13 +147,91 @@ export type S3StoreConfig = {
   accessKey: string;
   secretKey: string;
   fetchFn?: FetchFn;
+  retry?: S3RetryOptions;
+  /** Clock used for SigV4 request timestamps (default: current time). */
+  now?: () => Date;
+};
+
+type RetryPolicy = {
+  attempts: number;
+  sleep: (ms: number) => Promise<void>;
+};
+
+type ResolvedStoreConfig = Required<Omit<S3StoreConfig, 'fetchFn' | 'retry' | 'now'>> & {
+  prefix: string;
+  fetchFn: FetchFn;
+  retry: RetryPolicy;
+  now: () => Date;
+};
+
+const DEFAULT_RETRY_ATTEMPTS = 4;
+const RETRY_BASE_DELAY_MS = 200;
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+const RETRYABLE_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CLOSED',
+  'UND_ERR_DESTROYED',
+]);
+
+const RETRYABLE_SOCKET_MESSAGE = /\b(socket hang up|other side closed)\b/i;
+
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+const retryDelayMs = (attempt: number): number => {
+  // Exponential backoff caps of 200 ms, 400 ms, 800 ms with full jitter.
+  const cap = RETRY_BASE_DELAY_MS * 2 ** attempt;
+  return Math.min(cap, Math.floor(Math.random() * (cap + 1)));
+};
+
+const classifyErrorNode = (node: unknown): 'abort' | 'retry' | 'next' => {
+  if (typeof node !== 'object' || node === null) return 'next';
+  const record = node as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+  if (record.name === 'AbortError' || record.code === 'ABORT_ERR' || record.code === 'UND_ERR_ABORTED') {
+    return 'abort';
+  }
+  if (node instanceof TypeError) {
+    if (record.cause == null) {
+      return typeof node.message === 'string' && /^fetch failed\b/i.test(node.message) ? 'retry' : 'next';
+    }
+    return 'next';
+  }
+  if (record.name === 'TimeoutError' || record.name === 'SocketError') return 'retry';
+  if (typeof record.code === 'string' && RETRYABLE_ERROR_CODES.has(record.code)) return 'retry';
+  if (record.code == null && typeof record.message === 'string' && RETRYABLE_SOCKET_MESSAGE.test(record.message)) {
+    return 'retry';
+  }
+  return 'next';
+};
+
+const isRetryableFetchError = (error: unknown): boolean => {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current != null; depth += 1) {
+    const decision = classifyErrorNode(current);
+    if (decision === 'abort') return false;
+    if (decision === 'retry') return true;
+    current = typeof current === 'object' ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return false;
 };
 
 export const normalizeTierPrefix = (prefix: string): string => prefix.split('/').filter(Boolean).join('/');
 
 const normalizePrefix = normalizeTierPrefix;
 
-const checkStoreConfig = (config: S3StoreConfig): Required<Omit<S3StoreConfig, 'fetchFn'>> & { prefix: string } => {
+const checkStoreConfig = (config: S3StoreConfig): ResolvedStoreConfig => {
   const endpoint = config.endpoint.replace(/\/+$/, '');
   const prefix = normalizePrefix(config.prefix);
   if (!endpoint || !/^https?:\/\//.test(endpoint)) throw new Error('S3 endpoint must be an http(s) URL.');
@@ -151,7 +239,24 @@ const checkStoreConfig = (config: S3StoreConfig): Required<Omit<S3StoreConfig, '
   if (!config.bucket || config.bucket.includes('/')) throw new Error('S3 bucket is required.');
   if (!prefix) throw new Error('S3 tier prefix is required.');
   if (!config.accessKey || !config.secretKey) throw new Error('S3 credentials are required.');
-  return { ...config, endpoint, prefix };
+  const attempts = config.retry?.attempts ?? DEFAULT_RETRY_ATTEMPTS;
+  if (!Number.isSafeInteger(attempts) || attempts < 1) {
+    throw new Error('S3 retry attempts must be a positive integer.');
+  }
+  return {
+    endpoint,
+    region: config.region,
+    bucket: config.bucket,
+    prefix,
+    accessKey: config.accessKey,
+    secretKey: config.secretKey,
+    fetchFn: config.fetchFn ?? fetch,
+    retry: {
+      attempts,
+      sleep: config.retry?.sleep ?? defaultSleep,
+    },
+    now: config.now ?? (() => new Date()),
+  };
 };
 
 const keyUrl = (config: { endpoint: string; bucket: string }, key: string): string =>
@@ -236,49 +341,82 @@ const parseListXml = (xml: string): { keys: string[]; truncated: boolean; nextTo
   return { keys, truncated, nextToken: token ? unescapeXml(token[1]) : null };
 };
 
-const signedFetch = async (
-  config: Required<Omit<S3StoreConfig, 'fetchFn'>> & { fetchFn: FetchFn },
+const signedFetch = async <T = undefined>(
+  config: ResolvedStoreConfig,
   method: string,
   key: string,
   query: ReadonlyArray<readonly [string, string]> | undefined,
   body: Uint8Array | null,
   contentType: string | null,
-): Promise<Response> => {
-  const { url, headers } = signS3Request({
-    method,
-    url: keyUrl(config, key),
-    query,
-    region: config.region,
-    accessKey: config.accessKey,
-    secretKey: config.secretKey,
-    payload: body,
-  });
-  return config.fetchFn(url, {
-    method,
-    headers: { ...headers, ...(contentType ? { 'content-type': contentType } : {}) },
-    body: (body ?? undefined) as BodyInit | undefined,
-  });
+  read?: (res: Response) => Promise<T>,
+): Promise<{ res: Response; value: T | undefined }> => {
+  const baseUrl = keyUrl(config, key);
+  const { attempts, sleep } = config.retry;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    // Re-sign every attempt so x-amz-date and the SigV4 signature stay fresh.
+    const { url, headers } = signS3Request({
+      method,
+      url: baseUrl,
+      query,
+      region: config.region,
+      accessKey: config.accessKey,
+      secretKey: config.secretKey,
+      payload: body,
+      amzDate: formatAmzDate(config.now()),
+    });
+    const hasMoreAttempts = attempt + 1 < attempts;
+    try {
+      const res = await config.fetchFn(url, {
+        method,
+        headers: { ...headers, ...(contentType ? { 'content-type': contentType } : {}) },
+        body: (body ?? undefined) as BodyInit | undefined,
+      });
+      if (hasMoreAttempts && RETRYABLE_STATUSES.has(res.status)) {
+        // Drain/cancel discarded retry responses so sockets are not leaked.
+        try {
+          await res.body?.cancel();
+        } catch {}
+      } else {
+        const value = read && res.ok ? await read(res) : undefined;
+        return { res, value };
+      }
+    } catch (error) {
+      if (!hasMoreAttempts || !isRetryableFetchError(error)) {
+        throw error;
+      }
+    }
+    await sleep(retryDelayMs(attempt));
+  }
+  throw new Error('Unreachable S3 retry loop.');
 };
 
 /** Writer-backed object store: `GET/HEAD/PUT/DELETE` plus prefix-scoped `LIST`. */
 export function createSiteStore(raw: S3StoreConfig): SiteObjectStorePort {
-  const config = { ...checkStoreConfig(raw), fetchFn: raw.fetchFn ?? fetch };
+  const config = checkStoreConfig(raw);
   const scoped = (prefix: string): string => {
     if (!prefix) throw new Error('S3 list needs a nonempty prefix.');
     return prefix.startsWith(`${config.prefix}/`) ? prefix : `${config.prefix}/${prefix}`;
   };
   return {
     async get(key: string): Promise<StoredObject | null> {
-      const res = await signedFetch(config, 'GET', key, undefined, null, null);
+      const { res, value } = await signedFetch(
+        config,
+        'GET',
+        key,
+        undefined,
+        null,
+        null,
+        async (response): Promise<StoredObject> => ({
+          contentType: response.headers.get('content-type') ?? 'application/octet-stream',
+          bytes: new Uint8Array(await response.arrayBuffer()),
+        }),
+      );
       if (res.status === 404) return null;
       if (!res.ok) await s3Error('GET', key, res);
-      return {
-        contentType: res.headers.get('content-type') ?? 'application/octet-stream',
-        bytes: new Uint8Array(await res.arrayBuffer()),
-      };
+      return value as StoredObject;
     },
     async head(key: string): Promise<{ contentType: string; size: number } | null> {
-      const res = await signedFetch(config, 'HEAD', key, undefined, null, null);
+      const { res } = await signedFetch(config, 'HEAD', key, undefined, null, null);
       if (res.status === 404) return null;
       if (!res.ok) await s3Error('HEAD', key, res);
       const size = Number(res.headers.get('content-length'));
@@ -286,11 +424,11 @@ export function createSiteStore(raw: S3StoreConfig): SiteObjectStorePort {
       return { contentType: res.headers.get('content-type') ?? 'application/octet-stream', size };
     },
     async put(key: string, object: StoredObject): Promise<void> {
-      const res = await signedFetch(config, 'PUT', key, undefined, object.bytes, object.contentType);
+      const { res } = await signedFetch(config, 'PUT', key, undefined, object.bytes, object.contentType);
       if (!res.ok) await s3Error('PUT', key, res);
     },
     async delete(key: string): Promise<void> {
-      const res = await signedFetch(config, 'DELETE', key, undefined, null, null);
+      const { res } = await signedFetch(config, 'DELETE', key, undefined, null, null);
       if (res.status === 404) return;
       if (!res.ok) await s3Error('DELETE', key, res);
     },
@@ -305,9 +443,17 @@ export function createSiteStore(raw: S3StoreConfig): SiteObjectStorePort {
           ['max-keys', String(S3_LIST_LIMIT)],
           ...(token ? [['continuation-token', token] as const] : []),
         ];
-        const res = await signedFetch(config, 'GET', '', query, null, null);
+        const { res, value } = await signedFetch(
+          config,
+          'GET',
+          '',
+          query,
+          null,
+          null,
+          (response) => response.text(),
+        );
         if (!res.ok) await s3Error('LIST', full, res);
-        const parsed = parseListXml(await res.text());
+        const parsed = parseListXml(value ?? '');
         for (const key of parsed.keys) {
           // Belt and braces: never leak keys outside the requested scope.
           if (key.startsWith(full)) keys.push(key);
@@ -349,12 +495,12 @@ export type S3Clients = {
 };
 
 /** Build both closures from an explicit config (tests pass a fake fetch here). */
-export function createS3Clients(config: S3Config, fetchFn?: FetchFn): S3Clients {
+export function createS3Clients(config: S3Config, fetchFn?: FetchFn, retry?: S3RetryOptions): S3Clients {
   const prefix = normalizePrefix(config.prefix);
   const base = { endpoint: config.endpoint, region: config.region, bucket: config.bucket, prefix };
   return {
-    writer: createSiteStore({ ...base, accessKey: config.writer.accessKey, secretKey: config.writer.secretKey, fetchFn }),
-    reader: createReleaseReader({ ...base, accessKey: config.reader.accessKey, secretKey: config.reader.secretKey, fetchFn }),
+    writer: createSiteStore({ ...base, accessKey: config.writer.accessKey, secretKey: config.writer.secretKey, fetchFn, retry }),
+    reader: createReleaseReader({ ...base, accessKey: config.reader.accessKey, secretKey: config.reader.secretKey, fetchFn, retry }),
     prefix,
   };
 }
@@ -377,6 +523,7 @@ const S3_ENV_VARS = [
 export function createS3ClientsFromEnv(
   env: Record<string, string | undefined> = process.env,
   fetchFn?: FetchFn,
+  retry?: S3RetryOptions,
 ): S3Clients {
   const missing = S3_ENV_VARS.filter((name) => !env[name]);
   if (missing.length > 0) throw new Error(`Missing S3 configuration: ${missing.join(', ')}.`);
@@ -387,7 +534,7 @@ export function createS3ClientsFromEnv(
     prefix: env.S3_PREFIX as string,
     writer: { accessKey: env.S3_WRITER_ACCESS_KEY as string, secretKey: env.S3_WRITER_SECRET_KEY as string },
     reader: { accessKey: env.S3_READER_ACCESS_KEY as string, secretKey: env.S3_READER_SECRET_KEY as string },
-  }, fetchFn);
+  }, fetchFn, retry);
   delete env.S3_WRITER_SECRET_KEY;
   delete env.S3_READER_SECRET_KEY;
   return clients;
@@ -397,7 +544,7 @@ export type PageStoreOptions = {
   prefix: string;
   /** Maximum published pages per user; the first over-limit publish throws. */
   maxPagesPerUser?: number;
-  /** Total PUT attempts for meta.json and the user index (idempotent retry). */
+  /** Total PUT attempts for meta.json and the user index (default: 1; store.put handles transient retries). */
   indexRetries?: number;
 };
 
@@ -430,7 +577,7 @@ export function createPageStore(store: SiteObjectStorePort, options: PageStoreOp
   const prefix = normalizePrefix(options.prefix);
   if (!prefix) throw new Error('Page store needs a tier prefix.');
   const maxPages = options.maxPagesPerUser ?? 50;
-  const attempts = Math.max(1, options.indexRetries ?? 3);
+  const attempts = Math.max(1, options.indexRetries ?? 1);
   const userLocks = new Map<string, Promise<void>>();
   const pageLocks = new Map<string, Promise<void>>();
 

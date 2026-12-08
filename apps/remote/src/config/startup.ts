@@ -37,21 +37,32 @@ const configKeys = new Set([
 ]);
 
 /**
- * Only the active backend's references are required. The other backend's
- * references stay optional and are ignored when supplied, so a deployment can
- * carry both without the inactive one failing startup.
+ * Only the active backend's audit references and the rotation-only previous
+ * session key are optional. The five other references are always required
+ * and always populated below.
  */
-type SecretReferences = Readonly<Partial<Record<
-  (typeof secretReferenceKeys)[number] | (typeof optionalSecretReferenceKeys)[number],
-  string
->>>;
+const auditSecretReferenceKeys = [
+  'REMOTE_AUDIT_APPEND_URL_REF',
+  'REMOTE_AUDIT_APPEND_CREDENTIAL_REF',
+  'REMOTE_AUDIT_DB_URL_REF',
+] as const;
+
+type SecretReferences = Readonly<
+  Required<Record<Exclude<(typeof secretReferenceKeys)[number], (typeof auditSecretReferenceKeys)[number]>, string>>
+  & Partial<Record<
+    (typeof auditSecretReferenceKeys)[number] | (typeof optionalSecretReferenceKeys)[number],
+    string
+  >>
+>;
 
 /** The deployment uses PostgreSQL; the code supports both append transports. */
 export type AuditBackend = 'postgres' | 'http';
 
 /**
  * Every credential is read from its own file under the mounted credentials
- * directory, addressed by the secret reference name.
+ * directory. The file is named by the env key (the projected Secret item
+ * `path`), not by the `*_REF` value, which is the Secret name and may be
+ * shared across several credentials (see `credentialPath`).
  */
 export const credentialDirectory = '/run/remote/credentials';
 
@@ -62,7 +73,7 @@ export interface RemoteAuthorityBinding {
 }
 
 interface AuditBindingBase {
-  /** Absolute path of the file holding the credential named by the `*_REF`. */
+  /** Absolute path of the file holding the credential (projected item `path`). */
   readonly credentialPath: string;
 }
 
@@ -115,11 +126,7 @@ export interface RemoteConfig extends RemoteAuthorityBinding {
 const secretReferenceName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 
 /** Only the active backend's references are required; see `readAuditBinding`. */
-const auditBackendKeys = new Set([
-  'REMOTE_AUDIT_DB_URL_REF',
-  'REMOTE_AUDIT_APPEND_URL_REF',
-  'REMOTE_AUDIT_APPEND_CREDENTIAL_REF',
-]);
+const auditBackendKeys = new Set<string>(auditSecretReferenceKeys);
 
 function invalid(key: string, reason: string): never {
   throw new Error('Invalid Remote configuration: ' + key + ' ' + reason);
@@ -179,8 +186,17 @@ function requiredName(env: Environment, key: (typeof secretReferenceKeys)[number
   return name;
 }
 
+/**
+ * The file a reference points at is named by the env key (strip `_REF`),
+ * matching the projected Secret item `path` in the manifests. The `*_REF`
+ * value is the Secret name: several credentials may share one Secret, so the
+ * file name must never be the value. The two HTTP paths are therefore
+ * distinct (`REMOTE_AUDIT_APPEND_URL` vs `REMOTE_AUDIT_APPEND_CREDENTIAL`)
+ * even when both references name the same Secret.
+ */
 function credentialPath(env: Environment, key: (typeof secretReferenceKeys)[number]): string {
-  return credentialDirectory + '/' + requiredName(env, key);
+  requiredName(env, key);
+  return credentialDirectory + '/' + (key.endsWith('_REF') ? key.slice(0, -4) : key);
 }
 
 /** The platform tenant. The app never reuses its own name or the owner's. */
@@ -361,9 +377,7 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
   const ownKeys = audit.backend === 'postgres'
     ? new Set<string>(['REMOTE_AUDIT_DB_URL_REF'])
     : new Set<string>(['REMOTE_AUDIT_APPEND_URL_REF', 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF']);
-  const mutableSecretRefs: Partial<
-    Record<(typeof secretReferenceKeys)[number] | (typeof optionalSecretReferenceKeys)[number], string>
-  > = {};
+  const secretRefs: Record<string, string> = {};
   for (const key of secretReferenceKeys) {
     if (auditBackendKeys.has(key) && !ownKeys.has(key)) {
       // The inactive backend's refs are optional and enter no binding.
@@ -373,7 +387,7 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
       }
       continue;
     }
-    mutableSecretRefs[key] = requiredName(env, key);
+    secretRefs[key] = requiredName(env, key);
   }
   // Rotation only: the previous session-key reference is optional, accepted
   // only as a lowercase reference name, and enters no binding unless staged.
@@ -382,9 +396,8 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
     if (!secretReferenceName.test(previousSessionKeyRef)) {
       invalid('REMOTE_PREVIOUS_SESSION_KEY_REF', 'must be a lowercase secret reference name when supplied');
     }
-    mutableSecretRefs.REMOTE_PREVIOUS_SESSION_KEY_REF = previousSessionKeyRef;
+    secretRefs.REMOTE_PREVIOUS_SESSION_KEY_REF = previousSessionKeyRef;
   }
-  const secretRefs: SecretReferences = mutableSecretRefs;
 
   // Server-lot site-login wiring and verified clock bound.
   const { allowedUserIds, allowedStepUpReturnPaths } = readSiteLoginAllowlists(env, ownerUserId);
@@ -407,7 +420,7 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
     maxStepUpProofAge,
     edgeClientIpMode,
     audit,
-    secretRefs: Object.freeze(secretRefs),
+    secretRefs: Object.freeze(secretRefs) as SecretReferences,
     authAllowedUserIds: allowedUserIds,
     authAllowedStepUpReturnPaths: allowedStepUpReturnPaths,
     utcErrorBoundMs,
