@@ -38,7 +38,10 @@ create index if not exists step_up_jti_expires_at_idx
 -- Durable control state (MONDAY §4.3.8 / §4.3.9): one row of independent
 -- latches plus monotonic state and broker generations. The effective state is
 -- `active` only when no latch is set. The table shape is the authority document's
--- and must not grow columns: transitions are statement shapes, not states.
+-- and must not grow state columns: transitions are statement shapes, not
+-- states. The single exception is `reconcile_lock` below, which carries no
+-- state at all — no statement reads or writes it — and exists only to carry
+-- the UPDATE privilege that a row-locking clause on this table requires.
 create table if not exists remote.v1_control_state (
   singleton_id boolean primary key default true check (singleton_id),
   killed boolean not null default false,
@@ -53,6 +56,12 @@ create table if not exists remote.v1_control_state (
   run_state text not null default 'clean' check (run_state in ('running', 'clean')),
   heartbeat_at timestamptz,
   updated_at timestamptz not null default now(),
+  -- §4.3.5 lock column: semantically inert. Every row-locking clause (FOR
+  -- UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE) requires the UPDATE
+  -- privilege on at least one column of each table so selected, so the
+  -- reconciler's row lock on the control row is carried by a column-scoped
+  -- grant on this one column instead of a table-level UPDATE grant.
+  reconcile_lock smallint not null default 0,
   -- Named exactly as the corrective migration below adds them, so a fresh
   -- install and an r3 upgrade end with the same constraint names (and the
   -- migration's not-exists guards skip them instead of duplicating them).
@@ -73,6 +82,13 @@ alter table remote.v1_control_state drop column if exists simultaneous_custody_c
 -- its defaults; existing rows must not be reset.
 alter table remote.v1_control_state
   add column if not exists fenced_through_generation bigint not null default 0;
+
+-- §4.3.5 lock column, added idempotently so an existing install gets it too.
+-- Semantically inert: no statement reads or writes it; it exists only so the
+-- audit owner can hold the column-scoped UPDATE grant that the reconciler's
+-- FOR UPDATE on this row requires (see the grant and the guard below).
+alter table remote.v1_control_state
+  add column if not exists reconcile_lock smallint not null default 0;
 
 do $$
 begin
@@ -146,12 +162,19 @@ begin
   end if;
   -- The SECURITY DEFINER reconciliation function (audit schema) reads the
   -- control row to validate its caller and obtain the fencing watermark; it
-  -- needs schema USAGE and SELECT and nothing else. Granted here when
-  -- audit_owner already exists; audit-schema.sql holds the mirrored grant for
-  -- the opposite apply order.
+  -- needs schema USAGE on `remote` and SELECT on the control row. Its guard
+  -- read is FOR UPDATE, and every row-locking clause requires UPDATE on at
+  -- least one column of the table, so the owner additionally gets UPDATE on
+  -- exactly one dedicated, semantically inert lock column — never a
+  -- table-level UPDATE. Granted here when audit_owner already exists;
+  -- audit-schema.sql holds the mirrored grant for the opposite apply order.
   if exists (select 1 from pg_roles where rolname = 'audit_owner') then
     grant usage on schema remote to audit_owner;
+    -- Clean table ACL on replay, then exactly the read plus the one lock
+    -- column.
+    revoke all on remote.v1_control_state from audit_owner;
     grant select on remote.v1_control_state to audit_owner;
+    grant update (reconcile_lock) on remote.v1_control_state to audit_owner;
   end if;
 end
 $$;
@@ -247,9 +270,11 @@ begin
     where table_schema = 'remote'
       and table_name in ('step_up_jti', 'v1_control_state')
       and grantee <> all (array['remote_owner', 'remote_app'] || platform_roles)
-      -- audit_owner holds exactly one SELECT on the control row: the SECURITY
-      -- DEFINER reconciler reads the caller guard and the fencing watermark
-      -- from it. Anything more is a leak.
+      -- audit_owner holds exactly one table-level SELECT on the control row:
+      -- the SECURITY DEFINER reconciler reads the caller guard and the fencing
+      -- watermark from it. Its one column-level UPDATE grant on the inert
+      -- `reconcile_lock` is checked by the dedicated column loop below.
+      -- Anything more is a leak.
       and not (grantee = 'audit_owner' and table_name = 'v1_control_state' and privilege_type = 'SELECT')
     union all
     select distinct grantee, 'schema remote' as object
@@ -265,7 +290,7 @@ begin
     raise exception 'unexpected privilege on % for %', leaking.object, leaking.grantee;
   end loop;
 
-  -- audit_owner may hold only that one SELECT, never more.
+  -- audit_owner may hold only that one table-level SELECT, never more.
   for leaking in
     select distinct privilege_type, table_name
     from information_schema.role_table_grants
@@ -274,6 +299,49 @@ begin
   loop
     raise exception 'unexpected privilege % on remote.% for audit_owner', leaking.privilege_type, leaking.table_name;
   end loop;
+
+  -- Column-level ACLs of the control row are checked separately: table-level
+  -- grants live in pg_class.relacl, column grants in pg_attribute.attacl, and
+  -- information_schema.role_table_grants only sees the former. audit_owner may
+  -- hold UPDATE on exactly one column — the inert lock column
+  -- `reconcile_lock`, which the SECURITY DEFINER reconciler's FOR UPDATE
+  -- requires — without grant option, and no privilege on any other column,
+  -- for any grantee.
+  for leaking in
+    select distinct coalesce(roles.rolname, 'PUBLIC') as grantee,
+           attrs.attname as column_name, acl.privilege_type as privilege
+    from pg_class tables
+    join pg_namespace namespaces on namespaces.oid = tables.relnamespace
+    join pg_attribute attrs on attrs.attrelid = tables.oid
+      and attrs.attnum > 0 and not attrs.attisdropped
+    cross join lateral aclexplode(attrs.attacl) acl
+    left join pg_roles roles on roles.oid = acl.grantee
+    where namespaces.nspname = 'remote' and tables.relname = 'v1_control_state'
+      and tables.relkind = 'r'
+      and not (coalesce(roles.rolname, 'PUBLIC') = 'audit_owner'
+               and attrs.attname = 'reconcile_lock'
+               and acl.privilege_type = 'UPDATE'
+               and not acl.is_grantable)
+  loop
+    raise exception 'unexpected column privilege % on remote.v1_control_state.% for %',
+      leaking.privilege, leaking.column_name, leaking.grantee;
+  end loop;
+
+  -- Fail closed if the lock-column grant is missing while the role exists:
+  -- without it the reconciler's FOR UPDATE on the control row raises 42501.
+  if exists (select 1 from pg_roles where rolname = 'audit_owner')
+     and not exists (
+      select 1
+      from pg_class tables
+      join pg_namespace namespaces on namespaces.oid = tables.relnamespace
+      join pg_attribute attrs on attrs.attrelid = tables.oid
+      cross join lateral aclexplode(attrs.attacl) acl
+      where namespaces.nspname = 'remote' and tables.relname = 'v1_control_state'
+        and attrs.attname = 'reconcile_lock' and acl.privilege_type = 'UPDATE'
+        and acl.grantee = (select oid from pg_roles where rolname = 'audit_owner')
+    ) then
+    raise exception 'audit_owner lacks UPDATE on remote.v1_control_state.reconcile_lock';
+  end if;
 end
 $$;
 

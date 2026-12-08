@@ -109,12 +109,13 @@ drop function if exists audit.reconcile_unmatched_intents(bigint);
 -- NOTHING` turns that race into zero rows instead of an error.
 --
 -- Exactly one uncertain outcome per orphan holds structurally, even with two
--- passes running concurrently on two connections: passes serialize on a
--- transaction-scoped advisory lock taken inside the function (see the body), so
--- the second pass re-reads the trail only after the first has committed; and
--- even without that lock the unique (op_id, phase) index plus `ON CONFLICT DO
--- NOTHING` make the second append of the same (op_id, 'outcome') a no-op, so
--- the constraint itself is the exactly-once guarantee.
+-- passes running concurrently on two connections: passes serialize on the
+-- control row's row lock (the guard read below is FOR UPDATE, held until the
+-- pass's transaction commits), so the second pass re-reads the trail only
+-- after the first has committed; and even without that lock the unique
+-- (op_id, phase) index plus `ON CONFLICT DO NOTHING` make the second append of
+-- the same (op_id, 'outcome') a no-op, so the constraint itself is the
+-- exactly-once guarantee.
 --
 -- Only a `phase = 'intent'` row can be orphaned. A `phase = 'outcome'` row
 -- without an intent is the writer's problem, not this function's.
@@ -129,6 +130,15 @@ drop function if exists audit.reconcile_unmatched_intents(bigint);
 -- re-reads an intent it already answered; whatever is left is reconciled by the
 -- next pass. The caller gets the number of rows this pass appended, which may be
 -- lower than the backlog — that is the bound, not a partial failure.
+--
+-- Timeouts, stated precisely: `lock_timeout = '5s'` bounds only lock waits —
+-- today the FOR UPDATE wait on the control row — and is NOT a deadline for the
+-- pass or its transaction. `statement_timeout = '5s'` bounds each individual
+-- statement inside the function. The wall-clock `v_budget` below bounds the
+-- batch loop. There is no whole-transaction deadline: a pass that cannot take
+-- the row lock within lock_timeout raises (55P03), and the server caller
+-- (src/audit/reconciler.ts) logs a fixed label, answers 0 and retries on its
+-- next 30 s tick; the pool's query_timeout bounds the outer statement itself.
 create or replace function audit.reconcile_unmatched_intents(p_current_generation bigint, p_boot_id text)
 returns integer
 language plpgsql
@@ -155,31 +165,29 @@ declare
   v_batches integer := 0;
 begin
   v_started := clock_timestamp();
-  -- Serialize passes on a transaction-scoped advisory lock with a FIXED,
-  -- documented key: classid 1096107092 (hex 0x41554454, the ASCII bytes 'AUDT'
-  -- of the audit schema that owns this function) and objid 1 (the single
-  -- reconciliation-pass lock). pg_advisory_xact_lock is held until the pass's
-  -- transaction commits and is released by that commit, so two passes on two
-  -- connections never interleave: the second waits here, bounded by
-  -- lock_timeout = '5s', until the first pass has committed, and then reads a
-  -- control row and a trail that already include the first pass's appends.
-  -- Advisory locks need no privilege on any table, so this stays within the
-  -- SELECT-only grant on the control row. A pass that cannot take the lock
-  -- within lock_timeout raises; the caller answers 0 and retries on its next
-  -- tick, and the unique (op_id, phase) index still makes the outcome
-  -- exactly-once (see the comment above the function).
-  perform pg_advisory_xact_lock(1096107092, 1);
   -- Reconciliation barrier guard (MONDAY r4 §4.3.5/§4.3.9; stepup §R4 item 18):
   -- run_state = 'running' AND broker_generation = p_current_generation AND
   -- boot_id = p_boot_id AND fenced_through_generation >= p_current_generation - 1.
   --
-  -- The singleton control row is read with a PLAIN SELECT: no row-locking
-  -- clause. Every locking clause (FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE and
-  -- FOR KEY SHARE) requires the UPDATE privilege as well, for at least one
-  -- column of each table so selected, and the least-privilege guard grants this
-  -- function's owner only schema USAGE plus SELECT on remote.v1_control_state —
-  -- a locking clause therefore fails here with 42501. A plain SELECT needs only
-  -- the SELECT the owner already holds.
+  -- §4.3.5 (normative): the singleton control row is read FOR UPDATE. Every
+  -- row-locking clause (FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY
+  -- SHARE) requires the UPDATE privilege on at least one column of each table
+  -- so selected, so the least-privilege grant gives this function's owner UPDATE
+  -- on exactly one dedicated, semantically inert column of the control row
+  -- (`reconcile_lock`, step-up-schema.sql) plus SELECT on the table; with
+  -- table-level SELECT only, the locking clause would fail here with 42501.
+  -- The function never writes any column — the lock itself modifies nothing.
+  --
+  -- The row lock is taken at this read and held until the pass's transaction
+  -- commits. It therefore serializes passes: the second pass waits here,
+  -- bounded by lock_timeout, until the first pass has committed, and then
+  -- re-reads a control row and a trail that already include the first pass's
+  -- appends. It also blocks a concurrent generation claim — the claim UPDATEs
+  -- this very row — until the pass commits, so a later generation cannot claim
+  -- ownership while an earlier generation's pass can still append outcomes.
+  -- Under READ COMMITTED the guard additionally re-evaluates against the newest
+  -- committed row version once a concurrent claim commits, so a superseded
+  -- caller is rejected instead of appending.
   --
   -- Guard and watermark are read in ONE statement, so under READ COMMITTED (the
   -- cluster default; nothing here changes the isolation level) that statement's
@@ -202,7 +210,8 @@ begin
     and run_state = 'running'
     and broker_generation = p_current_generation
     and boot_id = p_boot_id
-    and fenced_through_generation >= p_current_generation - 1;
+    and fenced_through_generation >= p_current_generation - 1
+  for update;
   if not found then
     raise exception 'reconciliation caller rejected: generation or boot identity mismatch';
   end if;
@@ -276,10 +285,12 @@ alter function audit.reconcile_unmatched_intents(bigint, text) owner to audit_ow
 revoke all on function audit.reconcile_unmatched_intents(bigint, text) from public;
 revoke execute on function audit.reconcile_unmatched_intents(bigint, text) from public;
 
--- The SECURITY DEFINER body reads the control row as its owner; it needs schema
--- USAGE on `remote` (PostgreSQL checks the schema before the table) plus SELECT
--- on the control row, and nothing else. The grant is mirrored here (audit_owner
--- is created above) for the apply order where the remote schema already exists.
+-- The SECURITY DEFINER body reads the control row as its owner and locks it
+-- FOR UPDATE (see the function body); it needs schema USAGE on `remote`
+-- (PostgreSQL checks the schema before the table) plus SELECT on the control
+-- row and UPDATE on exactly one inert lock column of it (`reconcile_lock`),
+-- and nothing else. The grant is mirrored here (audit_owner is created above)
+-- for the apply order where the remote schema already exists.
 -- step-up-schema.sql holds the mirrored grant.
 do $$
 begin
@@ -287,7 +298,18 @@ begin
      and to_regnamespace('remote') is not null
      and to_regclass('remote.v1_control_state') is not null then
     grant usage on schema remote to audit_owner;
+    -- Clean table ACL on replay, then exactly the read plus the one lock
+    -- column. The column-scoped UPDATE is what lets the reconciler's FOR UPDATE
+    -- succeed without a table-level UPDATE grant.
+    revoke all on remote.v1_control_state from audit_owner;
     grant select on remote.v1_control_state to audit_owner;
+    if exists (
+      select 1 from information_schema.columns
+      where table_schema = 'remote' and table_name = 'v1_control_state'
+        and column_name = 'reconcile_lock'
+    ) then
+      grant update (reconcile_lock) on remote.v1_control_state to audit_owner;
+    end if;
   end if;
 end
 $$;

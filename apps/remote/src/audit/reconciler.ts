@@ -22,6 +22,11 @@ import pg from 'pg';
  * against the current generation/boot row, obtains the fencing watermark from
  * that row and reconciles only strictly earlier fenced generations. There is no
  * age-based live-generation reconciliation.
+ *
+ * Passes serialize on the control row itself: the function reads it FOR UPDATE
+ * and holds that row lock until the pass's transaction commits, so a concurrent
+ * pass — or a concurrent generation claim, which updates that row — waits for
+ * the running pass instead of racing it.
  */
 export const reconcileSql = 'select audit.reconcile_unmatched_intents($1, $2)';
 
@@ -61,8 +66,9 @@ export interface AuditReconciler {
   /**
    * Runs one reconciliation pass for `(brokerGeneration, bootId)` and returns
    * the number of outcome rows the restricted function inserted. Never throws:
-   * an unreachable database, a rejected caller or a bad identity returns `0`,
-   * and the caller's fail-closed decisions stay its own.
+   * an unreachable database, a rejected caller, a lost lock wait or a bad
+   * identity logs a fixed label and returns `0`, and the fail-closed decisions
+   * stay the caller's own. The next timer tick retries the pass.
    */
   runOnce(brokerGeneration: number, bootId: string): Promise<number>;
   /**
@@ -125,8 +131,13 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
       const result = await pool.query(reconcileSql, [caller.brokerGeneration, caller.bootId]);
       return insertedCount(result ?? { rows: [] });
     } catch {
-      // Audit-only and best-effort: a failed or rejected pass is retried by the
-      // next tick, and nothing is forwarded, replayed or un-fenced by it.
+      // Audit-only and best-effort: a failed or rejected pass — a lock wait
+      // that outlived lock_timeout (55P03), a statement or query timeout, a
+      // rejected caller, an unreachable database — is logged as a fixed label
+      // (never the error itself, which can carry the DSN), answers 0, and is
+      // retried by the next tick; nothing is forwarded, replayed or un-fenced
+      // by it.
+      log('Remote audit reconcile pass failed');
       return 0;
     }
   }

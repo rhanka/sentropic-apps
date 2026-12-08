@@ -420,14 +420,18 @@ test('should fail closed on real /trunk/v1 and /ws/v1 dials past REMOTE_V1_EXPIR
   const trunkWs = new WebSocket(`ws://127.0.0.1:${ports.publicPort}/trunk/v1`);
   t.after(() => trunkWs.terminate());
   // Bounded: a missing refusal must fail the test (t.after then stops the
-  // runtime), never leave node --test waiting forever.
+  // runtime), never leave node --test waiting forever. The deadline timer is
+  // cleared once the race settles, so a prompt close leaves no pending timer.
+  let deadline: ReturnType<typeof setTimeout> | undefined;
   const trunkCloseCode = await Promise.race([
     new Promise<number>((resolve) => {
       trunkWs.once('close', (code) => resolve(code));
       trunkWs.on('error', () => undefined);
     }),
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timed out waiting for trunk close')), 5_000)),
-  ]);
+    new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => reject(new Error('timed out waiting for trunk close')), 5_000);
+    }),
+  ]).finally(() => clearTimeout(deadline));
   assert.equal(trunkCloseCode, 1008);
   assert.equal(runtime.trunk.activeLinkCount(), 0);
 });

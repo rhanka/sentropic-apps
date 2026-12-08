@@ -215,8 +215,8 @@ test('remote.v1_control_state matches §4.3.8 column for column', { skip }, asyn
   assert.deepEqual([...found.keys()], [
     'singleton_id', 'killed', 'quarantined', 'recovery_required', 'overlap_observed',
     'revoked_node_fingerprints', 'state_generation', 'broker_generation', 'fenced_through_generation',
-    'boot_id', 'run_state', 'heartbeat_at', 'updated_at',
-  ], 'the r2 columns state/reason/simultaneous_custody_confirmed must be gone');
+    'boot_id', 'run_state', 'heartbeat_at', 'updated_at', 'reconcile_lock',
+  ], 'the r2 columns state/reason/simultaneous_custody_confirmed must be gone; reconcile_lock is the inert lock column');
 
   const expected: Array<[string, string, string]> = [
     // A primary-key column is reported NOT NULL by PostgreSQL, which is what the
@@ -234,6 +234,7 @@ test('remote.v1_control_state matches §4.3.8 column for column', { skip }, asyn
     ['run_state', 'text', 'NO'],
     ['heartbeat_at', 'timestamp with time zone', 'YES'],
     ['updated_at', 'timestamp with time zone', 'NO'],
+    ['reconcile_lock', 'smallint', 'NO'],
   ];
   for (const [name, dataType, nullable] of expected) {
     const column = found.get(name);
@@ -258,6 +259,7 @@ test('remote.v1_control_state matches §4.3.8 column for column', { skip }, asyn
     ['run_state', /^'clean'::text$/u],
     ['heartbeat_at', null],
     ['updated_at', /^now\(\)$/u],
+    ['reconcile_lock', /^0$/u],
   ];
   for (const [name, pattern] of defaults) {
     const column = found.get(name);
@@ -443,17 +445,41 @@ test('the purge function is restricted: pinned search_path, owner-owned, no othe
   });
 });
 
+/** The §4.3.9 boot claim: it UPDATEs the singleton control row. */
+const claimSql = `update remote.v1_control_state
+  set broker_generation = $1::bigint, boot_id = $2, run_state = 'running',
+      fenced_through_generation = greatest(fenced_through_generation, $1::bigint - 1),
+      state_generation = state_generation + 1, updated_at = now()
+  where singleton_id = true`;
+
+/** The restricted function call, as the application role issues it. */
+const reconcileCallSql = 'select audit.reconcile_unmatched_intents($1::bigint, $2::text) as reconciled';
+
+/**
+ * Polls pg_locks until `pid` is waiting on a lock, bounded so a test can never
+ * hang: the lock holder commits only when the test says so, so the wait is
+ * guaranteed to appear. Returns false if the wait never shows up.
+ */
+async function waitsOnLock(pid: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const blocked = await inspect(async (client) => {
+      const { rows } = await client.query<{ n: string }>(
+        `select count(*)::text as n from pg_locks
+         where pid = $1 and not granted and locktype in ('tuple', 'transactionid')`,
+        [pid],
+      );
+      return Number(rows[0].n) > 0;
+    });
+    if (blocked) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return false;
+}
+
 /** Claims generation `gen` for `boot` and advances the watermark, as the broker does after the barrier. */
 async function claimGeneration(gen: number, boot: string): Promise<void> {
   await asRole(app, async (client) => {
-    await client.query(
-      `update remote.v1_control_state
-       set broker_generation = $1::bigint, boot_id = $2, run_state = 'running',
-           fenced_through_generation = greatest(fenced_through_generation, $1::bigint - 1),
-           state_generation = state_generation + 1, updated_at = now()
-       where singleton_id = true`,
-      [gen, boot],
-    );
+    await client.query(claimSql, [gen, boot]);
   });
 }
 
@@ -675,15 +701,63 @@ test('MINOR-6: a backlog larger than one batch is reconciled across passes, neve
   assert.equal(await pass(), 0, 'a drained backlog appends nothing');
 });
 
-test('two concurrent passes on two connections append exactly one uncertain outcome per orphan', { skip }, async () => {
+test('a generation claim blocks on the control row lock while a reconciliation pass holds it', { skip }, async () => {
   await resetSchema();
-  // More orphans than one batch (100), so the pass that wins the advisory lock
-  // runs several batches while the other pass is already inside the function
-  // waiting for it: the two passes are genuinely in flight at the same time.
-  const orphans = 150;
   await claimGeneration(2, 'boot-b'); // watermark now covers generation 1
   await inspect(async (client) => {
-    const opIds = Array.from({ length: orphans }, (_, index) => `op-race-${index}`);
+    await client.query(
+      `insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+       values ('term.in', 1, '{"opId":"op-block-1"}'::jsonb, 'op-block-1', 'intent', 1, 'boot-a')`,
+    );
+  });
+
+  await asRole(app, async (pass) => {
+    await pass.query('begin');
+    // The pass reads the control row FOR UPDATE inside the function and holds
+    // that row lock until this transaction commits.
+    const first = await pass.query<{ reconciled: string }>(reconcileCallSql, [2, 'boot-b']);
+    assert.equal(Number(first.rows[0].reconciled), 1,
+      'the pass reconciled the orphan while holding the row lock');
+
+    // Connection B's generation claim UPDATEs the same row, so it must block
+    // behind the pass's lock: witness the wait in pg_locks while A is open.
+    const claim = new pg.Client({ connectionString: witness.urlFor(app) });
+    await claim.connect();
+    try {
+      await claim.query('begin');
+      const pid = Number((await claim.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0].pid);
+      const claiming = claim.query<{ broker_generation: string }>(
+        claimSql + ' returning broker_generation::text as broker_generation', [3, 'boot-c'],
+      );
+      claiming.catch(() => undefined);
+      assert.ok(await waitsOnLock(pid),
+        'the claim on connection B is blocked on the row lock the open pass holds');
+      await pass.query('commit');
+      const claimed = await claiming;
+      assert.equal(claimed.rows[0].broker_generation, '3',
+        'once the pass commits, the claim UPDATEs the row');
+      await claim.query('commit');
+    } finally {
+      await claim.end();
+    }
+  });
+
+  const outcomes = await inspect(async (client) => {
+    const { rows } = await client.query<{ op_id: string; n: string }>(
+      `select op_id, count(*)::text as n from audit.events
+       where phase = 'outcome' group by op_id order by op_id`,
+    );
+    return rows;
+  });
+  assert.deepEqual(outcomes, [{ op_id: 'op-block-1', n: '1' }],
+    'the pass appended exactly one outcome, durable after its commit');
+});
+
+test('two passes on two connections serialize on the control row lock; the second appends nothing new', { skip }, async () => {
+  await resetSchema();
+  await claimGeneration(2, 'boot-b'); // watermark now covers generation 1
+  const opIds = ['op-race-a', 'op-race-b', 'op-race-c'];
+  await inspect(async (client) => {
     await client.query(
       `insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
        select 'term.in', 1, jsonb_build_object('opId', op_id), op_id, 'intent', 1, 'boot-a'
@@ -692,38 +766,121 @@ test('two concurrent passes on two connections append exactly one uncertain outc
     );
   });
 
-  // Two independent connections as the application role, both calling the
-  // restricted function at the same moment.
-  const pass = (): Promise<number> =>
-    asRole(app, async (client) => {
-      const { rows } = await client.query<{ reconciled: number }>(
-        'select audit.reconcile_unmatched_intents($1::bigint, $2::text) as reconciled', [2, 'boot-b'],
-      );
-      return rows[0].reconciled;
-    });
-  const [first, second] = await Promise.all([pass(), pass()]);
+  await asRole(app, async (a) => {
+    await a.query('begin');
+    const first = await a.query<{ reconciled: string }>(reconcileCallSql, [2, 'boot-b']);
+    assert.equal(Number(first.rows[0].reconciled), opIds.length,
+      'pass A appends every orphan inside its still-open transaction');
 
-  const outcomeRows = await inspect(async (client) => {
-    const { rows } = await client.query<{ op_id: string; n: string; uncertain: string }>(
-      `select op_id, count(*)::text as n,
+    // Pass B on a second connection reaches the same guard read and blocks on
+    // the row lock A holds: witness the wait in pg_locks while A is open.
+    const b = new pg.Client({ connectionString: witness.urlFor(app) });
+    await b.connect();
+    try {
+      await b.query('begin');
+      const pid = Number((await b.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0].pid);
+      const secondPass = b.query<{ reconciled: string }>(reconcileCallSql, [2, 'boot-b']);
+      secondPass.catch(() => undefined);
+      assert.ok(await waitsOnLock(pid),
+        'pass B is blocked on the control row lock pass A holds');
+      await a.query('commit');
+      const second = await secondPass;
+      assert.equal(Number(second.rows[0].reconciled), 0,
+        'after A commits, B re-reads the trail including A\'s appends and appends nothing new');
+      await b.query('commit');
+    } finally {
+      await b.end();
+    }
+  });
+
+  // Exact id sets: the intent set and the outcome set are identical, each
+  // op_id exactly once, every appended outcome the uncertain one.
+  const sets = await inspect(async (client) => {
+    const { rows } = await client.query<{ phase: string; op_ids: string; uncertain: string }>(
+      `select phase,
+              string_agg(op_id, ',' order by op_id) as op_ids,
               count(*) filter (where payload->>'outcome' = 'uncertain'
                                and payload->>'reason' = 'reconciled-no-outcome')::text as uncertain
-       from audit.events where phase = 'outcome' group by op_id order by op_id`,
+       from audit.events where op_id is not null group by phase order by phase`,
     );
     return rows;
   });
-  assert.equal(outcomeRows.length, orphans, 'exactly one outcome row per orphan intent');
-  assert.ok(outcomeRows.every((row) => row.n === '1' && row.uncertain === '1'),
-    'no orphan received two outcomes, and every appended outcome is the uncertain one');
-  assert.equal(first + second, orphans, 'the two concurrent passes together appended the backlog exactly once');
-  const total = await inspect(async (client) => {
-    const { rows } = await client.query<{ n: string }>('select count(*)::text as n from audit.events');
+  assert.deepEqual(sets, [
+    { phase: 'intent', op_ids: 'op-race-a,op-race-b,op-race-c', uncertain: '0' },
+    { phase: 'outcome', op_ids: 'op-race-a,op-race-b,op-race-c', uncertain: '3' },
+  ], 'the intent and outcome op_id sets are identical and every outcome is the uncertain one');
+  const duplicates = await inspect(async (client) => {
+    const { rows } = await client.query<{ n: string }>(
+      `select count(*)::text as n from (
+         select op_id from audit.events where phase = 'outcome' group by op_id having count(*) > 1
+       ) as repeated`,
+    );
     return Number(rows[0].n);
   });
-  assert.equal(total, orphans * 2, 'orphans plus their single outcomes, nothing else appended');
+  assert.equal(duplicates, 0, 'no op_id received two outcomes');
+});
 
-  // A later pass over the drained backlog appends nothing.
-  assert.equal(await pass(), 0, 'a drained backlog appends nothing');
+test('the audit owner holds exactly SELECT plus UPDATE on the inert lock column of the control row', { skip }, async () => {
+  await resetSchema();
+  // The guard shape, asserted directly on the catalog.
+  const acl = await inspect(async (client) => {
+    const { rows } = await client.query<{
+      table_privileges: string[] | null;
+      lock_column_update: boolean;
+      other_column_update: string;
+      table_update: boolean;
+      table_insert: boolean;
+      table_delete: boolean;
+    }>(
+      `select (select array_agg(privilege_type order by privilege_type)
+                 from information_schema.role_table_grants
+                where table_schema = 'remote' and table_name = 'v1_control_state'
+                  and grantee = 'audit_owner') as table_privileges,
+              has_column_privilege('audit_owner', 'remote.v1_control_state', 'reconcile_lock', 'UPDATE') as lock_column_update,
+              (select count(*)::text from information_schema.columns c
+                 where c.table_schema = 'remote' and c.table_name = 'v1_control_state'
+                   and c.column_name <> 'reconcile_lock'
+                   and has_column_privilege('audit_owner', 'remote.v1_control_state', c.column_name, 'UPDATE')) as other_column_update,
+              has_table_privilege('audit_owner', 'remote.v1_control_state', 'UPDATE') as table_update,
+              has_table_privilege('audit_owner', 'remote.v1_control_state', 'INSERT') as table_insert,
+              has_table_privilege('audit_owner', 'remote.v1_control_state', 'DELETE') as table_delete`,
+    );
+    return rows[0];
+  });
+  assert.deepEqual(acl, {
+    table_privileges: ['SELECT'],
+    lock_column_update: true,
+    other_column_update: '0',
+    table_update: false,
+    table_insert: false,
+    table_delete: false,
+  }, 'exactly table-level SELECT plus UPDATE on reconcile_lock, nothing else');
+
+  // Live denials as the audit owner (NOLOGIN, so via set role from the
+  // superuser): every control-state column but the lock column is unwritable,
+  // and the row lock itself is available — that is all the grant buys.
+  await inspect(async (client) => {
+    await client.query('set role audit_owner');
+    try {
+      const locked = await client.query(
+        'select singleton_id from remote.v1_control_state where singleton_id = true for update',
+      );
+      assert.equal(locked.rowCount, 1, 'the audit owner can take the control row lock (FOR UPDATE)');
+      for (const [capability, statement] of [
+        ['audit_owner UPDATE killed', 'update remote.v1_control_state set killed = true where singleton_id = true'],
+        ['audit_owner UPDATE broker_generation', 'update remote.v1_control_state set broker_generation = 99 where singleton_id = true'],
+        ['audit_owner UPDATE fenced_through_generation', 'update remote.v1_control_state set fenced_through_generation = 0 where singleton_id = true'],
+        ['audit_owner UPDATE run_state', "update remote.v1_control_state set run_state = 'clean' where singleton_id = true"],
+        ['audit_owner UPDATE boot_id', "update remote.v1_control_state set boot_id = 'forged' where singleton_id = true"],
+        ['audit_owner INSERT control row', 'insert into remote.v1_control_state (singleton_id) values (false)'],
+        ['audit_owner DELETE control row', 'delete from remote.v1_control_state'],
+      ] as const) {
+        await assert.rejects(() => client.query(statement), (error) => expectDenied(error, capability));
+      }
+    } finally {
+      await client.query('reset role');
+    }
+  });
 });
 
 test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail', { skip }, async () => {
@@ -740,10 +897,12 @@ test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail'
     return rows[0].body;
   });
   assert.doesNotMatch(body, /\bdelete\b/iu, 'the reconciler must not delete');
-  // The reconciler reads the control row with a plain SELECT: every row-locking
-  // clause would require the UPDATE privilege the audit owner must not hold, so
-  // the witness forbids UPDATE *statements* (`update <table> set ...`) in the body.
+  // The reconciler locks the control row with FOR UPDATE — carried by the
+  // column-scoped UPDATE grant on the inert `reconcile_lock` — so the witness
+  // still forbids UPDATE *statements* (`update <table> set ...`) in the body:
+  // `for update` is a locking clause, not a write.
   assert.doesNotMatch(body, /\bupdate\s+\w[\w.]*\s+set\b/iu, 'the reconciler must not update');
+  assert.match(body, /\bfor update\b/iu, 'the guard read takes the control row lock');
   assert.doesNotMatch(body, /\bexecute\b/iu, 'the reconciler must not use dynamic SQL');
   assert.match(body, /insert into audit\.events/iu);
   assert.match(body, /on conflict \(op_id, phase\)/iu);
