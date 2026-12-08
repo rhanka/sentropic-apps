@@ -81,13 +81,17 @@ function violations(resources, namespace: string): string[] {
   const credentials = pod?.volumes?.find(({ name }) => name === 'remote-credentials');
   const bindings = new Map<string, string>();
   for (const { secret } of credentials?.projected?.sources ?? []) {
-    for (const { key, path } of secret?.items ?? []) {
-      if (path === key && !secret.optional) bindings.set(key, secret.name);
+    for (const { key, path, optional } of secret?.items ?? []) {
+      if (path === key && !secret.optional && !optional) bindings.set(key, secret.name);
     }
   }
+  // PostgreSQL audit is part of the same contract: the projected Secret name
+  // must equal the staged *_REF value, the item key must equal its path, and
+  // the projection must not be optional at either level.
   for (const key of [
     'REMOTE_OIDC_CLIENT_SECRET', 'REMOTE_SESSION_KEY', 'REMOTE_REFRESH_NONCE_KEY',
     'REMOTE_DB_URL', 'REMOTE_AUDIT_APPEND_URL', 'REMOTE_AUDIT_APPEND_CREDENTIAL',
+    'REMOTE_AUDIT_DB_URL',
   ]) {
     if (!bindings.get(key) || bindings.get(key) !== env[key + '_REF']) {
       problems.push('missing ' + key + ' binding');
@@ -99,9 +103,19 @@ function violations(resources, namespace: string): string[] {
 
   // The schema-owning migration credential is reserved for the pre-deploy
   // Job: the running app must never mount it, so a file-read or code-exec
-  // flaw in the app cannot connect as the owning role.
-  if (bindings.has('REMOTE_DB_MIGRATION_URL') || Object.hasOwn(env, 'REMOTE_DB_MIGRATION_URL_REF') ||
-      Object.hasOwn(config?.data ?? {}, 'REMOTE_DB_MIGRATION_URL_REF')) {
+  // flaw in the app cannot connect as the owning role. Reject the migration
+  // Secret itself — by name, under any key, optional or not — in any app pod
+  // volume and in the app env, not only the exact REMOTE_DB_MIGRATION_URL
+  // projection.
+  const migrationSecret = 'remote-db-migration';
+  const mountsMigrationSecret = (pod?.volumes ?? []).some((volume) =>
+    volume.secret?.secretName === migrationSecret ||
+    (volume.projected?.sources ?? []).some(({ secret }) => secret?.name === migrationSecret));
+  const envNamesMigrationSecret = (container?.env ?? []).some(({ name, value }) =>
+    name === 'REMOTE_DB_MIGRATION_URL_REF' || value === migrationSecret) ||
+    Object.hasOwn(config?.data ?? {}, 'REMOTE_DB_MIGRATION_URL_REF') ||
+    Object.values(config?.data ?? {}).some((value) => value === migrationSecret);
+  if (bindings.has('REMOTE_DB_MIGRATION_URL') || mountsMigrationSecret || envNamesMigrationSecret) {
     problems.push('the schema-owning migration credential must not be mounted on the app pod');
   }
 
@@ -224,15 +238,13 @@ function checkOverlay(resources, tier: string, namespace: string, origin: string
   assert.ok(jobItems.some(({ secret, key, path }) =>
     secret === 'remote-db-migration' && key === 'REMOTE_DB_MIGRATION_URL' && path === key),
     'the migration Job must keep the REMOTE_DB_MIGRATION_URL projection');
-  // Bind the real staged env: no synthetic secret name is injected. The base
-  // manifests stage the postgres switch and its projection (the deploy stack
-  // adds them); declare the http switch only when the manifests do not, so
-  // the stack is checked as postgres without a test change.
-  const startup = readRemoteConfig({
-    ...config.data,
-    ...env,
-    ...(env.REMOTE_AUDIT_BACKEND ? {} : { REMOTE_AUDIT_BACKEND: 'http' }),
-  });
+  // Bind the real staged env: no synthetic backend is injected. The deploy
+  // stack runs PostgreSQL, so the merged env must stage the postgres switch;
+  // a manifest without it fails here (readRemoteConfig requires the switch
+  // and has no fallback) instead of passing on synthetic HTTP wiring.
+  assert.equal(merged.REMOTE_AUDIT_BACKEND, 'postgres',
+    'REMOTE_AUDIT_BACKEND must stage the postgres audit backend');
+  const startup = readRemoteConfig(merged);
   assert.equal(startup.meshId, 'remote-' + tier);
   assert.equal(startup.publicOrigin, origin);
   assert.equal(startup.oidcRedirectUri, origin + '/auth/callback');
@@ -246,20 +258,13 @@ function checkOverlay(resources, tier: string, namespace: string, origin: string
   for (const { secret } of credentials?.projected?.sources ?? []) {
     for (const { path } of secret?.items ?? []) projectedPaths.add(path);
   }
-  if (startup.audit.backend === 'http') {
-    assert.notEqual(startup.audit.endpointPath, startup.audit.credentialPath,
-      'the two HTTP credential files must be distinct');
-    for (const file of [startup.audit.endpointPath, startup.audit.credentialPath]) {
-      assert.ok(projectedPaths.has(file.slice(file.lastIndexOf('/') + 1)),
-        'audit file must be projected: ' + file);
-    }
-  } else {
-    assert.ok(projectedPaths.has('REMOTE_AUDIT_DB_URL'),
-      'the postgres DSN file must be projected');
-    assert.ok(projectedPaths.has(startup.audit.credentialPath.slice(
-      startup.audit.credentialPath.lastIndexOf('/') + 1)),
-      'audit file must be projected: ' + startup.audit.credentialPath);
-  }
+  // The postgres backend is asserted above, so its DSN file — named by the
+  // env key, not by the Secret name — must be projected.
+  assert.ok(projectedPaths.has('REMOTE_AUDIT_DB_URL'),
+    'the postgres DSN file must be projected');
+  assert.ok(projectedPaths.has(startup.audit.credentialPath.slice(
+    startup.audit.credentialPath.lastIndexOf('/') + 1)),
+    'audit file must be projected: ' + startup.audit.credentialPath);
 }
 
 for (const [tier, origin] of Object.entries(tiers)) {
@@ -283,6 +288,25 @@ for (const { change, violation } of negativeFixtures) {
       : stagedResources('preprod', namespace);
     change(workload(resources));
     assert.deepEqual(violations(resources, namespace), [violation]);
+  });
+}
+
+// The audit backend switch has no synthetic fallback: a manifest that drops
+// it (or stages the http switch) must fail the contract, not boot the test on
+// synthetic HTTP wiring.
+for (const backend of ['http', undefined]) {
+  test('rejects a manifest without the postgres audit backend' +
+    (backend === undefined ? '' : ' (staging ' + backend + ')'), () => {
+    const namespace = 'sentropic-apps-remote-preprod';
+    const resources = renderDirectory
+      ? readRender(join(renderDirectory, 'preprod.yaml'))
+      : stagedResources('preprod', namespace);
+    const env = workload(resources).deployment.spec.template.spec.containers[0].env;
+    const index = env.findIndex(({ name }) => name === 'REMOTE_AUDIT_BACKEND');
+    if (backend === undefined) env.splice(index, 1);
+    else env[index].value = backend;
+    assert.throws(() => checkOverlay(resources, 'preprod', namespace, tiers.preprod),
+      /REMOTE_AUDIT_BACKEND/u);
   });
 }
 

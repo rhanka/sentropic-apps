@@ -65,6 +65,38 @@ export const negativeFixtures = [
     },
   },
   {
+    // Any key, optional or not: the migration Secret name alone is rejected.
+    violation: 'the schema-owning migration credential must not be mounted on the app pod',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.volumes[0].projected.sources.push({
+        secret: {
+          name: 'remote-db-migration',
+          optional: true,
+          items: [{ key: 'OTHER_KEY', path: 'other' }],
+        },
+      });
+    },
+  },
+  {
+    // The postgres DSN projection must not be optional.
+    violation: 'missing REMOTE_AUDIT_DB_URL binding',
+    change: ({ deployment }) => {
+      const sources = deployment.spec.template.spec.volumes[0].projected.sources;
+      const audit = sources.find(({ secret }) => secret.name === 'remote-audit');
+      audit.secret.items.find(({ key }) => key === 'REMOTE_AUDIT_DB_URL').optional = true;
+    },
+  },
+  {
+    // The postgres DSN must come from the Secret the env reference names.
+    violation: 'missing REMOTE_AUDIT_DB_URL binding',
+    change: ({ deployment }) => {
+      const sources = deployment.spec.template.spec.volumes[0].projected.sources;
+      const audit = sources.find(({ secret }) => secret.name === 'remote-audit');
+      const index = audit.secret.items.findIndex(({ key }) => key === 'REMOTE_AUDIT_DB_URL');
+      sources.push({ secret: { name: 'remote-audit-dsn', items: audit.secret.items.splice(index, 1) } });
+    },
+  },
+  {
     violation: 'forbidden namespace sentropic',
     change: ({ service }) => { service.metadata.namespace = 'sentropic'; },
   },
