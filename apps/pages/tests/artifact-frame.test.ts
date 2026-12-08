@@ -505,9 +505,13 @@ test('the header comments entry collapses to icon + badge below the narrow-heade
   await page.getByText('Great heading').waitFor({ timeout: 15_000 });
 
   // English locale: the same entry names its count with exact wording.
+  // Wait for the listing to settle first: the header badge starts at zero
+  // and only names one thread once the comments load (the CI failure at
+  // :513 read the pre-listing zero).
   await page.addInitScript(() => localStorage.setItem('locale', 'en'));
   await page.reload();
   await heading.waitFor({ timeout: 30_000 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
   const english = page.getByRole('button', { name: /Comments/ });
   await english.waitFor({ timeout: 15_000 });
   assert.equal(await english.getAttribute('aria-label'), 'Comments, 1 open thread');
@@ -533,31 +537,82 @@ test('the header comments entry names a zero open-thread count in both locales',
   assert.equal(await english.getAttribute('aria-label'), 'Comments, 0 open threads');
 });
 
-test('the header keeps its no-wrap posture with the Share action visible', { timeout: 90_000 }, async (t) => {
-  // Owner posture (managers): the « Partager » control shares the bar with
-  // the icon + badge comments entry. Neither entry wraps, the title still
-  // truncates with an ellipsis and keeps its full text in the DOM. The
-  // pre-existing Share width squeeze is tracked separately, so this leg
-  // asserts the mechanism, not a title bar share.
+test('the header keeps its no-wrap posture with the Share action visible', { timeout: 120_000 }, async (t) => {
+  // Owner posture (managers): below 52rem the standalone « Partager » text
+  // control leaves the bar for the existing header overflow menu (same action,
+  // same accessible name), so the title keeps the same 30% readable floor as
+  // the no-Share posture. At and above 52rem the text button stays on the
+  // bar and the overflow menu no longer carries Share. Neither entry wraps
+  // mid-word at any width.
   const title = 'A fairly long published page title for the header';
   const { page } = await openCommentsProbe(t, {
     anchor: 'aid', lifecycle: 'open', viewport: { width: 360, height: 640 }, pageTitle: title, canShare: true });
   const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
   await heading.waitFor({ timeout: 30_000 });
   await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
-  const share = page.getByRole('button', { name: /Partager/ });
-  await share.waitFor({ timeout: 15_000 });
   const button = page.getByRole('button', { name: /Commentaires/ });
   await button.waitFor({ timeout: 15_000 });
 
-  assert.equal(await page.locator('.comments-button .comments-label').isVisible(), false);
-  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 1 fil ouvert');
-  assert.equal(await button.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
-  assert.equal(await share.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+  const checkNarrow = async (width: number) => {
+    await page.setViewportSize({ width, height: 640 });
+    // The responsive header state has applied once the standalone Share
+    // button is gone below the breakpoint (the overflow menu carries it).
+    await page.getByRole('button', { name: /Partager/ }).waitFor({ state: 'hidden', timeout: 15_000 });
+    assert.equal(await page.getByRole('button', { name: /Partager/ }).count(), 0);
 
-  const titleLink = page.locator('.pages-chrome .st-appChrome__navLink').first();
-  assert.ok(((await titleLink.textContent()) ?? '').includes(title));
-  assert.equal(await titleLink.evaluate((element) => getComputedStyle(element).textOverflow), 'ellipsis');
-  const titleBox = await titleLink.boundingBox();
-  assert.ok(titleBox && titleBox.width > 0, 'title should keep a visible truncated width with Share on the bar');
+    // The comments entry stays collapsed with its badge and exact name.
+    assert.equal(await page.locator('.comments-button .comments-label').isVisible(), false);
+    const badge = page.locator('.comments-button .st-badge');
+    assert.equal(await badge.isVisible(), true);
+    assert.equal(((await badge.textContent()) ?? '').trim(), '1');
+    assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 1 fil ouvert');
+    assert.equal(await button.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+    const buttonBox = await button.boundingBox();
+    const localeBox = await page.locator('.st-appChrome__localeWrap > button').boundingBox();
+    assert.ok(buttonBox && localeBox);
+    assert.ok(Math.abs(buttonBox.height - localeBox.height) <= 1,
+      `comments entry height ${buttonBox?.height}px differs from the locale control ${localeBox?.height}px at ${width}px`);
+
+    // The title keeps its readable share and truncates with an ellipsis.
+    const titleLink = page.locator('.pages-chrome .st-appChrome__navLink').first();
+    const titleBox = await titleLink.boundingBox();
+    const barBox = await page.locator('.pages-chrome .st-appHeader__bar').boundingBox();
+    assert.ok(titleBox && barBox);
+    assert.ok(titleBox.width >= barBox.width * 0.3, `title too narrow at ${width}px: ${titleBox.width}px of ${barBox.width}px`);
+    assert.equal(await titleLink.evaluate((element) => getComputedStyle(element).textOverflow), 'ellipsis');
+    assert.ok(((await titleLink.textContent()) ?? '').includes(title));
+
+    // Share stays reachable through the overflow menu with the same name and
+    // without wrapping.
+    await page.getByRole('button', { name: 'Actions de la page', exact: true }).click();
+    const shareItem = page.getByRole('menuitem', { name: 'Partager', exact: true });
+    await shareItem.waitFor({ timeout: 15_000 });
+    assert.equal(((await shareItem.textContent()) ?? '').trim(), 'Partager');
+    assert.equal(await shareItem.locator('.st-overflowMenu__itemLabel')
+      .evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+    await page.keyboard.press('Escape');
+    await shareItem.waitFor({ state: 'hidden', timeout: 15_000 });
+  };
+
+  for (const width of [360, 414, 600, 820]) await checkNarrow(width);
+
+  // The menu item runs the same action: it opens the sharing dialog.
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.getByRole('button', { name: /Partager/ }).waitFor({ state: 'hidden', timeout: 15_000 });
+  await page.getByRole('button', { name: 'Actions de la page', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Partager', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: `Partager « ${title} »` });
+  await dialog.waitFor({ timeout: 15_000 });
+  await dialog.getByRole('button', { name: 'Fermer', exact: true }).click();
+  await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+
+  // At desktop width the text button is back on the bar without wrapping and
+  // the overflow menu no longer carries Share.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const shareButton = page.getByRole('button', { name: 'Partager', exact: true });
+  await shareButton.waitFor({ timeout: 15_000 });
+  assert.equal(await shareButton.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+  await page.getByRole('button', { name: 'Actions de la page', exact: true }).click();
+  assert.equal(await page.getByRole('menuitem', { name: 'Partager', exact: true }).count(), 0);
+  await page.keyboard.press('Escape');
 });

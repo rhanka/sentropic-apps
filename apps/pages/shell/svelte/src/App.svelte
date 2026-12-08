@@ -26,6 +26,18 @@
   let pageActionBusy = $state(false);
   let error = $state('');
   let copyStatus = $state('');
+  // Narrow header (52rem and below): the standalone Share control costs the
+  // title column its readable width, so Share moves into the existing header
+  // overflow menu while the icon-only trigger stays on the bar.
+  let narrowHeader = $state(false);
+  $effect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const query = window.matchMedia('(max-width: 52rem)');
+    const update = () => { narrowHeader = query.matches; };
+    update();
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  });
   const page = $derived(gate?.page);
   const managedArtifactId = $derived(gate?.artifactId ?? artifactId);
   // Header comments entry name: the badge glyph stays hidden while the count
@@ -77,7 +89,12 @@
     }
   }
 
+  const shareLabel = $derived($translate('Partager', 'Share'));
+  const canShareAction = $derived(!!gate?.canShare && !account?.readOnly);
   const actions = $derived([
+    // Below 52rem the standalone Share button is gone, so the same action
+    // lives as a DS menu item in the existing header overflow menu.
+    ...(canShareAction && narrowHeader ? [{ value: 'share', label: shareLabel, onclick: () => { sharingOpen = true; } }] : []),
     { value: 'copy', label: $translate('Copier le lien', 'Copy link'), onclick: copyPage },
     { value: 'standalone', label: $translate('Ouvrir seule', 'Open on its own'),
       onclick: () => {
@@ -133,9 +150,9 @@
               </Button>
             {/if}
             {#if page}
-              {#if gate?.canShare && !account?.readOnly}
-                <button type="button" class="st-appHeader__control" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
-                  {$translate('Partager', 'Share')}
+              {#if canShareAction && !narrowHeader}
+                <button type="button" class="st-appHeader__control share-button" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
+                  {shareLabel}
                 </button>
               {/if}
               <OverflowMenu items={actions} dense triggerLabel={$translate('Actions de la page', 'Page actions')} />

@@ -147,6 +147,10 @@ p { margin: 0; }
      and retakes the title column. The button keeps its height and its
      accessible name carries the count. */
   .pages-chrome .comments-button .comments-label { display: none; }
+  /* Share leaves the bar below this breakpoint: the same action lives in the
+     header overflow menu, so the standalone text control hides even before
+     the narrow-header state applies and can never squeeze the title. */
+  .pages-chrome .share-button { display: none; }
 }
 
 @media (max-width: 25rem) {
