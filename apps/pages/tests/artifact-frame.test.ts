@@ -262,6 +262,17 @@ async function openCommentsProbe(t: TestContext, options: {
   viewport?: { width: number; height: number };
   pageTitle?: string;
   canShare?: boolean;
+  // Number of distinct open threads the probe serves (default 1).
+  openThreads?: number;
+  // Extra delay before the by-resource listing answers, so a test can
+  // observe the header while the first listing is still in flight.
+  delayThreadsByResourceMs?: number;
+  // Fail the comments context call, so no client is ever opened.
+  contextFails?: boolean;
+  // Fail the by-resource listing, so the first list() rejects.
+  byResourceFails?: boolean;
+  // Answer the context with a different release, so no listing is issued.
+  releaseMismatch?: boolean;
 }) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
@@ -276,27 +287,48 @@ async function openCommentsProbe(t: TestContext, options: {
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
     : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
   const resource = () => ({ scope: polishScope, namespace: 'artifacts', kind: 'artifact', id });
+  const threadCount = options.openThreads ?? 1;
+  const threads = Array.from({ length: threadCount }, (_, index) => {
+    const suffix = String(index + 1).padStart(12, '0');
+    return {
+      annotationId: `11111111-0000-4000-8000-${suffix}`,
+      threadId: `22222222-0000-4000-8000-${suffix}`,
+      commentId: `33333333-0000-4000-8000-${suffix}`,
+    };
+  });
   await page.route('**/*', async (route) => {
     const request = route.request();
     const { origin, pathname } = new URL(request.url());
     if (pathname.endsWith('/context') && pathname.startsWith('/api/comments/')) {
+      if (options.contextFails) {
+        return route.fulfill({ status: 503, json: { code: 'unavailable' } });
+      }
+      const contextRelease = options.releaseMismatch ? 'b0000000-0000-4000-8000-000000000002' : id;
       return route.fulfill({ json: {
-        releaseId: id, principal: 'camille', canComment: true, lifecycle: true,
+        releaseId: contextRelease, principal: 'camille', canComment: true, lifecycle: true,
         scope: polishScope, resource: resource(),
         bodyCodec: { format: 'text', codecId: 'plain-v1', specDigest: 'd', extensions: [] },
         attribution: { variant: 'authenticated-human', assertionClass: 'human', evidence: 'reader-consent' },
       } });
     }
     if (pathname.endsWith('/threads/by-resource')) {
-      return route.fulfill({ json: { records: [
-        { kind: 'annotation-revision', annotationId: polishAnnotationId, secondary: [],
-          visualAnchors: [{ anchor: { kind: 'ui', resource: resource(), surfaceKey: sectionKey() } }], hash: 'ah1' },
-        { kind: 'thread-structure-revision', threadId: polishThreadId, annotationId: polishAnnotationId, hash: 'sh1' },
-      ], nextCursor: null } });
+      if (options.byResourceFails) {
+        return route.fulfill({ status: 503, json: { code: 'unavailable' } });
+      }
+      if (options.delayThreadsByResourceMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.delayThreadsByResourceMs));
+      }
+      return route.fulfill({ json: { records: threads.flatMap((thread, index) => [
+        { kind: 'annotation-revision', annotationId: thread.annotationId, secondary: [],
+          visualAnchors: [{ anchor: { kind: 'ui', resource: resource(), surfaceKey: sectionKey() } }], hash: `ah${index + 1}` },
+        { kind: 'thread-structure-revision', threadId: thread.threadId, annotationId: thread.annotationId, hash: `sh${index + 1}` },
+      ]), nextCursor: null } });
     }
     if (pathname.endsWith('/comments')) {
+      const requested = pathname.split('/threads/')[1]?.split('/comments')[0];
+      const thread = threads.find((entry) => entry.threadId === requested) ?? threads[0];
       return route.fulfill({ json: { records: [
-        { kind: 'comment-revision', commentId: polishCommentId, threadId: polishThreadId, parentCommentId: null,
+        { kind: 'comment-revision', commentId: thread.commentId, threadId: thread.threadId, parentCommentId: null,
           body: { text: 'Great heading' }, provenance: { registration: { principal: 'camille', registeredAt: Date.now() } }, hash: 'ch1' },
       ], nextCursor: null } });
     }
@@ -523,21 +555,131 @@ test('the header comments entry collapses to icon + badge below the narrow-heade
 test('the header comments entry names a zero open-thread count in both locales', { timeout: 90_000 }, async (t) => {
   // No open thread: no badge renders, and the always-on accessible name
   // uses the singular in French (« 0 fil ouvert ») but the plural in
-  // English ("0 open threads").
+  // English ("0 open threads"). The header reads « Commentaires, chargement »
+  // until the first listing settles, so wait for the settled zero name
+  // instead of asserting the pre-listing loading name.
   const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'closed' });
   const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
   await heading.waitFor({ timeout: 30_000 });
   const button = page.getByRole('button', { name: /Commentaires/ });
   await button.waitFor({ timeout: 15_000 });
+  const waitForLabel = async (
+    locator: import('playwright-core').Locator, expected: string, fallback: string,
+  ) => {
+    const deadline = Date.now() + 30_000;
+    let label = await locator.getAttribute('aria-label');
+    while (label !== expected && Date.now() < deadline) {
+      await page.waitForTimeout(250);
+      label = await locator.getAttribute('aria-label');
+    }
+    assert.equal(label, expected, `settled header name never observed (last: ${label ?? fallback})`);
+  };
+  await waitForLabel(button, 'Commentaires, 0 fil ouvert', 'Commentaires, chargement');
   assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
-  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 0 fil ouvert');
 
   await page.addInitScript(() => localStorage.setItem('locale', 'en'));
   await page.reload();
   await heading.waitFor({ timeout: 30_000 });
   const english = page.getByRole('button', { name: /Comments/ });
   await english.waitFor({ timeout: 15_000 });
-  assert.equal(await english.getAttribute('aria-label'), 'Comments, 0 open threads');
+  await waitForLabel(english, 'Comments, 0 open threads', 'Comments, loading');
+});
+
+test('the header comments name shows no count while the first listing is still loading', { timeout: 120_000 }, async (t) => {
+  // Delayed by-resource response with three open threads: until it settles
+  // the header must not claim a zero count. Samples across the delay never
+  // read « 0 fil ouvert » — they show the loading name with no badge — and
+  // once the listing lands the true count (3 open threads) appears.
+  const { page } = await openCommentsProbe(t, {
+    anchor: 'aid', lifecycle: 'open', openThreads: 3, delayThreadsByResourceMs: 3000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+  const seen: string[] = [];
+  for (let sample = 0; sample < 8; sample += 1) {
+    seen.push((await button.getAttribute('aria-label')) ?? '');
+    await page.waitForTimeout(250);
+  }
+  for (const name of seen) {
+    assert.ok(!name.includes('0 fil'), `false zero count while loading: ${name}`);
+  }
+  assert.ok(seen.includes('Commentaires, chargement'), `loading name never observed: ${seen.join(' | ')}`);
+  assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 3 fils ouverts');
+  const badge = page.locator('.comments-button .st-badge');
+  assert.equal(((await badge.textContent()) ?? '').trim(), '3');
+});
+
+test('the header comments entry names a zero count when the listing holds no threads', { timeout: 90_000 }, async (t) => {
+  // A listing that succeeds with no threads at all settles on the zero
+  // name (never on loading) and renders no badge. This is the user with
+  // zero threads from the start, distinct from the closed-thread leg.
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', openThreads: 0 });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+  const deadline = Date.now() + 30_000;
+  let label = await button.getAttribute('aria-label');
+  while (label !== 'Commentaires, 0 fil ouvert' && Date.now() < deadline) {
+    await page.waitForTimeout(250);
+    label = await button.getAttribute('aria-label');
+  }
+  assert.equal(label, 'Commentaires, 0 fil ouvert');
+  assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
+});
+
+test('the header comments entry shows a plain name when the comments listing fails', { timeout: 90_000 }, async (t) => {
+  // The first list() rejects: the header must leave the loading name for
+  // the plain name (no count, no badge) and never read as a zero count.
+  // The reader error stays the authoritative signal in the page body.
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', byResourceFails: true });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+  const deadline = Date.now() + 30_000;
+  let label = await button.getAttribute('aria-label');
+  while (label !== 'Commentaires' && Date.now() < deadline) {
+    await page.waitForTimeout(250);
+    label = await button.getAttribute('aria-label');
+  }
+  assert.equal(label, 'Commentaires');
+  assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
+  await page.getByText('Les commentaires ne sont pas disponibles.').waitFor({ timeout: 15_000 });
+});
+
+test('the header comments entry shows a plain name when no client will list for the release', { timeout: 90_000 }, async (t) => {
+  // A failed context (no client ever opens) and a context naming another
+  // release (no listing is issued) both leave the header on the plain name
+  // rather than on the loading name forever.
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', contextFails: true });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+  const deadline = Date.now() + 30_000;
+  let label = await button.getAttribute('aria-label');
+  while (label !== 'Commentaires' && Date.now() < deadline) {
+    await page.waitForTimeout(250);
+    label = await button.getAttribute('aria-label');
+  }
+  assert.equal(label, 'Commentaires');
+  assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
+
+  const { page: mismatched } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', releaseMismatch: true });
+  await mismatched.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' })
+    .waitFor({ timeout: 30_000 });
+  const other = mismatched.getByRole('button', { name: /Commentaires/ });
+  await other.waitFor({ timeout: 15_000 });
+  const otherDeadline = Date.now() + 30_000;
+  let otherLabel = await other.getAttribute('aria-label');
+  while (otherLabel !== 'Commentaires' && Date.now() < otherDeadline) {
+    await mismatched.waitForTimeout(250);
+    otherLabel = await other.getAttribute('aria-label');
+  }
+  assert.equal(otherLabel, 'Commentaires');
+  assert.equal(await mismatched.locator('.comments-button .st-badge').count(), 0);
 });
 
 test('the header keeps its no-wrap posture with the Share action visible', { timeout: 120_000 }, async (t) => {
