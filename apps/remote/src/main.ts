@@ -160,6 +160,9 @@ export async function withKillDeadline(
     return await Promise.race([
       kill,
       new Promise<{ ackedByWorkstation: boolean }>((resolve) => {
+        // The deadline timer stays referenced: the race is awaited, so
+        // releasing it lets the loop drain while the kill is still in
+        // flight. The `finally` below clears it once the race settles.
         timer = setTimeout(() => {
           log('Remote kill deadline elapsed: answering fenced while persistence/bye continue in background');
           // MAJOR-3: report the per-link acks that actually settled inside
@@ -167,7 +170,6 @@ export async function withKillDeadline(
           // slow persistence outlives the deadline.
           resolve(getAck?.() ?? { ackedByWorkstation: false });
         }, deadlineMs);
-        timer.unref?.();
       }),
     ]);
   } finally {

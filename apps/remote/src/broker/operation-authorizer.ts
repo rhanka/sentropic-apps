@@ -143,11 +143,13 @@ export class WriteAheadAuditGate {
       return new Promise<boolean>((resolve) => {
         this.#batch.push({ event, meta: intentMeta, resolve });
         if (!this.#batchTimer) {
+          // The flush timer stays referenced: every queued `commitIntent`
+          // promise settles only when it fires, so releasing it lets the
+          // loop drain with callers still pending. `close()` clears it.
           this.#batchTimer = setTimeout(() => {
             this.#batchTimer = undefined;
             void this.#flushBatch();
           }, this.#termInBatchMs);
-          this.#batchTimer.unref();
         }
       });
     }
