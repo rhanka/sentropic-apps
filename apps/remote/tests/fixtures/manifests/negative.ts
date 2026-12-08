@@ -53,12 +53,14 @@ export const negativeFixtures = [
   },
   {
     // Volume mount: the migration Secret projected into the app pod, by name.
+    // The item key and destination are unrelated to the migration DSN, so
+    // rejection comes exclusively from the Secret name.
     violation: 'the schema-owning migration credential must not be mounted on the app pod',
     change: ({ deployment }) => {
       deployment.spec.template.spec.volumes[0].projected.sources.push({
         secret: {
           name: 'remote-db-migration',
-          items: [{ key: 'REMOTE_DB_MIGRATION_URL', path: 'REMOTE_DB_MIGRATION_URL' }],
+          items: [{ key: 'UNRELATED_KEY', path: 'unrelated-destination' }],
         },
       });
     },
