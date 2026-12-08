@@ -108,6 +108,14 @@ drop function if exists audit.reconcile_unmatched_intents(bigint);
 -- unique (op_id, phase) index rejects a race with a live writer. `ON CONFLICT DO
 -- NOTHING` turns that race into zero rows instead of an error.
 --
+-- Exactly one uncertain outcome per orphan holds structurally, even with two
+-- passes running concurrently on two connections: passes serialize on a
+-- transaction-scoped advisory lock taken inside the function (see the body), so
+-- the second pass re-reads the trail only after the first has committed; and
+-- even without that lock the unique (op_id, phase) index plus `ON CONFLICT DO
+-- NOTHING` make the second append of the same (op_id, 'outcome') a no-op, so
+-- the constraint itself is the exactly-once guarantee.
+--
 -- Only a `phase = 'intent'` row can be orphaned. A `phase = 'outcome'` row
 -- without an intent is the writer's problem, not this function's.
 --
@@ -141,36 +149,63 @@ declare
   -- batch always runs, so a pass never ends without doing its share.
   v_budget constant interval := interval '4 seconds';
   v_started timestamptz;
-  v_lock integer;
   v_fenced_through bigint;
   v_count integer := 0;
   v_batch integer;
   v_batches integer := 0;
 begin
   v_started := clock_timestamp();
+  -- Serialize passes on a transaction-scoped advisory lock with a FIXED,
+  -- documented key: classid 1096107092 (hex 0x41554454, the ASCII bytes 'AUDT'
+  -- of the audit schema that owns this function) and objid 1 (the single
+  -- reconciliation-pass lock). pg_advisory_xact_lock is held until the pass's
+  -- transaction commits and is released by that commit, so two passes on two
+  -- connections never interleave: the second waits here, bounded by
+  -- lock_timeout = '5s', until the first pass has committed, and then reads a
+  -- control row and a trail that already include the first pass's appends.
+  -- Advisory locks need no privilege on any table, so this stays within the
+  -- SELECT-only grant on the control row. A pass that cannot take the lock
+  -- within lock_timeout raises; the caller answers 0 and retries on its next
+  -- tick, and the unique (op_id, phase) index still makes the outcome
+  -- exactly-once (see the comment above the function).
+  perform pg_advisory_xact_lock(1096107092, 1);
   -- Reconciliation barrier guard (MONDAY r4 §4.3.5/§4.3.9; stepup §R4 item 18):
   -- run_state = 'running' AND broker_generation = p_current_generation AND
   -- boot_id = p_boot_id AND fenced_through_generation >= p_current_generation - 1.
-  -- The singleton control row is read and locked FOR SHARE for the duration of
-  -- this bounded transaction, so the watermark cannot move under the pass. FOR
-  -- SHARE conflicts with the row lock any concurrent UPDATE takes, and it needs
-  -- only the SELECT privilege this file grants the owner — FOR UPDATE would
-  -- demand UPDATE on the control row and break the least-privilege grant.
-  select 1 into v_lock
+  --
+  -- The singleton control row is read with a PLAIN SELECT: no row-locking
+  -- clause. Every locking clause (FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE and
+  -- FOR KEY SHARE) requires the UPDATE privilege as well, for at least one
+  -- column of each table so selected, and the least-privilege guard grants this
+  -- function's owner only schema USAGE plus SELECT on remote.v1_control_state —
+  -- a locking clause therefore fails here with 42501. A plain SELECT needs only
+  -- the SELECT the owner already holds.
+  --
+  -- Guard and watermark are read in ONE statement, so under READ COMMITTED (the
+  -- cluster default; nothing here changes the isolation level) that statement's
+  -- snapshot ties them to the same committed row version: the pass cannot
+  -- validate its caller against one version of the control row and fence
+  -- against another. The watermark is then cached in v_fenced_through and the
+  -- control row is never read again in this pass, so no concurrent commit can
+  -- move the watermark under the pass — all batches of the pass fence against
+  -- exactly one committed watermark value. That value is a durable fence by
+  -- construction: the only production writer of fenced_through_generation is the
+  -- barrier-completed broker's greatest() advance to its own generation minus
+  -- one (src/server/broker-generation.ts, brokerAdvanceWatermarkSql, issued only
+  -- after the 7 s predecessor barrier and only while its generation, boot id
+  -- and run_state still match), so any value the pass reads was durably fenced
+  -- before the pass's read statement began; a later advance only extends
+  -- coverage for later passes and is invisible to the cached read.
+  select fenced_through_generation into v_fenced_through
   from remote.v1_control_state
   where singleton_id = true
     and run_state = 'running'
     and broker_generation = p_current_generation
     and boot_id = p_boot_id
-    and fenced_through_generation >= p_current_generation - 1
-  for share;
+    and fenced_through_generation >= p_current_generation - 1;
   if not found then
     raise exception 'reconciliation caller rejected: generation or boot identity mismatch';
   end if;
-
-  select fenced_through_generation into v_fenced_through
-  from remote.v1_control_state
-  where singleton_id = true;
 
   -- One bounded batch per iteration. The predicate is re-evaluated every time,
   -- so the rows the previous batch appended drop out of the candidate set and

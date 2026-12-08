@@ -675,6 +675,57 @@ test('MINOR-6: a backlog larger than one batch is reconciled across passes, neve
   assert.equal(await pass(), 0, 'a drained backlog appends nothing');
 });
 
+test('two concurrent passes on two connections append exactly one uncertain outcome per orphan', { skip }, async () => {
+  await resetSchema();
+  // More orphans than one batch (100), so the pass that wins the advisory lock
+  // runs several batches while the other pass is already inside the function
+  // waiting for it: the two passes are genuinely in flight at the same time.
+  const orphans = 150;
+  await claimGeneration(2, 'boot-b'); // watermark now covers generation 1
+  await inspect(async (client) => {
+    const opIds = Array.from({ length: orphans }, (_, index) => `op-race-${index}`);
+    await client.query(
+      `insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+       select 'term.in', 1, jsonb_build_object('opId', op_id), op_id, 'intent', 1, 'boot-a'
+       from unnest($1::text[]) as op_id`,
+      [opIds],
+    );
+  });
+
+  // Two independent connections as the application role, both calling the
+  // restricted function at the same moment.
+  const pass = (): Promise<number> =>
+    asRole(app, async (client) => {
+      const { rows } = await client.query<{ reconciled: number }>(
+        'select audit.reconcile_unmatched_intents($1::bigint, $2::text) as reconciled', [2, 'boot-b'],
+      );
+      return rows[0].reconciled;
+    });
+  const [first, second] = await Promise.all([pass(), pass()]);
+
+  const outcomeRows = await inspect(async (client) => {
+    const { rows } = await client.query<{ op_id: string; n: string; uncertain: string }>(
+      `select op_id, count(*)::text as n,
+              count(*) filter (where payload->>'outcome' = 'uncertain'
+                               and payload->>'reason' = 'reconciled-no-outcome')::text as uncertain
+       from audit.events where phase = 'outcome' group by op_id order by op_id`,
+    );
+    return rows;
+  });
+  assert.equal(outcomeRows.length, orphans, 'exactly one outcome row per orphan intent');
+  assert.ok(outcomeRows.every((row) => row.n === '1' && row.uncertain === '1'),
+    'no orphan received two outcomes, and every appended outcome is the uncertain one');
+  assert.equal(first + second, orphans, 'the two concurrent passes together appended the backlog exactly once');
+  const total = await inspect(async (client) => {
+    const { rows } = await client.query<{ n: string }>('select count(*)::text as n from audit.events');
+    return Number(rows[0].n);
+  });
+  assert.equal(total, orphans * 2, 'orphans plus their single outcomes, nothing else appended');
+
+  // A later pass over the drained backlog appends nothing.
+  assert.equal(await pass(), 0, 'a drained backlog appends nothing');
+});
+
 test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail', { skip }, async () => {
   await resetSchema();
   // A trigger-free oracle: two snapshot-restoring readers cannot see the
@@ -689,8 +740,9 @@ test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail'
     return rows[0].body;
   });
   assert.doesNotMatch(body, /\bdelete\b/iu, 'the reconciler must not delete');
-  // r4 §4.3.5 normatively locks the control row (`for share`), so the witness
-  // forbids UPDATE *statements* (`update <table> set ...`), not the lock clause.
+  // The reconciler reads the control row with a plain SELECT: every row-locking
+  // clause would require the UPDATE privilege the audit owner must not hold, so
+  // the witness forbids UPDATE *statements* (`update <table> set ...`) in the body.
   assert.doesNotMatch(body, /\bupdate\s+\w[\w.]*\s+set\b/iu, 'the reconciler must not update');
   assert.doesNotMatch(body, /\bexecute\b/iu, 'the reconciler must not use dynamic SQL');
   assert.match(body, /insert into audit\.events/iu);
