@@ -38,6 +38,9 @@
   // Generation guard so a list() still in flight across resetReview() cannot
   // repopulate the previous release's threads (PR #53 MINOR 4).
   let reviewGeneration = 0;
+  // Single-flight listing: one list() in flight; later requests queue one relist.
+  let listingInFlight: Promise<void> | undefined;
+  let relistQueued = false;
   // First-listing gate for review mode: the layer judges attachment against
   // the agent the moment it renders in review mode, so entering review before
   // the frame is bound (or before the first listing settled) misjudges every
@@ -206,25 +209,38 @@
     agentPresence.reset();
   }
 
-  async function reloadComments() {
+  // One listing in flight; a superseded frame session's result is dropped, not written.
+  function reloadComments(close: () => void) {
+    if (disposed || stopReview !== close) return;
     const client = commentsClient;
-    if (!client || disposed) return;
-    const generation = reviewGeneration;
-    try {
-      const rows = await client.list();
-      if (!disposed && generation === reviewGeneration) {
-        comments = rows;
-        commentsFailed = false;
+    if (!client) return;
+    if (listingInFlight) { relistQueued = true; return; }
+    const run = async () => {
+      try {
+        const rows = await client.list();
+        if (!disposed && stopReview === close) {
+          comments = rows;
+          commentError = ''; commentErrorSignIn = false;
+          settleComments('listed', close);
+        }
+      } catch (cause) {
+        if (!disposed && stopReview === close) {
+          commentError = commentsLoadError(cause);
+          commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
+          settleComments({ cause }, close);
+        }
       }
-    } catch (cause) {
-      if (!disposed && generation === reviewGeneration) {
-        commentError = commentsLoadError(cause);
-        commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
-        commentsFailed = true;
-      }
-    } finally {
-      if (!disposed && generation === reviewGeneration) commentsSettled = true;
-    }
+    };
+    listingInFlight = run().finally(() => {
+      listingInFlight = undefined;
+      if (relistQueued && !disposed && stopReview) { relistQueued = false; reloadComments(stopReview); }
+    });
+  }
+
+  // One settle per terminal outcome; the session is checked FIRST, before any mutation.
+  function settleComments(outcome: 'listed' | 'unavailable' | { cause: unknown }, session: (() => void) | undefined) {
+    if (disposed || (session !== undefined && stopReview !== session)) return;
+    commentsSettled = true; commentsFailed = outcome !== 'listed';
   }
 
   function commentsLoadError(cause: unknown): string {
@@ -278,6 +294,8 @@
   // (R2-N1). A failed relist after a successful write only records the
   // listing error: the write itself must not read as failed.
   async function writeComment(run: () => Promise<void>, kind: 'post' | 'resolve' | 'reopen' = 'post') {
+    // Session capture: the post-write relist runs only if the frame session that started the write is still current.
+    const close = stopReview;
     commentError = '';
     commentErrorSignIn = false;
     try {
@@ -285,7 +303,8 @@
     } catch (cause) {
       throw new Error(commentsWriteError(cause, kind));
     }
-    await reloadComments();
+    if (disposed || !close || stopReview !== close) return;
+    reloadComments(close);
   }
 
   // Without a comments client the callbacks below are unreachable (they are
@@ -342,8 +361,7 @@
       // Comments off for this release: no listing will ever be issued, so
       // the header leaves the loading name for the plain one (reserved for
       // comments-off, though the button itself stays hidden).
-      commentsSettled = true;
-      commentsFailed = true;
+      settleComments('unavailable', stopReview);
       return;
     }
     const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; },
@@ -363,27 +381,20 @@
       if (stopReview === close && context.releaseId === access.releaseId) {
         reviewAccess = { principal: context.principal, canComment: context.canComment, lifecycle: context.lifecycle === true };
         commentsClient = openReaderComments(id, access.releaseId, context);
-        void reloadComments();
+        reloadComments(close);
       } else if (stopReview === close) {
-        // The context names another release, so no client will ever list;
-        // the header settles on the plain name, not on loading forever.
-        commentsSettled = true;
-        commentsFailed = true;
+        // The context names another release, so no client will ever list.
+        settleComments('unavailable', close);
       }
       markContextDone();
     } catch (cause) {
       markContextDone();
-      // No client will ever list for this release, so the header leaves the
-      // loading name for the plain one; the error below stays the signal.
-      if (!disposed && stopReview === close) {
-        commentsSettled = true;
-        commentsFailed = true;
-      }
       // The published page stays usable, but a failed comments context must
       // say so instead of silently hiding threads and the composer (PR #53 B3).
       if (disposed || stopReview !== close) return;
       commentError = commentsLoadError(cause);
       commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
+      settleComments({ cause }, close);
     }
   }
 

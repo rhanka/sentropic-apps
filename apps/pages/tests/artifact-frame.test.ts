@@ -276,6 +276,8 @@ async function openCommentsProbe(t: TestContext, options: {
   byResourceFails?: boolean;
   // Answer the context with a different release, so no listing is issued.
   releaseMismatch?: boolean;
+  delayLifecyclePostMs?: number; // delay the lifecycle POST answer (write in flight on a release switch)
+  clock?: boolean; // install the page clock before load (fast-forward the renewal)
 }) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
@@ -286,6 +288,8 @@ async function openCommentsProbe(t: TestContext, options: {
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
   const commentsEnabled = options.commentsEnabled ?? true;
   let closed = options.lifecycle === 'closed';
+  let byResourceCalls = 0;
+  let releaseId = id;
   const sectionKey = () => options.anchor === 'aid'
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
     : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
@@ -306,7 +310,7 @@ async function openCommentsProbe(t: TestContext, options: {
       if (options.contextFails) {
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
-      const contextRelease = options.releaseMismatch ? 'b0000000-0000-4000-8000-000000000002' : id;
+      const contextRelease = options.releaseMismatch ? 'b0000000-0000-4000-8000-000000000002' : releaseId;
       return route.fulfill({ json: {
         releaseId: contextRelease, principal: 'camille', canComment: true, lifecycle: true,
         scope: polishScope, resource: resource(),
@@ -315,6 +319,7 @@ async function openCommentsProbe(t: TestContext, options: {
       } });
     }
     if (pathname.endsWith('/threads/by-resource')) {
+      byResourceCalls += 1;
       if (options.byResourceFails) {
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
@@ -341,6 +346,7 @@ async function openCommentsProbe(t: TestContext, options: {
     }
     if (pathname.endsWith('/lifecycle') && request.method() === 'POST') {
       closed = (request.postDataJSON() as { action?: string } | null)?.action !== 'restore';
+      if (options.delayLifecyclePostMs) await new Promise((resolve) => setTimeout(resolve, options.delayLifecyclePostMs));
       return route.fulfill({ json: { hash: 'lh9' } });
     }
     if (pathname.endsWith('/labels')) return route.fulfill({ json: { camille: 'Camille' } });
@@ -350,7 +356,7 @@ async function openCommentsProbe(t: TestContext, options: {
       return route.fulfill({ json: { output: { currentReleaseId: id, versions: [], nextCursor: null } } });
     }
     if (pathname === '/reader-gate') {
-      return route.fulfill({ json: { releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled,
+      return route.fulfill({ json: { releaseId, targetOrigin: raw, consentRequired: false, commentsEnabled,
         ...(options.pageTitle ? { page: { title: options.pageTitle, author: 'Camille', createdAt: '2026-01-01', canDelete: false } } : {}),
         // The server pairs owner with canShare (owner present exactly when
         // the manager may share); the share dialog requires it, so the probe
@@ -372,13 +378,69 @@ async function openCommentsProbe(t: TestContext, options: {
     const response = await shell.render(pathname, id);
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
   });
+  if (options.clock) await page.clock.install();
   await page.goto(`${site}/p/${id}`);
-  return { page };
+  return { page, byResourceCalls: () => byResourceCalls, changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; } };
 }
 
 async function liveText(page: import('playwright-core').Page): Promise<string> {
   return (await page.locator('.st-review-layer__sr-live').textContent()) ?? '';
 }
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+type LabelProbe = { getAttribute(name: string): Promise<string | null> };
+async function waitForLabel(button: LabelProbe, expected: string, ms = 30_000) {
+  for (const deadline = Date.now() + ms; Date.now() < deadline && await button.getAttribute('aria-label') !== expected;) await sleep(250);
+  return await button.getAttribute('aria-label');
+}
+
+async function openHeaderProbe(t: TestContext, options: Partial<Parameters<typeof openCommentsProbe>[1]> = {}) {
+  const probe = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', openThreads: 4, viewport: { width: 1280, height: 800 }, ...options });
+  const button = probe.page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 30_000 });
+  return { ...probe, button };
+}
+
+// Single-flight listing: a write-triggered relisting requested while another listing
+// is in flight queues and runs once after it settles — never overlapping.
+test('a write-triggered relisting is serialized behind the in-flight listing', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, delayThreadsByResourceMs: 4_000 });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  const post = () => page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  const write = async (name: 'Reopen' | 'Resolve') => {
+    await Promise.all([page.getByRole('button', { name, exact: true }).first().click(), post()]);
+  };
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  await write('Reopen');
+  for (const end = Date.now() + 10_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100);
+  await write('Resolve'); // second write settles while the delayed relist (call 2) is still in flight
+  assert.equal(byResourceCalls(), 2); // queued, not started: still exactly one listing in flight
+  for (const end = Date.now() + 20_000; byResourceCalls() < 3 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 3); // the queued relist ran exactly once, after call 2 settled
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert', 15_000), 'Commentaires, 0 fil ouvert'); // final count correct
+});
+
+// A write started on release A must not relist against B once B has loaded.
+test('a write started on release A that completes after B loads does not list against B', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, changeRelease } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, delayLifecyclePostMs: 4_000 });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  const post = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  const sent = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  await page.getByRole('button', { name: 'Reopen', exact: true }).first().click();
+  await sent;
+  changeRelease();
+  await page.clock.fastForward(40_000); // the renewal picks the new gate release up
+  for (const end = Date.now() + 15_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 2); // A's listing plus B's own initial listing, nothing else
+  await post; // the stale write completes only now, after B loaded
+  await sleep(1_500);
+  assert.equal(byResourceCalls(), 2); // no relist against B from the stale write
+});
 
 test('the composer on a block without data-anchor-id shows a human label, never a CSS selector', { timeout: 60_000 }, async (t) => {
   const { page } = await openCommentsProbe(t, { anchor: 'sel', lifecycle: 'open' });
