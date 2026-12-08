@@ -262,6 +262,11 @@ async function openCommentsProbe(t: TestContext, options: {
   viewport?: { width: number; height: number };
   pageTitle?: string;
   canShare?: boolean;
+  // Number of distinct open threads the probe serves (default 1).
+  openThreads?: number;
+  // Extra delay before the by-resource listing answers, so a test can
+  // observe the header while the first listing is still in flight.
+  delayThreadsByResourceMs?: number;
 }) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
@@ -276,6 +281,15 @@ async function openCommentsProbe(t: TestContext, options: {
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
     : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
   const resource = () => ({ scope: polishScope, namespace: 'artifacts', kind: 'artifact', id });
+  const threadCount = options.openThreads ?? 1;
+  const threads = Array.from({ length: threadCount }, (_, index) => {
+    const suffix = String(index + 1).padStart(12, '0');
+    return {
+      annotationId: `11111111-0000-4000-8000-${suffix}`,
+      threadId: `22222222-0000-4000-8000-${suffix}`,
+      commentId: `33333333-0000-4000-8000-${suffix}`,
+    };
+  });
   await page.route('**/*', async (route) => {
     const request = route.request();
     const { origin, pathname } = new URL(request.url());
@@ -288,15 +302,20 @@ async function openCommentsProbe(t: TestContext, options: {
       } });
     }
     if (pathname.endsWith('/threads/by-resource')) {
-      return route.fulfill({ json: { records: [
-        { kind: 'annotation-revision', annotationId: polishAnnotationId, secondary: [],
-          visualAnchors: [{ anchor: { kind: 'ui', resource: resource(), surfaceKey: sectionKey() } }], hash: 'ah1' },
-        { kind: 'thread-structure-revision', threadId: polishThreadId, annotationId: polishAnnotationId, hash: 'sh1' },
-      ], nextCursor: null } });
+      if (options.delayThreadsByResourceMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.delayThreadsByResourceMs));
+      }
+      return route.fulfill({ json: { records: threads.flatMap((thread, index) => [
+        { kind: 'annotation-revision', annotationId: thread.annotationId, secondary: [],
+          visualAnchors: [{ anchor: { kind: 'ui', resource: resource(), surfaceKey: sectionKey() } }], hash: `ah${index + 1}` },
+        { kind: 'thread-structure-revision', threadId: thread.threadId, annotationId: thread.annotationId, hash: `sh${index + 1}` },
+      ]), nextCursor: null } });
     }
     if (pathname.endsWith('/comments')) {
+      const requested = pathname.split('/threads/')[1]?.split('/comments')[0];
+      const thread = threads.find((entry) => entry.threadId === requested) ?? threads[0];
       return route.fulfill({ json: { records: [
-        { kind: 'comment-revision', commentId: polishCommentId, threadId: polishThreadId, parentCommentId: null,
+        { kind: 'comment-revision', commentId: thread.commentId, threadId: thread.threadId, parentCommentId: null,
           body: { text: 'Great heading' }, provenance: { registration: { principal: 'camille', registeredAt: Date.now() } }, hash: 'ch1' },
       ], nextCursor: null } });
     }
@@ -538,6 +557,31 @@ test('the header comments entry names a zero open-thread count in both locales',
   const english = page.getByRole('button', { name: /Comments/ });
   await english.waitFor({ timeout: 15_000 });
   assert.equal(await english.getAttribute('aria-label'), 'Comments, 0 open threads');
+});
+
+test('the header comments name shows no count while the first listing is still loading', { timeout: 120_000 }, async (t) => {
+  // Delayed by-resource response with three open threads: until it settles
+  // the header must not claim a zero count. Samples across the delay never
+  // read « 0 fil ouvert » — they show the loading name with no badge — and
+  // once the listing lands the true count (3 open threads) appears.
+  const { page } = await openCommentsProbe(t, {
+    anchor: 'aid', lifecycle: 'open', openThreads: 3, delayThreadsByResourceMs: 3000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+  const seen: string[] = [];
+  for (let sample = 0; sample < 8; sample += 1) {
+    seen.push((await button.getAttribute('aria-label')) ?? '');
+    await page.waitForTimeout(250);
+  }
+  for (const name of seen) {
+    assert.ok(!name.includes('0 fil'), `false zero count while loading: ${name}`);
+  }
+  assert.ok(seen.includes('Commentaires, chargement'), `loading name never observed: ${seen.join(' | ')}`);
+  assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 3 fils ouverts');
+  const badge = page.locator('.comments-button .st-badge');
+  assert.equal(((await badge.textContent()) ?? '').trim(), '3');
 });
 
 test('the header keeps its no-wrap posture with the Share action visible', { timeout: 120_000 }, async (t) => {

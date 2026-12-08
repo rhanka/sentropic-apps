@@ -11,7 +11,7 @@
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
-  let { gate = $bindable(), accountReady, onLegacyAccount, panelOpen = $bindable(false), openThreadCount = $bindable(0) }: {
+  let { gate = $bindable(), accountReady, onLegacyAccount, panelOpen = $bindable(false), openThreadCount = $bindable<number | null>(null) }: {
     gate?: ReaderGate;
     onLegacyAccount: (account: Account) => void;
     accountReady: ReturnType<typeof siteLogin.siteAccount>;
@@ -20,7 +20,9 @@
     // writes back through it).
     panelOpen?: boolean;
     // Distinct open threads in the current listing, for the header badge.
-    openThreadCount?: number;
+    // Null means unknown: the first listing has not settled yet, so the
+    // header must neither badge nor name a count (never a false zero).
+    openThreadCount?: number | null;
   } = $props();
   let anchorSource = $state.raw<CommentLayerFrameSource | null>(null);
   let reviewAccess = $state<{ principal: string; canComment: boolean; lifecycle: boolean }>();
@@ -54,13 +56,19 @@
     actorId: reviewAccess?.principal ?? '', kind: 'human' as const,
     displayLabel: $translate('Vous', 'You'), color: '#64748b',
   });
-  // Keep the header badge on the distinct open threads of the listing.
+  // Keep the header badge on the distinct open threads of the listing, but
+  // report null (unknown) until the first listing settles: the pre-listing
+  // empty array must never read as a false zero count in the header name.
   $effect(() => {
-    const seen = new Set<string>();
-    for (const row of comments) {
-      if (row.state === 'open') seen.add(row.threadId);
+    let next: number | null = null;
+    if (commentsSettled) {
+      const seen = new Set<string>();
+      for (const row of comments) {
+        if (row.state === 'open') seen.add(row.threadId);
+      }
+      next = seen.size;
     }
-    if (seen.size !== openThreadCount) openThreadCount = seen.size;
+    if (next !== openThreadCount) openThreadCount = next;
   });
   // Deferred review-mode flip. The layer partitions the moment it renders
   // in review mode, so the flip waits until the first review partition
@@ -331,6 +339,10 @@
       markContextDone();
     } catch (cause) {
       markContextDone();
+      // No client will ever list for this release, so the header count is
+      // known (empty) rather than loading forever; the error below stays
+      // the authoritative signal.
+      if (!disposed && stopReview === close) commentsSettled = true;
       // The published page stays usable, but a failed comments context must
       // say so instead of silently hiding threads and the composer (PR #53 B3).
       if (disposed || stopReview !== close) return;
