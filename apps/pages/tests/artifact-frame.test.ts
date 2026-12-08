@@ -285,6 +285,7 @@ async function openCommentsProbe(t: TestContext, options: {
   byResourceFails?: boolean;
   // Answer the context with a different release, so no listing is issued.
   releaseMismatch?: boolean;
+  delayLifecyclePostMs?: number; // delay the lifecycle POST answer (write in flight on a release switch)
   clock?: boolean; // install the page clock before load (fast-forward the renewal)
   byResourceFailures?: readonly { call: number; status?: number }[]; // fail specific 1-based listing calls (default 503)
 }) {
@@ -358,6 +359,7 @@ async function openCommentsProbe(t: TestContext, options: {
     if (pathname.endsWith('/lifecycle') && request.method() === 'POST') {
       const threadId = pathname.split('/threads/')[1]?.split('/lifecycle')[0] ?? '';
       closedByThread.set(threadId, (request.postDataJSON() as { action?: string } | null)?.action !== 'restore');
+      if (options.delayLifecyclePostMs) await new Promise((resolve) => setTimeout(resolve, options.delayLifecyclePostMs));
       return route.fulfill({ json: { hash: 'lh9' } });
     }
     if (pathname.endsWith('/labels')) return route.fulfill({ json: { camille: 'Camille' } });
@@ -437,6 +439,71 @@ test('a write-triggered relisting is serialized behind the in-flight listing', {
   // Call 2 failed 403 (header went bare); only the queued relist (call 3) can name
   // a count again — and it differs from the initial one.
   assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert', 20_000), 'Commentaires, 0 fil ouvert');
+});
+
+// A write started on release A must not relist against B once B has loaded.
+test('a write started on release A that completes after B loads does not list against B', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, changeRelease } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, delayLifecyclePostMs: 4_000 });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  const post = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  const sent = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  await page.getByRole('button', { name: 'Reopen', exact: true }).first().click();
+  await sent;
+  changeRelease();
+  await page.clock.fastForward(40_000); // the renewal picks the new gate release up
+  for (const end = Date.now() + 15_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 2); // A's listing plus B's own initial listing, nothing else
+  await post; // the stale write completes only now, after B loaded
+  await sleep(1_500);
+  assert.equal(byResourceCalls(), 2); // no relist against B from the stale write
+});
+
+// Session isolation: a stalled listing of release A must not block B's first
+// listing, and A's late (failing) completion must not write anything into B.
+test('a pending listing of A neither blocks nor pollutes B after a release switch', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, changeRelease } = await openHeaderProbe(t, {
+    lifecycle: 'open', openThreads: 4, clock: true, delayThreadsByResourceMs: 30_000, delayByResourceOnCalls: [1], byResourceFailures: [{ call: 1, status: 403 }],
+  });
+  for (const end = Date.now() + 10_000; byResourceCalls() < 1 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 1); // A's listing is in flight (30 s delay)
+  changeRelease();
+  await page.clock.fastForward(40_000); // the renewal picks the new gate release up
+  for (const end = Date.now() + 20_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 2); // B's first listing was issued while A's 30 s-delayed call 1 is still pending
+  assert.equal(await waitForLabel(button, 'Commentaires, 4 fils ouverts', 30_000), 'Commentaires, 4 fils ouverts'); // B settled on its own count
+  await sleep(15_000); // A's 30 s-delayed call 1 (403) completes inside this window
+  assert.equal(byResourceCalls(), 2); // nothing relisted
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 4 fils ouverts'); // A's 403 wrote nothing: no 'unavailable'
+});
+
+// A relist queued behind A's in-flight listing is owned by A's session: after
+// the switch to B it must not run against B.
+test('a relist queued in session A does not run in session B', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, changeRelease } = await openHeaderProbe(t, { lifecycle: 'open', openThreads: 2, clock: true, delayThreadsByResourceMs: 4_000 });
+  assert.equal(await waitForLabel(button, 'Commentaires, 2 fils ouverts'), 'Commentaires, 2 fils ouverts');
+  const post = () => page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  const write = async (card: number) => {
+    const back = page.getByRole('button', { name: 'All threads', exact: true });
+    if (await back.count()) await back.click();
+    await page.locator('button.st-review-panel__thread-card').nth(card).click({ timeout: 15_000 });
+    await Promise.all([page.getByRole('button', { name: 'Resolve', exact: true }).first().click(), post()]);
+  };
+  await button.click();
+  await page.locator('button.st-review-panel__thread-card').first().waitFor({ timeout: 15_000 });
+  await write(0); // relist call 2 starts (delayed)
+  for (const end = Date.now() + 10_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100);
+  await write(1); // queued behind call 2, in A's flight
+  assert.equal(byResourceCalls(), 2);
+  changeRelease();
+  await page.clock.fastForward(40_000); // switch to B: resetReview drops A's flight and queue
+  for (const end = Date.now() + 15_000; byResourceCalls() < 3 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 3); // A's call 2 plus B's own initial listing, nothing else
+  await sleep(6_000); // A's delayed call 2 settles inside this window
+  assert.equal(byResourceCalls(), 3); // the queued relist did not run against B
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert', 20_000), 'Commentaires, 0 fil ouvert'); // B settled (both threads resolved by the two writes)
 });
 
 test('the composer on a block without data-anchor-id shows a human label, never a CSS selector', { timeout: 60_000 }, async (t) => {

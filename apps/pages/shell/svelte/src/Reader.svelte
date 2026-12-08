@@ -40,7 +40,7 @@
   let reviewGeneration = 0;
   // Single-flight listing, owned per frame session: each session (its `close`)
   // gets its own flight and queue, so a stalled listing of release A never
-  // blocks release B's first listing.
+  // blocks release B's first listing, and a queued relist dies with its session.
   type ListingFlight = { inFlight: Promise<void> | undefined; queued: boolean; waiters: (() => void)[] };
   const listingFlights = new Map<() => void, ListingFlight>();
   // First-listing gate for review mode: the layer judges attachment against
@@ -135,6 +135,7 @@
       disposed = true;
       stopReview?.();
       agentPresence.reset();
+      listingFlights.clear();
       clearTimeout(renewal);
       window.removeEventListener('message', onMessage);
     };
@@ -194,7 +195,9 @@
   }
 
   function resetReview() {
+    const previous = stopReview;
     stopReview?.();
+    if (previous) listingFlights.delete(previous); // a queued relist is owned by its session and dropped on reset
     stopReview = undefined;
     anchorSource = null;
     reviewAccess = undefined;
@@ -230,16 +233,14 @@
         if (!disposed && stopReview === close) {
           comments = rows;
           commentError = ''; commentErrorSignIn = false;
-          commentsFailed = false;
+          settleComments('listed', close);
         }
       } catch (cause) {
         if (!disposed && stopReview === close) {
           commentError = commentsLoadError(cause);
           commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
-          commentsFailed = true;
+          settleComments({ cause }, close);
         }
-      } finally {
-        if (!disposed && stopReview === close) commentsSettled = true;
       }
     };
     const listing = run();
@@ -252,6 +253,13 @@
       for (const waiter of waiters) void next.then(waiter, waiter);
     });
     return listing;
+  }
+
+  // One settle per terminal outcome; the session is checked FIRST, before any
+  // mutation, with strict identity (no undefined exemption).
+  function settleComments(outcome: 'listed' | 'unavailable' | { cause: unknown }, session: (() => void) | undefined) {
+    if (disposed || stopReview !== session) return;
+    commentsSettled = true; commentsFailed = outcome !== 'listed';
   }
 
   function commentsLoadError(cause: unknown): string {
@@ -305,6 +313,8 @@
   // (R2-N1). A failed relist after a successful write only records the
   // listing error: the write itself must not read as failed.
   async function writeComment(run: () => Promise<void>, kind: 'post' | 'resolve' | 'reopen' = 'post') {
+    // Session capture: the post-write relist runs only if the frame session that started the write is still current.
+    const close = stopReview;
     commentError = '';
     commentErrorSignIn = false;
     try {
@@ -312,7 +322,14 @@
     } catch (cause) {
       throw new Error(commentsWriteError(cause, kind));
     }
-    if (!disposed && stopReview) void reloadComments(stopReview);
+    if (disposed || !close || stopReview !== close) return;
+    // Not awaited, and the design-system callback contract is preserved without
+    // it: CommentComposer awaits the callback only to clear the draft on success
+    // / keep it plus show the error on rejection, and CommentThread's
+    // pendingAction only disables the action button until resolve — neither
+    // reads `comments` afterwards. The post-write relist updates `comments`
+    // reactively through $state, so the DS sees the new listing when it lands.
+    void reloadComments(close);
   }
 
   // Without a comments client the callbacks below are unreachable (they are
@@ -369,8 +386,7 @@
       // Comments off for this release: no listing will ever be issued, so
       // the header leaves the loading name for the plain one (reserved for
       // comments-off, though the button itself stays hidden).
-      commentsSettled = true;
-      commentsFailed = true;
+      settleComments('unavailable', stopReview);
       return;
     }
     const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; },
@@ -382,35 +398,37 @@
     }
     stopReview = close;
     agentPresence.arm();
+    await loadComments(close);
+  }
+
+  // Context → client → first listing for one frame session, guarded by its close.
+  async function loadComments(close: () => void) {
+    const access = gate;
+    const id = access?.artifactId ?? artifactId;
+    if (disposed || !access || !id || stopReview !== close) return;
     // The context outcome unblocks review mode (with the first listing when
     // a client exists); a failed context still unblocks it, without threads.
     const markContextDone = () => { if (!disposed && stopReview === close) contextDone = true; };
     try {
       const context = await fetchCommentsContext(id, access.releaseId);
-      if (stopReview === close && context.releaseId === access.releaseId) {
+      markContextDone();
+      if (disposed || stopReview !== close) return;
+      if (context.releaseId === access.releaseId) {
         reviewAccess = { principal: context.principal, canComment: context.canComment, lifecycle: context.lifecycle === true };
         commentsClient = openReaderComments(id, access.releaseId, context);
-        void reloadComments(close);
-      } else if (stopReview === close) {
-        // The context names another release, so no client will ever list;
-        // the header settles on the plain name, not on loading forever.
-        commentsSettled = true;
-        commentsFailed = true;
+        reloadComments(close);
+      } else {
+        // The context names another release, so no client will ever list.
+        settleComments('unavailable', close);
       }
-      markContextDone();
     } catch (cause) {
       markContextDone();
-      // No client will ever list for this release, so the header leaves the
-      // loading name for the plain one; the error below stays the signal.
-      if (!disposed && stopReview === close) {
-        commentsSettled = true;
-        commentsFailed = true;
-      }
       // The published page stays usable, but a failed comments context must
       // say so instead of silently hiding threads and the composer (PR #53 B3).
       if (disposed || stopReview !== close) return;
       commentError = commentsLoadError(cause);
       commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
+      settleComments({ cause }, close);
     }
   }
 
