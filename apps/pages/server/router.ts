@@ -27,8 +27,8 @@ import type { createPagesModeration } from './v1/moderation.ts';
 
 const rawControls = new Set(['auth', '_session', 'api', 'upload', 'comments', 'admin']);
 const readerAgentPath = '/_reader/agent.js';
-// @sentropic/design-system-review-core 0.2.0, ./agent export (22,630 bytes).
-const readerAgentDigest = '71ffc921c7afca1a56c63d1d329900834353d9403bbdb1e5da4094b02032fc11';
+// @sentropic/design-system-review-core 0.2.2, ./agent export (22,754 bytes).
+const readerAgentDigest = '6e6aecdcbb531c6fb2d65740f07a8e9b7877015ace60f681e8e4db6df7d0cdc5';
 const nonceCookie = '__Host-artifacts_nonce';
 const grantCookie = '__Host-artifacts_grant';
 const personal = 'personal';
