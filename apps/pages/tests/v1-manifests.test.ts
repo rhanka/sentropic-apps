@@ -40,6 +40,7 @@ type Pod = {
     securityContext: unknown;
     env: unknown[];
     ports: unknown[];
+    readinessProbe: { httpGet: unknown };
   }[];
   volumes?: { persistentVolumeClaim?: unknown }[];
 };
@@ -136,7 +137,9 @@ for (const [tier, { site, raw }] of Object.entries(tiers)) {
 
     const deployment = resource<Deployment>(docs, 'Deployment', 'pages-shell');
     assert.equal(deployment.spec.replicas, 1);
-    assert.deepEqual(deployment.spec.strategy, { type: 'Recreate' });
+    assert.deepEqual(deployment.spec.strategy, {
+      type: 'RollingUpdate', rollingUpdate: { maxUnavailable: 0, maxSurge: 1 },
+    });
     const pod = deployment.spec.template.spec;
     assert.equal(pod.automountServiceAccountToken, false);
     assert.deepEqual(pod.securityContext, {
@@ -161,6 +164,10 @@ for (const [tier, { site, raw }] of Object.entries(tiers)) {
     assert.equal(config.data.PAGES_SITE_ORIGIN, 'https://' + site);
     assert.equal(config.data.PAGES_RAW_BASE, raw);
     assert.deepEqual(shell.ports, [{ name: 'http', containerPort: 8080 }]);
+    // The server 404s unknown Hosts, so the probe must pin the tier site host.
+    assert.deepEqual(shell.readinessProbe.httpGet, {
+      path: '/readyz', port: 'http', httpHeaders: [{ name: 'Host', value: site }],
+    });
     const service = resource<Document & { spec: unknown }>(docs, 'Service', 'pages-shell');
     assert.deepEqual(service.spec, {
       type: 'ClusterIP', selector: { 'app.kubernetes.io/name': 'pages-shell' },
