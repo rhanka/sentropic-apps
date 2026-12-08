@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, AppChrome, IdentityMenu, Modal, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
+  import { Alert, AppChrome, Badge, Button, Icon, IdentityMenu, Modal, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
   import { entropicTheme } from '@sentropic/design-system-themes';
   import type { ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, artifactPublication, loginUrl, logout, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
@@ -16,13 +16,43 @@
   let account = $state<SiteAccount | null>(null);
   let gate = $state<ReaderGate>();
   let sharingOpen = $state(false);
+  // Reader comments entry point: opening the panel through the header button
+  // is the only way to reach threads whose block is off-screen (no pin) and
+  // resolved threads after a reload, at every width.
+  let commentsOpen = $state(false);
+  // Null while the first listing loads: the header neither badges nor names
+  // a count in the meantime (never a false zero). 'unavailable' means the
+  // listing failed or was never issued, so the header shows the plain name.
+  let openCommentCount = $state<number | null | 'unavailable'>(null);
   let versionOpen = $state(false);
   let versionBusy = $state(false);
   let pageActionBusy = $state(false);
   let error = $state('');
   let copyStatus = $state('');
+  // Narrow header (52rem and below): the standalone Share control costs the
+  // title column its readable width, so Share moves into the existing header
+  // overflow menu while the icon-only trigger stays on the bar.
+  let narrowHeader = $state(false);
+  $effect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const query = window.matchMedia('(max-width: 52rem)');
+    const update = () => { narrowHeader = query.matches; };
+    update();
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  });
   const page = $derived(gate?.page);
   const managedArtifactId = $derived(gate?.artifactId ?? artifactId);
+  // Header comments entry name: the badge glyph stays hidden while the count
+  // wording below is the button's accessible name, at every width — including
+  // the narrow layout where the visible text label collapses to icon + badge.
+  const commentsName = $derived(openCommentCount === null
+    ? $translate('Commentaires, chargement', 'Comments, loading')
+    : openCommentCount === 'unavailable'
+      ? $translate('Commentaires', 'Comments')
+      : $translate(
+    `Commentaires, ${openCommentCount} ${openCommentCount > 1 ? 'fils ouverts' : 'fil ouvert'}`,
+    `Comments, ${openCommentCount} ${openCommentCount === 1 ? 'open thread' : 'open threads'}`));
   const nav = $derived(page ? [{ label: page.title, href: location.pathname, active: true }] : []);
 
   void accountReady.then((current) => { account = current; }, () => {});
@@ -66,7 +96,31 @@
     }
   }
 
+  const shareLabel = $derived($translate('Partager', 'Share'));
+  const canShareAction = $derived(!!gate?.canShare && !account?.readOnly);
+  // The overflow menu unmounts under the focused item on select, so a dialog
+  // opened from the menu would return focus to the document body on close.
+  // Park focus on the overflow trigger first (the menu is still mounted: it
+  // closes after this handler) so the share dialog returns there instead.
+  function openSharingFromMenu() {
+    if (typeof document !== 'undefined') {
+      document.querySelector<HTMLElement>('.pages-chrome .st-overflowMenu__trigger')?.focus();
+    }
+    sharingOpen = true;
+  }
+  // Same capture as the share dialog: Versions is opened from the menu item
+  // that unmounts right after selection, so park focus on the trigger first
+  // and the Versions dialog returns there on close.
+  function openVersionFromMenu() {
+    if (typeof document !== 'undefined') {
+      document.querySelector<HTMLElement>('.pages-chrome .st-overflowMenu__trigger')?.focus();
+    }
+    versionOpen = true;
+  }
   const actions = $derived([
+    // Below 52rem the standalone Share button is gone, so the same action
+    // lives as a DS menu item in the existing header overflow menu.
+    ...(canShareAction && narrowHeader ? [{ value: 'share', label: shareLabel, onclick: openSharingFromMenu }] : []),
     { value: 'copy', label: $translate('Copier le lien', 'Copy link'), onclick: copyPage },
     { value: 'standalone', label: $translate('Ouvrir seule', 'Open on its own'),
       onclick: () => {
@@ -77,7 +131,7 @@
     ...(artifactId && gate?.owner?.isYou && (account?.artifacts || !account?.readOnly) ? [{
       value: 'version', label: account?.artifacts ? $translate('Versions', 'Versions') :
         $translate('Publier une nouvelle version', 'Publish a new version'),
-      onclick: () => { versionOpen = true; },
+      onclick: openVersionFromMenu,
     }] : []),
     ...(page?.canDelete && !account?.readOnly ? [{
       value: 'delete', label: $translate('Supprimer', 'Delete'), danger: true,
@@ -113,11 +167,19 @@
             />
           {/snippet}
           {#snippet extraSelectors()}
+            {#if reader && gate?.commentsEnabled}
+              <Button variant="secondary" size="sm" class="comments-button" aria-label={commentsName} aria-expanded={commentsOpen} onclick={() => { commentsOpen = true; }}>
+                <Icon name="comment" /><span class="comments-label">{$translate('Commentaires', 'Comments')}</span>
+                {#if openCommentCount !== null && openCommentCount !== 'unavailable' && openCommentCount > 0}
+                  <Badge size="sm" tone="info" aria-hidden="true">{openCommentCount}</Badge>
+                {/if}
+              </Button>
+            {/if}
             {#if page}
-              {#if gate?.canShare && !account?.readOnly}
-                <button type="button" class="st-appHeader__control" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
-                  {$translate('Partager', 'Share')}
-                </button>
+              {#if canShareAction && !narrowHeader}
+                <Button variant="secondary" size="sm" icon="link" class="share-button" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
+                  {shareLabel}
+                </Button>
               {/if}
               <OverflowMenu items={actions} dense triggerLabel={$translate('Actions de la page', 'Page actions')} />
             {/if}
@@ -131,7 +193,7 @@
         </div>
       {/if}
 
-      {#if reader}<Reader bind:gate {accountReady} onLegacyAccount={(current) => { account = current; }} />{:else}<Upload {accountReady} />{/if}
+      {#if reader}<Reader bind:gate bind:panelOpen={commentsOpen} bind:openThreadCount={openCommentCount} {accountReady} onLegacyAccount={(current) => { account = current; }} />{:else}<Upload {accountReady} />{/if}
 
       {#if sharingOpen && managedArtifactId && page && gate?.owner}
         <Sharing pageId={managedArtifactId} title={page.title} author={page.author} owner={gate.owner}

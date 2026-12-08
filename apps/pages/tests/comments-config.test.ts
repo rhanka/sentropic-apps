@@ -80,7 +80,7 @@ test('CP2b issues scoped daily grants and frozen v0 rollback retains authorized 
   assert.equal((await call(labels)).status, 401);
   assert.equal((await call(`${mount}/context`, { headers: { Cookie: otherCookie } })).status, 404);
   assert.equal((await call(labels, { headers: { Cookie: viewerCookie } })).status, 403);
-  assert.deepEqual(JSON.parse((await read(`${mount}/context`)).body), { scope, resource, principal, canComment: true, releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION });
+  assert.deepEqual(JSON.parse((await read(`${mount}/context`)).body), { scope, resource, principal, canComment: true, releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION, lifecycle: false });
   assert.deepEqual(JSON.parse((await read(labels)).body), { [principal]: 'Page Owner', [viewer]: 'Page Viewer' });
   assert.deepEqual(await grants(), []);
   assert.equal((await post(`${mount}/annotations`, { ...envelope, decisionRef: '' })).status, 200);
@@ -190,14 +190,19 @@ test('comments admission runs before canonical storage and the page still render
   assert.equal((await post(mount, {})).status, 400);
   assert.equal((await post(`${mount}/${artifactId}/revisions`, {})).status, 404);
   assert.equal((await post(`${mount}/${artifactId}/lifecycle`, {})).status, 404);
-  for (const tail of ['/threads/by-resource', `/threads/${artifactId}/comments`]) {
-    const unavailable = await call(mount + tail, { headers });
-    assert.deepEqual([unavailable.status, unavailable.body], [501, '{"code":"thread_read_unavailable"}']);
-  }
+  const own = `?namespace=artifacts&kind=artifact&id=${artifactId}`;
+  // LST1 is admitted from CP3a on: a malformed target or an unknown key is still
+  // refused at the mount (400), while a well-formed one reaches storage. The
+  // comments runtime self-heals a v1-deployed database at open, so the
+  // well-formed listing is served (200, empty) instead of 503.
+  assert.equal((await call(`${mount}/threads/by-resource?namespace=artifacts&kind=artifact&id=${artifactId}&extra=1`, { headers })).status, 400);
+  assert.equal((await call(`${mount}/threads/by-resource?namespace=artifacts&kind=artifact`, { headers })).status, 400);
+  assert.equal((await call(`${mount}/threads/by-resource${own}`, { headers })).status, 200);
+  assert.equal((await call(`${mount}/threads/${artifactId}/comments`, { headers })).status, 404);
   assert.equal((await call(`${head}?limit=1`, { headers })).status, 400);
   assert.equal((await call(head, { method: 'TRACE', headers })).status, 404);
   const large = await call(`${mount}/`, { method: 'POST', headers, body: [Buffer.alloc(65537)] });
   assert.equal(large.status, 413);
-  assert.equal((await call(head, { headers })).status, 503);
+  assert.equal((await call(head, { headers })).status, 404);
   assert.equal((await call(`/p/${artifactId}`, { headers: { Cookie: owner } })).status, 200);
 });

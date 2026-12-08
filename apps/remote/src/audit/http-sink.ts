@@ -12,6 +12,13 @@ export interface AuditHttpSinkOptions<Receipt> {
 
 const defaultTimeoutMs = 5000;
 
+function usableHttpsUrl(value: string): boolean {
+  const url = URL.parse(value);
+  return value.startsWith('https://') && !/[\\?#]/u.test(value)
+    && !!url && !url.username && !url.password
+    && (value === url.href || value + '/' === url.href);
+}
+
 export class AuditHttpSink<Receipt> implements AuditSinkPort<Receipt> {
   readonly #fetch: AuditFetch;
   readonly #url: string;
@@ -23,8 +30,15 @@ export class AuditHttpSink<Receipt> implements AuditSinkPort<Receipt> {
    * secrets when a transport throws.
    */
   readonly #serialize: (receipt: Receipt) => string;
+  #failed = false;
 
   constructor(options: AuditHttpSinkOptions<Receipt>) {
+    // Fail closed: an empty or non-HTTPS target would otherwise only fail
+    // per-append while readiness stays true. The message names no value.
+    // A whitespace-only credential is empty: a trimmed file must not pass.
+    if (!usableHttpsUrl(options.url) || !options.credential.trim()) {
+      throw new Error('Remote audit sink requires a canonical HTTPS url and credential');
+    }
     this.#url = options.url;
     this.#credential = options.credential;
     this.#timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
@@ -32,16 +46,19 @@ export class AuditHttpSink<Receipt> implements AuditSinkPort<Receipt> {
     this.#serialize = options.serialize ?? ((receipt) => JSON.stringify(receipt));
   }
 
-  /** Configured is enough: the append endpoint is not probed on every call. */
+  /**
+   * Configured is enough until an append fails: no synthetic traffic is sent,
+   * but a failed append fences readiness until a later append succeeds.
+   */
   isReady(): boolean {
-    return true;
+    return !this.#failed;
   }
 
   async append(receipt: Receipt): Promise<void> {
     let response: Response;
-    // `new Request` and `AbortSignal.timeout` both throw on a bad url or
-    // timeoutMs, and a TypeError can quote the url. The fixed message below
-    // stands for every failure, so nothing leaks either way.
+    // `new Request` and `AbortSignal.timeout` both throw on a bad timeoutMs,
+    // and a TypeError can quote the url. The fixed message below stands for
+    // every failure, so nothing leaks either way.
     try {
       const request = new Request(this.#url, {
         method: 'POST',
@@ -51,13 +68,19 @@ export class AuditHttpSink<Receipt> implements AuditSinkPort<Receipt> {
         },
         body: this.#serialize(receipt),
         signal: AbortSignal.timeout(this.#timeoutMs),
+        redirect: 'error',
       });
       response = await this.#fetch(request);
     } catch {
+      this.#failed = true;
       throw new Error('Remote audit append failed');
     }
     try {
-      if (!response.ok) throw new Error('Remote audit append was refused');
+      if (!response.ok) {
+        this.#failed = true;
+        throw new Error('Remote audit append was refused');
+      }
+      this.#failed = false;
     } finally {
       // Always release the body, accepted or refused: a retained socket costs
       // a connection. The rejection below carries no status, url or credential.

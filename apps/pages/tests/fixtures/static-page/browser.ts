@@ -6,10 +6,50 @@ import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { LaunchOptions } from 'playwright-core';
 
 const exec = promisify(execFile);
+
+// Transient Alpine CDN failures (`TypeError: fetch failed`) flake the single
+// browser download that every Chromium test depends on. Retry the package
+// fetch on network errors and retryable HTTP statuses with capped backoff,
+// aborting immediately when the test signal fires.
+async function downloadPackage(url: string, directory: string, signal: AbortSignal | undefined): Promise<string> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (signal?.aborted) throw signal.reason ?? new Error(`Browser package download aborted for ${url}`);
+    try {
+      const response = await fetch(url, { signal });
+      if (!response.ok || !response.body) {
+        const status = response.status;
+        if (status === 429 || status >= 500) {
+          lastError = new Error(`Browser package download failed (${status}) for ${url}`);
+        } else {
+          throw new Error(`Browser package download failed (${status}) for ${url}`);
+        }
+      } else {
+        const path = join(directory, basename(url));
+        await pipeline(Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]), createWriteStream(path), {
+          signal,
+        });
+        return path;
+      }
+    } catch (cause) {
+      if (signal?.aborted) throw cause;
+      if (cause instanceof Error && cause.name === 'AbortError') throw cause;
+      // Non-transient download failures (e.g. a 404 for a mis-pinned
+      // version) throw above and must not be retried.
+      if (cause instanceof Error && /^Browser package download failed \((?!429|5)/.test(cause.message)) throw cause;
+      lastError = cause;
+    }
+    if (attempt < 3) {
+      await delay(200 * 2 ** attempt, undefined, { signal }).catch(() => {});
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`Browser package download failed for ${url}`);
+}
 
 export async function browserOptions(t: TestContext): Promise<LaunchOptions> {
   if (process.env.PAGES_TEST_CHROMIUM) return { executablePath: process.env.PAGES_TEST_CHROMIUM };
@@ -28,15 +68,7 @@ export async function browserOptions(t: TestContext): Promise<LaunchOptions> {
   const urls = stdout.trim().split('\n').filter((url) => !/\/(?:python3|pyc)-/.test(url));
   const packages = [];
   for (let start = 0; start < urls.length; start += 10) {
-    packages.push(...await Promise.all(urls.slice(start, start + 10).map(async (url) => {
-      const response = await fetch(url, { signal: t.signal });
-      if (!response.ok || !response.body) throw new Error(`Browser package download failed (${response.status}) for ${url}`);
-      const path = join(directory, basename(url));
-      await pipeline(Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]), createWriteStream(path), {
-        signal: t.signal,
-      });
-      return path;
-    })));
+    packages.push(...await Promise.all(urls.slice(start, start + 10).map((url) => downloadPackage(url, directory, t.signal))));
   }
   await exec('apk', ['extract', '--no-chown', '--destination', root, ...packages], { signal: t.signal });
   const fonts = join(directory, 'fonts.conf');

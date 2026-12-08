@@ -1,9 +1,9 @@
 // D12 creation shapes and stored-head checks. The caller supplies the pin reader.
-// O3 constants are PROVISIONAL fixture values until the CA0/CA1 citation (SIG:18).
+// O3 constants come from @sentropic/comments 0.4.0 (sentropic PR #1121, SIG:18).
 // O1 state (b) by default (structural digest/shapeId); pass o1 for state (a); no preprod pin.
-import { validateAnchor } from '@sentropic/comments';
-export const BODY_CODEC = Object.freeze({ format: 'plain', codecId: 'plain-v1', specDigest: 'plain-spec-digest-v1', extensions: Object.freeze([]) });
-export const ATTRIBUTION = Object.freeze({ variant: 'human', assertionClass: 'self-declared', evidence: 'user-account' });
+import { AUTHENTICATED_HUMAN_ATTRIBUTION, PLAIN_BODY_CODEC_V1, validateAnchor } from '@sentropic/comments';
+export const BODY_CODEC = PLAIN_BODY_CODEC_V1;
+export const ATTRIBUTION = AUTHENTICATED_HUMAN_ATTRIBUTION;
 export interface D12Ctx { scope: { tenantId: string; workspaceId: string }; pageId: string; releaseId: string }
 export interface O1Rule { digestFor(a: { pageId: string; releaseId: string; width: number; height: number }): string; shapeId: string }
 interface AnnotationHead { primary: unknown; hash: string }

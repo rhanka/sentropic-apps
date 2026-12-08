@@ -11,6 +11,7 @@ import { createPagesServer } from '../server/app.ts';
 import type { PageMetadata } from '../server/ports.ts';
 import { importV0Pages, prepareV0Import } from '../server/v1/import-v0/import.ts';
 import { inventoryV0Pages, sha256 } from '../server/v1/import-v0/inventory.ts';
+import { readerScope, readerScopeVersion } from '../server/v1/reader.ts';
 import { openPagesBrowser } from './fixtures/v0/browser.ts';
 import { seedV0Page } from './fixtures/v0/page.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
@@ -198,8 +199,8 @@ test('PostgreSQL import should retain links, pinned bytes, order and ACLs, with 
     [viewer])).rows, [{ user_ref: viewerRef, display_name: 'Lecteur', verified_email_at: new Date(createdAt) }]);
   assert.deepEqual((await pool.query('SELECT actor_id, email FROM pages_app.artifact_principals WHERE actor_id != $1 ORDER BY actor_id',
     [viewer])).rows, [ownerId, commenter].sort().map((actor_id) => ({ actor_id, email: '' })));
-  assert.deepEqual((await pool.query('SELECT reader_account_id, artifact_id, scope_version FROM artifacts.reader_consents')).rows,
-    [{ reader_account_id: viewer, artifact_id: pageId, scope_version: releaseA }]);
+  assert.deepEqual((await pool.query('SELECT reader_account_id, artifact_id, scope_id, scope_version FROM artifacts.reader_consents')).rows,
+    [{ reader_account_id: viewer, artifact_id: pageId, scope_id: readerScope, scope_version: readerScopeVersion }]);
   const { rows: [journal] } = await pool.query('SELECT display_title, releases, grant_audit FROM pages_app.v0_imports WHERE artifact_id=$1', [pageId]);
   assert.equal(journal.display_title, title);
   assert.deepEqual(journal.releases.map(({ digest }: { digest: string }) => digest), versions.map(({ manifestDigest }) => manifestDigest));
@@ -297,7 +298,7 @@ test('switches imported links, grants, versions, creation and MCP together, and 
   const get = (call: ReturnType<typeof client>, session: string, path: string) => call(path, { headers: { Cookie: session } });
   const sessionId = (cookie: string) => createHash('sha256').update(cookie.split('=')[1]).digest('hex');
   const token = await idp.accessToken({ sub: 'owner', email: 'owner@example.test', email_verified: true,
-    scope: 'pages:artifacts:read pages:artifacts:write' });
+    aud: site + '/api/v1/mcp/apps/pages', scope: 'pages:artifacts:read pages:artifacts:write' });
   const mcp = (call: ReturnType<typeof client>, method: string, params: object = {}) => call('/api/v1/mcp/apps/pages', {
     method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),

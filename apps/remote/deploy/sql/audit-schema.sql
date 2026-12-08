@@ -294,6 +294,12 @@ end
 $$;
 
 -- The granted privileges stand alone: any other grantee is a silent back door.
+-- This guard covers object, column, sequence and schema ACLs only. Role
+-- attributes, role memberships, a pre-existing audit_owner definition and a
+-- pre-existing audit.events shape are not converged here and stay entirely on
+-- the platform side: the writer must already exist (the grants need it), the
+-- owner is created NOLOGIN only if absent, and membership/attribute
+-- invariants belong to the platform's role administration.
 --
 -- PLATFORM ALLOWLIST. The platform (sentbase) adds the backup and reader roles,
 -- for example a pg_dump role needing schema USAGE and table SELECT. List such a
@@ -334,6 +340,36 @@ begin
     raise exception 'unexpected privilege % for remote_audit_writer', leaking.privilege;
   end loop;
 
+  -- No column privilege exists anywhere on audit.events: the DDL grants none.
+  -- A column SELECT or UPDATE would defeat append-only protection while the
+  -- table-level loops stay green. Column ACLs come from pg_attribute.attacl.
+  for leaking in
+    select distinct coalesce(roles.rolname, 'PUBLIC') as grantee,
+           attrs.attname as column_name, acl.privilege_type as privilege
+    from pg_class tables
+    join pg_namespace namespaces on namespaces.oid = tables.relnamespace
+    join pg_attribute attrs on attrs.attrelid = tables.oid
+      and attrs.attnum > 0 and not attrs.attisdropped
+    cross join lateral aclexplode(attrs.attacl) acl
+    left join pg_roles roles on roles.oid = acl.grantee
+    where namespaces.nspname = 'audit' and tables.relname = 'events' and tables.relkind = 'r'
+      and coalesce(roles.rolname, 'PUBLIC') = 'remote_audit_writer'
+    union all
+    select distinct coalesce(roles.rolname, 'PUBLIC'),
+           attrs.attname, acl.privilege_type
+    from pg_class tables
+    join pg_namespace namespaces on namespaces.oid = tables.relnamespace
+    join pg_attribute attrs on attrs.attrelid = tables.oid
+      and attrs.attnum > 0 and not attrs.attisdropped
+    cross join lateral aclexplode(attrs.attacl) acl
+    left join pg_roles roles on roles.oid = acl.grantee
+    where namespaces.nspname = 'audit' and tables.relname = 'events' and tables.relkind = 'r'
+      and coalesce(roles.rolname, 'PUBLIC') <> all (array['audit_owner', 'remote_audit_writer'] || platform_roles)
+  loop
+    raise exception 'unexpected column privilege % on audit.events.% for %',
+      leaking.privilege, leaking.column_name, leaking.grantee;
+  end loop;
+
   -- Nothing leaks on a sequence, to any grantee. The information-schema view
   -- reports USAGE but not SELECT, so both come from the ACL it derives from.
   for leaking in
@@ -372,6 +408,20 @@ begin
       and coalesce(roles.rolname, 'PUBLIC') <> 'audit_owner'
   loop
     raise exception 'unexpected schema CREATE on audit for %', leaking.grantee;
+  end loop;
+
+  -- Schema USAGE with the grant option would let a grantee re-grant access to
+  -- the namespace: only its owner holds it, as for CREATE.
+  for leaking in
+    select distinct coalesce(roles.rolname, 'PUBLIC') as grantee
+    from pg_namespace namespaces,
+    lateral aclexplode(namespaces.nspacl) acl
+    left join pg_roles roles on roles.oid = acl.grantee
+    where namespaces.nspname = 'audit' and acl.privilege_type = 'USAGE'
+      and acl.is_grantable
+      and coalesce(roles.rolname, 'PUBLIC') <> 'audit_owner'
+  loop
+    raise exception 'unexpected schema USAGE grant option on audit for %', leaking.grantee;
   end loop;
 
   -- Any grantee beyond the declared ones is a silent back door.

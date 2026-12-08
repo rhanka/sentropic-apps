@@ -90,6 +90,9 @@ jobs:
       - name: Pages database tests (pinned PostgreSQL 17)
         if: matrix.scope == 'pages'
         run: make test-pages-db ENV=test-pages-db
+      - name: Remote database tests (pinned PostgreSQL 17)
+        if: matrix.scope == 'remote'
+        run: make test-remote-db ENV=test-remote-db
       - name: Record candidate inputs
         if: matrix.scope == 'pages' || matrix.scope == 'remote'
         env:
