@@ -108,6 +108,15 @@
     }
     sharingOpen = true;
   }
+  // Same capture as the share dialog: Versions is opened from the menu item
+  // that unmounts right after selection, so park focus on the trigger first
+  // and the Versions dialog returns there on close.
+  function openVersionFromMenu() {
+    if (typeof document !== 'undefined') {
+      document.querySelector<HTMLElement>('.pages-chrome .st-overflowMenu__trigger')?.focus();
+    }
+    versionOpen = true;
+  }
   const actions = $derived([
     // Below 52rem the standalone Share button is gone, so the same action
     // lives as a DS menu item in the existing header overflow menu.
@@ -122,7 +131,7 @@
     ...(artifactId && gate?.owner?.isYou && (account?.artifacts || !account?.readOnly) ? [{
       value: 'version', label: account?.artifacts ? $translate('Versions', 'Versions') :
         $translate('Publier une nouvelle version', 'Publish a new version'),
-      onclick: () => { versionOpen = true; },
+      onclick: openVersionFromMenu,
     }] : []),
     ...(page?.canDelete && !account?.readOnly ? [{
       value: 'delete', label: $translate('Supprimer', 'Delete'), danger: true,

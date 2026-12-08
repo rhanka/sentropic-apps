@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { Alert, Button, Card, Input, Link, Modal } from '@sentropic/design-system-svelte';
   import type { PageSummary } from '../../../core/src/ports/pages.ts';
   import { artifactPublication, pageError, pages, sitePages, type SiteAccount } from './api.ts';
@@ -24,6 +24,47 @@
   let versionBusy = $state(false);
   let moderationPage = $state<PageSummary>();
   let creatingArtifact = $state(false);
+  // Focus return for the home dialogs (Versions, publish, manage access):
+  // the opening card control stays mounted under the dialog, so re-focus it
+  // on close when it still exists instead of leaving focus on the body.
+  let dialogReturnFocus: HTMLElement | null = null;
+
+  function captureDialogFocus() {
+    dialogReturnFocus = typeof document === 'undefined' ? null :
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  }
+
+  async function restoreDialogFocus() {
+    await tick();
+    if (dialogReturnFocus?.isConnected) dialogReturnFocus.focus();
+    dialogReturnFocus = null;
+  }
+
+  function openVersions(entry: PageSummary) {
+    captureDialogFocus();
+    versionPage = entry;
+  }
+
+  function closeVersions() {
+    versionPage = undefined;
+    creatingArtifact = false;
+    void restoreDialogFocus();
+  }
+
+  function openUploadFiles() {
+    captureDialogFocus();
+    creatingArtifact = true;
+  }
+
+  function openModeration(entry: PageSummary) {
+    captureDialogFocus();
+    moderationPage = entry;
+  }
+
+  function closeModeration() {
+    moderationPage = undefined;
+    void restoreDialogFocus();
+  }
   let publicationKey = '';
   const dateFormat = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium' }));
   const file = $derived(files[0]);
@@ -117,7 +158,7 @@
         <Button type="submit" disabled={busy || !file || !!fileError}>{$translate('Publier une page', 'Publish a page')}</Button>
       </form>
       {#if account.browserUpload}
-        <Button variant="secondary" onclick={() => { creatingArtifact = true; }} disabled={busy}>
+        <Button variant="secondary" onclick={openUploadFiles} disabled={busy}>
           {$translate('Envoyer des fichiers séparés', 'Upload individual files')}
         </Button>
       {/if}
@@ -154,14 +195,14 @@
                 <div class="page-actions">
                   <Button size="sm" variant="secondary" onclick={() => copy(entry)}>{$translate('Copier le lien', 'Copy link')}</Button>
                   {#if !adminView && (account.artifacts || !account.readOnly)}
-                    <Button size="sm" variant="secondary" onclick={() => { versionPage = entry; }}
+                    <Button size="sm" variant="secondary" onclick={() => openVersions(entry)}
                       aria-haspopup="dialog" disabled={busy || !account.approved}>
                       {account.artifacts ? $translate('Versions', 'Versions') :
                         $translate('Publier une nouvelle version', 'Publish a new version')}
                     </Button>
                   {/if}
                   {#if adminView && account.artifacts && !account.readOnly}
-                    <Button size="sm" variant="secondary" onclick={() => { moderationPage = entry; }}
+                    <Button size="sm" variant="secondary" onclick={() => openModeration(entry)}
                       aria-haspopup="dialog" disabled={busy}>{$translate('Gérer les accès', 'Manage access')}</Button>
                   {/if}
                   {#if !account.readOnly}
@@ -182,25 +223,27 @@
 
 {#if account.artifacts && (versionPage || creatingArtifact)}
   <ArtifactPublication pageId={versionPage?.id} pageTitle={versionPage?.title} readOnly={account.readOnly} browserUpload={account.browserUpload}
-    onclose={() => { versionPage = undefined; creatingArtifact = false; }}
+    onclose={closeVersions}
     onpublished={(url) => {
       if (url) publishedUrl = url;
       versionPage = undefined;
       creatingArtifact = false;
       void loadList(adminView);
+      void restoreDialogFocus();
     }} />
 {:else if versionPage && !account.readOnly}
   <Modal open title={$translate('Publier une nouvelle version', 'Publish a new version')}
-    closeLabel={$translate('Fermer', 'Close')} dismissible={!versionBusy} onclose={() => { if (!versionBusy) versionPage = undefined; }}>
+    closeLabel={$translate('Fermer', 'Close')} dismissible={!versionBusy} onclose={() => { if (!versionBusy) closeVersions(); }}>
     <PublishVersion pageId={versionPage.id} pageTitle={versionPage.title} bind:busy={versionBusy}
       onpublished={() => {
         versionPage = undefined;
         versionBusy = false;
         copyStatus = $translate('Nouvelle version publiée.', 'New version published.');
         void loadList(adminView);
+        void restoreDialogFocus();
       }} />
   </Modal>
 {/if}
 {#if moderationPage}
-  <Sharing pageId={moderationPage.id} title={moderationPage.title} moderation onclose={() => { moderationPage = undefined; }} />
+  <Sharing pageId={moderationPage.id} title={moderationPage.title} moderation onclose={closeModeration} />
 {/if}
