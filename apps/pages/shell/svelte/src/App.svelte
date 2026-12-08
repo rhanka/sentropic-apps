@@ -91,10 +91,20 @@
 
   const shareLabel = $derived($translate('Partager', 'Share'));
   const canShareAction = $derived(!!gate?.canShare && !account?.readOnly);
+  // The overflow menu unmounts under the focused item on select, so a dialog
+  // opened from the menu would return focus to the document body on close.
+  // Park focus on the overflow trigger first (the menu is still mounted: it
+  // closes after this handler) so the share dialog returns there instead.
+  function openSharingFromMenu() {
+    if (typeof document !== 'undefined') {
+      document.querySelector<HTMLElement>('.pages-chrome .st-overflowMenu__trigger')?.focus();
+    }
+    sharingOpen = true;
+  }
   const actions = $derived([
     // Below 52rem the standalone Share button is gone, so the same action
     // lives as a DS menu item in the existing header overflow menu.
-    ...(canShareAction && narrowHeader ? [{ value: 'share', label: shareLabel, onclick: () => { sharingOpen = true; } }] : []),
+    ...(canShareAction && narrowHeader ? [{ value: 'share', label: shareLabel, onclick: openSharingFromMenu }] : []),
     { value: 'copy', label: $translate('Copier le lien', 'Copy link'), onclick: copyPage },
     { value: 'standalone', label: $translate('Ouvrir seule', 'Open on its own'),
       onclick: () => {

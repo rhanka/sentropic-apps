@@ -313,7 +313,10 @@ async function openCommentsProbe(t: TestContext, options: {
     if (pathname === '/reader-gate') {
       return route.fulfill({ json: { releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled,
         ...(options.pageTitle ? { page: { title: options.pageTitle, author: 'Camille', createdAt: '2026-01-01', canDelete: false } } : {}),
-        ...(options.canShare ? { canShare: true } : {}) } });
+        // The server pairs owner with canShare (owner present exactly when
+        // the manager may share); the share dialog requires it, so the probe
+        // mirrors that contract instead of sending canShare alone.
+        ...(options.canShare ? { canShare: true, owner: { emailHint: 'camille@example.test', isYou: true } } : {}) } });
     }
     if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
     if (origin === raw && pathname === '/_reader/bridge') {
@@ -605,6 +608,10 @@ test('the header keeps its no-wrap posture with the Share action visible', { tim
   await dialog.waitFor({ timeout: 15_000 });
   await dialog.getByRole('button', { name: 'Fermer', exact: true }).click();
   await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+  // The menu unmounted under the focused item, so the dialog returns focus
+  // to the overflow trigger it was parked on, not the document body.
+  const overflowTrigger = page.getByRole('button', { name: 'Actions de la page', exact: true });
+  assert.equal(await overflowTrigger.evaluate((element) => element === document.activeElement), true);
 
   // At desktop width the text button is back on the bar without wrapping and
   // the overflow menu no longer carries Share.
@@ -612,6 +619,14 @@ test('the header keeps its no-wrap posture with the Share action visible', { tim
   const shareButton = page.getByRole('button', { name: 'Partager', exact: true });
   await shareButton.waitFor({ timeout: 15_000 });
   assert.equal(await shareButton.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+  // The button runs the same action: it opens the sharing dialog and focus
+  // returns to the button on close.
+  await shareButton.click();
+  const desktopDialog = page.getByRole('dialog', { name: `Partager « ${title} »` });
+  await desktopDialog.waitFor({ timeout: 15_000 });
+  await desktopDialog.getByRole('button', { name: 'Fermer', exact: true }).click();
+  await desktopDialog.waitFor({ state: 'hidden', timeout: 15_000 });
+  assert.equal(await shareButton.evaluate((element) => element === document.activeElement), true);
   await page.getByRole('button', { name: 'Actions de la page', exact: true }).click();
   assert.equal(await page.getByRole('menuitem', { name: 'Partager', exact: true }).count(), 0);
   await page.keyboard.press('Escape');
