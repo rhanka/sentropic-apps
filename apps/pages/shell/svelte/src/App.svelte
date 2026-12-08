@@ -20,9 +20,10 @@
   // is the only way to reach threads whose block is off-screen (no pin) and
   // resolved threads after a reload, at every width.
   let commentsOpen = $state(false);
-  // Null until the first listing settles: the header neither badges nor
-  // names a count in the meantime (never a false zero).
-  let openCommentCount = $state<number | null>(null);
+  // Null while the first listing loads: the header neither badges nor names
+  // a count in the meantime (never a false zero). 'unavailable' means the
+  // listing failed or was never issued, so the header shows the plain name.
+  let openCommentCount = $state<number | null | 'unavailable'>(null);
   let versionOpen = $state(false);
   let versionBusy = $state(false);
   let pageActionBusy = $state(false);
@@ -47,7 +48,9 @@
   // the narrow layout where the visible text label collapses to icon + badge.
   const commentsName = $derived(openCommentCount === null
     ? $translate('Commentaires, chargement', 'Comments, loading')
-    : $translate(
+    : openCommentCount === 'unavailable'
+      ? $translate('Commentaires', 'Comments')
+      : $translate(
     `Commentaires, ${openCommentCount} ${openCommentCount > 1 ? 'fils ouverts' : 'fil ouvert'}`,
     `Comments, ${openCommentCount} ${openCommentCount === 1 ? 'open thread' : 'open threads'}`));
   const nav = $derived(page ? [{ label: page.title, href: location.pathname, active: true }] : []);
@@ -158,7 +161,7 @@
             {#if reader && gate?.commentsEnabled}
               <Button variant="secondary" size="sm" class="comments-button" aria-label={commentsName} aria-expanded={commentsOpen} onclick={() => { commentsOpen = true; }}>
                 <Icon name="comment" /><span class="comments-label">{$translate('Commentaires', 'Comments')}</span>
-                {#if openCommentCount !== null && openCommentCount > 0}
+                {#if openCommentCount !== null && openCommentCount !== 'unavailable' && openCommentCount > 0}
                   <Badge size="sm" tone="info" aria-hidden="true">{openCommentCount}</Badge>
                 {/if}
               </Button>

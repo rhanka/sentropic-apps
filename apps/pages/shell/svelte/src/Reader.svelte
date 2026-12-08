@@ -11,7 +11,7 @@
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
-  let { gate = $bindable(), accountReady, onLegacyAccount, panelOpen = $bindable(false), openThreadCount = $bindable<number | null>(null) }: {
+  let { gate = $bindable(), accountReady, onLegacyAccount, panelOpen = $bindable(false), openThreadCount = $bindable<number | null | 'unavailable'>(null) }: {
     gate?: ReaderGate;
     onLegacyAccount: (account: Account) => void;
     accountReady: ReturnType<typeof siteLogin.siteAccount>;
@@ -20,9 +20,11 @@
     // writes back through it).
     panelOpen?: boolean;
     // Distinct open threads in the current listing, for the header badge.
-    // Null means unknown: the first listing has not settled yet, so the
+    // Null means loading: the first listing has not settled yet, so the
     // header must neither badge nor name a count (never a false zero).
-    openThreadCount?: number | null;
+    // 'unavailable' means the listing failed or was never issued, so the
+    // header shows the plain name without a count.
+    openThreadCount?: number | null | 'unavailable';
   } = $props();
   let anchorSource = $state.raw<CommentLayerFrameSource | null>(null);
   let reviewAccess = $state<{ principal: string; canComment: boolean; lifecycle: boolean }>();
@@ -45,6 +47,7 @@
   // tick so the layer's watch join runs first.
   let contextDone = $state(false);
   let commentsSettled = $state(false);
+  let commentsFailed = $state(false);
   let reviewMode = $state<ReviewMode>('view');
   // Write callbacks stay withheld unless the context grants them: read-only
   // readers see threads but no composer and no lifecycle buttons (PR #53 M1),
@@ -57,11 +60,14 @@
     displayLabel: $translate('Vous', 'You'), color: '#64748b',
   });
   // Keep the header badge on the distinct open threads of the listing, but
-  // report null (unknown) until the first listing settles: the pre-listing
+  // report null (loading) until the first listing settles: the pre-listing
   // empty array must never read as a false zero count in the header name.
+  // A failed or never-issued listing reports 'unavailable' so the header
+  // leaves the loading name for the plain one.
   $effect(() => {
-    let next: number | null = null;
-    if (commentsSettled) {
+    let next: number | null | 'unavailable' = null;
+    if (commentsFailed) next = 'unavailable';
+    else if (commentsSettled) {
       const seen = new Set<string>();
       for (const row of comments) {
         if (row.state === 'open') seen.add(row.threadId);
@@ -194,6 +200,7 @@
     panelOpen = false;
     contextDone = false;
     commentsSettled = false;
+    commentsFailed = false;
     reviewMode = 'view';
     reviewGeneration += 1;
     agentPresence.reset();
@@ -205,11 +212,15 @@
     const generation = reviewGeneration;
     try {
       const rows = await client.list();
-      if (!disposed && generation === reviewGeneration) comments = rows;
+      if (!disposed && generation === reviewGeneration) {
+        comments = rows;
+        commentsFailed = false;
+      }
     } catch (cause) {
       if (!disposed && generation === reviewGeneration) {
         commentError = commentsLoadError(cause);
         commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
+        commentsFailed = true;
       }
     } finally {
       if (!disposed && generation === reviewGeneration) commentsSettled = true;
@@ -320,10 +331,25 @@
     resetReview();
     const access = gate;
     const id = access?.artifactId ?? artifactId;
-    if (disposed || !reading || !access?.commentsEnabled || !id) return;
+    if (disposed || !reading || !access?.commentsEnabled || !id) {
+      // No listing will be issued for this release, so the header must
+      // leave the loading name for the plain one instead of loading forever.
+      if (!disposed) {
+        commentsSettled = true;
+        commentsFailed = true;
+      }
+      return;
+    }
     const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; },
       { onHandshake: () => agentPresence.noteHandshake() });
-    if (!close) return;
+    if (!close) {
+      // The frame cannot be bound; no listing will run.
+      if (!disposed) {
+        commentsSettled = true;
+        commentsFailed = true;
+      }
+      return;
+    }
     stopReview = close;
     agentPresence.arm();
     // The context outcome unblocks review mode (with the first listing when
@@ -335,14 +361,21 @@
         reviewAccess = { principal: context.principal, canComment: context.canComment, lifecycle: context.lifecycle === true };
         commentsClient = openReaderComments(id, access.releaseId, context);
         void reloadComments();
+      } else if (stopReview === close) {
+        // The context names another release, so no client will ever list;
+        // the header settles on the plain name, not on loading forever.
+        commentsSettled = true;
+        commentsFailed = true;
       }
       markContextDone();
     } catch (cause) {
       markContextDone();
-      // No client will ever list for this release, so the header count is
-      // known (empty) rather than loading forever; the error below stays
-      // the authoritative signal.
-      if (!disposed && stopReview === close) commentsSettled = true;
+      // No client will ever list for this release, so the header leaves the
+      // loading name for the plain one; the error below stays the signal.
+      if (!disposed && stopReview === close) {
+        commentsSettled = true;
+        commentsFailed = true;
+      }
       // The published page stays usable, but a failed comments context must
       // say so instead of silently hiding threads and the composer (PR #53 B3).
       if (disposed || stopReview !== close) return;
