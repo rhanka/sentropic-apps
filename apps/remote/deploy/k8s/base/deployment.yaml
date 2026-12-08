@@ -46,6 +46,8 @@ spec:
               value: "90"
             - name: REMOTE_EDGE_CLIENT_IP_MODE
               value: unavailable
+            - name: REMOTE_MAX_STEP_UP_PROOF_AGE
+              value: "300"
             - name: REMOTE_OIDC_CLIENT_SECRET_REF
               value: remote-oidc
             - name: REMOTE_SESSION_KEY_REF
@@ -54,12 +56,18 @@ spec:
               value: remote-refresh
             - name: REMOTE_DB_URL_REF
               value: remote-db-app
-            - name: REMOTE_DB_MIGRATION_URL_REF
-              value: remote-db-migration
             - name: REMOTE_AUDIT_APPEND_URL_REF
               value: remote-audit
             - name: REMOTE_AUDIT_APPEND_CREDENTIAL_REF
               value: remote-audit
+            # Monday v1 keeps the audit trail in the shared PostgreSQL: the
+            # append-only writer role, reached through its own DSN.
+            - name: REMOTE_AUDIT_BACKEND
+              value: postgres
+            - name: REMOTE_AUDIT_DB_URL_REF
+              value: remote-audit
+            - name: REMOTE_PINNED_NODE_PUBLIC_KEY_REF
+              value: remote-pinned-node
           volumeMounts:
             - name: remote-credentials
               mountPath: /run/remote/credentials
@@ -95,7 +103,9 @@ spec:
       volumes:
         - name: remote-credentials
           projected:
-            defaultMode: 0440
+            # Decimal 288 = 0o440. Written decimal so the YAML 1.1
+            # (kustomize) and 1.2 (test parser) readings agree exactly.
+            defaultMode: 288
             sources:
               - secret:
                   name: remote-oidc
@@ -124,3 +134,14 @@ spec:
                       path: REMOTE_AUDIT_APPEND_URL
                     - key: REMOTE_AUDIT_APPEND_CREDENTIAL
                       path: REMOTE_AUDIT_APPEND_CREDENTIAL
+                    # One Secret carries both audit connections: the append
+                    # endpoint the HTTP backend would use, and the DSN of the
+                    # INSERT-only writer the PostgreSQL backend uses.
+                    - key: REMOTE_AUDIT_DB_URL
+                      path: REMOTE_AUDIT_DB_URL
+              # The workstation public key is a file, never a ConfigMap entry.
+              - secret:
+                  name: remote-pinned-node
+                  items:
+                    - key: REMOTE_PINNED_NODE_PUBLIC_KEY
+                      path: REMOTE_PINNED_NODE_PUBLIC_KEY
