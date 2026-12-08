@@ -20,8 +20,9 @@ export type ReaderGate = {
   targetOrigin: string;
   commentsEnabled?: true;
   // Focus document identity (§4.1/§4.4.1): the server mints the document token
-  // and the shell arms the challenge/establishment machinery. Absent by
-  // default so production stays byte-identical to #53 until opt-in.
+  // and the shell arms the challenge/establishment machinery. Set only under
+  // the single activation gate (pinned agent 0.3.0 + provisioned secret);
+  // absent with the 0.2.2 pin so production stays byte-identical to #53.
   focusIdentity?: true;
   canShare?: boolean;
   owner?: { emailHint: string; isYou: boolean };

@@ -8,7 +8,8 @@ import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
 import { createV0CommentsAuthority } from './comments-authority-v0.ts';
 import { openPagesComments, pagesCommentsConfigured, type DocumentTokenVerifier } from './comments/comments.ts';
-import { bytesDigestOf, loadDocumentTokenSecret, verifyDocumentToken } from './focus-token.ts';
+import { bytesDigestOf, focusIdentityActive, loadDocumentTokenSecret, verifyDocumentToken } from './focus-token.ts';
+import { readerAgentArtifact } from './reader-agent-pin.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
 import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp, RequestError } from './router.ts';
@@ -76,9 +77,14 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
   function adapters() {
     try {
       const mode = pagesArtifactsMode(env.PAGES_ARTIFACTS);
-      // §4.1: conditional on the feature — dormant by default, a startup
-      // failure when active without a usable secret (never silent absence).
-      const documentTokenSecret = loadDocumentTokenSecret(env);
+      // §8 activation (a), review B1 — one gate for the whole identity path:
+      // the secret loads only under the pinned-agent check, and the mint,
+      // the two verifiers and the shell flag all key on focusIdentity together.
+      // With the 0.2.2 pin every value below stays inert and #53 is unchanged.
+      const pinnedVersion = readerAgentArtifact.version;
+      const loadedSecret = loadDocumentTokenSecret(env, pinnedVersion);
+      const focusIdentity = focusIdentityActive(pinnedVersion, loadedSecret);
+      const documentTokenSecret = focusIdentity ? loadedSecret : undefined;
       const readerKey = secretKey('READER_TICKET_HMAC_KEY', env.READER_TICKET_HMAC_KEY);
       const scope = site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod';
       const importApproval = approvedV0Import(env);
@@ -124,7 +130,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         return {
           comments, artifacts, sessionPool,
           siteRoute: createSiteRouter({
-            shell, auth, zip, comments, log, focusIdentity: !!documentTokenSecret,
+            shell, auth, zip, comments, log, focusIdentity,
             v1: { artifacts: { ...artifacts, actor: auth.artifactsActor }, reader, sharing, browserUpload: artifacts.browserUpload,
               moderation: createPagesModeration(host), countUpload: artifacts.countUpload,
               publishUploadedFiles: artifacts.publishUploadedFiles, readOnly,
@@ -158,7 +164,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         comments, sessionPool,
         siteRoute: createSiteRouter({
           shell, auth: createOidcSession({ ...sessionOptions, revokeSession, recordSignIn: readOnly ? undefined : access.recordSignIn }), zip, comments, log,
-          focusIdentity: !!documentTokenSecret,
+          focusIdentity,
           legacy: {
             pages, reader, tickets, access, hasConsent, pageWrites, readOnly,
             grantConsent: (page, actor) =>

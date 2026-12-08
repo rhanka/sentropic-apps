@@ -20,7 +20,7 @@ function route(secretOption?: Buffer, channel: 'stable' | 'pinned' = 'stable') {
     artifactReader: {
       grantAge: 55,
       redeem: async () => undefined,
-      resolve: async () => ({ artifactId: candidate, releaseId: 'b0000000-0000-4000-8000-000000000002', channel }),
+      resolve: async () => ({ artifactId: candidate, releaseId: 'b0000000-0000-4000-8000-000000000002', channel, targetOrigin: `https://${candidate}.example.test` }),
       raw: async () => ({ status: 200, bytes: stored, headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
     },
   });
@@ -64,7 +64,7 @@ test('artifact-initiated navigations and missing metadata keep the plain tag', a
   }
 });
 
-test('without the opt-in secret even navigations keep the plain tag (dormant)', async () => {
+test('without the gated secret even navigations keep the plain tag (dormant)', async () => {
   const { res, body, token } = await tokenOf(route(), NAV);
   assert.equal(token, undefined);
   assert.ok(body.includes('<script defer src="/_reader/agent.js"></script>'));
@@ -74,4 +74,16 @@ test('without the opt-in secret even navigations keep the plain tag (dormant)', 
 test('a pinned (non-current) channel mints no token', async () => {
   const { token } = await tokenOf(route(secret, 'pinned'), NAV);
   assert.equal(token, undefined);
+});
+
+test('a non-candidate path mints no token (the verifier pins the candidate file)', async () => {
+  const router = route(secret);
+  const req = new IncomingMessage(new Socket());
+  req.method = 'GET';
+  req.headers = { cookie: '__Host-artifacts_grant=test-grant', ...NAV };
+  req.headersDistinct = { 'sec-fetch-dest': ['iframe'] };
+  const res = await router({ req, target: '/other.html', path: '/other.html', origin: `https://${candidate}.example.test` }, candidate);
+  const body = await res.text();
+  assert.equal(body.includes('sentropic-reader-document'), false);
+  assert.ok(body.includes('<script defer src="/_reader/agent.js"></script>'));
 });

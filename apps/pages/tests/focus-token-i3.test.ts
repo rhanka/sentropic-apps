@@ -4,13 +4,14 @@ import { test } from 'node:test';
 import {
   documentTokenMetaName,
   documentTokenPattern,
-  focusIdentityEnabled,
+  focusIdentityActive,
   isTokenMintNavigation,
   loadDocumentTokenSecret,
   mintDocumentToken,
   spliceUnit,
   verifyDocumentToken,
 } from '../server/focus-token.ts';
+import { readerAgentArtifact } from '../server/reader-agent-pin.ts';
 
 // I3 T2/T11 server identity units (DESIGN §4.1): HMAC mint/verify over the
 // length-prefixed canonical tuple, mint predicate over Fetch Metadata,
@@ -67,17 +68,29 @@ test('the splice unit is the meta immediately before the SRC tag, or the tag alo
   assert.equal(spliceUnit(token, tag), `<meta name="${documentTokenMetaName}" content="${token}">${tag}`);
 });
 
-test('the secret requirement is conditional on the feature being active', () => {
-  assert.equal(focusIdentityEnabled({ PAGES_FOCUS_IDENTITY: 'on' }), true);
-  assert.equal(focusIdentityEnabled({}), false);
-  assert.equal(focusIdentityEnabled({ PAGES_FOCUS_IDENTITY: 'off' }), false);
-  // Dormant by default: no secret, no startup failure (preprod/prod pods stay up).
-  assert.equal(loadDocumentTokenSecret({}), undefined);
-  assert.equal(loadDocumentTokenSecret({ PAGES_FOCUS_IDENTITY: 'off' }), undefined);
-  // Active without a secret (or with a short one) fails startup.
-  assert.throws(() => loadDocumentTokenSecret({ PAGES_FOCUS_IDENTITY: 'on' }), /PAGES_DOCUMENT_TOKEN_SECRET/);
-  assert.throws(() => loadDocumentTokenSecret({ PAGES_FOCUS_IDENTITY: 'on', PAGES_DOCUMENT_TOKEN_SECRET: 'short' }), /must encode 32 bytes/);
+test('the single activation gate needs the 0.3.0 pin AND the secret, never an env flag', () => {
+  const secret = Buffer.alloc(32, 7);
+  // With the 0.2.2 pin the whole path stays inert whatever the environment carries.
+  assert.equal(readerAgentArtifact.version, '0.2.2', 'the pin still stands at 0.2.2; the gate double-checks it');
+  assert.equal(focusIdentityActive(readerAgentArtifact.version, secret), false);
+  assert.equal(focusIdentityActive('0.2.2', secret), false);
+  assert.equal(focusIdentityActive('0.3.0', secret), true);
+  assert.equal(focusIdentityActive('0.3.0', undefined), false);
+  assert.equal(focusIdentityActive('0.3.0', Buffer.alloc(31)), false);
+});
+
+test('the secret requirement keys on the pinned version, not on an env flag', () => {
   const value = Buffer.alloc(32, 7).toString('base64url');
-  assert.deepEqual(loadDocumentTokenSecret({ PAGES_FOCUS_IDENTITY: 'on', PAGES_DOCUMENT_TOKEN_SECRET: value }), Buffer.alloc(32, 7));
-  assert.deepEqual(loadDocumentTokenSecret({ PAGES_FOCUS_IDENTITY: 'on', PAGES_DOCUMENT_TOKEN_SECRET: Buffer.alloc(32, 7).toString('hex') }), Buffer.alloc(32, 7));
+  // Inert pin: no secret, no startup failure (preprod/prod pods stay up).
+  assert.equal(loadDocumentTokenSecret({}, '0.2.2'), undefined);
+  // Inert pin: even a malformed provisioned secret is ignored, #53 unchanged.
+  assert.equal(loadDocumentTokenSecret({ PAGES_DOCUMENT_TOKEN_SECRET: 'short' }, '0.2.2'), undefined);
+  // Inert pin: a valid secret loads but the gate stays shut (asserted above).
+  assert.deepEqual(loadDocumentTokenSecret({ PAGES_DOCUMENT_TOKEN_SECRET: value }, '0.2.2'), Buffer.alloc(32, 7));
+  // Activated pin: missing or short secret fails startup, never silent absence.
+  assert.throws(() => loadDocumentTokenSecret({}, '0.3.0'), /PAGES_DOCUMENT_TOKEN_SECRET/);
+  assert.throws(() => loadDocumentTokenSecret({ PAGES_DOCUMENT_TOKEN_SECRET: 'short' }, '0.3.0'), /must encode 32 bytes/);
+  // Activated pin: hex and base64url forms both load.
+  assert.deepEqual(loadDocumentTokenSecret({ PAGES_DOCUMENT_TOKEN_SECRET: value }, '0.3.0'), Buffer.alloc(32, 7));
+  assert.deepEqual(loadDocumentTokenSecret({ PAGES_DOCUMENT_TOKEN_SECRET: Buffer.alloc(32, 7).toString('hex') }, '0.3.0'), Buffer.alloc(32, 7));
 });

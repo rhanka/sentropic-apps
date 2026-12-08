@@ -8,7 +8,7 @@
   import { translate } from './locale.ts';
   import { controlReaderBridge } from './reader-bridge.ts';
   import { CommentsRequestError, fetchCommentsContext, openReaderComments, type CommentsContext, type ReaderComments } from './reader-comments.ts';
-  import { createReaderAgentPresence } from './reader-agent-presence.ts';
+  import { createReaderAgentPresence, READER_AGENT_HANDSHAKE_TIMEOUT_MS } from './reader-agent-presence.ts';
   import { connectReviewFrame, postChallenge } from './review-frame.ts';
   import { createFocusIdentity, type FocusIdentity } from './focus-identity.ts';
 
@@ -129,6 +129,23 @@
   let identityPost: ((challenge: string) => void) | null = null;
   let reproofResolve: ((ok: boolean) => void) | null = null;
   let reproofTimer: ReturnType<typeof setTimeout> | undefined;
+  // Frame source detached while a reproof suspends the document (§4.4.1 class
+  // (iii)): no geometry/highlight payloads and no anchor picks flow until the
+  // rotated-challenge READY decides continuity for the one pending effect.
+  let suspendedSource: CommentLayerFrameSource | null = null;
+
+  // One teardown for every de-establishment (unbound READY, reproof failure,
+  // shell restore, server token rejection): disconnect the layer, drop the
+  // pending verification, and cancel any in-flight reproof before dispatch.
+  function teardownIdentityUI() {
+    anchorSource = null;
+    pendingSource = null;
+    verifyToken = null;
+    suspendedSource = null;
+    clearTimeout(reproofTimer);
+    reproofResolve?.(false);
+    reproofResolve = null;
+  }
   let disposed = false;
   const sandbox = 'allow-scripts allow-same-origin';
   const readerError = artifactId ? 'Impossible d’ouvrir la page.' : 'The reader could not open this page.';
@@ -137,17 +154,19 @@
     const onMessage = (event: MessageEvent) => { void handleMessage?.(event); };
     window.addEventListener('message', onMessage);
     // Shell-observable restoration decides before any further frame message.
+    // Dormant (no identity): the body stays out entirely so a shell restore
+    // with the feature off never disconnects the layer (#53 parity).
     const deestablishUI = () => {
-      identity?.onShellRestore();
-      anchorSource = null;
-      clearTimeout(reproofTimer);
-      reproofResolve?.(false);
-      reproofResolve = null;
+      if (!identity) return;
+      identity.onShellRestore();
+      teardownIdentityUI();
     };
     const onPopstate = () => deestablishUI();
     const onPageshow = (event: PageTransitionEvent) => { if (event.persisted) deestablishUI(); };
+    const onResume = () => deestablishUI();
     window.addEventListener('popstate', onPopstate);
     window.addEventListener('pageshow', onPageshow);
+    document.addEventListener('resume', onResume);
     void load();
     return () => {
       disposed = true;
@@ -158,6 +177,7 @@
       window.removeEventListener('message', onMessage);
       window.removeEventListener('popstate', onPopstate);
       window.removeEventListener('pageshow', onPageshow);
+      document.removeEventListener('resume', onResume);
     };
   });
 
@@ -181,6 +201,9 @@
     } catch (cause) {
       if (gate?.channel) {
         resetReview();
+        // The gate is torn down: do not leave a stale identity object behind.
+        identity = null;
+        identityAssigned = false;
         reading = false;
         gate = undefined;
         handleMessage = undefined;
@@ -324,15 +347,17 @@
     if (!identity) return true;
     const reproof = identity.beginReproof();
     if (!reproof) return false;
+    // Detach the layer for the suspension: anchored UI and frame payloads
+    // stay gated until the decision, exactly as when non-established.
+    suspendedSource = anchorSource;
+    anchorSource = null;
     identityPost?.(reproof.challenge);
     return new Promise((resolve) => {
       reproofResolve = resolve;
       reproofTimer = setTimeout(() => {
         identity?.reproofTimedOut();
-        reproofResolve?.(false);
-        reproofResolve = null;
-        anchorSource = null;
-      }, 4_000);
+        teardownIdentityUI();
+      }, READER_AGENT_HANDSHAKE_TIMEOUT_MS);
     });
   }
 
@@ -393,18 +418,18 @@
         clearTimeout(reproofTimer);
         reproofResolve?.(true);
         reproofResolve = null;
+        // Continuity lifts the suspension for the one pending effect only:
+        // reattach the stashed layer; the next effect suspends afresh.
+        if (suspendedSource) anchorSource = suspendedSource;
+        suspendedSource = null;
       }
     } else if (action.kind === 'resend') {
-      // Unbound READY de-establishes: the anchored rows drop with it.
-      anchorSource = null;
+      // Unbound READY de-establishes in every state: drop the anchored rows
+      // and any pending verification, then re-send for banner freshness.
+      teardownIdentityUI();
       if (action.challenge) identityPost?.(action.challenge);
     } else if (action.kind === 'reproof-failed' || action.kind === 'drop') {
-      anchorSource = null;
-      if (action.kind === 'reproof-failed') {
-        clearTimeout(reproofTimer);
-        reproofResolve?.(false);
-        reproofResolve = null;
-      }
+      teardownIdentityUI();
     }
     // 'dropped' (out-of-schema) carries no effect by construction.
   }
@@ -418,7 +443,10 @@
     if (!access || !id) return;
     const ticket = identity.verificationTicket();
     commentsClient = openReaderComments(id, access.releaseId, pendingContext, {
-      documentToken: verifyToken, onTokenRejected: () => identity?.onServerReject(),
+      documentToken: verifyToken,
+      // A server token rejection de-establishes everything: no anchored UI
+      // or frame payload survives a rejected established target (M2).
+      onTokenRejected: () => { identity?.onServerReject(); teardownIdentityUI(); },
     });
     await reloadComments();
     if (!disposed && identity.verificationAccepted(ticket) && !commentsFailed) {
@@ -433,7 +461,14 @@
 
   function reloadPublishedFrame() {
     // Reload only the published page frame: remounting it replays
-    // reviewLoaded, and arm() covers a load whose event never fires.
+    // reviewLoaded, and arm() covers a load whose event never fires. The
+    // remount is a shell assignment of the same candidate src (§4.4.1): arm
+    // the candidate so the load carries one opportunity — without it a
+    // banner reload can never re-establish (M3).
+    if (identity) {
+      identity.assign();
+      identityAssigned = true;
+    }
     agentBannerDismissed = false;
     frameKey += 1;
     agentPresence.arm();

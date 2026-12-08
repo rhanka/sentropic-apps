@@ -1,19 +1,15 @@
 // FOCUS-CSP-PAGES I3: shell-side identity state (§4.4.1) — post-load challenge,
 // one establishment opportunity per shell-assigned generation, pending-response
-// binding, restoration de-establishment and point-of-use reproof.
-// Pure: the caller (review-frame/Reader) performs every origin/source check,
-// challenge send, banner note and API call. A dormant instance (feature off)
-// is never constructed; production stays byte-identical to #53 until then.
+// binding, restoration de-establishment and point-of-use reproof. Pure: the
+// caller (review-frame/Reader) performs every origin/source check, challenge
+// send, banner note and API call. Dormant until the single gate (pin 0.3.0 +
+// secret) arms it; production stays byte-identical to #53 until then.
+// Densified to the focus-csp.ts one-line style for the ≤150 ceiling (M6).
 
 export type FocusReadyInput = { challenge?: unknown; docToken?: unknown };
 export type FocusAction =
-  | { kind: 'verify'; token: string }
-  | { kind: 'banner-only' }
-  | { kind: 'resend'; challenge: string }
-  | { kind: 'drop' }
-  | { kind: 'dropped' }
-  | { kind: 'reproof-ok' }
-  | { kind: 'reproof-failed' };
+  | { kind: 'verify'; token: string } | { kind: 'banner-only' } | { kind: 'resend'; challenge: string }
+  | { kind: 'drop' } | { kind: 'dropped' } | { kind: 'reproof-ok' } | { kind: 'reproof-failed' };
 
 const TOKEN = /^v1\.[A-Za-z0-9_-]{43}$/;
 const FORBIDDEN = ['documentPath', 'pathname', 'path', 'url', 'origin', 'release', 'releaseId',
@@ -33,21 +29,10 @@ export function newChallenge(): string {
 }
 
 export type FocusIdentity = {
-  assign(): void;
-  onLoad(assigned: boolean): { challenge: string };
-  handleReady(input: Record<string, unknown>): FocusAction;
-  verificationTicket(): number;
-  verificationAccepted(ticket: number): boolean;
-  verificationResolved(ok: boolean): void;
-  beginReproof(): { challenge: string } | null;
-  reproofTimedOut(): void;
-  onShellRestore(): void;
-  onServerReject(): void;
-  isEstablished(): boolean;
-  canAnchored(): boolean;
-  canDispatch(): boolean;
-  hasOpportunity(): boolean;
-  currentChallenge(): string | null;
+  assign(): void; onLoad(assigned: boolean): { challenge: string }; handleReady(input: Record<string, unknown>): FocusAction;
+  verificationTicket(): number; verificationAccepted(ticket: number): boolean; verificationResolved(ok: boolean): void;
+  beginReproof(): { challenge: string } | null; reproofTimedOut(): void; onShellRestore(): void; onServerReject(): void;
+  isEstablished(): boolean; canAnchored(): boolean; canDispatch(): boolean; hasOpportunity(): boolean; currentChallenge(): string | null;
 };
 
 export function createFocusIdentity(): FocusIdentity {
@@ -61,30 +46,22 @@ export function createFocusIdentity(): FocusIdentity {
   let retained: string | null = null;
   let ticket = 0;
   let ticketGeneration = -1;
-  // De-establishment keeps the in-force challenge (re-sends re-use it) but
-  // drops every usable claim: opportunity, establishment, suspension, token.
+  // De-establishment keeps the in-force challenge (re-sends re-use it) but drops
+  // every usable claim: opportunity, establishment, suspension, token.
   const deestablish = () => {
-    opportunity = false;
-    established = false;
-    suspended = false;
-    retained = null;
+    opportunity = false; established = false; suspended = false; retained = null;
   };
   // A generation increment drops the in-force challenge with everything else.
   const invalidate = () => {
-    deestablish();
-    challenge = null;
-    transmissions = 0;
+    deestablish(); challenge = null; transmissions = 0;
   };
   const issue = (): { challenge: string } => {
-    challenge = newChallenge();
-    transmissions = 1;
+    challenge = newChallenge(); transmissions = 1;
     return { challenge };
   };
   return {
     assign() {
-      generation += 1;
-      awaiting = true;
-      invalidate();
+      generation += 1; awaiting = true; invalidate();
     },
     onLoad(assigned: boolean) {
       generation += 1;
@@ -100,10 +77,13 @@ export function createFocusIdentity(): FocusIdentity {
       // the message consumes no opportunity and satisfies nothing.
       if (FORBIDDEN.some((key) => key in input)) return { kind: 'dropped' };
       if (awaiting || challenge === null || input.challenge !== challenge) {
-        // Origin/source-valid unbound READY: de-establish, and re-send the
-        // in-force value (initial + 2 re-sends per value), never beyond it.
-        if (established || suspended) deestablish();
+        // Origin/source-valid unbound READY: a de-establishing transition in
+        // every state (§4.4.1), including verification-pending, where the
+        // retained token and ticket must die with it — clearing `retained`
+        // invalidates the pending verification through verificationAccepted.
+        deestablish();
         if (challenge === null) return { kind: 'drop' };
+        // Re-send the in-force value (initial + 2 re-sends per value), never beyond it.
         if (transmissions < 3) {
           transmissions += 1;
           return { kind: 'resend', challenge };
@@ -129,8 +109,8 @@ export function createFocusIdentity(): FocusIdentity {
       }
       return { kind: 'banner-only' };
     },
-    // Pending-response binding: a response is applied only if the generation
-    // and the submitted token are still current at arrival.
+    // Pending-response binding: applied only if the generation and the submitted
+    // token are still current at arrival.
     verificationTicket: () => ticket,
     verificationAccepted: (t: number) =>
       t !== 0 && t === ticket && ticketGeneration === generation && retained !== null && !suspended,

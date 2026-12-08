@@ -131,6 +131,24 @@ test('reproof timeout and shell restore signals de-establish before any dispatch
   assert.equal(restored.handleReady({ challenge: restored.currentChallenge(), docToken: token }).kind, 'banner-only');
 });
 
+test('an unbound READY de-establishes a pending verification: the response is discarded', () => {
+  // Verification-pending: opportunity consumed, token retained, read in flight
+  // (neither established nor suspended), then an unbound READY arrives — the
+  // §4.1 persisted-pageshow announcement shape. Zero effects by the oracle.
+  const id = identity();
+  id.assign();
+  id.onLoad(true);
+  boundReady(id);
+  const ticket = id.verificationTicket();
+  assert.equal(id.verificationAccepted(ticket), true, 'pending while generation and token are current');
+  assert.equal(id.handleReady({ docToken: token }).kind, 'resend', 'an unbound READY re-sends, never verifies');
+  assert.equal(id.verificationAccepted(ticket), false, 'the retained token dies with the establishment');
+  assert.equal(id.isEstablished(), false);
+  id.verificationResolved(true);
+  assert.equal(id.isEstablished(), false, 'a late success establishes nothing');
+  assert.equal(id.canAnchored(), false);
+});
+
 test('pending-response binding discards a response that arrives after a generation starts', () => {
   const id = identity();
   id.assign();

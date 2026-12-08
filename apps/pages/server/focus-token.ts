@@ -1,14 +1,21 @@
 // FOCUS-CSP-PAGES I3: per-response document token (§4.1) — mint/verify, the
-// mint predicate, the splice unit, and the conditional startup secret.
-// Called by the router only when PAGES_FOCUS_IDENTITY=on; dormant otherwise.
+// mint predicate, the splice unit, and the single activation gate. Token
+// mint/verify, shell challenge/establishment and the agent pin activate
+// together under that one gate (§8 activation (a)): the pinned agent must be
+// the 0.3.0 digest verified at startup AND the secret must be provisioned.
+// With the 0.2.2 pin the whole path stays inert and #53 behavior is unchanged.
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { identityAgentVersion, readerAgentArtifact } from './reader-agent-pin.ts';
 
 export const documentTokenMetaName = 'sentropic-reader-document';
 export const documentTokenPattern = /^v1\.[A-Za-z0-9_-]{43}$/;
-// Activation-generation component of the tuple. I3 holds it constant: the
-// release id already changes on every activation change, and secret rotation
-// (a new HMAC key) invalidates every outstanding token on its own. A
-// persistent per-release epoch counter lands as prep (I3a refinement).
+// Activation-generation component of the tuple. NAMED DEVIATION (review
+// MINOR 1): held constant at '1' instead of a persistent server release epoch
+// incremented on activation change and secret rotation, so a re-activated
+// previous release (same releaseId and bytes) re-verifies a retained token.
+// Security impact stays inside the §3.6 accepted residual (retained-token
+// presentation inside one artifact is already accepted) and secret rotation
+// still re-keys the HMAC; a per-release epoch counter lands as prep.
 export const documentTokenGeneration = '1';
 
 export type DocumentTokenTuple = {
@@ -58,9 +65,17 @@ export function spliceUnit(token: string | undefined, agentTag: string): string 
   return token === undefined ? agentTag : documentTokenMeta(token) + agentTag;
 }
 
-/** The identity feature is active only on the explicit opt-in. */
-export function focusIdentityEnabled(env: Record<string, string | undefined>): boolean {
-  return env.PAGES_FOCUS_IDENTITY === 'on';
+/**
+ * The single activation gate (§8 activation (a), review B1): token mint/verify,
+ * shell challenge/establishment and the agent pin activate together, never
+ * separately by an environment flag. Both halves are required — the pinned
+ * agent must be the 0.3.0 version (whose matching digest the router verifies
+ * at startup) AND the 32-byte secret must be provisioned. With the 0.2.2 pin
+ * this stays false whatever the environment carries, so #53 behavior is
+ * unchanged; the activating merge is the version+digest pin bump alone.
+ */
+export function focusIdentityActive(pinnedVersion: string, secret: Uint8Array | undefined): boolean {
+  return pinnedVersion === identityAgentVersion && secret !== undefined && secret.length === 32;
 }
 
 const decodeSecret = (value: string): Buffer => {
@@ -71,15 +86,24 @@ const decodeSecret = (value: string): Buffer => {
 };
 
 /**
- * Startup secret, conditional on the feature: dormant by default so live
- * preprod/prod pods stay up, and a hard startup failure when active without
- * (or with a short) secret — never a silent token-less serving.
+ * Startup secret, keyed on the single activation gate: while the pin is not
+ * 0.3.0 the value is ignored and the path stays inert (no failure, no serving
+ * change, so preprod/prod pods stay up before the pin lands); once the pin is
+ * 0.3.0 a missing or malformed secret fails startup — never a silent
+ * token-less serving of the identity protocol.
  */
-export function loadDocumentTokenSecret(env: Record<string, string | undefined>): Buffer | undefined {
-  if (!focusIdentityEnabled(env)) return undefined;
-  const secret = decodeSecret(env.PAGES_DOCUMENT_TOKEN_SECRET ?? '');
+export function loadDocumentTokenSecret(env: Record<string, string | undefined>,
+  pinnedVersion: string = readerAgentArtifact.version): Buffer | undefined {
+  const active = pinnedVersion === identityAgentVersion;
+  const raw = env.PAGES_DOCUMENT_TOKEN_SECRET;
+  if (raw === undefined) {
+    if (active) throw new Error('PAGES_DOCUMENT_TOKEN_SECRET must encode 32 bytes (64 hex or 43-char base64url) when the reader agent is pinned at 0.3.0');
+    return undefined;
+  }
+  const secret = decodeSecret(raw);
   if (secret.length !== 32) {
-    throw new Error('PAGES_DOCUMENT_TOKEN_SECRET must encode 32 bytes (64 hex or 43-char base64url) when PAGES_FOCUS_IDENTITY=on');
+    if (active) throw new Error('PAGES_DOCUMENT_TOKEN_SECRET must encode 32 bytes (64 hex or 43-char base64url) when the reader agent is pinned at 0.3.0');
+    return undefined;
   }
   return secret;
 }

@@ -226,7 +226,8 @@ function injectReaderAgent(bytes: Buffer, unit: string = readerAgentSrcTag) {
 type LegacyRaw = { reader: ReleaseReaderPort; verifier: ReaderGrantVerifier; access: PageAccessPort;
   currentReleaseId(id: string): Promise<string | null>; readOnly: boolean };
 type RawOptions = {
-  artifactReader: Pick<ReturnType<typeof createPagesReader>, 'redeem' | 'raw' | 'grantAge' | 'resolve'>;
+  artifactReader: Pick<ReturnType<typeof createPagesReader>, 'redeem' | 'raw' | 'grantAge'> &
+    Partial<Pick<ReturnType<typeof createPagesReader>, 'resolve'>>;
 } | LegacyRaw;
 
 export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean;
@@ -252,8 +253,10 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
     throw new Error('Pages reader agent digest mismatch');
   }
   // §4.1: the token is minted only into a mint-eligible SRC navigation serving
-  // the server-current release bytes, and never anywhere else.
-  const mintEligible = (route: Route) => !!(documentTokenSecret && agent && isTokenMintNavigation({
+  // the shell candidate file (/index.html — the one path the gate ever
+  // assigns, and the stored-path key the server verifier checks) of the
+  // server-current release. URL spelling beyond the candidate mints nothing.
+  const mintEligible = (route: Route) => route.path === '/index.html' && !!(documentTokenSecret && agent && isTokenMintNavigation({
     method: route.req.method,
     secFetchMode: route.req.headers['sec-fetch-mode'],
     secFetchDest: route.req.headers['sec-fetch-dest'],
@@ -312,7 +315,7 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
           headers.delete('Content-Length');
           // Mint only for the server-current release: a pinned (non-current)
           // channel and every non-eligible request keep the plain SRC tag.
-          const selection = mintEligible(route) ? await artifactReader.resolve(id) : undefined;
+          const selection = mintEligible(route) ? await artifactReader.resolve?.(id) : undefined;
           if (selection?.channel === 'stable') {
             headers.set('Cache-Control', 'no-store');
             bytes = injectReaderAgent(bytes, mintUnit({
