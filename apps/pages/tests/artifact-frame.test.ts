@@ -278,6 +278,11 @@ async function openCommentsProbe(t: TestContext, options: {
   releaseMismatch?: boolean;
   delayLifecyclePostMs?: number; // delay the lifecycle POST answer (write in flight on a release switch)
   clock?: boolean; // install the page clock before load (fast-forward the renewal)
+  byResourceFailures?: readonly { call: number; status?: number }[]; // fail specific 1-based listing calls (default 503)
+  byResourceInvalidJsonOnCall?: number; // answer that 1-based listing call with a malformed 200 body
+  contextFailsFirst?: number; // fail the first N context calls (status contextFailsStatus, default 503)
+  contextFailsStatus?: number;
+  contextResourceNull?: boolean; // context 200 JSON without scope/resource: a raw TypeError inside list()
 }) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
@@ -290,6 +295,7 @@ async function openCommentsProbe(t: TestContext, options: {
   let closed = options.lifecycle === 'closed';
   let byResourceCalls = 0;
   let releaseId = id;
+  let contextCalls = 0, contextFailsLeft = options.contextFailsFirst ?? 0;
   const sectionKey = () => options.anchor === 'aid'
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
     : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
@@ -307,22 +313,23 @@ async function openCommentsProbe(t: TestContext, options: {
     const request = route.request();
     const { origin, pathname } = new URL(request.url());
     if (pathname.endsWith('/context') && pathname.startsWith('/api/comments/')) {
-      if (options.contextFails) {
-        return route.fulfill({ status: 503, json: { code: 'unavailable' } });
+      contextCalls += 1;
+      if (options.contextFails || contextFailsLeft-- > 0) {
+        return route.fulfill({ status: options.contextFailsStatus ?? 503, json: { code: 'unavailable' } });
       }
       const contextRelease = options.releaseMismatch ? 'b0000000-0000-4000-8000-000000000002' : releaseId;
       return route.fulfill({ json: {
         releaseId: contextRelease, principal: 'camille', canComment: true, lifecycle: true,
-        scope: polishScope, resource: resource(),
+        ...(options.contextResourceNull ? {} : { scope: polishScope, resource: resource() }),
         bodyCodec: { format: 'text', codecId: 'plain-v1', specDigest: 'd', extensions: [] },
         attribution: { variant: 'authenticated-human', assertionClass: 'human', evidence: 'reader-consent' },
       } });
     }
     if (pathname.endsWith('/threads/by-resource')) {
-      byResourceCalls += 1;
-      if (options.byResourceFails) {
-        return route.fulfill({ status: 503, json: { code: 'unavailable' } });
-      }
+      const call = byResourceCalls += 1;
+      const planned = options.byResourceFailures?.find((failure) => failure.call === call);
+      if (options.byResourceFails || planned) return route.fulfill({ status: planned?.status ?? 503, json: { code: 'unavailable' } });
+      if (options.byResourceInvalidJsonOnCall === call) return route.fulfill({ status: 200, contentType: 'application/json', body: '{not json' });
       if (options.delayThreadsByResourceMs) {
         await new Promise((resolve) => setTimeout(resolve, options.delayThreadsByResourceMs));
       }
@@ -380,7 +387,7 @@ async function openCommentsProbe(t: TestContext, options: {
   });
   if (options.clock) await page.clock.install();
   await page.goto(`${site}/p/${id}`);
-  return { page, byResourceCalls: () => byResourceCalls, changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; } };
+  return { page, byResourceCalls: () => byResourceCalls, contextCalls: () => contextCalls, changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; } };
 }
 
 async function liveText(page: import('playwright-core').Page): Promise<string> {
@@ -440,6 +447,61 @@ test('a write started on release A that completes after B loads does not list ag
   await post; // the stale write completes only now, after B loaded
   await sleep(1_500);
   assert.equal(byResourceCalls(), 2); // no relist against B from the stale write
+});
+
+// Bounded retry: a transient 503 recovers without user action; the header reads
+// loading while the retry is armed, then names the recovered count.
+test('a transient 503 listing recovers automatically at 1280', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls } = await openHeaderProbe(t, { byResourceFailures: [{ call: 1 }] });
+  await page.getByText('Les commentaires ne sont pas disponibles.').waitFor({ timeout: 15_000 });
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, chargement'); // retry armed: loading, not bare
+  assert.equal(await waitForLabel(button, 'Commentaires, 4 fils ouverts', 20_000), 'Commentaires, 4 fils ouverts');
+  assert.equal(byResourceCalls(), 2); // exactly one automatic retry, no more
+});
+
+// Definitive failures settle bare with no retry: 403, a raw TypeError from our own
+// code, and a malformed HTTP 200 payload (request counts are exact).
+test('403, a raw TypeError and a malformed 200 settle bare with no retry', { timeout: 180_000 }, async (t) => {
+  const denied = await openHeaderProbe(t, { contextFails: true, contextFailsStatus: 403 });
+  assert.equal(await waitForLabel(denied.button, 'Commentaires', 10_000), 'Commentaires');
+  await sleep(3_000); // past the first retry delay: no second request
+  assert.equal(denied.contextCalls(), 1);
+  const broken = await openHeaderProbe(t, { contextResourceNull: true });
+  assert.equal(await waitForLabel(broken.button, 'Commentaires', 10_000), 'Commentaires');
+  await sleep(3_000);
+  assert.equal(broken.contextCalls(), 1);
+  assert.equal(broken.byResourceCalls(), 0); // the raw TypeError never reached a listing request
+  const malformed = await openHeaderProbe(t, { byResourceInvalidJsonOnCall: 1 });
+  assert.equal(await waitForLabel(malformed.button, 'Commentaires', 10_000), 'Commentaires');
+  await sleep(3_000);
+  assert.equal(malformed.byResourceCalls(), 1); // malformed 200: definitive, no retry
+});
+
+// A definitive relisting failure (403) cancels a retry timer armed by a transient
+// 503 on the previous relisting.
+test('a definitive relisting failure cancels an armed retry timer', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, byResourceFailures: [{ call: 2 }, { call: 3, status: 403 }] });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  const post = () => page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  await Promise.all([page.getByRole('button', { name: 'Reopen', exact: true }).first().click(), post()]);
+  for (const end = Date.now() + 10_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100); // relist call 2 fails 503, arms ~2 s
+  await Promise.all([page.getByRole('button', { name: 'Reopen', exact: true }).first().click(), post()]); // failed relist kept the UI on Reopen
+  for (const end = Date.now() + 10_000; byResourceCalls() < 3 && Date.now() < end;) await sleep(100); // relist call 3 fails 403
+  await sleep(3_000); // past the armed ~2 s delay
+  assert.equal(byResourceCalls(), 3); // the armed timer was cancelled: no 4th listing
+  assert.equal(await waitForLabel(button, 'Commentaires', 10_000), 'Commentaires');
+});
+
+// A transient context 503 whose retry then names another release settles bare and stops.
+test('a 503 then other-release settles bare with no further retry', { timeout: 120_000 }, async (t) => {
+  const { button, contextCalls } = await openHeaderProbe(t, { contextFailsFirst: 1, releaseMismatch: true });
+  assert.equal(await waitForLabel(button, 'Commentaires', 30_000), 'Commentaires');
+  await sleep(9_000); // past the second retry delay
+  assert.equal(contextCalls(), 2); // the single armed retry ran; the mismatch settled bare
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires'); // never stuck on loading
 });
 
 test('the composer on a block without data-anchor-id shows a human label, never a CSS selector', { timeout: 60_000 }, async (t) => {

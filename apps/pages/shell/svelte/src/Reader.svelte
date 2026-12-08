@@ -7,7 +7,7 @@
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
   import { controlReaderBridge } from './reader-bridge.ts';
-  import { CommentsRequestError, fetchCommentsContext, openReaderComments, type ReaderComments } from './reader-comments.ts';
+  import { CommentsRequestError, fetchCommentsContext, isTransientCommentsFailure, openReaderComments, type ReaderComments } from './reader-comments.ts';
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
@@ -41,6 +41,11 @@
   // Single-flight listing: one list() in flight; later requests queue one relist.
   let listingInFlight: Promise<void> | undefined;
   let relistQueued = false;
+  // Bounded automatic retry after a transient failure (2 tries, ~2 s then ~8 s).
+  const RETRY_DELAYS_MS = [2_000, 8_000];
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryAttempts = 0;
+  let commentsRetrying = $state(false);
   // First-listing gate for review mode: the layer judges attachment against
   // the agent the moment it renders in review mode, so entering review before
   // the frame is bound (or before the first listing settled) misjudges every
@@ -69,7 +74,7 @@
   // leaves the loading name for the plain one.
   $effect(() => {
     let next: number | null | 'unavailable' = null;
-    if (commentsFailed) next = 'unavailable';
+    if (commentsRetrying) next = null; else if (commentsFailed) next = 'unavailable';
     else if (commentsSettled) {
       const seen = new Set<string>();
       for (const row of comments) {
@@ -134,6 +139,7 @@
       stopReview?.();
       agentPresence.reset();
       clearTimeout(renewal);
+      clearTimeout(retryTimer);
       window.removeEventListener('message', onMessage);
     };
   });
@@ -206,6 +212,7 @@
     commentsFailed = false;
     reviewMode = 'view';
     reviewGeneration += 1;
+    clearTimeout(retryTimer); retryAttempts = 0; commentsRetrying = false;
     agentPresence.reset();
   }
 
@@ -237,10 +244,20 @@
     });
   }
 
-  // One settle per terminal outcome; the session is checked FIRST, before any mutation.
+  // One settle per terminal outcome; the session is checked FIRST, before any
+  // mutation. Every terminal outcome cancels a pending retry; only a transient
+  // failure with budget left on a live session arms the next attempt.
   function settleComments(outcome: 'listed' | 'unavailable' | { cause: unknown }, session: (() => void) | undefined) {
     if (disposed || (session !== undefined && stopReview !== session)) return;
+    clearTimeout(retryTimer); retryTimer = undefined; commentsRetrying = false;
     commentsSettled = true; commentsFailed = outcome !== 'listed';
+    const cause = typeof outcome === 'object' ? outcome.cause : undefined;
+    if (cause === undefined || session === undefined || !isTransientCommentsFailure(cause) || retryAttempts >= RETRY_DELAYS_MS.length) return;
+    commentsRetrying = true;
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      if (!disposed && stopReview === session) void (commentsClient ? reloadComments(session) : loadComments(session));
+    }, RETRY_DELAYS_MS[retryAttempts++]);
   }
 
   function commentsLoadError(cause: unknown): string {
@@ -373,20 +390,29 @@
     }
     stopReview = close;
     agentPresence.arm();
+    await loadComments(close);
+  }
+
+  // Context → client → first listing for one frame session, guarded by its close.
+  async function loadComments(close: () => void) {
+    const access = gate;
+    const id = access?.artifactId ?? artifactId;
+    if (disposed || !access || !id || stopReview !== close) return;
     // The context outcome unblocks review mode (with the first listing when
     // a client exists); a failed context still unblocks it, without threads.
     const markContextDone = () => { if (!disposed && stopReview === close) contextDone = true; };
     try {
       const context = await fetchCommentsContext(id, access.releaseId);
-      if (stopReview === close && context.releaseId === access.releaseId) {
+      markContextDone();
+      if (disposed || stopReview !== close) return;
+      if (context.releaseId === access.releaseId) {
         reviewAccess = { principal: context.principal, canComment: context.canComment, lifecycle: context.lifecycle === true };
         commentsClient = openReaderComments(id, access.releaseId, context);
         reloadComments(close);
-      } else if (stopReview === close) {
+      } else {
         // The context names another release, so no client will ever list.
         settleComments('unavailable', close);
       }
-      markContextDone();
     } catch (cause) {
       markContextDone();
       // The published page stays usable, but a failed comments context must
@@ -397,6 +423,18 @@
       settleComments({ cause }, close);
     }
   }
+
+  // Panel open re-issues the pipeline once per opening (header loading meanwhile).
+  let panelWasOpen = false;
+  $effect(() => {
+    const open = panelOpen;
+    const close = open && !panelWasOpen && commentsFailed && !commentsRetrying && !disposed ? stopReview : undefined;
+    if (close) {
+      commentsFailed = commentsSettled = false;
+      if (commentsClient) reloadComments(close); else void loadComments(close);
+    }
+    panelWasOpen = open;
+  });
 
   async function load() {
     try {
