@@ -610,6 +610,51 @@ test('the header comments name shows no count while the first listing is still l
   assert.equal(((await badge.textContent()) ?? '').trim(), '3');
 });
 
+test('a delayed listing whose context settles first never exposes the plain header name', { timeout: 120_000 }, async (t) => {
+  // Context answers immediately, by-resource listing is delayed: until the
+  // count is known the header stays on the loading name and never flashes
+  // the plain name (reserved for error and comments-off) nor a false zero.
+  // Error and comments-off legs below confirm the plain name still wins.
+  const { page } = await openCommentsProbe(t, {
+    anchor: 'aid', lifecycle: 'open', openThreads: 3, delayThreadsByResourceMs: 3000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+  const seen: string[] = [];
+  for (let sample = 0; sample < 10; sample += 1) {
+    seen.push((await button.getAttribute('aria-label')) ?? '');
+    await page.waitForTimeout(200);
+  }
+  for (const name of seen) {
+    assert.notEqual(name, 'Commentaires', `plain name exposed before count: ${seen.join(' | ')}`);
+    assert.ok(!name.includes('0 fil'), `false zero count while loading: ${name}`);
+  }
+  assert.ok(seen.includes('Commentaires, chargement'), `loading name never observed: ${seen.join(' | ')}`);
+  assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 3 fils ouverts');
+  const badge = page.locator('.comments-button .st-badge');
+  assert.equal(((await badge.textContent()) ?? '').trim(), '3');
+
+  const { page: failed } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', byResourceFails: true });
+  const failedHeading = failed.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await failedHeading.waitFor({ timeout: 30_000 });
+  const failedButton = failed.getByRole('button', { name: /Commentaires/ });
+  await failedButton.waitFor({ timeout: 15_000 });
+  const failedDeadline = Date.now() + 30_000;
+  let failedLabel = await failedButton.getAttribute('aria-label');
+  while (failedLabel !== 'Commentaires' && Date.now() < failedDeadline) {
+    await failed.waitForTimeout(250);
+    failedLabel = await failedButton.getAttribute('aria-label');
+  }
+  assert.equal(failedLabel, 'Commentaires');
+
+  const { page: off } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', commentsEnabled: false });
+  await off.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' })
+    .waitFor({ timeout: 30_000 });
+  await off.waitForTimeout(1500);
+  assert.equal(await off.getByRole('button', { name: /Commentaires/ }).count(), 0);
+});
+
 test('the header comments entry names a zero count when the listing holds no threads', { timeout: 90_000 }, async (t) => {
   // A listing that succeeds with no threads at all settles on the zero
   // name (never on loading) and renders no badge. This is the user with
