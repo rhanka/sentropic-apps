@@ -239,9 +239,30 @@ test('the guard rejects a column grant on audit.events', { skip }, async () => {
     assert.match(String(await replayGuard()),
       /unexpected column privilege .* on audit\.events/u, statement);
   }
-  await grantAsOwner('revoke all on audit.events (payload) from audit_probe');
-  await grantAsOwner('revoke all on audit.events (payload) from remote_audit_writer');
-  await grantAsOwner('revoke all on audit.events (event) from remote_audit_writer');
+  await grantAsOwner('revoke all (payload) on audit.events from audit_probe');
+  await grantAsOwner('revoke all (payload) on audit.events from remote_audit_writer');
+  await grantAsOwner('revoke all (event) on audit.events from remote_audit_writer');
+  await inspect(async (client) => client.query('drop role if exists audit_probe'));
+  await ensureDatabase();
+});
+
+test('the guard rejects a schema USAGE grant option', { skip }, async () => {
+  await ensureDatabase();
+  await inspect(async (client) => {
+    await client.query(`do $$ begin if not exists (select 1 from pg_roles where rolname = 'audit_probe') then
+      create role audit_probe nologin; end if; end $$;`);
+  });
+  for (const statement of [
+    'grant usage on schema audit to audit_probe with grant option',
+    'grant usage on schema audit to remote_audit_writer with grant option',
+  ]) {
+    await ensureDatabase();
+    assert.equal(await replayGuard(), undefined, 'the clean DDL must pass the guard');
+    await grantAsOwner(statement);
+    assert.match(String(await replayGuard()),
+      /unexpected schema USAGE grant option on audit/u, statement);
+  }
+  await grantAsOwner('revoke usage on schema audit from audit_probe');
   await inspect(async (client) => client.query('drop role if exists audit_probe'));
   await ensureDatabase();
 });
@@ -411,8 +432,7 @@ test('the application role has no privilege on the audit trail', { skip }, async
   assert.equal(await rowCount(), 1);
 });
 
-test('the sink reports readiness from its probe and caches it for ten seconds', { skip }, async () => {
-  await ensureDatabase();
+test('the sink reports readiness from its probe and caches it for ten seconds', async () => {
   let now = 1_000;
   const queries: string[] = [];
   // A recording pool proves a cache hit without a real sleep: the fake clock
@@ -494,8 +514,7 @@ test('the sink reports readiness from its probe and caches it for ten seconds', 
   }
 });
 
-test('the sink sanitizes append failures and fails closed without a pool or DSN', { skip }, async () => {
-  await ensureDatabase();
+test('the sink sanitizes append failures and fails closed without a pool or DSN', async () => {
   const dsnShaped = 'postgres://remote_audit_writer:' + password + '@db.example.org/audit';
   const leaky = new AuditPgSink<BrokerReceipt>({
     pool: {
@@ -522,6 +541,10 @@ test('the sink sanitizes append failures and fails closed without a pool or DSN'
     connectionString: 'postgres://example',
     pool: { query: async () => ({ rows: [], rowCount: 0 }) },
   }), /exactly one of pool or connectionString/u);
+  // An empty DSN counts as absent: an empty projected file must not reach
+  // the driver as ambient defaults.
+  assert.throws(() => new AuditPgSink<BrokerReceipt>({ connectionString: '' }),
+    /exactly one of pool or connectionString/u);
 });
 
 test('the pool error listener logs a fixed label and a stalled query rejects', { skip }, async () => {

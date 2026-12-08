@@ -75,6 +75,9 @@ test('should fail closed on an unusable url or empty credential', async () => {
   }
   assert.throws(() => new AuditHttpSink<BrokerReceipt>({ url: appendUrl, credential: '' }),
     /canonical HTTPS url and credential/u);
+  // A whitespace-only credential is empty: a trimmed file must not pass.
+  assert.throws(() => new AuditHttpSink<BrokerReceipt>({ url: appendUrl, credential: '   ' }),
+    /canonical HTTPS url and credential/u);
 });
 
 function expectNoLeakOk(error: Error, url: string): boolean {

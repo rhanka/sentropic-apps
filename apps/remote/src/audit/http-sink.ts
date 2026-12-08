@@ -35,7 +35,8 @@ export class AuditHttpSink<Receipt> implements AuditSinkPort<Receipt> {
   constructor(options: AuditHttpSinkOptions<Receipt>) {
     // Fail closed: an empty or non-HTTPS target would otherwise only fail
     // per-append while readiness stays true. The message names no value.
-    if (!usableHttpsUrl(options.url) || !options.credential) {
+    // A whitespace-only credential is empty: a trimmed file must not pass.
+    if (!usableHttpsUrl(options.url) || !options.credential.trim()) {
       throw new Error('Remote audit sink requires a canonical HTTPS url and credential');
     }
     this.#url = options.url;

@@ -8,10 +8,11 @@ export const auditInsertSql =
 /**
  * Readiness must prove append capability, not connectivity: `select 1` stays
  * green after an INSERT revocation, a schema USAGE loss, or a dropped table.
- * `has_table_privilege` returns false in each of those cases.
+ * The probe checks both the table INSERT privilege and the schema USAGE
+ * privilege, so each loss reads not-ready.
  */
 export const auditReadinessProbeSql =
-  "select has_table_privilege('audit.events', 'INSERT')";
+  "select has_table_privilege('audit.events', 'INSERT') and has_schema_privilege('audit', 'USAGE')";
 
 const readinessCacheMs = 10_000;
 
@@ -56,11 +57,15 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
   constructor(options: AuditPgSinkOptions<Receipt>) {
     // Fail closed: with neither pool nor DSN the driver would silently build a
     // pool from ambient environment defaults and append to the wrong database.
-    if ((options.pool === undefined) === (options.connectionString === undefined)) {
+    // An empty DSN counts as absent: an empty projected file must not reach
+    // the driver as ambient defaults either.
+    const dsn = options.connectionString;
+    const dsnSupplied = dsn !== undefined && dsn !== '';
+    if ((options.pool === undefined) === !dsnSupplied) {
       throw new Error('Remote audit sink requires exactly one of pool or connectionString');
     }
     this.#pool = options.pool ?? new pg.Pool({
-      ...(options.connectionString === undefined ? {} : { connectionString: options.connectionString }),
+      ...(dsnSupplied && dsn !== undefined ? { connectionString: dsn } : {}),
       max: 4,
       connectionTimeoutMillis: 2000,
       query_timeout: queryTimeoutMs,
