@@ -147,12 +147,13 @@ function readSecretFile(path: string, reader: (file: string) => string): string 
 }
 
 /** MAJOR-3: the whole kill (persistence + `bye` wait) answers within 2 s. */
-const killDeadlineMs = 1_900;
+export const killDeadlineMs = 1_900;
 
-async function withKillDeadline(
+export async function withKillDeadline(
   kill: Promise<{ ackedByWorkstation: boolean }>,
   deadlineMs: number,
   log: (message: string) => void,
+  getAck?: () => { ackedByWorkstation: boolean },
 ): Promise<{ ackedByWorkstation: boolean }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -161,7 +162,10 @@ async function withKillDeadline(
       new Promise<{ ackedByWorkstation: boolean }>((resolve) => {
         timer = setTimeout(() => {
           log('Remote kill deadline elapsed: answering fenced while persistence/bye continue in background');
-          resolve({ ackedByWorkstation: false });
+          // MAJOR-3: report the per-link acks that actually settled inside
+          // the window — a fast workstation `bye` stays truthful even when
+          // slow persistence outlives the deadline.
+          resolve(getAck?.() ?? { ackedByWorkstation: false });
         }, deadlineMs);
         timer.unref?.();
       }),
@@ -701,7 +705,9 @@ export function createMondayRemoteRuntime(
       void stepUpCeremony.revokeStepUpAuthorizations(siteSessionId).catch(() => undefined);
       server.killAll();
       const killSettled = trunk.killAll({ reason: 'owner-kill', revokeKey });
-      const ack = await withKillDeadline(killSettled, killDeadlineMs, log);
+      // MAJOR-3: the generation is read after the race, and the ack comes
+      // from the per-link state that settled inside the window.
+      const ack = await withKillDeadline(killSettled, killDeadlineMs, log, () => trunk.killAckSnapshot());
       listeners.closeBrowsers(1000);
       // §4.3.3: fenced / persisted / workstationAcked reported separately;
       // stateGeneration serialized as a decimal string on the wire.
@@ -832,6 +838,9 @@ export function createMondayRemoteRuntime(
     },
     isGenerationConfirmed: () => generationConfirmed(),
     barrierComplete: () => brokerGeneration.barrierComplete(),
+    authorityValid: () => brokerGeneration.authorityValid(),
+    authorityExpiresAtMs: () => brokerGeneration.state().authorityExpiresAtMs,
+    clockQualified: () => clockQualified(),
     brokerCaller: () => {
       const st = brokerGeneration.state();
       return st.brokerGeneration !== null && st.bootId !== null
