@@ -95,6 +95,14 @@ export interface StaticTrunkAdapter extends TrunkUpgradePort<TrunkServer> {
    * acknowledgements return false; with several targeted links ALL must ack.
    */
   killAll(options?: { readonly reason?: string; readonly revokeKey?: boolean }): Promise<{ ackedByWorkstation: boolean }>;
+  /**
+   * MAJOR-3 (§4.3.3): the per-link acknowledgement state of the in-flight
+   * kill. The HTTP kill route reads this at its 1.9 s deadline so the answer
+   * reports `workstationAcked` from what actually settled inside the window,
+   * instead of substituting `false` whenever slow persistence outlives a
+   * fast workstation `bye`.
+   */
+  killAckSnapshot(): { ackedByWorkstation: boolean };
   /** §4.3.9: closes every `/trunk/v1` link, e.g. on an unconfirmed generation. */
   closeTrunk(reason: string): void;
   /**
@@ -298,6 +306,8 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
   const preAuth = new Set<Link>();
   const live = new Set<Link>();
   const probing = new Set<Link>();
+  /** MAJOR-3: links targeted by the in-flight `killAll`, visible to the deadline answer. */
+  let activeKillLinks: Link[] | undefined;
   let server: TrunkServer | undefined;
   let linkGeneration = 0;
   let refusalWindow = { openedAt: 0, count: 0 };
@@ -931,6 +941,9 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
     async killAll(options = {}) {
       // §4.3.8: restrictive is unconditional and 0 ms — the local latch is set
       // before this returns, and persistence is retried in the background.
+      // MAJOR-3: the targeted links stay visible to `killAckSnapshot` until
+      // the combined promise settles, so the deadline answer sees per-link
+      // acks even when persistence is still in flight.
       const persistPromise = controlState.restrict('killed', {
         reason: options.reason ?? 'killed',
         ...(options.revokeKey ? { revokeKeyFingerprint: keyFingerprint } : {}),
@@ -950,6 +963,7 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
       // `bye { reason: 'killed', killId }` on the same link counts.
       const killId = randomBytes(16).toString('base64url');
       const liveLinks = [...live];
+      activeKillLinks = liveLinks;
       const byeWaits = liveLinks.map((link) => new Promise<void>((resolve) => {
         live.delete(link);
         link.live = false;
@@ -987,11 +1001,20 @@ export function createStaticTrunkAdapter(config: StaticPinnedNodeConfig): Static
         }
         cancelWait = clock.schedule(KILL_BYE_WAIT_MS, finish);
       }));
-      await Promise.all([persistPromise, ...byeWaits]);
+      try {
+        await Promise.all([persistPromise, ...byeWaits]);
+      } finally {
+        activeKillLinks = undefined;
+      }
       // §4.3.3: workstation acknowledgement reported separately from fencing
       // and persistence — the HTTP kill route answers it as `workstationAcked`.
       // With several targeted links, EVERY one must have acknowledged.
       return { ackedByWorkstation: liveLinks.length > 0 && liveLinks.every((link) => link.killAcked === true) };
+    },
+
+    killAckSnapshot() {
+      const targeted = activeKillLinks ?? [];
+      return { ackedByWorkstation: targeted.length > 0 && targeted.every((link) => link.killAcked === true) };
     },
 
     renewAuthority(authority) {

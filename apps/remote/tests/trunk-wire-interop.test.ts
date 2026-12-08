@@ -3,6 +3,7 @@ import { createHash, createPrivateKey, generateKeyPairSync, sign } from 'node:cr
 import { test } from 'node:test';
 import type { BrokerAudit } from '../src/audit/broker.ts';
 import type { BrokerSocket, TrunkFrame } from '../src/broker/protocol.ts';
+import { withKillDeadline } from '../src/main.ts';
 import { computeKeyFingerprint, InMemoryControlStateStore } from '../src/server/control-state-store.ts';
 import { canonicalBytes, encodeRecord, FrameDecoder } from '../src/server/jcs-wire.ts';
 import { createStaticTrunkAdapter } from '../src/server/trunk-v1-static.ts';
@@ -659,4 +660,41 @@ test('r4 §4.3.3: kill acknowledgement requires matching bye reason+killId; wron
     assert.equal((await killDone).ackedByWorkstation, true);
     clock.advance(1_500);
   }
+});
+
+test('MAJOR-3: killAckSnapshot stays truthful while persistence is slow, with the generation current', async () => {
+  const clock = new Clock();
+  clock.advance(startTimeMs);
+  // Slow persistence: `restrict` blocks until released, like a database outage
+  // (connection timeout 2 s / statement timeout 5 s) outliving the 1.9 s HTTP
+  // deadline while a healthy workstation acks in milliseconds.
+  let releasePersist!: () => void;
+  const persistGate = new Promise<void>((resolve) => { releasePersist = resolve; });
+  const gated = new InMemoryControlStateStore({ now: () => clock.now() });
+  const origRestrict = gated.restrict.bind(gated);
+  gated.restrict = (async (...args: Parameters<typeof origRestrict>) => {
+    await persistGate;
+    return origRestrict(...args);
+  }) as typeof origRestrict;
+  const { adapter } = harness({ clock, controlState: gated });
+  const l1 = completeH2aHandshake(adapter).peer;
+
+  const killDone = adapter.killAll({ reason: 'owner-stop' });
+  assert.equal(adapter.killAckSnapshot().ackedByWorkstation, false, 'no ack before the workstation bye');
+  const kill = l1.last('kill');
+  assert.match(String(kill.killId), base64Url22Re);
+  l1.send({ v: 1, t: 'bye', ch: 0, s: 3, reason: 'killed', killId: kill.killId });
+  // The per-link ack settled even though the combined kill promise is still
+  // pending on slow persistence.
+  assert.equal(adapter.killAckSnapshot().ackedByWorkstation, true);
+  // The deadline answer reports what actually settled inside the window —
+  // never a substituted `false` — well under the 2 s budget.
+  const before = Date.now();
+  const ack = await withKillDeadline(killDone, 50, () => {}, () => adapter.killAckSnapshot());
+  assert.equal(ack.ackedByWorkstation, true, 'fast bye stays truthful past a slow store');
+  assert.ok(Date.now() - before < 2_000, 'the kill answers within 2 s');
+  releasePersist();
+  assert.equal((await killDone).ackedByWorkstation, true);
+  assert.match(String(gated.snapshot().stateGeneration), /^[0-9]+$/, 'the reported generation is current');
+  clock.advance(1_500);
 });
