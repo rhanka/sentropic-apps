@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+// locale.ts reads localStorage at module scope: stub it before importing the client.
+(globalThis as { localStorage?: unknown }).localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+const {
+  CommentsPayloadError, CommentsRequestError, CommentsTransportError, fetchCommentsContext, isTransientCommentsFailure, openReaderComments,
+} = await import('../shell/svelte/src/reader-comments.ts');
+type CommentsContext = import('../shell/svelte/src/reader-comments.ts').CommentsContext;
+
+const scope = { tenantId: 't1', workspaceId: 'w1' };
+const context: CommentsContext = { scope, resource: { scope, namespace: 'artifacts', kind: 'artifact', id: 'p1' }, principal: 'u1', canComment: true, releaseId: 'r1', bodyCodec: { format: 'text', codecId: 'plain-v1', specDigest: 'd', extensions: [] }, attribution: {}, lifecycle: true };
+const stubFetch = (handler: (url: string) => Promise<Response> | Response): typeof fetch => (async (input: RequestInfo | URL) => handler(String(input))) as typeof fetch;
+const jsonResponse = (body: unknown, status = 200) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+// A payload failure is distinct from every HTTP status and never transient.
+const isPayload = (cause: unknown) => cause instanceof CommentsPayloadError && !(cause instanceof CommentsRequestError) && !isTransientCommentsFailure(cause);
+const statusOf = (cause: unknown) => (cause as { status: number }).status;
+
+test('classifier: transport transient; allowlisted HTTP statuses only; payloads and raw errors definitive', () => {
+  assert.equal(isTransientCommentsFailure(new CommentsTransportError(new TypeError('fetch failed'))), true);
+  assert.equal(isTransientCommentsFailure(new CommentsTransportError(new DOMException('aborted', 'AbortError'))), true);
+  for (const status of [408, 429, 500, 502, 503, 504]) assert.equal(isTransientCommentsFailure(new CommentsRequestError(status)), true, `status ${status}`);
+  for (const status of [400, 401, 403, 404, 413]) assert.equal(isTransientCommentsFailure(new CommentsRequestError(status)), false, `status ${status}`);
+  assert.equal(isTransientCommentsFailure(new CommentsPayloadError(new SyntaxError('bad json'))), false);
+  assert.equal(isTransientCommentsFailure(new TypeError('records is not iterable')), false);
+  assert.equal(isTransientCommentsFailure(new SyntaxError('bad json')), false);
+  assert.equal(isTransientCommentsFailure(new Error('boom')), false);
+});
+
+test('fetchCommentsContext: fetch rejection, real status and malformed 200 classify distinctly', async () => {
+  globalThis.fetch = stubFetch(() => Promise.reject(new TypeError('fetch failed')));
+  await assert.rejects(fetchCommentsContext('p1', 'r1'), (c: unknown) => c instanceof CommentsTransportError && isTransientCommentsFailure(c));
+  globalThis.fetch = stubFetch(() => jsonResponse({ code: 'x' }, 503));
+  await assert.rejects(fetchCommentsContext('p1', 'r1'), (c: unknown) => c instanceof CommentsRequestError && statusOf(c) === 503 && isTransientCommentsFailure(c));
+  globalThis.fetch = stubFetch(() => jsonResponse({ code: 'x' }, 403));
+  await assert.rejects(fetchCommentsContext('p1', 'r1'), (c: unknown) => c instanceof CommentsRequestError && !isTransientCommentsFailure(c));
+  globalThis.fetch = stubFetch(() => jsonResponse('{not json'));
+  await assert.rejects(fetchCommentsContext('p1', 'r1'), (c: unknown) => isPayload(c));
+});
+
+test('list(): fetch rejection is transport, real status stays HTTP, malformed 2xx is payload — never a synthetic 503', async () => {
+  globalThis.fetch = stubFetch(() => Promise.reject(new TypeError('fetch failed')));
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => c instanceof CommentsTransportError && isTransientCommentsFailure(c));
+  globalThis.fetch = stubFetch(() => jsonResponse({ code: 'x' }, 503));
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => c instanceof CommentsRequestError && statusOf(c) === 503 && isTransientCommentsFailure(c));
+  globalThis.fetch = stubFetch(() => jsonResponse('{not json'));
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => isPayload(c));
+  globalThis.fetch = stubFetch(() => jsonResponse({ records: 42, nextCursor: null }));
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => isPayload(c));
+  // Valid LST1/LST2 but a malformed lifecycle page: the former synthetic-503 path.
+  globalThis.fetch = stubFetch((url) => {
+    if (url.includes('by-resource')) return jsonResponse({ records: [
+      { kind: 'annotation-revision', annotationId: 'a1', secondary: [], visualAnchors: [{ anchor: { kind: 'ui', resource: context.resource, surfaceKey: 'sk1' } }], hash: 'ah1' },
+      { kind: 'thread-structure-revision', threadId: 'th1', annotationId: 'a1', hash: 'sh1' }], nextCursor: null });
+    if (url.includes('/comments?')) return jsonResponse({ records: [{ kind: 'comment-revision', commentId: 'c1', threadId: 'th1', parentCommentId: null, body: { text: 'hi' }, provenance: { registration: { principal: 'camille', registeredAt: 1 } }, hash: 'ch1' }], nextCursor: null });
+    if (url.includes('/lifecycle?')) return jsonResponse({ records: 42, nextCursor: null });
+    return jsonResponse({});
+  });
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => isPayload(c));
+});

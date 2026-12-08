@@ -33,6 +33,33 @@ export class CommentsRequestError extends Error {
   }
 }
 
+// Transport failure: the fetch promise itself rejected (network or abort/timeout only).
+// Only such a rejection is wrapped, so a TypeError from our own code stays raw.
+export class CommentsTransportError extends Error {
+  constructor(readonly cause: unknown) {
+    super('Comments request failed in transport.');
+  }
+}
+
+// Invalid payload: a 2xx answer whose body is not usable JSON or not the expected
+// shape — distinct from every HTTP status, never a synthetic 503.
+export class CommentsPayloadError extends Error {
+  constructor(readonly cause?: unknown) {
+    super('Comments response payload is malformed.');
+  }
+}
+
+const TRANSIENT_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+// Pure classifier: transient = a transport failure, or a retryable HTTP status.
+// Everything else (other statuses, malformed 2xx payloads, raw TypeError/SyntaxError
+// from our own code) is definitive.
+export function isTransientCommentsFailure(cause: unknown): boolean {
+  if (cause instanceof CommentsTransportError) return true;
+  if (cause instanceof CommentsRequestError) return TRANSIENT_HTTP_STATUS.has(cause.status);
+  return false;
+}
+
 const CREATION = { kind: 'creation', aggregateVersion: 0 } as const;
 type CommentMeta = { principal: string; registeredAt: number };
 
@@ -45,14 +72,17 @@ export interface ReaderComments {
 }
 
 export async function fetchCommentsContext(pageId: string, releaseId: string): Promise<CommentsContext> {
-  const response = await fetch(`/api/comments/${encodeURIComponent(pageId)}/context`, {
-    credentials: 'same-origin', headers: { 'x-pages-release': releaseId },
-  });
+  let response: Response;
+  try {
+    response = await fetch(`/api/comments/${encodeURIComponent(pageId)}/context`, {
+      credentials: 'same-origin', headers: { 'x-pages-release': releaseId },
+    });
+  } catch (cause) { throw new CommentsTransportError(cause); }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
     throw new CommentsRequestError(response.status, error?.code ?? error?.error?.code);
   }
-  return await response.json() as CommentsContext;
+  try { return await response.json() as CommentsContext; } catch (cause) { throw new CommentsPayloadError(cause); }
 }
 
 export function openReaderComments(pageId: string, releaseId: string, context: CommentsContext): ReaderComments {
@@ -72,16 +102,21 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
   let labelCache: Record<string, string> = {};
 
   async function request(path: string, body?: object): Promise<Response> {
-    return fetch(mount + path, {
-      credentials: 'same-origin',
-      method: body === undefined ? 'GET' : 'POST',
-      headers: { ...releaseHeaders, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    try {
+      return await fetch(mount + path, {
+        credentials: 'same-origin',
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { ...releaseHeaders, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (cause) { throw new CommentsTransportError(cause); }
   }
 
   async function expectOk<T = Record<string, unknown>>(response: Response): Promise<T> {
-    if (response.ok) return (response.status === 204 ? {} : await response.json()) as T;
+    if (response.ok) {
+      if (response.status === 204) return {} as T;
+      try { return await response.json() as T; } catch (cause) { throw new CommentsPayloadError(cause); }
+    }
     const error = await response.json().catch(() => null);
     throw new CommentsRequestError(response.status, (error as { code?: string } | null)?.code);
   }
@@ -116,7 +151,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
       const params = new URLSearchParams({ limit: '100' });
       if (cursor) params.set('cursor', cursor);
       const page = await expectOk<ListingPage>(await request(`/threads/${encodeURIComponent(threadId)}/lifecycle?${params}`));
-      if (!page || !Array.isArray(page.records)) throw new CommentsRequestError(503);
+      if (!page || !Array.isArray(page.records)) throw new CommentsPayloadError();
       for (const record of page.records) {
         if (!record || record.kind !== 'lifecycle-event') continue;
         if (typeof record.hash === 'string' && record.hash.length > 0) head = record.hash;
@@ -143,6 +178,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
         ? `/threads/by-resource?namespace=${encodeURIComponent(resource.namespace)}&kind=${encodeURIComponent(resource.kind)}&id=${encodeURIComponent(resource.id)}&${params}`
         : `/threads/${encodeURIComponent(entry.threadId)}/comments?${params}`;
       const page = await expectOk<ListingPage>(await request(tail));
+      if (!page || !Array.isArray(page.records)) throw new CommentsPayloadError();
       for (const record of page.records) {
         if (!record || record.kind !== 'comment-revision') continue;
         const registration = record.provenance?.registration;
