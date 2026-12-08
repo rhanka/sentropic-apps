@@ -33,7 +33,7 @@
   // the narrow layout where the visible text label collapses to icon + badge.
   const commentsName = $derived($translate(
     `Commentaires, ${openCommentCount} ${openCommentCount > 1 ? 'fils ouverts' : 'fil ouvert'}`,
-    `Comments, ${openCommentCount} ${openCommentCount > 1 ? 'open threads' : 'open thread'}`));
+    `Comments, ${openCommentCount} ${openCommentCount === 1 ? 'open thread' : 'open threads'}`));
   const nav = $derived(page ? [{ label: page.title, href: location.pathname, active: true }] : []);
 
   void accountReady.then((current) => { account = current; }, () => {});

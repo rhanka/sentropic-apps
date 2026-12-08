@@ -141,6 +141,12 @@ p { margin: 0; }
   /* The language control keeps its globe icon and accessible name; the code and chevron go. */
   .pages-chrome .st-appChrome__localeWrap > button > span,
   .pages-chrome .st-appChrome__localeWrap > button > .st-appChrome__chevron { display: none; }
+  /* The comments entry collapses to icon + badge at this same narrow-header
+     breakpoint — where the bar becomes a grid and brand copy and locale
+     already collapse — so no width between phones and 52rem shows the label
+     and retakes the title column. The button keeps its height and its
+     accessible name carries the count. */
+  .pages-chrome .comments-button .comments-label { display: none; }
 }
 
 @media (max-width: 25rem) {
@@ -148,10 +154,6 @@ p { margin: 0; }
   .pages-chrome .st-appChrome__control > span { display: none; }
   .pages-chrome .st-appChrome__utilityNav,
   .pages-chrome .st-appChrome__extraSelectors { gap: var(--st-spacing-1); }
-  /* Narrow phones: the comments entry collapses to icon + badge like the
-     other header controls above, so the page title keeps its space. The
-     button keeps its height and its accessible name carries the count. */
-  .pages-chrome .comments-button .comments-label { display: none; }
 }
 
 .reader-surface {

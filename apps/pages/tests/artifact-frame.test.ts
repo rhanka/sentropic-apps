@@ -261,6 +261,7 @@ async function openCommentsProbe(t: TestContext, options: {
   tall?: boolean;
   viewport?: { width: number; height: number };
   pageTitle?: string;
+  canShare?: boolean;
 }) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
@@ -311,7 +312,8 @@ async function openCommentsProbe(t: TestContext, options: {
     if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
     if (pathname === '/reader-gate') {
       return route.fulfill({ json: { releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled,
-        ...(options.pageTitle ? { page: { title: options.pageTitle, author: 'Camille', createdAt: '2026-01-01', canDelete: false } } : {}) } });
+        ...(options.pageTitle ? { page: { title: options.pageTitle, author: 'Camille', createdAt: '2026-01-01', canDelete: false } } : {}),
+        ...(options.canShare ? { canShare: true } : {}) } });
     }
     if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
     if (origin === raw && pathname === '/_reader/bridge') {
@@ -434,9 +436,11 @@ test('the header Commentaires button opens the comments panel', { timeout: 60_00
   assert.equal(await plain.getByRole('button', { name: /Commentaires/ }).count(), 0);
 });
 
-test('the header comments entry collapses to icon + badge on a phone viewport', { timeout: 90_000 }, async (t) => {
-  // 360x640 framecheck: the « Commentaires » entry must not wrap mid-word
-  // over several lines and squeeze the page title to one letter.
+test('the header comments entry collapses to icon + badge below the narrow-header breakpoint', { timeout: 120_000 }, async (t) => {
+  // Framecheck across the Pages narrow-header breakpoint (52rem = 832px):
+  // the « Commentaires » entry must stay icon + badge at every width up to
+  // the breakpoint — 360, 414, 600, 820 — so the label never retakes the
+  // title column, and render its label again above it (900, 1440).
   const title = 'A fairly long published page title for the header';
   const { page } = await openCommentsProbe(t, {
     anchor: 'aid', lifecycle: 'open', viewport: { width: 360, height: 640 }, pageTitle: title });
@@ -446,37 +450,114 @@ test('the header comments entry collapses to icon + badge on a phone viewport', 
   const button = page.getByRole('button', { name: /Commentaires/ });
   await button.waitFor({ timeout: 15_000 });
 
-  // Icon + badge only: the text label is hidden, the accessible name keeps
-  // the open-thread count, and the label never wraps mid-word.
-  assert.equal(await page.locator('.comments-button .comments-label').isVisible(), false);
-  const name = await button.getAttribute('aria-label');
-  assert.ok(name?.includes('Commentaires') && name?.includes('1'), `unexpected comments button name: ${name}`);
+  const checkCollapsed = async (width: number) => {
+    await page.setViewportSize({ width, height: 640 });
+    // Icon + badge only: the text label is hidden, the badge keeps its
+    // count, and the accessible name carries it with exact wording.
+    assert.equal(await page.locator('.comments-button .comments-label').isVisible(), false);
+    const badge = page.locator('.comments-button .st-badge');
+    assert.equal(await badge.isVisible(), true);
+    assert.equal(((await badge.textContent()) ?? '').trim(), '1');
+    assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 1 fil ouvert');
+    assert.equal(await button.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+
+    // Same height as the other icon header actions (the DS 2.25rem controls).
+    const buttonBox = await button.boundingBox();
+    const localeBox = await page.locator('.st-appChrome__localeWrap > button').boundingBox();
+    assert.ok(buttonBox && localeBox);
+    assert.ok(Math.abs(buttonBox.height - localeBox.height) <= 1,
+      `comments entry height ${buttonBox?.height}px differs from the locale control ${localeBox?.height}px at ${width}px`);
+
+    // The page title keeps its space and truncates with an ellipsis instead
+    // of collapsing to one letter. The icon + badge entry and the other
+    // DS-sized icon controls keep their width, so the bar share is measured,
+    // not full width: ~36% with the badge in a headed browser (was one
+    // letter « T »).
+    const titleLink = page.locator('.pages-chrome .st-appChrome__navLink').first();
+    const titleBox = await titleLink.boundingBox();
+    const barBox = await page.locator('.pages-chrome .st-appHeader__bar').boundingBox();
+    assert.ok(titleBox && barBox);
+    assert.ok(titleBox.width >= barBox.width * 0.3, `title too narrow at ${width}px: ${titleBox.width}px of ${barBox.width}px`);
+    assert.equal(await titleLink.evaluate((element) => getComputedStyle(element).textOverflow), 'ellipsis');
+    assert.ok(((await titleLink.textContent()) ?? '').includes(title));
+  };
+
+  for (const width of [360, 414, 600, 820]) await checkCollapsed(width);
+
+  // Just above the breakpoint the label renders again on a single line: the
+  // entry keeps the icon-control height, which proves the visible label
+  // does not wrap, and the accessible name is unchanged.
+  await page.setViewportSize({ width: 900, height: 900 });
+  assert.equal(await page.locator('.comments-button .comments-label').isVisible(), true);
+  const openBox = await button.boundingBox();
+  const openLocaleBox = await page.locator('.st-appChrome__localeWrap > button').boundingBox();
+  assert.ok(openBox && openLocaleBox);
+  assert.ok(Math.abs(openBox.height - openLocaleBox.height) <= 1,
+    `comments entry wrapped above the breakpoint: ${openBox.height}px vs locale ${openLocaleBox.height}px`);
   assert.equal(await button.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 1 fil ouvert');
 
-  // Same height as the other icon header actions (the DS 2.25rem controls).
-  const buttonBox = await button.boundingBox();
-  const localeBox = await page.locator('.st-appChrome__localeWrap > button').boundingBox();
-  assert.ok(buttonBox && localeBox);
-  assert.ok(Math.abs(buttonBox.height - localeBox.height) <= 1,
-    `comments entry height ${buttonBox.height}px differs from the locale control ${localeBox.height}px`);
-
-  // The page title keeps its space and truncates with an ellipsis instead of
-  // collapsing to one letter. The icon + badge entry and the other DS-sized
-  // icon controls keep their width, so the bar share is measured, not full
-  // width: ~36% with the badge in a headed browser (was one letter « T »).
-  const titleLink = page.locator('.pages-chrome .st-appChrome__navLink').first();
-  await titleLink.waitFor();
-  const titleBox = await titleLink.boundingBox();
-  const barBox = await page.locator('.pages-chrome .st-appHeader__bar').boundingBox();
-  assert.ok(titleBox && barBox);
-  assert.ok(titleBox.width >= barBox.width * 0.3, `title too narrow: ${titleBox.width}px of ${barBox.width}px`);
-  assert.equal(await titleLink.evaluate((element) => getComputedStyle(element).textOverflow), 'ellipsis');
-  assert.ok(((await titleLink.textContent()) ?? '').includes(title));
-
-  // Desktop unchanged: the text label renders again at 1440 px and the entry
+  // Desktop unchanged: the text label renders at 1440 px and the entry
   // still opens the panel.
   await page.setViewportSize({ width: 1440, height: 900 });
   assert.equal(await page.locator('.comments-button .comments-label').isVisible(), true);
   await button.click();
   await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+
+  // English locale: the same entry names its count with exact wording.
+  await page.addInitScript(() => localStorage.setItem('locale', 'en'));
+  await page.reload();
+  await heading.waitFor({ timeout: 30_000 });
+  const english = page.getByRole('button', { name: /Comments/ });
+  await english.waitFor({ timeout: 15_000 });
+  assert.equal(await english.getAttribute('aria-label'), 'Comments, 1 open thread');
+});
+
+test('the header comments entry names a zero open-thread count in both locales', { timeout: 90_000 }, async (t) => {
+  // No open thread: no badge renders, and the always-on accessible name
+  // uses the singular in French (« 0 fil ouvert ») but the plural in
+  // English ("0 open threads").
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'closed' });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+  assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 0 fil ouvert');
+
+  await page.addInitScript(() => localStorage.setItem('locale', 'en'));
+  await page.reload();
+  await heading.waitFor({ timeout: 30_000 });
+  const english = page.getByRole('button', { name: /Comments/ });
+  await english.waitFor({ timeout: 15_000 });
+  assert.equal(await english.getAttribute('aria-label'), 'Comments, 0 open threads');
+});
+
+test('the header keeps its no-wrap posture with the Share action visible', { timeout: 90_000 }, async (t) => {
+  // Owner posture (managers): the « Partager » control shares the bar with
+  // the icon + badge comments entry. Neither entry wraps, the title still
+  // truncates with an ellipsis and keeps its full text in the DOM. The
+  // pre-existing Share width squeeze is tracked separately, so this leg
+  // asserts the mechanism, not a title bar share.
+  const title = 'A fairly long published page title for the header';
+  const { page } = await openCommentsProbe(t, {
+    anchor: 'aid', lifecycle: 'open', viewport: { width: 360, height: 640 }, pageTitle: title, canShare: true });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  const share = page.getByRole('button', { name: /Partager/ });
+  await share.waitFor({ timeout: 15_000 });
+  const button = page.getByRole('button', { name: /Commentaires/ });
+  await button.waitFor({ timeout: 15_000 });
+
+  assert.equal(await page.locator('.comments-button .comments-label').isVisible(), false);
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 1 fil ouvert');
+  assert.equal(await button.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+  assert.equal(await share.evaluate((element) => getComputedStyle(element).whiteSpace), 'nowrap');
+
+  const titleLink = page.locator('.pages-chrome .st-appChrome__navLink').first();
+  assert.ok(((await titleLink.textContent()) ?? '').includes(title));
+  assert.equal(await titleLink.evaluate((element) => getComputedStyle(element).textOverflow), 'ellipsis');
+  const titleBox = await titleLink.boundingBox();
+  assert.ok(titleBox && titleBox.width > 0, 'title should keep a visible truncated width with Share on the bar');
 });
