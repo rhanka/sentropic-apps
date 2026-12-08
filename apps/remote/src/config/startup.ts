@@ -361,7 +361,9 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
   const ownKeys = audit.backend === 'postgres'
     ? new Set<string>(['REMOTE_AUDIT_DB_URL_REF'])
     : new Set<string>(['REMOTE_AUDIT_APPEND_URL_REF', 'REMOTE_AUDIT_APPEND_CREDENTIAL_REF']);
-  const secretRefs: SecretReferences = {};
+  const mutableSecretRefs: Partial<
+    Record<(typeof secretReferenceKeys)[number] | (typeof optionalSecretReferenceKeys)[number], string>
+  > = {};
   for (const key of secretReferenceKeys) {
     if (auditBackendKeys.has(key) && !ownKeys.has(key)) {
       // The inactive backend's refs are optional and enter no binding.
@@ -371,7 +373,7 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
       }
       continue;
     }
-    secretRefs[key] = requiredName(env, key);
+    mutableSecretRefs[key] = requiredName(env, key);
   }
   // Rotation only: the previous session-key reference is optional, accepted
   // only as a lowercase reference name, and enters no binding unless staged.
@@ -380,8 +382,9 @@ export function readRemoteConfig(env: Environment, options: StartupOptions = {})
     if (!secretReferenceName.test(previousSessionKeyRef)) {
       invalid('REMOTE_PREVIOUS_SESSION_KEY_REF', 'must be a lowercase secret reference name when supplied');
     }
-    secretRefs.REMOTE_PREVIOUS_SESSION_KEY_REF = previousSessionKeyRef;
+    mutableSecretRefs.REMOTE_PREVIOUS_SESSION_KEY_REF = previousSessionKeyRef;
   }
+  const secretRefs: SecretReferences = mutableSecretRefs;
 
   // Server-lot site-login wiring and verified clock bound.
   const { allowedUserIds, allowedStepUpReturnPaths } = readSiteLoginAllowlists(env, ownerUserId);
