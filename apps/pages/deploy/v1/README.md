@@ -36,8 +36,9 @@ Accepted encodings of the 32 bytes (see `cursorSecret` in
          --dry-run=client -o yaml | kubectl apply -f - -n <namespace>
 
 3. Roll the pod so the process reads the new value at startup (environment
-   variables are read once at boot and the Deployment uses `strategy:
-   Recreate`):
+   variables are read once at boot; with `strategy: RollingUpdate` the new
+   pod becomes ready before the old one is removed, so the restart no longer
+   drops traffic):
 
        kubectl rollout restart deployment/pages-shell -n <namespace>
 
