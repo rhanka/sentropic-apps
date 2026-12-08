@@ -5,7 +5,7 @@ export const readerAgentPath = '/_reader/agent.js';
 export const readerAgentSrcTag = `<script defer src="${readerAgentPath}"></script>`;
 /** Agent bytes never close or re-open their own script element (DESIGN §4.1 inline safety). */
 const unsafe = [/<\/script/i, /<script/i, /<!--/];
-export const readerAgentUnsafe = (bytes: Buffer) => unsafe.some((pattern) => pattern.test(bytes.toString('latin1')));
+export const readerAgentUnsafe = (bytes: Buffer) => bytes.includes(0) || unsafe.some((pattern) => pattern.test(bytes.toString('latin1')));
 
 export type ReaderAgentDelivery = 'src' | 'inline';
 
