@@ -28,17 +28,13 @@ export interface CommentsContext {
 }
 
 export class CommentsRequestError extends Error {
-  readonly status: number;
-  readonly code?: string;
-  constructor(status: number, code?: string) {
+  constructor(readonly status: number, readonly code?: string) {
     super(`Comments request failed (${status}).`);
-    this.status = status;
-    this.code = code;
   }
 }
 
 const CREATION = { kind: 'creation', aggregateVersion: 0 } as const;
-type CommentMeta = { principal: string; registeredAt: number; author?: string; createdAt?: number };
+type CommentMeta = { principal: string; registeredAt: number };
 
 export interface ReaderComments {
   readonly context: CommentsContext;
@@ -147,20 +143,14 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
         ? `/threads/by-resource?namespace=${encodeURIComponent(resource.namespace)}&kind=${encodeURIComponent(resource.kind)}&id=${encodeURIComponent(resource.id)}&${params}`
         : `/threads/${encodeURIComponent(entry.threadId)}/comments?${params}`;
       const page = await expectOk<ListingPage>(await request(tail));
-      for (const [i, record] of page.records.entries()) {
+      for (const record of page.records) {
         if (!record || record.kind !== 'comment-revision') continue;
         const registration = record.provenance?.registration;
         if (!registration || typeof registration !== 'object') continue;
         const { principal, registeredAt } = registration as { principal?: unknown; registeredAt?: unknown };
         if (typeof principal !== 'string' || principal.length === 0) continue;
         if (typeof registeredAt !== 'number' || !Number.isFinite(registeredAt)) continue;
-        // 0.30 aligns one state per record: prefer its author/createdAt when sent.
-        const state = page.states?.[i];
-        commentMeta.set(record.commentId, {
-          principal, registeredAt,
-          author: typeof state?.author === 'string' && state.author.length > 0 ? state.author : undefined,
-          createdAt: typeof state?.createdAt === 'number' && Number.isFinite(state.createdAt) ? state.createdAt : undefined,
-        });
+        commentMeta.set(record.commentId, { principal, registeredAt });
       }
       return page;
     };
@@ -195,7 +185,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
         if (!meta) continue;
         let createdAt: string;
         try {
-          createdAt = new Date(meta.createdAt ?? meta.registeredAt).toISOString();
+          createdAt = new Date(meta.registeredAt).toISOString();
         } catch {
           continue;
         }
@@ -204,7 +194,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
           tenant: { workspaceId: context.scope.workspaceId, tenantId: context.scope.tenantId },
           target: { kind: 'artifact', id: pageId, sectionKey: row.sectionKey },
           threadId: row.threadId,
-          author: { id: meta.author ?? meta.principal, kind: 'human' },
+          author: { id: meta.principal, kind: 'human' },
           state,
           body: row.text,
           createdAt,
