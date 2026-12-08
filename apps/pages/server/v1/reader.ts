@@ -254,6 +254,18 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       { actor: readerAccountId, surface: 'api' });
       return true;
     },
+    async storedFileDigest(releaseId: string, storedPath: string) {
+      const release = await content.publication.getRelease(releaseId);
+      if (!release) return;
+      try {
+        const manifest = JSON.parse(release.manifest) as { files?: { path?: unknown; digest?: unknown }[] };
+        const file = manifest.files?.find((entry) => entry.path === storedPath);
+        if (typeof file?.digest === 'string' && file.digest.startsWith('sha256:')) {
+          const digest = Buffer.from(file.digest.slice(7), 'hex');
+          return digest.length === 32 ? digest : undefined;
+        }
+      } catch { return; }
+    },
     async favicon(selector: string, actor: SiteActor) {
       if (!actor.emailVerified) return;
       const subjectId = principalOf(actor);

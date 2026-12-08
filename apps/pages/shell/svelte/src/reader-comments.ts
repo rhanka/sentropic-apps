@@ -55,9 +55,13 @@ export async function fetchCommentsContext(pageId: string, releaseId: string): P
   return await response.json() as CommentsContext;
 }
 
-export function openReaderComments(pageId: string, releaseId: string, context: CommentsContext): ReaderComments {
+export function openReaderComments(pageId: string, releaseId: string, context: CommentsContext,
+  options?: { documentToken?: string; onTokenRejected?: () => void }): ReaderComments {
   const mount = `/api/comments/${encodeURIComponent(pageId)}`;
-  const releaseHeaders = { 'x-pages-release': releaseId };
+  // §4.1: every comments call for an established target carries the retained
+  // token for the server HMAC check; a rejection de-establishes (§4.4.1).
+  const releaseHeaders = { 'x-pages-release': releaseId,
+    ...(options?.documentToken === undefined ? {} : { 'x-pages-doctoken': options.documentToken }) };
   const resource = context.resource;
   const source = { variant: 'observed', sourceVersion: context.releaseId, evidence: 'reader-consent' } as const;
   // Lifecycle knowledge per thread: the head hash and the closed flag are
@@ -83,7 +87,10 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
   async function expectOk<T = Record<string, unknown>>(response: Response): Promise<T> {
     if (response.ok) return (response.status === 204 ? {} : await response.json()) as T;
     const error = await response.json().catch(() => null);
-    throw new CommentsRequestError(response.status, (error as { code?: string } | null)?.code);
+    const code = (error as { code?: string } | null)?.code;
+    // §4.4.1: a token rejection on an established target de-establishes it.
+    if (response.status === 403 && code === 'document_token_invalid') options?.onTokenRejected?.();
+    throw new CommentsRequestError(response.status, code);
   }
 
   async function post(tail: string, body: object): Promise<Record<string, unknown>> {

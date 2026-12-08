@@ -7,7 +7,8 @@ import { assertSafeId, createPageStore, createS3ClientsFromEnv, type FetchFn, re
 import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
 import { createV0CommentsAuthority } from './comments-authority-v0.ts';
-import { openPagesComments, pagesCommentsConfigured } from './comments/comments.ts';
+import { openPagesComments, pagesCommentsConfigured, type DocumentTokenVerifier } from './comments/comments.ts';
+import { bytesDigestOf, loadDocumentTokenSecret, verifyDocumentToken } from './focus-token.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
 import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp, RequestError } from './router.ts';
@@ -36,6 +37,7 @@ const secretNames = [
   'S3_WRITER_ACCESS_KEY', 'S3_WRITER_SECRET_KEY', 'S3_READER_ACCESS_KEY', 'S3_READER_SECRET_KEY',
   ...Object.values(artifactStorageEnv),
   'DATABASE_URL', 'PAGES_SESSION_DATABASE_URL', 'PAGES_V0_COMMENTS_DATABASE_URL', 'COMMENTS_CURSOR_KEY',
+  'PAGES_DOCUMENT_TOKEN_SECRET',
 ];
 
 function secretKey(name: string, value = '') {
@@ -74,6 +76,9 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
   function adapters() {
     try {
       const mode = pagesArtifactsMode(env.PAGES_ARTIFACTS);
+      // §4.1: conditional on the feature — dormant by default, a startup
+      // failure when active without a usable secret (never silent absence).
+      const documentTokenSecret = loadDocumentTokenSecret(env);
       const readerKey = secretKey('READER_TICKET_HMAC_KEY', env.READER_TICKET_HMAC_KEY);
       const scope = site === 'https://pages.sent-tech.ca' ? 'pages-prod' : 'pages-preprod';
       const importApproval = approvedV0Import(env);
@@ -107,19 +112,26 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           },
         });
         const authority = createArtifactCommentsAuthority(host, reader);
+        // §4.1 verify: the shell-routed candidate is always the release entry
+        // file the shell assigns; the bytes digest comes from the manifest.
+        const v1Verifier: DocumentTokenVerifier | undefined = documentTokenSecret ? async ({ pageId, releaseId, token }) => {
+          const digest = await reader.storedFileDigest(releaseId, 'index.html');
+          return !!digest && verifyDocumentToken(documentTokenSecret,
+            { artifactId: pageId, releaseId, storedPath: 'index.html', bytesDigest: digest }, token);
+        } : undefined;
         const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver,
-          decisions: { resolve: async () => null } }, { authority, readOnly, artifactAuthority: true });
+          decisions: { resolve: async () => null } }, { authority, readOnly, artifactAuthority: true, documentToken: v1Verifier });
         return {
           comments, artifacts, sessionPool,
           siteRoute: createSiteRouter({
-            shell, auth, zip, comments, log,
+            shell, auth, zip, comments, log, focusIdentity: !!documentTokenSecret,
             v1: { artifacts: { ...artifacts, actor: auth.artifactsActor }, reader, sharing, browserUpload: artifacts.browserUpload,
               moderation: createPagesModeration(host), countUpload: artifacts.countUpload,
               publishUploadedFiles: artifacts.publishUploadedFiles, readOnly,
               mcpAuth: createPagesMcpAuth({ siteOrigin: site, oidcIssuer: env.OIDC_ISSUER as string, env }).mcp },
             ready: artifacts.ready,
           }),
-          rawRoute: createRawRouter(site, { artifactReader: reader, commentsEnabled: pagesCommentsConfigured(env), log }),
+          rawRoute: createRawRouter(site, { artifactReader: reader, commentsEnabled: pagesCommentsConfigured(env), log, documentTokenSecret }),
         };
       }
 
@@ -134,13 +146,19 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       const hasConsent = async (page: PageMetadata, actor: SiteActor) => !!await writer.head(consentKey(prefix, page, actor));
       const authority = createV0CommentsAuthority(scope, pages, access, hasConsent);
       const commentsEnv = { ...env, DATABASE_URL: env.PAGES_V0_COMMENTS_DATABASE_URL || env.DATABASE_URL };
+      const legacyVerifier: DocumentTokenVerifier | undefined = documentTokenSecret ? async ({ pageId, releaseId, token }) => {
+        const file = await reader.getFile(pageId, releaseId, 'index.html');
+        return !!file && verifyDocumentToken(documentTokenSecret,
+          { artifactId: pageId, releaseId, storedPath: 'index.html', bytesDigest: bytesDigestOf(file.bytes) }, token);
+      } : undefined;
       const comments = openPagesComments(commentsEnv, { capabilities: authority.capabilities, resolver: authority.resolver,
-        decisions: { resolve: async () => null } }, { authority, readOnly });
+        decisions: { resolve: async () => null } }, { authority, readOnly, documentToken: legacyVerifier });
       const { issuer: tickets, verifier } = createReaderGrant(readerKey);
       return {
         comments, sessionPool,
         siteRoute: createSiteRouter({
           shell, auth: createOidcSession({ ...sessionOptions, revokeSession, recordSignIn: readOnly ? undefined : access.recordSignIn }), zip, comments, log,
+          focusIdentity: !!documentTokenSecret,
           legacy: {
             pages, reader, tickets, access, hasConsent, pageWrites, readOnly,
             grantConsent: (page, actor) =>
@@ -154,7 +172,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
           },
           ready: () => writer.list(prefix + '/pages/.readiness/'),
         }),
-        rawRoute: createRawRouter(site, { reader, verifier, access, readOnly, commentsEnabled: comments.enabled, log,
+        rawRoute: createRawRouter(site, { reader, verifier, access, readOnly, commentsEnabled: comments.enabled, log, documentTokenSecret,
           currentReleaseId: async (id) => (await pages.getPage(id))?.releaseId ?? null }),
       };
     } finally {

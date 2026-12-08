@@ -73,6 +73,10 @@ type CommentsAuthority<Actor> = {
   labels(pageId: string, principals: ReadonlySet<string>): Promise<Record<string, string>>;
 };
 
+/** §4.1: server HMAC check of the shell-retained token against the resolved
+ *  (artifact, release, stored path, stored-bytes digest) tuple. */
+export type DocumentTokenVerifier = (input: { pageId: string; releaseId: string; token: string }) => Promise<boolean>;
+
 export interface PagesComments<Actor> {
   readonly enabled: boolean;
   readonly opened: Promise<OpenedComments> | null;
@@ -111,9 +115,9 @@ export function openPagesComments<Actor>(
   env: Record<string, string | undefined>,
   ports: CommentsPorts,
   { clock = { now: () => Date.now() }, domainClock = { now: () => new Date().toISOString() },
-    authority, readOnly = false, artifactAuthority = false }: {
+    authority, readOnly = false, artifactAuthority = false, documentToken }: {
     clock?: CommentsServiceOptions['clock']; domainClock?: { now(): string }; authority?: CommentsAuthority<Actor>;
-    readOnly?: boolean; artifactAuthority?: boolean;
+    readOnly?: boolean; artifactAuthority?: boolean; documentToken?: DocumentTokenVerifier;
   } = {},
 ): PagesComments<Actor> {
   if (!pagesCommentsConfigured(env)) {
@@ -161,6 +165,16 @@ export function openPagesComments<Actor>(
     const page = await authority?.open(actor, pageId, release);
     if (!page || !authority) return commentsMissing();
     if (!page.consented) return Response.json({ code: 'forbidden' }, { status: 403 });
+    // §4.1: every comments call for an established target re-verifies the
+    // retained token on the server. The one pre-establishment call that never
+    // carries one is the context read (shell-derived, no frame input).
+    if (documentToken && !(request.req.method === 'GET' && tail === '/context')) {
+      const presented = request.req.headers['x-pages-doctoken'];
+      if (typeof presented !== 'string' ||
+        !await documentToken({ pageId, releaseId: page.releaseId, token: presented })) {
+        return Response.json({ code: 'document_token_invalid' }, { status: 403 });
+      }
+    }
     return page.withContext(() => routePage(request, tail, page, authority));
   } };
 

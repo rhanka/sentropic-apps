@@ -7,9 +7,10 @@
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
   import { controlReaderBridge } from './reader-bridge.ts';
-  import { CommentsRequestError, fetchCommentsContext, openReaderComments, type ReaderComments } from './reader-comments.ts';
+  import { CommentsRequestError, fetchCommentsContext, openReaderComments, type CommentsContext, type ReaderComments } from './reader-comments.ts';
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
-  import { connectReviewFrame } from './review-frame.ts';
+  import { connectReviewFrame, postChallenge } from './review-frame.ts';
+  import { createFocusIdentity, type FocusIdentity } from './focus-identity.ts';
 
   let { gate = $bindable(), accountReady, onLegacyAccount, panelOpen = $bindable(false), openThreadCount = $bindable<number | null | 'unavailable'>(null) }: {
     gate?: ReaderGate;
@@ -118,6 +119,16 @@
   // (openRelease) clears it, never a re-arm within the same view.
   let agentBannerDismissed = $state(false);
   let frameKey = $state(0);
+  // Focus identity (§4.1/§4.4.1): dormant unless the gate arms it. The bound
+  // frame source is held until the verification read establishes the document.
+  let identity = $state.raw<FocusIdentity | null>(null);
+  let identityAssigned = false;
+  let pendingSource = $state.raw<CommentLayerFrameSource | null>(null);
+  let pendingContext: CommentsContext | null = null;
+  let verifyToken: string | null = null;
+  let identityPost: ((challenge: string) => void) | null = null;
+  let reproofResolve: ((ok: boolean) => void) | null = null;
+  let reproofTimer: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
   const sandbox = 'allow-scripts allow-same-origin';
   const readerError = artifactId ? 'Impossible d’ouvrir la page.' : 'The reader could not open this page.';
@@ -125,13 +136,28 @@
   onMount(() => {
     const onMessage = (event: MessageEvent) => { void handleMessage?.(event); };
     window.addEventListener('message', onMessage);
+    // Shell-observable restoration decides before any further frame message.
+    const deestablishUI = () => {
+      identity?.onShellRestore();
+      anchorSource = null;
+      clearTimeout(reproofTimer);
+      reproofResolve?.(false);
+      reproofResolve = null;
+    };
+    const onPopstate = () => deestablishUI();
+    const onPageshow = (event: PageTransitionEvent) => { if (event.persisted) deestablishUI(); };
+    window.addEventListener('popstate', onPopstate);
+    window.addEventListener('pageshow', onPageshow);
     void load();
     return () => {
       disposed = true;
       stopReview?.();
       agentPresence.reset();
       clearTimeout(renewal);
+      clearTimeout(reproofTimer);
       window.removeEventListener('message', onMessage);
+      window.removeEventListener('popstate', onPopstate);
+      window.removeEventListener('pageshow', onPageshow);
     };
   });
 
@@ -170,6 +196,11 @@
   function openRelease(id: string, access: ReaderGate) {
     resetReview();
     agentBannerDismissed = false;
+    // Shell-observable src assignment: record the candidate, arm no challenge
+    // until the frame load confirms which document follows (§4.4.1).
+    identity = access.focusIdentity === true ? createFocusIdentity() : null;
+    identity?.assign();
+    identityAssigned = true;
     handleMessage = controlReaderBridge(
       () => bridge,
       { artifactId: access.artifactId ?? id, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: access.channel ?? 'stable' },
@@ -204,6 +235,14 @@
     reviewMode = 'view';
     reviewGeneration += 1;
     agentPresence.reset();
+    // §4.4.1: every generation increment invalidates the whole identity.
+    pendingSource = null;
+    pendingContext = null;
+    verifyToken = null;
+    identityPost = null;
+    reproofResolve?.(false);
+    reproofResolve = null;
+    clearTimeout(reproofTimer);
   }
 
   async function reloadComments() {
@@ -277,9 +316,32 @@
   // longer reads twice, with the Alert buried under the Drawer at 360 px
   // (R2-N1). A failed relist after a successful write only records the
   // listing error: the write itself must not read as failed.
+  // §4.4.1 point-of-use reproof: every mutation suspends the established
+  // document, rotates the challenge, and only the retained-token READY
+  // decides; silence or a different token de-establishes and the effect
+  // never occurs. Reused 4 s presence constant; the banner is unchanged.
+  async function awaitReproof(): Promise<boolean> {
+    if (!identity) return true;
+    const reproof = identity.beginReproof();
+    if (!reproof) return false;
+    identityPost?.(reproof.challenge);
+    return new Promise((resolve) => {
+      reproofResolve = resolve;
+      reproofTimer = setTimeout(() => {
+        identity?.reproofTimedOut();
+        reproofResolve?.(false);
+        reproofResolve = null;
+        anchorSource = null;
+      }, 4_000);
+    });
+  }
+
   async function writeComment(run: () => Promise<void>, kind: 'post' | 'resolve' | 'reopen' = 'post') {
     commentError = '';
     commentErrorSignIn = false;
+    // On de-establishment before dispatch the pending effect never occurs
+    // and is never counted as dispatched (final §3.6 oracle).
+    if (!await awaitReproof()) throw new Error(commentsWriteError(new CommentsRequestError(503), kind));
     try {
       await run();
     } catch (cause) {
@@ -315,6 +377,56 @@
     return writeComment(() => client ? client.setClosed(threadId, false) : missingClient(), 'reopen');
   }
 
+  // §4.4.1: the identity layer observes raw window messages (the DS host
+  // never sees challenge/docToken — see review-frame). Only generation-bound
+  // READYs clear the banner; forged/out-of-schema messages do nothing.
+  function observeIdentity(kind: string, data: Record<string, unknown>) {
+    if (!identity || kind !== 'ready') return;
+    const action = identity.handleReady(data);
+    if (action.kind === 'verify') {
+      agentPresence.noteHandshake();
+      verifyToken = action.token;
+      void maybeBuildClient();
+    } else if (action.kind === 'banner-only' || action.kind === 'reproof-ok') {
+      agentPresence.noteHandshake();
+      if (action.kind === 'reproof-ok') {
+        clearTimeout(reproofTimer);
+        reproofResolve?.(true);
+        reproofResolve = null;
+      }
+    } else if (action.kind === 'resend') {
+      // Unbound READY de-establishes: the anchored rows drop with it.
+      anchorSource = null;
+      if (action.challenge) identityPost?.(action.challenge);
+    } else if (action.kind === 'reproof-failed' || action.kind === 'drop') {
+      anchorSource = null;
+      if (action.kind === 'reproof-failed') {
+        clearTimeout(reproofTimer);
+        reproofResolve?.(false);
+        reproofResolve = null;
+      }
+    }
+    // 'dropped' (out-of-schema) carries no effect by construction.
+  }
+
+  // Establishment: the one verification comments read (§4.4.1), carrying the
+  // retained token; success establishes, failure never retries.
+  async function maybeBuildClient() {
+    if (!identity || !pendingContext || !verifyToken || commentsClient || disposed) return;
+    const access = gate;
+    const id = access?.artifactId ?? artifactId;
+    if (!access || !id) return;
+    const ticket = identity.verificationTicket();
+    commentsClient = openReaderComments(id, access.releaseId, pendingContext, {
+      documentToken: verifyToken, onTokenRejected: () => identity?.onServerReject(),
+    });
+    await reloadComments();
+    if (!disposed && identity.verificationAccepted(ticket) && !commentsFailed) {
+      identity.verificationResolved(true);
+      anchorSource = pendingSource;
+    }
+  }
+
   function dismissAgentBanner() {
     agentBannerDismissed = true;
   }
@@ -328,9 +440,12 @@
   }
 
   async function reviewLoaded(event: Event) {
+    const keepIdentity = identity;
     resetReview();
+    identity = keepIdentity;
     const access = gate;
     const id = access?.artifactId ?? artifactId;
+    // DISABLED never arms (§4.4.1): no agent, no challenge, no banner.
     if (disposed || !reading || !access?.commentsEnabled || !id) {
       // No listing will be issued for this release, so the header must
       // leave the loading name for the plain one instead of loading forever.
@@ -340,8 +455,18 @@
       }
       return;
     }
-    const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; },
-      { onHandshake: () => agentPresence.noteHandshake() });
+    const frame = event.currentTarget as HTMLIFrameElement;
+    const assigned = identityAssigned;
+    identityAssigned = false;
+    if (identity) {
+      const issued = identity.onLoad(assigned);
+      identityPost = (challenge) => postChallenge(frame, challenge, access.targetOrigin);
+      postChallenge(frame, issued.challenge, access.targetOrigin);
+    }
+    const close = connectReviewFrame(frame, access,
+      (source) => { if (identity) pendingSource = source; else anchorSource = source; },
+      { onHandshake: () => { if (!identity) agentPresence.noteHandshake(); },
+        identity: identity ? { observe: observeIdentity } : undefined });
     if (!close) {
       // The frame cannot be bound; no listing will run.
       if (!disposed) {
@@ -359,8 +484,13 @@
       const context = await fetchCommentsContext(id, access.releaseId);
       if (stopReview === close && context.releaseId === access.releaseId) {
         reviewAccess = { principal: context.principal, canComment: context.canComment, lifecycle: context.lifecycle === true };
-        commentsClient = openReaderComments(id, access.releaseId, context);
-        void reloadComments();
+        if (identity) {
+          pendingContext = context;
+          void maybeBuildClient();
+        } else {
+          commentsClient = openReaderComments(id, access.releaseId, context);
+          void reloadComments();
+        }
       } else if (stopReview === close) {
         // The context names another release, so no client will ever list;
         // the header settles on the plain name, not on loading forever.

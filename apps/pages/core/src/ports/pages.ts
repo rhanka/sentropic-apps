@@ -19,6 +19,10 @@ export type ReaderGate = {
   releaseId: string;
   targetOrigin: string;
   commentsEnabled?: true;
+  // Focus document identity (§4.1/§4.4.1): the server mints the document token
+  // and the shell arms the challenge/establishment machinery. Absent by
+  // default so production stays byte-identical to #53 until opt-in.
+  focusIdentity?: true;
   canShare?: boolean;
   owner?: { emailHint: string; isYou: boolean };
   page?: { title: string; author: string; createdAt: string; canDelete: boolean };

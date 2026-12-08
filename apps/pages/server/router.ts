@@ -8,6 +8,8 @@ import { defaultTreeAdapter, parse } from 'parse5';
 import type { PageAccessChange } from '../core/src/ports/pages.ts';
 import { assetMime, bundleError, maxReleaseBytes } from '../core/src/ports/profile.ts';
 import { pageIdPattern, type createShell } from '../shell/svelte/host.ts';
+import { isTokenMintNavigation, mintDocumentToken, spliceUnit, type DocumentTokenTuple } from './focus-token.ts';
+import { readerAgentSrcTag } from './reader-agent-payload.ts';
 import { noncePattern, readerCookieAge, type ReaderGrantVerifier } from './reader-grant.ts';
 import {
   LOGOUT_DONE_PATH, OAUTH_CALLBACK_PATH, type OidcSessionPort, type PageAccessPort,
@@ -201,7 +203,7 @@ function releaseMime(segments: string[]) {
   return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
 }
 
-function injectReaderAgent(bytes: Buffer) {
+function injectReaderAgent(bytes: Buffer, unit: string = readerAgentSrcTag) {
   const prefix = bytes.subarray(0, 3).toString('hex');
   const utf16 = prefix.startsWith('fffe') ? 'utf-16le' : prefix.startsWith('feff') ? 'utf-16be' : undefined;
   const bom = utf16 ? 2 : prefix === 'efbbbf' ? 3 : 0;
@@ -214,7 +216,9 @@ function injectReaderAgent(bytes: Buffer) {
   const position = head?.sourceCodeLocation?.endTag?.startOffset ?? head?.sourceCodeLocation?.startTag?.endOffset ??
     root?.sourceCodeLocation?.startTag?.endOffset ?? doctype?.sourceCodeLocation?.endOffset ?? 0;
   const offset = bom + position * (utf16 ? 2 : 1);
-  const tag = Buffer.from(`<script defer src="${readerAgentPath}"></script>`, utf16 ? 'utf16le' : 'ascii');
+  // The splice unit (token meta plus tag on mint-eligible navigations, the
+  // tag alone otherwise) is packed in the document's own encoding (§4.3).
+  const tag = Buffer.from(unit, utf16 ? 'utf16le' : 'ascii');
   if (utf16 === 'utf-16be') tag.swap16();
   return Buffer.concat([bytes.subarray(0, offset), tag, bytes.subarray(offset)]);
 }
@@ -222,10 +226,11 @@ function injectReaderAgent(bytes: Buffer) {
 type LegacyRaw = { reader: ReleaseReaderPort; verifier: ReaderGrantVerifier; access: PageAccessPort;
   currentReleaseId(id: string): Promise<string | null>; readOnly: boolean };
 type RawOptions = {
-  artifactReader: Pick<ReturnType<typeof createPagesReader>, 'redeem' | 'raw' | 'grantAge'>;
+  artifactReader: Pick<ReturnType<typeof createPagesReader>, 'redeem' | 'raw' | 'grantAge' | 'resolve'>;
 } | LegacyRaw;
 
-export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean; log?: (message: string) => void }) {
+export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean;
+  log?: (message: string) => void; documentTokenSecret?: Buffer }) {
   const artifactReader = 'artifactReader' in options ? options.artifactReader : undefined;
   const legacy = 'reader' in options ? options : undefined;
   const rawMode = artifactReader ? 'v1' : 'legacy';
@@ -239,13 +244,23 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
       ...(note.seenReleaseId !== undefined && { seenReleaseId: note.seenReleaseId }),
     }));
   };
-  const { commentsEnabled } = options;
+  const { commentsEnabled, documentTokenSecret } = options;
   const agent = commentsEnabled
     ? Buffer.from(readFileSync(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent'))))
     : undefined;
   if (agent && createHash('sha256').update(agent).digest('hex') !== readerAgentDigest) {
     throw new Error('Pages reader agent digest mismatch');
   }
+  // §4.1: the token is minted only into a mint-eligible SRC navigation serving
+  // the server-current release bytes, and never anywhere else.
+  const mintEligible = (route: Route) => !!(documentTokenSecret && agent && isTokenMintNavigation({
+    method: route.req.method,
+    secFetchMode: route.req.headers['sec-fetch-mode'],
+    secFetchDest: route.req.headers['sec-fetch-dest'],
+    secFetchSite: route.req.headers['sec-fetch-site'],
+  }));
+  const mintUnit = (tuple: DocumentTokenTuple): string =>
+    spliceUnit(mintDocumentToken(documentTokenSecret!, tuple), readerAgentSrcTag);
   const document = (route: Route) => route.req.headersDistinct['sec-fetch-dest']?.includes('document');
   const active = (id: string, grantId: string | null) => grantId === null || legacy?.access.hasReaderGrant(id, grantId);
 
@@ -293,9 +308,20 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
       if (headers.get('Content-Type')?.split(';', 1)[0] === 'text/html') {
         headers.delete('X-Frame-Options');
         headers.set('Content-Security-Policy', rawCsp(site));
-        if (agent && result.status === 200) {
+        if (agent && result.status === 200 && bytes) {
           headers.delete('Content-Length');
-          if (bytes) bytes = injectReaderAgent(bytes);
+          // Mint only for the server-current release: a pinned (non-current)
+          // channel and every non-eligible request keep the plain SRC tag.
+          const selection = mintEligible(route) ? await artifactReader.resolve(id) : undefined;
+          if (selection?.channel === 'stable') {
+            headers.set('Cache-Control', 'no-store');
+            bytes = injectReaderAgent(bytes, mintUnit({
+              artifactId: id, releaseId: selection.releaseId,
+              storedPath: route.path.slice(1), bytesDigest: createHash('sha256').update(bytes).digest(),
+            }));
+          } else {
+            bytes = injectReaderAgent(bytes);
+          }
         }
       }
       if (method === 'HEAD') return new Response(null, { status: result.status, headers });
@@ -315,8 +341,17 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
     const file = await legacy.reader.getFile(id, grant.releaseId, segments.join('/'));
     if (!file) return notFound();
     const bytes = Buffer.from(file.bytes);
-    return new Response(method === 'HEAD' ? null : agent && mime === 'text/html' ? injectReaderAgent(bytes) : bytes,
-      { headers: { 'Content-Type': mime } });
+    if (method === 'HEAD' || !(agent && mime === 'text/html')) {
+      return new Response(method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': mime } });
+    }
+    // Legacy mint: same rule as the v1 branch (§4.1).
+    if (mintEligible(route) && await legacy.currentReleaseId(id) === grant.releaseId) {
+      return new Response(injectReaderAgent(bytes, mintUnit({
+        artifactId: id, releaseId: grant.releaseId, storedPath: segments.join('/'),
+        bytesDigest: createHash('sha256').update(bytes).digest(),
+      })), { headers: { 'Content-Type': mime, 'Cache-Control': 'no-store' } });
+    }
+    return new Response(injectReaderAgent(bytes), { headers: { 'Content-Type': mime } });
   }
 
   return async (route: Route, id: string) => {
@@ -384,6 +419,8 @@ type SiteOptions = {
   zip: ZipReaderPort;
   ready: () => Promise<unknown>;
   comments: PagesComments<SiteActor>;
+  /** Focus document identity (§4.1/§4.4.1) is live on the shell side. */
+  focusIdentity?: boolean;
   /** Structured log sink; reader-route refusals are logged here as one JSON line each. */
   log?: (message: string) => void;
 } & ({ legacy: LegacySite } | { v1: ArtifactSite });
@@ -428,7 +465,7 @@ function hourlyBudget(attemptsPerHour: number) {
 }
 
 export function createSiteRouter(options: SiteOptions) {
-  const { shell, auth, zip, ready, comments, log } = options;
+  const { shell, auth, zip, ready, comments, log, focusIdentity } = options;
   const v1 = 'v1' in options ? options.v1 : undefined;
   const legacy = 'legacy' in options ? options.legacy : undefined;
   const mode = v1 ? 'v1' : 'legacy';
@@ -640,6 +677,7 @@ export function createSiteRouter(options: SiteOptions) {
     return Response.json({
       consentRequired: !await hasConsent(page, actor), releaseId: page.releaseId, targetOrigin: shell.rawOrigin(page.id),
       ...(comments.enabled && { commentsEnabled: true }),
+      ...(focusIdentity && { focusIdentity: true }),
       canShare: canManage,
       ...(canManage && { owner: { emailHint: maskEmailHint(page.ownerEmail ?? ''), isYou: owner } }),
       page: { title: page.title, author: page.ownerName, createdAt: page.createdAt, canDelete: canManage },
@@ -779,7 +817,8 @@ export function createSiteRouter(options: SiteOptions) {
         const requested = query(route).get('pageId');
         if (typeof requested === 'string') note.pageId = requested;
         const gate = await reader.gate(selector(), actor);
-        return gate ? Response.json({ ...gate, ...(comments.enabled && { commentsEnabled: true }) }) : notFound();
+        return gate ? Response.json({ ...gate, ...(comments.enabled && { commentsEnabled: true }),
+          ...(focusIdentity && { focusIdentity: true }) }) : notFound();
       }
       case 'POST /reader-consents/grant': {
         if (readOnly) return readOnlyResponse();
