@@ -82,8 +82,10 @@ const agentDouble = String.raw`
   };
   var onPageshow = function (event) {
     if (!event.persisted) return;
-    challenge = null; challengeOrigin = null; buffer = null; armed = null;
+    // Announce to the current target BEFORE clearing it: a pre-hello
+    // restoration announcement must not be dropped by its own clearing.
     readyUnbound();
+    challenge = null; challengeOrigin = null; buffer = null; armed = null;
   };
   var b64url = function (bytes) {
     var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_', out = '';
@@ -114,9 +116,15 @@ const agentDouble = String.raw`
   };
   var init = function () {
     inited = true;
-    if (buffer !== null && target() === null) window.parent.postMessage({ protocol: PROTOCOL, kind: 'ready', nonce: nonce }, buffer.origin);
-    else readyUnbound();
-    drainBuffer();
+    // Deferred init emits the unbound initial READY only when no hello has
+    // bound yet: a hello that arrived first already emitted it, and a second
+    // unbound READY after the bound one would de-establish the generation
+    // right after its single opportunity (RULING 4).
+    if (phase === 'idle') {
+      if (buffer !== null) window.parent.postMessage({ protocol: PROTOCOL, kind: 'ready', nonce: nonce }, buffer.origin);
+      else readyUnbound();
+      drainBuffer();
+    }
   };
   window.addEventListener('message', onMessage);
   window.addEventListener('pageshow', onPageshow);

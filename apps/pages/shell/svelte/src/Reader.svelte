@@ -268,18 +268,23 @@
     clearTimeout(reproofTimer);
   }
 
-  async function reloadComments() {
+  async function reloadComments(ticket?: number) {
     const client = commentsClient;
     if (!client || disposed) return;
     const generation = reviewGeneration;
+    // §4.4.1 pending-response binding: a ticketed (verification) read is
+    // applied only if its ticket is still current at arrival — a
+    // de-establishment (unbound READY) invalidates it, so the response is
+    // discarded whole instead of populating the shell thread list.
+    const accepted = () => ticket === undefined || identity?.verificationAccepted(ticket) === true;
     try {
       const rows = await client.list();
-      if (!disposed && generation === reviewGeneration) {
+      if (!disposed && generation === reviewGeneration && accepted()) {
         comments = rows;
         commentsFailed = false;
       }
     } catch (cause) {
-      if (!disposed && generation === reviewGeneration) {
+      if (!disposed && generation === reviewGeneration && accepted()) {
         commentError = commentsLoadError(cause);
         commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
         commentsFailed = true;
@@ -448,7 +453,7 @@
       // or frame payload survives a rejected established target (M2).
       onTokenRejected: () => { identity?.onServerReject(); teardownIdentityUI(); },
     });
-    await reloadComments();
+    await reloadComments(ticket);
     if (!disposed && identity.verificationAccepted(ticket) && !commentsFailed) {
       identity.verificationResolved(true);
       anchorSource = pendingSource;
@@ -666,6 +671,13 @@
             autofocus trapFocus
             onSubmit={context.submit} onCancel={context.cancel} />
         {/snippet}
+        <!-- NAMED DEVIATION, class (iii) (r1 either/or, recorded here in tracked
+             code): payloads the layer itself posts on standing establishment
+             between effects ride the DS host's autonomous posts, bounded by
+             §3.6(iii) — at most a mis-highlight in the same realm, no server
+             state change. Mutations, reads, picks and the composer stay gated
+             on anchorSource (canWrite/canLifecycle) through every
+             de-establishment, so only that bounded window rides autonomous. -->
         <CommentLayer class="reader-review" mode={reviewMode} {frame} {anchorSource} {comments}
           target={{ kind: 'artifact', id: gate.artifactId ?? artifactId ?? '' }} artifactVersion={gate.releaseId}
           {currentUser}

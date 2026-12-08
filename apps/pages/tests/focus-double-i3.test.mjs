@@ -88,6 +88,29 @@ test('hello binds a differing buffered origin by discard: only the unbound initi
     'the mismatched buffered value never elicits');
 });
 
+test('hello before deferred init: the drain answers once and init adds no trailing unbound READY (RULING 4)', () => {
+  const r = realm('loading');
+  r.deliver(challenge('c1'));
+  r.deliver(hello);
+  r.fireInit();
+  const readys = r.readys();
+  assert.equal(readys.length, 2, 'unbound initial at hello, then the elicited bound READY, nothing after init');
+  assert.ok(!('challenge' in readys[0].msg), 'the initial READY carries no challenge');
+  assert.equal(readys[1].msg.challenge, 'c1');
+  assert.equal(readys[1].msg.nonce, 'n'.repeat(20));
+});
+
+test('a pre-hello restoration announcement is delivered to the held challenge origin, unbound', () => {
+  const r = realm();
+  r.deliver(challenge('c1')); // post-init pre-hello: stored, challengeOrigin = SHELL
+  assert.equal(r.readys().length, 1);
+  r.pageshow();
+  assert.equal(r.readys().length, 2, 'the announcement is not dropped by its own clearing');
+  const announcement = r.readys().at(-1);
+  assert.ok(!('challenge' in announcement.msg) && !('docToken' in announcement.msg), 'unbound by construction');
+  assert.equal(announcement.target, SHELL, 'delivered to the held origin');
+});
+
 test('persisted pageshow announces once, unbound, and silences arming until a fresh CHALLENGE (RULING 3)', () => {
   const r = realm();
   r.deliver(challenge('c1'));
