@@ -228,7 +228,10 @@ test('W-LST-1 listings through the mount confine to the URL page', { skip: !proc
   assert.equal(p2.nextCursor, null);
   const ownComments = await call(`${mount}/threads/${threadId}/comments`, { headers });
   assert.equal(ownComments.status, 200, ownComments.body);
-  assert.deepEqual((JSON.parse(ownComments.body) as { records: Array<{ body: { text: string } }> }).records.map((r) => r.body.text), ['own-comment']);
+  const ownListing = JSON.parse(ownComments.body) as { records: Array<{ body: { text: string } }>; states?: unknown[] };
+  assert.deepEqual(ownListing.records.map((r) => r.body.text), ['own-comment']);
+  assert.ok(Array.isArray(ownListing.states) && ownListing.states.length === ownListing.records.length);
+  assert.equal((await call(`${mount}/threads/${threadId}/comments?limit=1&cursor=comments-chain-v1:${'0'.repeat(64)}`, { headers })).status, 400);
   const siblingComments = await call(`${mount}/threads/${siblingThreadId}/comments`, { headers });
   assert.equal(siblingComments.status, 403, siblingComments.body);
   assert.ok(!siblingComments.body.includes('sibling-secret-body'));
@@ -242,4 +245,79 @@ test('W-LST-1 listings through the mount confine to the URL page', { skip: !proc
   assert.equal((await call(`${mount}/annotations/${artifactId}${query(resource)}`, { headers })).status, 400);
   assert.equal((await call(`${mount}/threads/${threadId}?limit=1&cursor=c`, { headers })).status, 400);
   assert.equal((await call(`${mount}/threads/${threadId}/revisions${query(resource)}`, { headers })).status, 400);
+});
+
+// cluster-mesh 0.30 shapes: chronological listing, aligned states, refused pre-0.30 cursors.
+const w030 = () => {
+  const resource = { scope, namespace: 'artifacts', kind: 'artifact', id: id(1) };
+  const anchor = (surfaceKey: string) => ({
+    anchor: { kind: 'ui', resource, source: { variant: 'observed', sourceVersion: id(9), evidence: 'reader-consent' }, surfaceKey, renderVersion: id(9) },
+    frame: { width: 800, height: 600, digest: 'd' }, shape: { kind: 'box', x: 0, y: 0, width: 1, height: 1 }, shapeId: 'pick',
+  });
+  return {
+    resource,
+    annotation: head('annotation-revision', { annotationId: id(3), secondary: [], visualAnchors: [anchor('s3')] }) as unknown as CommentsHead,
+    thread: head('thread-structure-revision', { threadId: id(3), annotationId: id(3) }) as unknown as CommentsHead,
+    comment: (n: number, extra: Record<string, unknown> = {}) =>
+      head('comment-revision', { threadId: id(3), commentId: id(n), body: { text: `c${n}`, codec: {} }, ...extra }) as unknown as CommentsHead,
+  };
+};
+
+test('W-030 a refused pre-0.30 cursor restarts the listing from page 1 exactly once', async () => {
+  const { resource, annotation, thread, comment } = w030();
+  const refusal = () => Object.assign(new Error('refused'), { status: 400, code: 'invalid-request' });
+  const reads: string[] = [];
+  let first = true;
+  const read = async (list: { kind: string; threadId?: string }, cursor: string | null) => {
+    reads.push(`${list.kind}:${list.threadId ?? ''}:${cursor ?? ''}`);
+    if (list.kind === 'by-resource') return { records: [annotation, thread], nextCursor: null };
+    if (cursor === 'comments-chain-v1:old') throw refusal();
+    if (cursor === null && first) { first = false; return { records: [comment(4)], nextCursor: 'comments-chain-v1:old' }; }
+    return { records: [comment(5)], nextCursor: null };
+  };
+  const threads = await fetchThreads(read, { scope, pageId: resource.id, releaseId: id(9) });
+  assert.deepEqual(reads, ['by-resource::', `by-thread:${id(3)}:`, `by-thread:${id(3)}:comments-chain-v1:old`, `by-thread:${id(3)}:`]);
+  assert.deepEqual(threads[0].rows.map((row) => row.text), ['c5']);
+  const refusing: string[] = [];
+  const alwaysRefuse = async (list: { kind: string }, cursor: string | null) => {
+    refusing.push(`${list.kind}:${cursor ?? ''}`);
+    if (list.kind === 'by-resource') return { records: [annotation, thread], nextCursor: null };
+    if (cursor === null) return { records: [comment(4)], nextCursor: 'old' };
+    throw refusal();
+  };
+  await assert.rejects(fetchThreads(alwaysRefuse, { scope, pageId: resource.id, releaseId: id(9) }),
+    (error: unknown) => (error as { status?: unknown }).status === 400);
+  assert.deepEqual(refusing, ['by-resource:', 'by-thread:', 'by-thread:old', 'by-thread:', 'by-thread:old']);
+});
+
+test('W-030 reader prefers the 0.30 listing states and follows their createdAt order', async () => {
+  const g = globalThis as unknown as { localStorage?: unknown; fetch?: unknown };
+  g.localStorage ??= { getItem: () => null, setItem: () => {} };
+  const { resource, annotation, thread, comment } = w030();
+  const registered = (principal: string) => ({ provenance: { registration: { principal, registeredAt: 999 } } });
+  const older = comment(4, registered('principal-b'));
+  const newer = comment(5, registered('principal-a'));
+  let withStates = true;
+  g.fetch = async (input: unknown) => {
+    const url = String(input);
+    const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+    if (url.includes('/threads/by-resource')) return json({ records: [annotation, thread], nextCursor: null });
+    if (url.includes('/comments?')) return json(withStates
+      ? { records: [older, newer], states: [{ author: 'author-b', createdAt: 100, editedAt: null }, { author: 'author-a', createdAt: 200, editedAt: 300 }], nextCursor: null }
+      : { records: [older, newer], nextCursor: null });
+    if (url.includes('/lifecycle')) return json({ records: [], nextCursor: null });
+    if (url.includes('/labels')) return json({});
+    return json({ code: 'not_found' }, 404);
+  };
+  const mod = await import('../shell/svelte/src/reader-comments.ts');
+  const context: Parameters<typeof mod.openReaderComments>[2] = {
+    scope, resource, principal: 'viewer', canComment: false, releaseId: id(9), bodyCodec: BODY_CODEC, attribution: ATTRIBUTION, lifecycle: true,
+  };
+  const rows = await mod.openReaderComments(page.id, id(9), context).list();
+  assert.deepEqual(rows.map((row) => row.createdAt), [new Date(100).toISOString(), new Date(200).toISOString()]);
+  assert.deepEqual(rows.map((row) => row.author.id), ['author-b', 'author-a']);
+  withStates = false;
+  const legacy = await mod.openReaderComments(page.id, id(9), context).list();
+  assert.deepEqual(legacy.map((row) => [row.createdAt, row.author.id]),
+    [[new Date(999).toISOString(), 'principal-b'], [new Date(999).toISOString(), 'principal-a']]);
 });
