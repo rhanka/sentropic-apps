@@ -168,9 +168,9 @@
             {/if}
             {#if page}
               {#if canShareAction && !narrowHeader}
-                <button type="button" class="st-appHeader__control share-button" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
+                <Button variant="secondary" size="sm" icon="link" class="share-button" aria-haspopup="dialog" onclick={() => { sharingOpen = true; }}>
                   {shareLabel}
-                </button>
+                </Button>
               {/if}
               <OverflowMenu items={actions} dense triggerLabel={$translate('Actions de la page', 'Page actions')} />
             {/if}
