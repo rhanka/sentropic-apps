@@ -289,3 +289,35 @@ test('W-030 a refused pre-0.30 cursor restarts the listing from page 1 exactly o
     (error: unknown) => (error as { status?: unknown }).status === 400);
   assert.deepEqual(refusing, ['by-resource:', 'by-thread:', 'by-thread:old', 'by-thread:', 'by-thread:old']);
 });
+
+test('W-030 reader prefers the 0.30 listing states and follows their createdAt order', async () => {
+  const g = globalThis as unknown as { localStorage?: unknown; fetch?: unknown };
+  g.localStorage ??= { getItem: () => null, setItem: () => {} };
+  const { resource, annotation, thread, comment } = w030();
+  const registered = (principal: string) => ({ provenance: { registration: { principal, registeredAt: 999 } } });
+  const older = comment(4, registered('principal-b'));
+  const newer = comment(5, registered('principal-a'));
+  let withStates = true;
+  g.fetch = async (input: unknown) => {
+    const url = String(input);
+    const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+    if (url.includes('/threads/by-resource')) return json({ records: [annotation, thread], nextCursor: null });
+    if (url.includes('/comments?')) return json(withStates
+      ? { records: [older, newer], states: [{ author: 'author-b', createdAt: 100, editedAt: null }, { author: 'author-a', createdAt: 200, editedAt: 300 }], nextCursor: null }
+      : { records: [older, newer], nextCursor: null });
+    if (url.includes('/lifecycle')) return json({ records: [], nextCursor: null });
+    if (url.includes('/labels')) return json({});
+    return json({ code: 'not_found' }, 404);
+  };
+  const mod = await import('../shell/svelte/src/reader-comments.ts');
+  const context: Parameters<typeof mod.openReaderComments>[2] = {
+    scope, resource, principal: 'viewer', canComment: false, releaseId: id(9), bodyCodec: BODY_CODEC, attribution: ATTRIBUTION, lifecycle: true,
+  };
+  const rows = await mod.openReaderComments(page.id, id(9), context).list();
+  assert.deepEqual(rows.map((row) => row.createdAt), [new Date(100).toISOString(), new Date(200).toISOString()]);
+  assert.deepEqual(rows.map((row) => row.author.id), ['author-b', 'author-a']);
+  withStates = false;
+  const legacy = await mod.openReaderComments(page.id, id(9), context).list();
+  assert.deepEqual(legacy.map((row) => [row.createdAt, row.author.id]),
+    [[new Date(999).toISOString(), 'principal-b'], [new Date(999).toISOString(), 'principal-a']]);
+});
