@@ -28,24 +28,35 @@ export interface CommentsContext {
 }
 
 export class CommentsRequestError extends Error {
-  constructor(readonly status: number, readonly code?: string) {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(status: number, code?: string) {
     super(`Comments request failed (${status}).`);
+    this.status = status;
+    this.code = code;
   }
 }
 
 // Transport failure: the fetch promise itself rejected (network or abort/timeout only).
 // Only such a rejection is wrapped, so a TypeError from our own code stays raw.
 export class CommentsTransportError extends Error {
-  constructor(readonly cause: unknown) {
+  readonly cause: unknown;
+
+  constructor(cause: unknown) {
     super('Comments request failed in transport.');
+    this.cause = cause;
   }
 }
 
 // Invalid payload: a 2xx answer whose body is not usable JSON or not the expected
 // shape — distinct from every HTTP status, never a synthetic 503.
 export class CommentsPayloadError extends Error {
-  constructor(readonly cause?: unknown) {
+  readonly cause?: unknown;
+
+  constructor(cause?: unknown) {
     super('Comments response payload is malformed.');
+    this.cause = cause;
   }
 }
 
