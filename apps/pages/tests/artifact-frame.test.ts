@@ -54,7 +54,14 @@ async function openReviewPage(t: TestContext, inlineScript = '', head = '', relo
     if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
     if (pathname === '/reader-gate') return route.fulfill({ json: { releaseId, targetOrigin: raw, consentRequired: false, commentsEnabled: true } });
     if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
-    if (pathname.endsWith('/context')) return route.fulfill({ json: { releaseId, principal: 'camille', canComment: true } });
+    // Same envelope the server's /context route returns (the polish probe
+    // below serves the same shape): the client validates it field by field.
+    if (pathname.endsWith('/context')) return route.fulfill({ json: {
+      scope: polishScope, resource: { scope: polishScope, namespace: 'artifacts', kind: 'artifact', id },
+      releaseId, principal: 'camille', canComment: true, lifecycle: true,
+      bodyCodec: { format: 'plain', codecId: 'plain-v1', specDigest: 'd95074f7f1d985e67088a49cc60808997bbc8b54c430ed2f25c43448f43f7fa5', extensions: [] },
+      attribution: { variant: 'human', assertionClass: 'self-declared', evidence: 'user-account' },
+    } });
     if (origin === raw && pathname === '/_reader/bridge') {
       bridgeLoads += 1;
       return route.fulfill({ contentType: 'text/html', body: `<script>

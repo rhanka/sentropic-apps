@@ -89,6 +89,25 @@ function bodyReadError(cause: unknown): Error {
   return cause instanceof SyntaxError ? new CommentsPayloadError(cause) : new CommentsTransportError(cause);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const isScope = (value: unknown): value is CommentsScope =>
+  isRecord(value) && typeof value.tenantId === 'string' && typeof value.workspaceId === 'string';
+
+// Envelope check before accepting a context response: no type-cast without a
+// shape check, otherwise a broken 200 silently becomes a raw TypeError later.
+function parseCommentsContext(body: unknown): CommentsContext {
+  if (!isRecord(body) || !isScope(body.scope) || !isRecord(body.resource) || !isScope(body.resource.scope)
+    || typeof body.resource.namespace !== 'string' || typeof body.resource.kind !== 'string' || typeof body.resource.id !== 'string'
+    || typeof body.principal !== 'string' || typeof body.canComment !== 'boolean' || typeof body.releaseId !== 'string'
+    || !isRecord(body.bodyCodec) || typeof body.bodyCodec.format !== 'string' || typeof body.bodyCodec.codecId !== 'string'
+    || typeof body.bodyCodec.specDigest !== 'string' || !Array.isArray(body.bodyCodec.extensions)
+    || !isRecord(body.attribution) || typeof body.lifecycle !== 'boolean') throw new CommentsPayloadError();
+  return body as unknown as CommentsContext;
+}
+
 export async function fetchCommentsContext(pageId: string, releaseId: string): Promise<CommentsContext> {
   // Request preparation (URL encoding, headers) runs outside the transport
   // try/catch: a local encoding error is definitive, never transient.
@@ -104,7 +123,7 @@ export async function fetchCommentsContext(pageId: string, releaseId: string): P
   }
   let body: unknown;
   try { body = await response.json(); } catch (cause) { throw bodyReadError(cause); }
-  return body as CommentsContext;
+  return parseCommentsContext(body);
 }
 
 export function openReaderComments(pageId: string, releaseId: string, context: CommentsContext): ReaderComments {
@@ -176,16 +195,20 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
       const params = new URLSearchParams({ limit: '100' });
       if (cursor) params.set('cursor', cursor);
       const page = await expectOk<ListingPage>(await request(`/threads/${encodeURIComponent(threadId)}/lifecycle?${params}`));
-      if (!page || !Array.isArray(page.records)) throw new CommentsRequestError(503);
+      if (!page || !Array.isArray(page.records)) throw new CommentsPayloadError();
       for (const record of page.records) {
         if (!record || record.kind !== 'lifecycle-event') continue;
         if (typeof record.hash === 'string' && record.hash.length > 0) head = record.hash;
         if (record.action === 'archive' || record.action === 'tombstone') closed = true;
         else if (record.action === 'restore') closed = false;
       }
-      if (page.nextCursor === null || typeof page.nextCursor !== 'string' || seen.has(page.nextCursor)) break;
-      seen.add(page.nextCursor);
-      cursor = page.nextCursor;
+      const next: unknown = page.nextCursor;
+      if (next === null) break;
+      // An invalid or looping cursor is a payload error, never a silent stop:
+      // stopping early could report a closed thread as open.
+      if (typeof next !== 'string' || next.length === 0 || seen.has(next)) throw new CommentsPayloadError();
+      seen.add(next);
+      cursor = next;
     }
     return { closed, head };
   }
@@ -203,6 +226,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
         ? `/threads/by-resource?namespace=${encodeURIComponent(resource.namespace)}&kind=${encodeURIComponent(resource.kind)}&id=${encodeURIComponent(resource.id)}&${params}`
         : `/threads/${encodeURIComponent(entry.threadId)}/comments?${params}`;
       const page = await expectOk<ListingPage>(await request(tail));
+      if (!page || !Array.isArray(page.records)) throw new CommentsPayloadError();
       for (const record of page.records) {
         if (!record || record.kind !== 'comment-revision') continue;
         const registration = record.provenance?.registration;
@@ -235,7 +259,9 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
       const response = await request(`/labels?${query}`);
       if (response.ok) {
         try {
-          labelCache = { ...labelCache, ...(await response.json() as Record<string, string>) };
+          const body: unknown = await response.json();
+          // A non-object labels body keeps the last good names (PR #53 MINOR 5).
+          if (isRecord(body)) labelCache = { ...labelCache, ...(body as Record<string, string>) };
         } catch (cause) { throw bodyReadError(cause); }
       }
     }
