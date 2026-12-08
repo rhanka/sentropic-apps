@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { WebSocket } from 'ws';
 import { AuditHttpSink } from '../src/audit/http-sink.ts';
-import { AuditPgSink } from '../src/audit/pg-sink.ts';
+import { AuditPgSink, auditReadinessProbeSql } from '../src/audit/pg-sink.ts';
 import type { BrokerReceipt } from '../src/audit/broker.ts';
 import {
   buildContentSecurityPolicy,
@@ -217,7 +217,14 @@ test('should fail /readyz and /startupz 503 when auth backends are placeholders 
   });
   const makePgAudit = () => new AuditPgSink<BrokerReceipt>({
     now: () => clock.now(),
-    pool: { query: (async () => ({ rows: [{ '?column?': 1 }], rowCount: 1 })) as never },
+    pool: {
+      query: (async (sql: string) => {
+        // PR 46 readiness proves append capability: the privilege probe must
+        // answer a real boolean column, not a bare `select 1` row.
+        if (sql === auditReadinessProbeSql) return { rows: [{ has_table_privilege: true }], rowCount: 1 };
+        return { rows: [{ '?column?': 1 }], rowCount: 1 };
+      }) as never,
+    },
   });
   const makeJtiStore = () => new PgStepUpJtiStore({
     now: () => clock.now(),
@@ -278,8 +285,9 @@ test('should boot dual listeners with AuditPgSink fail-closed, strict UI CSP, po
   const auditSink = new AuditPgSink<BrokerReceipt>({
     now: () => clock.now(),
     pool: {
-      query: (async () => {
+      query: (async (sql: string) => {
         if (!auditHealthy) throw new Error('audit unreachable');
+        if (sql === auditReadinessProbeSql) return { rows: [{ has_table_privilege: true }], rowCount: 1 };
         return { rows: [{ '?column?': 1 }], rowCount: 1 };
       }) as never,
     },
@@ -375,7 +383,12 @@ test('should fail closed on real /trunk/v1 and /ws/v1 dials past REMOTE_V1_EXPIR
   });
   const auditSink = new AuditPgSink<BrokerReceipt>({
     now: () => clock.now(),
-    pool: { query: (async () => ({ rows: [{ '?column?': 1 }], rowCount: 1 })) as never },
+    pool: {
+      query: (async (sql: string) => {
+        if (sql === auditReadinessProbeSql) return { rows: [{ has_table_privilege: true }], rowCount: 1 };
+        return { rows: [{ '?column?': 1 }], rowCount: 1 };
+      }) as never,
+    },
   });
   const jtiStore = new PgStepUpJtiStore({
     now: () => clock.now(),
@@ -406,10 +419,15 @@ test('should fail closed on real /trunk/v1 and /ws/v1 dials past REMOTE_V1_EXPIR
   assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 503);
   const trunkWs = new WebSocket(`ws://127.0.0.1:${ports.publicPort}/trunk/v1`);
   t.after(() => trunkWs.terminate());
-  const trunkCloseCode = await new Promise<number>((resolve) => {
-    trunkWs.once('close', (code) => resolve(code));
-    trunkWs.on('error', () => undefined);
-  });
+  // Bounded: a missing refusal must fail the test (t.after then stops the
+  // runtime), never leave node --test waiting forever.
+  const trunkCloseCode = await Promise.race([
+    new Promise<number>((resolve) => {
+      trunkWs.once('close', (code) => resolve(code));
+      trunkWs.on('error', () => undefined);
+    }),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timed out waiting for trunk close')), 5_000)),
+  ]);
   assert.equal(trunkCloseCode, 1008);
   assert.equal(runtime.trunk.activeLinkCount(), 0);
 });
@@ -430,6 +448,12 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
     now: () => clock.now(),
     pool: {
       query: (async (sql: string) => {
+        // PR 46 readiness proves append capability: the privilege probe must
+        // answer a real boolean column. In hang/down mode the probe reads
+        // not-ready, exactly like a stalled or revoked backend.
+        if (sql === auditReadinessProbeSql) {
+          return { rows: [{ has_table_privilege: auditMode === 'ok' }], rowCount: 1 };
+        }
         if (auditMode === 'down') throw new Error('pg audit down');
         if (auditMode === 'hang') {
           if (sql.includes('insert into audit.events')) return new Promise(() => {});
@@ -505,54 +529,74 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
   // Populate AuditPgSink's 10 s readiness cache with `true`.
   assert.equal((await fetch(`http://127.0.0.1:${ports.healthPort}/readyz`)).status, 200);
 
-  // Connect trunk & complete handshake.
-  const trunkWs = new WebSocket(`ws://127.0.0.1:${ports.publicPort}/trunk/v1`);
-  t.after(() => trunkWs.terminate());
-  const decoder = new FrameDecoder();
-  const trunkReceived: Record<string, unknown>[] = [];
-  const trunkWaiters: ((rec: Record<string, unknown>) => void)[] = [];
-  let trunkSeq = 0;
-  const sendTrunk = (rec: Record<string, unknown>) =>
-    trunkWs.send(encodeRecord({ v: 1, s: ++trunkSeq, ...rec }, 32_768), { binary: true });
-  const waitTrunk = (pred: (rec: Record<string, unknown>) => boolean) => {
-    const hit = trunkReceived.find(pred);
-    if (hit) return Promise.resolve(hit);
-    return new Promise<Record<string, unknown>>((resolve) => {
-      const check = (rec: Record<string, unknown>) => {
-        if (pred(rec)) resolve(rec);
-        else trunkWaiters.push(check);
-      };
-      trunkWaiters.push(check);
+  // A missing forward must fail the test, never hang the suite: every wait is
+  // bounded, so a regression surfaces as an assertion failure (t.after then
+  // stops the runtime) instead of a pending promise that keeps node --test
+  // alive forever.
+  const withDeadline = <T>(p: Promise<T>, what: string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), 5_000);
     });
+    return Promise.race([p, expired]).finally(() => clearTimeout(timer));
   };
-  trunkWs.on('message', (data) => {
-    for (const rec of decoder.push(new Uint8Array(data as Buffer))) {
-      trunkReceived.push(rec);
-      trunkWaiters.shift()?.(rec);
-    }
-  });
-  const hello = await waitTrunk((r) => r.t === 'hello');
-  const authPayload = {
-    nonce: hello.nonce,
-    meshId: hello.meshId,
-    endpoint: hello.endpoint,
-    tenantId: hello.tenantId,
-    serverTime: hello.serverTime,
-    nodeId: 'ws-1',
-    enrolmentRef: 'remote-pinned-node',
-    protocolVersions: [1, 2],
-    clientTime: hello.serverTime,
+
+  // Connect a trunk and complete the r4 §4.3.9 handshake. The audit fence
+  // closes every trunk link on the audit-unavailable transition, so the M8
+  // re-acquire at the end of this test runs over a reconnected trunk.
+  const openTrunk = async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${ports.publicPort}/trunk/v1`);
+    t.after(() => ws.terminate());
+    const decoder = new FrameDecoder();
+    const received: Record<string, unknown>[] = [];
+    const waiters: ((rec: Record<string, unknown>) => void)[] = [];
+    let seq = 0;
+    const send = (rec: Record<string, unknown>) =>
+      ws.send(encodeRecord({ v: 1, s: ++seq, ...rec }, 32_768), { binary: true });
+    const wait = (pred: (rec: Record<string, unknown>) => boolean) => {
+      const hit = received.find(pred);
+      if (hit) return Promise.resolve(hit);
+      return withDeadline(new Promise<Record<string, unknown>>((resolve) => {
+        const check = (rec: Record<string, unknown>) => {
+          if (pred(rec)) resolve(rec);
+          else waiters.push(check);
+        };
+        waiters.push(check);
+      }), 'trunk frame');
+    };
+    ws.on('message', (data) => {
+      for (const rec of decoder.push(new Uint8Array(data as Buffer))) {
+        received.push(rec);
+        waiters.shift()?.(rec);
+      }
+    });
+    const hello = await wait((r) => r.t === 'hello');
+    const authPayload = {
+      nonce: hello.nonce,
+      meshId: hello.meshId,
+      endpoint: hello.endpoint,
+      tenantId: hello.tenantId,
+      serverTime: hello.serverTime,
+      nodeId: 'ws-1',
+      enrolmentRef: 'remote-pinned-node',
+      protocolVersions: [1, 2],
+      clientTime: hello.serverTime,
+    };
+    send({
+      // r4 §4.3.9: the trunk must negotiate protocol revision 2 (authority support).
+      t: 'auth', ch: 0, nodeId: 'ws-1', enrolmentRef: 'remote-pinned-node', protocolVersions: [1, 2],
+      clientTime: hello.serverTime, signature: sign(null, canonicalBytes(authPayload), ed25519.privateKey).toString('base64'),
+    });
+    const stateBegin = await wait((r) => r.t === 'state.begin');
+    await wait((r) => r.t === 'state.end');
+    const sha = createHash('sha256').update(canonicalBytes(stateBegin)).digest('hex');
+    send({ t: 'state.applied', ch: 0, syncGeneration: 1, stateRevision: 0, imageSha256: sha });
+    await wait((r) => r.t === 'state.active');
+    return { ws, send, wait, received };
   };
-  sendTrunk({
-    // r4 §4.3.9: the trunk must negotiate protocol revision 2 (authority support).
-    t: 'auth', ch: 0, nodeId: 'ws-1', enrolmentRef: 'remote-pinned-node', protocolVersions: [1, 2],
-    clientTime: hello.serverTime, signature: sign(null, canonicalBytes(authPayload), ed25519.privateKey).toString('base64'),
-  });
-  const stateBegin = await waitTrunk((r) => r.t === 'state.begin');
-  await waitTrunk((r) => r.t === 'state.end');
-  const sha = createHash('sha256').update(canonicalBytes(stateBegin)).digest('hex');
-  sendTrunk({ t: 'state.applied', ch: 0, syncGeneration: 1, stateRevision: 0, imageSha256: sha });
-  await waitTrunk((r) => r.t === 'state.active');
+  const trunk = await openTrunk();
+  const sendTrunk = trunk.send;
+  const waitTrunk = trunk.wait;
 
   // Connect browser, open terminal, acquire control with step-up.
   const browserWs = new WebSocket(`ws://127.0.0.1:${ports.publicPort}/ws/v1`, { headers: { origin, cookie } });
@@ -565,20 +609,20 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
   const waitBrowser = (pred: (rec: Record<string, unknown>) => boolean) => {
     const hit = browserReceived.find(pred);
     if (hit) return Promise.resolve(hit);
-    return new Promise<Record<string, unknown>>((resolve) => {
+    return withDeadline(new Promise<Record<string, unknown>>((resolve) => {
       const check = (rec: Record<string, unknown>) => {
         if (pred(rec)) resolve(rec);
         else browserWaiters.push(check);
       };
       browserWaiters.push(check);
-    });
+    }), 'browser frame');
   };
   browserWs.on('message', (data) => {
     const rec = JSON.parse(String(data)) as Record<string, unknown>;
     browserReceived.push(rec);
     browserWaiters.shift()?.(rec);
   });
-  await new Promise<void>((resolve) => browserWs.once('open', resolve));
+  await withDeadline(new Promise<void>((resolve) => browserWs.once('open', resolve)), 'browser socket open');
   await waitTrunk((r) => r.t === 'watch.start');
   await waitTrunk((r) => r.t === 'credit' && r.ch === 1);
   sendBrowser({ t: 'credit', ch: 1, receivedThroughSeq: 0, receivedThroughBytes: 0, sendLimitSeq: 8, sendLimitBytes: 131_072 });
@@ -653,9 +697,19 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
   const controlUp = await (await fetch(`http://127.0.0.1:${ports.healthPort}/healthz/control`)).json() as { audit: boolean };
   assert.equal(controlUp.audit, true);
   // r4 §4.3.5 / §4.3.8 M8: the transition into audit-unavailable invalidated the
-  // connection grant, and audit recovery does NOT restore it. A re-acquire now
-  // mints a FRESH ceremony (new challenge) and forwards nothing to the trunk.
-  const forwardedBefore = trunkReceived.filter((r) => r.t === 'term.ctl' && r.action === 'acquire').length;
+  // connection grant, and audit recovery does NOT restore it. The saturation
+  // fence also closed the trunk link and unmapped the browser channel, so the
+  // workstation reconnects (the re-admitted link re-opens the terminal
+  // mapping) before the re-acquire mints a FRESH ceremony (new challenge) and
+  // forwards nothing to the trunk.
+  const trunk2 = await openTrunk();
+  const reopen = await trunk2.wait((r) => r.t === 'term.open');
+  trunk2.send({
+    t: 'term.opened', ch: reopen.ch as number, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    status: 'running', latestSeq: 0, gap: false, modePrefix: '', controllerEpoch: 0, holderKind: 'none', size: { cols: 80, rows: 24 },
+  });
+  await waitBrowser((r) => r.t === 'term.opened' && browserReceived.filter((x) => x.t === 'term.opened').length >= 2);
+
   sendBrowser({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
   const fresh = await waitBrowser((r) =>
     r.t === 'term.ctl.state' && r.state === 'refused-step-up-required' &&
@@ -663,8 +717,8 @@ test('should flip /readyz to 503 immediately on write-ahead audit outage and rec
   assert.ok(fresh.acquireChallengeId, 'a fresh ceremony is issued, the spent grant is not resurrected');
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(
-    trunkReceived.filter((r) => r.t === 'term.ctl' && r.action === 'acquire').length,
-    forwardedBefore,
+    trunk2.received.filter((r) => r.t === 'term.ctl' && r.action === 'acquire').length,
+    0,
     'zero new acquire forwarded after the audit-unavailable transition',
   );
 });
@@ -674,6 +728,7 @@ test('r4 §3.5 D6: /healthz/control carries the full r4 control-plane fields (de
   clock.advance(nowMs);
   const okPool = {
     query: (async (sql: string) => {
+      if (sql === auditReadinessProbeSql) return { rows: [{ has_table_privilege: true }], rowCount: 1 };
       if (sql === stepUpJtiSchemaCheckSql) return { rows: [{ exists: true }], rowCount: 1 };
       return { rows: [{ '?column?': 1 }], rowCount: 1 };
     }) as never,
