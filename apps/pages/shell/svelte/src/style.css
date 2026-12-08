@@ -103,9 +103,9 @@ p { margin: 0; }
    the shell-wide 2.75rem touch target so it matches the 2.25rem header
    controls beside it. */
 .pages-chrome .st-appChrome__extraSelectors .st-button { min-height: 2.25rem; }
-/* Icon-first comments entry: the text label never wraps mid-word at any
+/* Icon-first header entries: the text label never wraps mid-word at any
    width (the shell body allows anywhere-wrapping). */
-.pages-chrome .st-appChrome__extraSelectors .comments-button {
+.pages-chrome .st-appChrome__extraSelectors :is(.comments-button, .share-button) {
   white-space: nowrap;
   overflow-wrap: normal;
 }
