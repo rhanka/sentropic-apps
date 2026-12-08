@@ -7,7 +7,7 @@
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
   import { controlReaderBridge } from './reader-bridge.ts';
-  import { CommentsRequestError, fetchCommentsContext, openReaderComments, type ReaderComments } from './reader-comments.ts';
+  import { CommentsRequestError, fetchCommentsContext, isTransientCommentsFailure, openReaderComments, type ReaderComments } from './reader-comments.ts';
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
@@ -41,8 +41,17 @@
   // Single-flight listing, owned per frame session: each session (its `close`)
   // gets its own flight and queue, so a stalled listing of release A never
   // blocks release B's first listing, and a queued relist dies with its session.
-  type ListingFlight = { inFlight: Promise<void> | undefined; queued: boolean; waiters: (() => void)[] };
+  type ListingFlight = { inFlight: Promise<void> | undefined; queued: boolean; queuedByRetry: number; waiters: (() => void)[] };
   const listingFlights = new Map<() => void, ListingFlight>();
+  // Bounded automatic retry after a transient failure (2 tries, ~2 s then ~8 s).
+  // The budget is per failure episode: a successful listing replenishes it.
+  const RETRY_DELAYS_MS = [2_000, 8_000];
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryAttempts = 0;
+  // Bumped on every terminal settlement and session reset: an armed timer (or a
+  // relist queued by it) carrying an older token is stale and ignored/cancelled.
+  let retryGeneration = 0;
+  let commentsRetrying = $state(false);
   // First-listing gate for review mode: the layer judges attachment against
   // the agent the moment it renders in review mode, so entering review before
   // the frame is bound (or before the first listing settled) misjudges every
@@ -71,7 +80,7 @@
   // leaves the loading name for the plain one.
   $effect(() => {
     let next: number | null | 'unavailable' = null;
-    if (commentsFailed) next = 'unavailable';
+    if (commentsRetrying) next = null; else if (commentsFailed) next = 'unavailable';
     else if (commentsSettled) {
       const seen = new Set<string>();
       for (const row of comments) {
@@ -137,6 +146,7 @@
       agentPresence.reset();
       listingFlights.clear();
       clearTimeout(renewal);
+      clearTimeout(retryTimer);
       window.removeEventListener('message', onMessage);
     };
   });
@@ -211,20 +221,24 @@
     commentsFailed = false;
     reviewMode = 'view';
     reviewGeneration += 1;
+    clearTimeout(retryTimer); retryAttempts = 0; retryGeneration += 1; commentsRetrying = false;
     agentPresence.reset();
   }
 
   // One listing in flight per frame session; a superseded session's result is
   // dropped, not written. The returned promise resolves once this request's
-  // listing has settled (a queued relist waits for its own run).
-  function reloadComments(close: () => void): Promise<void> {
+  // listing has settled (a queued relist waits for its own run). `retryToken`
+  // marks a relist queued by an armed automatic retry so a terminal settlement
+  // can drop it as stale.
+  function reloadComments(close: () => void, retryToken = 0): Promise<void> {
     if (disposed || stopReview !== close) return Promise.resolve();
     const client = commentsClient;
     if (!client) return Promise.resolve();
     let flight = listingFlights.get(close);
-    if (!flight) { flight = { inFlight: undefined, queued: false, waiters: [] }; listingFlights.set(close, flight); }
+    if (!flight) { flight = { inFlight: undefined, queued: false, queuedByRetry: 0, waiters: [] }; listingFlights.set(close, flight); }
     if (flight.inFlight) {
       flight.queued = true;
+      flight.queuedByRetry = retryToken;
       return new Promise<void>((resolve) => { flight.waiters.push(resolve); });
     }
     const run = async () => {
@@ -247,19 +261,38 @@
     flight.inFlight = listing.finally(() => {
       flight.inFlight = undefined;
       const queued = flight.queued;
+      const token = flight.queuedByRetry;
       const waiters = flight.waiters.splice(0);
-      flight.queued = false;
-      const next = queued && !disposed && stopReview === close ? reloadComments(close) : Promise.resolve();
+      flight.queued = false; flight.queuedByRetry = 0;
+      // A relist queued by an armed retry is dropped when a terminal outcome
+      // landed after it was queued (stale token) or the session ended.
+      const stale = token !== 0 && token !== retryGeneration;
+      const next = queued && !stale && !disposed && stopReview === close ? reloadComments(close, token) : Promise.resolve();
       for (const waiter of waiters) void next.then(waiter, waiter);
     });
     return listing;
   }
 
   // One settle per terminal outcome; the session is checked FIRST, before any
-  // mutation, with strict identity (no undefined exemption).
+  // mutation, with strict identity. Every terminal outcome cancels a pending
+  // retry and invalidates its token, so a queued automatic retry cannot survive
+  // settlement. Only a transient failure with budget left on a live session
+  // arms the next attempt; the budget resets on success (per failure episode).
   function settleComments(outcome: 'listed' | 'unavailable' | { cause: unknown }, session: (() => void) | undefined) {
     if (disposed || stopReview !== session) return;
+    retryGeneration += 1; // retries armed (or queued) with an older token are now stale
+    clearTimeout(retryTimer); retryTimer = undefined; commentsRetrying = false;
     commentsSettled = true; commentsFailed = outcome !== 'listed';
+    if (outcome === 'listed') retryAttempts = 0;
+    const cause = typeof outcome === 'object' ? outcome.cause : undefined;
+    if (cause === undefined || session === undefined || !isTransientCommentsFailure(cause) || retryAttempts >= RETRY_DELAYS_MS.length) return;
+    commentsRetrying = true;
+    const token = retryGeneration;
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      if (disposed || stopReview !== session || token !== retryGeneration) return; // stale timer: ignore
+      void (commentsClient ? reloadComments(session, token) : loadComments(session));
+    }, RETRY_DELAYS_MS[retryAttempts++]);
   }
 
   function commentsLoadError(cause: unknown): string {
@@ -431,6 +464,18 @@
       settleComments({ cause }, close);
     }
   }
+
+  // Panel open re-issues the pipeline once per opening (header loading meanwhile).
+  let panelWasOpen = false;
+  $effect(() => {
+    const open = panelOpen;
+    const close = open && !panelWasOpen && commentsFailed && !commentsRetrying && !disposed ? stopReview : undefined;
+    if (close) {
+      commentsFailed = commentsSettled = false;
+      if (commentsClient) reloadComments(close); else void loadComments(close);
+    }
+    panelWasOpen = open;
+  });
 
   async function load() {
     try {
