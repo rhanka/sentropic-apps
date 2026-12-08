@@ -262,6 +262,9 @@ async function openCommentsProbe(t: TestContext, options: {
   viewport?: { width: number; height: number };
   pageTitle?: string;
   canShare?: boolean;
+  // Serve an artifacts account, so the reader header opens the Versions
+  // dialog (ArtifactPublication) instead of the publish-only dialog.
+  artifacts?: boolean;
   // Number of distinct open threads the probe serves (default 1).
   openThreads?: number;
   // Extra delay before the by-resource listing answers, so a test can
@@ -341,7 +344,11 @@ async function openCommentsProbe(t: TestContext, options: {
       return route.fulfill({ json: { hash: 'lh9' } });
     }
     if (pathname.endsWith('/labels')) return route.fulfill({ json: { camille: 'Camille' } });
-    if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
+    if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true,
+      ...(options.artifacts ? { artifacts: true } : {}) } });
+    if (pathname === '/api/artifacts_list_versions') {
+      return route.fulfill({ json: { output: { currentReleaseId: id, versions: [], nextCursor: null } } });
+    }
     if (pathname === '/reader-gate') {
       return route.fulfill({ json: { releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled,
         ...(options.pageTitle ? { page: { title: options.pageTitle, author: 'Camille', createdAt: '2026-01-01', canDelete: false } } : {}),
@@ -772,4 +779,161 @@ test('the header keeps its no-wrap posture with the Share action visible', { tim
   await page.getByRole('button', { name: 'Actions de la page', exact: true }).click();
   assert.equal(await page.getByRole('menuitem', { name: 'Partager', exact: true }).count(), 0);
   await page.keyboard.press('Escape');
+});
+
+test('the Versions dialog returns focus to the page actions trigger', { timeout: 120_000 }, async (t) => {
+  // Same freeze as the Share dialog: the menu unmounts under the focused
+  // item on select, so the opener parks focus on the overflow trigger first.
+  const title = 'Page des versions';
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open',
+    pageTitle: title, canShare: true, artifacts: true });
+  await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' })
+    .waitFor({ timeout: 30_000 });
+  const dialog = page.getByRole('dialog', { name: 'Versions de la page' });
+  const trigger = page.getByRole('button', { name: 'Actions de la page', exact: true });
+  const close = async (escape: boolean) => {
+    await trigger.click();
+    await page.getByRole('menuitem', { name: 'Versions', exact: true }).click();
+    await dialog.waitFor({ timeout: 15_000 });
+    // While the version list loads the dialog is busy and dismissible=false,
+    // so wait for the settled publish form before closing either way.
+    await dialog.getByRole('button', { name: 'Publier la version', exact: true }).waitFor({ timeout: 15_000 });
+    if (escape) await page.keyboard.press('Escape');
+    else await dialog.getByRole('button', { name: 'Fermer', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+    // Never the document body: the parked trigger takes focus back.
+    assert.equal(await trigger.evaluate((element) => element === document.activeElement), true,
+      `focus did not return to the page actions trigger (${escape ? 'Escape' : 'close button'})`);
+  };
+  await page.setViewportSize({ width: 414, height: 640 });
+  await close(true);
+  await close(false);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await close(true);
+  await close(false);
+});
+
+test('the publish dialog returns focus to the page actions trigger', { timeout: 120_000 }, async (t) => {
+  // Non-artifacts accounts open the publish-only dialog from the same menu
+  // item, so it shares the focus parking above.
+  const title = 'Page à publier';
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open',
+    pageTitle: title, canShare: true });
+  await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' })
+    .waitFor({ timeout: 30_000 });
+  const dialog = page.getByRole('dialog', { name: 'Publier une nouvelle version' });
+  const trigger = page.getByRole('button', { name: 'Actions de la page', exact: true });
+  const close = async (escape: boolean) => {
+    await trigger.click();
+    await page.getByRole('menuitem', { name: 'Publier une nouvelle version', exact: true }).click();
+    await dialog.waitFor({ timeout: 15_000 });
+    if (escape) await page.keyboard.press('Escape');
+    else await dialog.getByRole('button', { name: 'Fermer', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+    assert.equal(await trigger.evaluate((element) => element === document.activeElement), true,
+      `focus did not return to the page actions trigger (${escape ? 'Escape' : 'close button'})`);
+  };
+  await page.setViewportSize({ width: 414, height: 640 });
+  await close(true);
+  await close(false);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await close(true);
+  await close(false);
+});
+
+// Home listing probe: the site shell at `/` for an approved account. The
+// route fallback serves the shell exactly like the reader probes.
+async function openPagesHomeProbe(t: TestContext, options: {
+  artifacts?: boolean;
+  admin?: boolean;
+  viewport?: { width: number; height: number };
+}) {
+  const browser = await chromium.launch(await browserOptions(t));
+  t.after(() => browser.close());
+  const page = await browser.newPage(options.viewport ? { viewport: options.viewport } : {});
+  if (options.viewport) await page.setViewportSize(options.viewport);
+  page.setDefaultTimeout(8000);
+  const shell = createShell(site, rawBase, 'v0');
+  const entry = { id: 'b0000000-0000-4000-8000-000000000003', title: 'Page de la liste', createdAt: '2026-01-01' };
+  await page.route('**/*', async (route) => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', email: 'camille@example.test', approved: true,
+      admin: options.admin ?? false, ...(options.artifacts ? { artifacts: true } : {}) } });
+    if (pathname === '/api/pages') return route.fulfill({ json: [entry] });
+    if (pathname === '/admin/pages') return route.fulfill({ json: [entry] });
+    if (pathname === '/api/artifacts_list') return route.fulfill({ json: [entry] });
+    if (pathname === '/api/artifacts_list_versions') {
+      return route.fulfill({ json: { output: { currentReleaseId: id, versions: [], nextCursor: null } } });
+    }
+    if (pathname === '/api/artifacts_list_access') return route.fulfill({ json: [] });
+    const response = await shell.render(pathname, id);
+    return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
+  });
+  await page.goto(site);
+  const card = page.getByRole('listitem').filter({ has: page.locator(`a[href="/p/${entry.id}"]`) });
+  await card.waitFor({ timeout: 15_000 });
+  return { page, card };
+}
+
+test('the home Versions dialog returns focus to its card button', { timeout: 120_000 }, async (t) => {
+  const { page, card } = await openPagesHomeProbe(t, { artifacts: true });
+  const dialog = page.getByRole('dialog', { name: 'Versions de la page' });
+  const button = card.getByRole('button', { name: 'Versions', exact: true });
+  const close = async (escape: boolean) => {
+    await button.click();
+    await dialog.waitFor({ timeout: 15_000 });
+    await dialog.getByRole('button', { name: 'Publier la version', exact: true }).waitFor({ timeout: 15_000 });
+    if (escape) await page.keyboard.press('Escape');
+    else await dialog.getByRole('button', { name: 'Fermer', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+    assert.equal(await button.evaluate((element) => element === document.activeElement), true,
+      `focus did not return to the Versions button (${escape ? 'Escape' : 'close button'})`);
+  };
+  await page.setViewportSize({ width: 414, height: 640 });
+  await close(true);
+  await close(false);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await close(true);
+  await close(false);
+});
+
+test('the home publish dialog returns focus to its card button', { timeout: 120_000 }, async (t) => {
+  const { page, card } = await openPagesHomeProbe(t, {});
+  const dialog = page.getByRole('dialog', { name: 'Publier une nouvelle version' });
+  const button = card.getByRole('button', { name: 'Publier une nouvelle version', exact: true });
+  const close = async (escape: boolean) => {
+    await button.click();
+    await dialog.waitFor({ timeout: 15_000 });
+    if (escape) await page.keyboard.press('Escape');
+    else await dialog.getByRole('button', { name: 'Fermer', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+    assert.equal(await button.evaluate((element) => element === document.activeElement), true,
+      `focus did not return to the publish button (${escape ? 'Escape' : 'close button'})`);
+  };
+  await page.setViewportSize({ width: 414, height: 640 });
+  await close(true);
+  await close(false);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await close(true);
+  await close(false);
+});
+
+test('the home manage-access dialog returns focus to its card button', { timeout: 120_000 }, async (t) => {
+  const { page, card } = await openPagesHomeProbe(t, { artifacts: true, admin: true });
+  const dialog = page.getByRole('dialog', { name: 'Gérer les accès à « Page de la liste »' });
+  const button = card.getByRole('button', { name: 'Gérer les accès', exact: true });
+  await page.getByRole('button', { name: 'Toutes les pages', exact: true }).click();
+  await button.waitFor({ timeout: 15_000 });
+  const close = async (escape: boolean) => {
+    await button.click();
+    await dialog.waitFor({ timeout: 15_000 });
+    if (escape) await page.keyboard.press('Escape');
+    else await dialog.getByRole('button', { name: 'Fermer', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+    assert.equal(await button.evaluate((element) => element === document.activeElement), true,
+      `focus did not return to the manage-access button (${escape ? 'Escape' : 'close button'})`);
+  };
+  await close(true);
+  await close(false);
 });
