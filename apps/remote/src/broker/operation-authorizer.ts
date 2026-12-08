@@ -92,9 +92,15 @@ interface PendingBatchItem {
   readonly resolve: (ok: boolean) => void;
 }
 
+/** Bounded `term.in` group-commit batch: at most 64 intents between flushes. */
+const maxBatchItems = 64;
+
 /**
  * Write-ahead durable audit gate with correlated `opId`s and 5 ms `term.in`
- * group-commit batching (S5 / Review #4).
+ * group-commit batching (S5 / Review #4). The batch is bounded: reaching
+ * `maxBatchItems` flushes immediately, and an already-full batch refuses the
+ * new intent (`false`, the mutation fails closed) instead of growing
+ * unbounded between flushes.
  */
 export class WriteAheadAuditGate {
   readonly #audit: BrokerAudit;
@@ -104,6 +110,7 @@ export class WriteAheadAuditGate {
   readonly #brokerIdentity?: () => BrokerIdentity | undefined;
   #batch: PendingBatchItem[] = [];
   #batchTimer: ReturnType<typeof setTimeout> | undefined;
+  #batchFlushInFlight = false;
   #healthy = true;
 
   constructor(options: WriteAheadAuditGateOptions) {
@@ -140,9 +147,31 @@ export class WriteAheadAuditGate {
     // can never override the claimed one.
     const intentMeta: BrokerReceiptMeta = { ...meta, ...this.#stamp(), phase: 'intent' };
     if (options.batch && this.#termInBatchMs > 0) {
+      // Bounded batch: at capacity, flush immediately so the array never
+      // grows unbounded between flushes; if a flush is already in flight
+      // and the batch is still full, refuse this intent (fail closed).
+      if (this.#batch.length >= maxBatchItems) {
+        if (this.#batchFlushInFlight) {
+          this.#recordHealth(false);
+          return false;
+        }
+        if (this.#batchTimer) {
+          clearTimeout(this.#batchTimer);
+          this.#batchTimer = undefined;
+        }
+        void this.#flushBatch();
+      }
       return new Promise<boolean>((resolve) => {
         this.#batch.push({ event, meta: intentMeta, resolve });
-        if (!this.#batchTimer) {
+        if (this.#batch.length >= maxBatchItems) {
+          if (this.#batchTimer) {
+            clearTimeout(this.#batchTimer);
+            this.#batchTimer = undefined;
+          }
+          void this.#flushBatch();
+          return;
+        }
+        if (!this.#batchTimer && !this.#batchFlushInFlight) {
           // The flush timer stays referenced: every queued `commitIntent`
           // promise settles only when it fires, so releasing it lets the
           // loop drain with callers still pending. `close()` clears it.
@@ -163,9 +192,10 @@ export class WriteAheadAuditGate {
     meta: BrokerReceiptMeta & { readonly outcome: 'applied' | 'refused' | 'uncertain' },
   ): void {
     this.#audit.record(event, 1, { ...meta, ...this.#stamp(), phase: 'outcome' });
-    // MAJOR-4: a shed outcome fences write control through the same
-    // transition as a failed intent — mutations stop instead of running
-    // without their outcomes.
+    // MAJOR-4: a saturated outcomes queue fences write control through the
+    // same transition as a failed intent — mutations stop instead of running
+    // without their outcomes. Outcomes are never shed; the fence at
+    // capacity is what stops new mutations.
     if (this.#audit.isSaturated()) this.#recordHealth(false);
   }
 
@@ -181,11 +211,23 @@ export class WriteAheadAuditGate {
   async #flushBatch(): Promise<void> {
     const items = this.#batch.splice(0);
     if (items.length === 0) return;
-    await Promise.all(items.map(async (item) => {
-      const ok = await this.#audit.recordDurable(item.event, item.meta, { timeoutMs: this.#timeoutMs });
-      this.#recordHealth(ok);
-      item.resolve(ok);
-    }));
+    this.#batchFlushInFlight = true;
+    try {
+      await Promise.all(items.map(async (item) => {
+        const ok = await this.#audit.recordDurable(item.event, item.meta, { timeoutMs: this.#timeoutMs });
+        this.#recordHealth(ok);
+        item.resolve(ok);
+      }));
+    } finally {
+      this.#batchFlushInFlight = false;
+      // A batch that filled while this flush ran starts its own timer.
+      if (this.#batch.length > 0 && !this.#batchTimer) {
+        this.#batchTimer = setTimeout(() => {
+          this.#batchTimer = undefined;
+          void this.#flushBatch();
+        }, this.#termInBatchMs);
+      }
+    }
   }
 
   #recordHealth(ok: boolean): void {

@@ -721,6 +721,10 @@ export class PgControlStateStore implements ControlStateStore {
    * one in-flight statement; the commit clears only the bindings the statement
    * carried, so a transition issued (or a flush that failed) during the await
    * stays pending and is retried instead of being reported persisted.
+   * A waiter whose in-flight statement failed retries immediately rather
+   * than after the scheduled backoff; N concurrent callers during an outage
+   * therefore drive up to N serialized immediate attempts before the timer
+   * path takes over — bounded by concurrent callers, fail-closed throughout.
    */
   async #flush(): Promise<boolean> {
     for (;;) {

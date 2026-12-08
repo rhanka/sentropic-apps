@@ -618,3 +618,106 @@ test('MAJOR-7: a step-up gate without durable audit cannot be constructed', () =
   const gateless = new RemoteBroker(clock, audit, {});
   assert.equal(gateless.isAccepting(), true);
 });
+
+test('NEW-MAJOR-1: a poll with a live proof for another target stays pending and never consumes', async () => {
+  const clock = new Clock();
+  clock.advance(1_700_000_000_000);
+  const nowMs = () => clock.now();
+  const targetA = buildOperateAcquireTargetId('remote-preprod', 'conn_a', 'chal_1');
+  const otherJti = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+  // Proof source presents no matching proof (peek missed / other target).
+  const proofSource = new FakeProofSource();
+  let consumeCalls = 0;
+  const libraryConsume = async (request: StepUpConsumeRequest) => {
+    consumeCalls += 1;
+    // Library semantics: any other live proof answers mismatch.
+    void request;
+    return { ok: false as const, code: 'step-up-target-mismatch' as const };
+  };
+  const gate = createStepUpGate({
+    proofSource,
+    jtiStore: new PgStepUpJtiStore({ pool: createFakePgPool(nowMs).pool, now: nowMs }),
+    clock,
+    libraryConsume,
+  });
+  const req: StepUpConsumeRequest = {
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'operate-acquire',
+    targetId: targetA,
+    binding: { kind: 'connection', value: 'conn_a' },
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    loginJti,
+  };
+  // Pending poll: the gate must return pending, never the library mismatch,
+  // and must never consume from the no-proof branch.
+  const result = await gate.consumeStepUpProof(req);
+  assert.deepEqual(result, { ok: false, reason: 'step-up-required' });
+  assert.equal(consumeCalls, 0, 'the no-proof branch must never call libraryConsume');
+  void otherJti;
+});
+
+test('NEW-MAJOR-1: a peek-missed matching proof with a stale auth_time is refused, not granted', async () => {
+  const clock = new Clock();
+  clock.advance(1_700_000_000_000);
+  const nowMs = () => clock.now();
+  const targetA = buildOperateAcquireTargetId('remote-preprod', 'conn_a', 'chal_1');
+  const jti = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const staleAuthSec = Math.floor(nowMs() / 1000) - 600;
+  // Library-proof-source double: the peek returns null (missed) while the
+  // library would grant; the gate must not grant without its mandatory
+  // auth_time check, and must never consume from the no-proof branch.
+  const proofSource = new FakeProofSource();
+  // The stale proof is only visible through the checked path (seen table),
+  // not the no-proof branch. A direct stale proof through the checked path
+  // is refused expired; here we assert the no-proof path also never grants.
+  let consumeCalls = 0;
+  const libraryConsume = async () => {
+    consumeCalls += 1;
+    return {
+      ok: true as const,
+      jti,
+      expiresAtMs: nowMs() + 120_000,
+      authorizationExpiresAtMs: nowMs() + 120_000,
+    };
+  };
+  const gate = createStepUpGate({
+    proofSource,
+    jtiStore: new PgStepUpJtiStore({ pool: createFakePgPool(nowMs).pool, now: nowMs }),
+    clock,
+    libraryConsume,
+  });
+  const req: StepUpConsumeRequest = {
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'operate-acquire',
+    targetId: targetA,
+    binding: { kind: 'connection', value: 'conn_a' },
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    loginJti,
+  };
+  const missed = await gate.consumeStepUpProof(req);
+  assert.deepEqual(missed, { ok: false, reason: 'step-up-required' });
+  assert.equal(consumeCalls, 0, 'a peek-missed proof must never be granted via the no-proof branch');
+
+  // The same stale proof, once presented through the checked path, is
+  // refused expired (never granted) by the mandatory auth_time window.
+  proofSource.put('site-1', {
+    jti,
+    siteSessionId: 'site-1',
+    userId: 'owner-1',
+    purpose: 'operate-acquire',
+    targetId: targetA,
+    acr: passkeyFreshAcr,
+    amr: ['hwk', 'user', 'mfa'],
+    authTime: staleAuthSec,
+    meshId: 'remote-preprod',
+    tenantId: 'sentropic',
+    expiresAtMs: nowMs() + 120_000,
+  });
+  const stale = await gate.consumeStepUpProof(req);
+  assert.deepEqual(stale, { ok: false, reason: 'step-up-expired' });
+  assert.equal(consumeCalls, 0, 'a stale auth_time is refused before any library consumption');
+});

@@ -788,8 +788,13 @@ export function createMondayRemoteRuntime(
       ...(snap.quarantined ? ['quarantined'] as const : []),
       ...(snap.recoveryRequired ? ['recovery_required'] as const : []),
     ];
-    // MINOR-9: the durable control-plane fields come from the one store
-    // snapshot; the age is an explicit `null` until the first confirmation.
+    // MINOR-9: `brokerGeneration`/run state come from the generation module
+    // (the store snapshot can lag in compositions where the in-memory store
+    // never merges the claim row, and a startup test pins the live-module
+    // value); `stateGeneration`/`fencedThroughGeneration`/latches come from
+    // the store snapshot. The two sources agree after a claim merge; this is
+    // diagnostic hygiene only. The age is an explicit `null` until the
+    // first confirmation.
     return {
       pg: pgOk,
       audit: auditOk,

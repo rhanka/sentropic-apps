@@ -177,8 +177,22 @@ export function sanitizeReceipt(
   return Object.freeze(clean as unknown as BrokerReceipt);
 }
 
+/** Bounded pending registry capacity (§4.3.5): 64 in-flight appends. */
+const maxPending = 64;
+
+/**
+ * Bounded pending registry (MONDAY.md §4.3.5). The registry tracks every
+ * in-flight audit append through the five §4.3.5 states: the write-ahead
+ * `intent` is pending, then its correlated `outcome` lands as `applied`,
+ * `refused` or `uncertain`, or is later `reconciled-no-outcome` by the next
+ * generation. At capacity the broker refuses new mutations (the durable
+ * intent returns `false`) instead of shedding any bookkeeping row — every
+ * admitted intent's outcome is always appended. Saturation and an
+ * outcome-append failure share one fence: write control is invalidated
+ * through `onSaturated` exactly once per episode.
+ */
 export class BrokerAudit {
-  readonly #pending = new Set<Promise<void>>();
+  readonly #pending = new Set<Promise<unknown>>();
   #sinks: Sinks;
   #saturated = false;
 
@@ -186,7 +200,7 @@ export class BrokerAudit {
     this.#sinks = sinks;
   }
 
-  /** `true` while the append queue is saturated and writes are being shed. */
+  /** `true` while the append queue is saturated; new mutations are refused. */
   isSaturated(): boolean {
     return this.#saturated;
   }
@@ -194,25 +208,26 @@ export class BrokerAudit {
   record(event: BrokerEvent, count = 1, meta?: BrokerReceiptMeta): void {
     const receipt = sanitizeReceipt(event, count, meta);
     this.#emit(receipt);
-    // MAJOR-4: a saturated queue sheds the append AND fences, instead of
-    // dropping bookkeeping silently while mutations continue. The fence hook
-    // fires once per saturation episode; the unavailable telemetry fires per
-    // shed row, as before.
-    if (this.#saturated || this.#pending.size >= 64) {
-      this.#unavailable();
-      if (!this.#saturated) {
-        this.#saturated = true;
-        try { this.#sinks.onSaturated?.(); } catch { /* Telemetry must not interrupt fencing. */ }
-      }
-      return;
-    }
+    // MAJOR-4: never shed bookkeeping. Every admitted receipt is appended,
+    // even when saturated; the fence stops new mutations instead. An async
+    // append failure is treated like saturation: it sets the saturated flag
+    // and fences through the same `onSaturated` transition the
+    // operation-authorizer uses, so `recordOutcome`'s saturation check can
+    // see it and the next mutation is refused. The flag persists through a
+    // failure (only a later success that drains below capacity clears it),
+    // so the failure stays visible instead of flapping back to healthy.
+    let failed = false;
     const write = Promise.resolve().then(() => this.#sinks.audit.append(receipt))
-      .catch(() => this.#unavailable())
+      .catch(() => {
+        failed = true;
+        this.#fail();
+      })
       .finally(() => {
         this.#pending.delete(write);
-        if (this.#pending.size < 64) this.#saturated = false;
+        if (!failed && this.#pending.size < maxPending) this.#saturated = false;
       });
     this.#pending.add(write);
+    if (this.#pending.size >= maxPending) this.#fence();
   }
 
   /**
@@ -227,19 +242,41 @@ export class BrokerAudit {
   ): Promise<boolean> {
     const receipt = sanitizeReceipt(event, options.count ?? 1, meta);
     this.#emit(receipt);
+    // MAJOR-4: bounded pending registry — at capacity refuse the new
+    // mutation instead of appending another row or shedding. The caller
+    // fails closed (no forward) and the fence has already fired.
+    if (this.#saturated || this.#pending.size >= maxPending) {
+      this.#fail();
+      return false;
+    }
     const timeoutMs = options.timeoutMs ?? defaultDurableTimeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<false>((resolve) => {
       timer = setTimeout(() => resolve(false), timeoutMs);
-      timer.unref();
+      // The timer stays referenced: the race below is awaited, so
+      // releasing it lets the loop drain with the caller still pending.
+      // Uniform with the batch-flush and kill-deadline timers.
+      void timer;
     });
-    const append = Promise.resolve()
+    let failed = false;
+    const appendTracked = Promise.resolve()
       .then(() => this.#sinks.audit.append(receipt))
       .then(() => true as const)
-      .catch(() => false as const);
+      .catch(() => {
+        failed = true;
+        return false as const;
+      })
+      .finally(() => {
+        this.#pending.delete(appendTracked);
+        if (!failed && this.#pending.size < maxPending) this.#saturated = false;
+      });
+    this.#pending.add(appendTracked);
+    if (this.#pending.size >= maxPending) this.#fence();
     try {
-      const committed = await Promise.race([append, timeout]);
-      if (!committed) this.#unavailable();
+      const committed = await Promise.race([appendTracked, timeout]);
+      if (!committed) {
+        this.#fail();
+      }
       return committed;
     } finally {
       if (timer) clearTimeout(timer);
@@ -252,6 +289,20 @@ export class BrokerAudit {
 
   #unavailable(): void {
     this.#emit(Object.freeze({ event: 'audit-unavailable', count: 1 }));
+  }
+
+  /** Saturation/outcome-failure fence: one `onSaturated` per episode. */
+  #fence(): void {
+    if (!this.#saturated) {
+      this.#saturated = true;
+      try { this.#sinks.onSaturated?.(); } catch { /* Telemetry must not interrupt fencing. */ }
+    }
+  }
+
+  /** Telemetry + fence, shared by saturation and append failures. */
+  #fail(): void {
+    this.#unavailable();
+    this.#fence();
   }
 
   #emit(receipt: BrokerReceipt): void {

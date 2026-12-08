@@ -278,7 +278,10 @@ test('should refuse step-up-required while preserving observe and keeping teleme
   for (const sink of [s.logs, s.metrics, s.audit]) {
     assert.ok(sink.length);
     const serialized = JSON.stringify(sink);
-    for (const needle of [output, typed, b64(output), b64(typed), address, forwarded, 'asn', 'country', 'AS64500', 'ZZ']) {
+    // The network-metadata needles are quoted so a random base64url
+    // connection/challenge identifier cannot collide by substring (`asn`
+    // and `ZZ` are short enough to appear inside those ids).
+    for (const needle of [output, typed, b64(output), b64(typed), address, forwarded, '"asn"', '"country"', '"AS64500"', '"ZZ"']) {
       assert.equal(serialized.includes(needle), false, needle);
     }
   }

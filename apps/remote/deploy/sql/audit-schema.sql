@@ -219,9 +219,10 @@ begin
 
     v_count := v_count + v_batch;
     v_batches := v_batches + 1;
-    -- A batch that appended nothing means every candidate was answered by a
-    -- concurrent writer (`ON CONFLICT DO NOTHING`) or the backlog is exhausted:
-    -- the next statement could not add a row either.
+    -- A batch that appended nothing means this 100-candidate slice was
+    -- answered by concurrent writers (`ON CONFLICT DO NOTHING`); more
+    -- backlog may remain, so this defers the rest to the next pass rather
+    -- than claiming the backlog is exhausted.
     exit when v_batch = 0;
   end loop;
   return v_count;

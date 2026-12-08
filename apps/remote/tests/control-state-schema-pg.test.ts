@@ -641,6 +641,9 @@ test('MINOR-6: a backlog larger than one batch is reconciled across passes, neve
 
   // One pass is bounded: it appends its batch and reports that count, not the
   // whole backlog. A pass that timed out would have raised and reconciled 0.
+  // The boundedness evidence is the text witness above; this live test's real
+  // content is drain-exactly-once (the loop below), which an unbounded single
+  // statement would also satisfy on the first assertion alone.
   const first = await pass();
   assert.ok(first > 0, 'the first pass reconciles a bounded batch');
   assert.ok(first <= orphans, 'the pass reports what it appended');

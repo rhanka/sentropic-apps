@@ -162,7 +162,7 @@ test('BLOCKER-5: the live proof source composes session claims onto the library 
   assert.equal(proof?.tenantId, 'sentropic');
 });
 
-test('BLOCKER-5: a seen-but-vanished proof stays pending until expiry, then surfaces', async () => {
+test('NEW-MAJOR-1: a seen-but-vanished proof surfaces so the gate distinguishes replay via the checked path', async () => {
   const claims = createSessionClaimsRegistry();
   claims.note({
     siteSessionId: 'sess-live-1',
@@ -207,10 +207,16 @@ test('BLOCKER-5: a seen-but-vanished proof stays pending until expiry, then surf
   const seen = await source.readProof(request);
   assert.ok(seen, 'minted proof is visible');
   live = null;
-  assert.equal(await source.readProof(request), null, 'vanished unexpired proof stays pending');
+  // NEW-MAJOR-1: a vanished previously-seen proof surfaces immediately so
+  // the gate distinguishes a replay or expiry through its checked path
+  // (where every mandatory check runs before any library consumption),
+  // instead of polling pending forever. Never-minted stays pending.
+  const surfacedImmediate = await source.readProof(request);
+  assert.ok(surfacedImmediate, 'vanished unexpired proof surfaces for the checked path');
+  assert.equal(surfacedImmediate?.jti, minted.jti);
   wallClock = nowMs + 120_000;
   const surfaced = await source.readProof(request);
-  assert.ok(surfaced, 'expired proof surfaces so the gate reports expiry, not pending');
+  assert.ok(surfaced, 'expired proof still surfaces so the gate reports expiry, not pending');
   assert.equal(surfaced?.jti, minted.jti);
 });
 

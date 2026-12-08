@@ -678,6 +678,7 @@ test('MAJOR-3: killAckSnapshot stays truthful while persistence is slow, with th
   }) as typeof origRestrict;
   const { adapter } = harness({ clock, controlState: gated });
   const l1 = completeH2aHandshake(adapter).peer;
+  const generationBefore = gated.snapshot().stateGeneration;
 
   const killDone = adapter.killAll({ reason: 'owner-stop' });
   assert.equal(adapter.killAckSnapshot().ackedByWorkstation, false, 'no ack before the workstation bye');
@@ -695,6 +696,11 @@ test('MAJOR-3: killAckSnapshot stays truthful while persistence is slow, with th
   assert.ok(Date.now() - before < 2_000, 'the kill answers within 2 s');
   releasePersist();
   assert.equal((await killDone).ackedByWorkstation, true);
-  assert.match(String(gated.snapshot().stateGeneration), /^[0-9]+$/, 'the reported generation is current');
+  // Exact generation, not just decimal shape: a one-behind value must fail.
+  assert.equal(
+    gated.snapshot().stateGeneration,
+    generationBefore + 1,
+    'the reported generation is current (kill advances it by one)',
+  );
   clock.advance(1_500);
 });

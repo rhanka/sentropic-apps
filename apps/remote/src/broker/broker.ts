@@ -1806,7 +1806,21 @@ export class RemoteBroker {
           phase: 'intent',
         });
         if (!committed) return fail('audit-unavailable');
-        if (!isStillLive()) return;
+        if (!isStillLive()) {
+          // MAJOR-4 / SAT-16: torn down while the consume intent was in
+          // flight — zero consumption, and the correlated refused outcome
+          // closes the intent so reconciliation never appends `uncertain`.
+          if (consumeOpId && this.#auditGate) {
+            this.#auditGate.recordOutcome('step-up-consume-outcome', {
+              opId: consumeOpId,
+              outcome: 'refused',
+              reason: 'revoked-during-audit-wait',
+              connectionId: browser.id,
+            });
+          }
+          channel.acquireChecking = undefined;
+          return;
+        }
       }
       let result: StepUpConsumeResult;
       try {
@@ -1932,6 +1946,19 @@ export class RemoteBroker {
     }
 
     if (!isStillLive()) {
+      // MAJOR-4 / SAT-16: torn down after the `term-ctl-intent` commit —
+      // zero forward, and the correlated refused outcome closes the intent
+      // so reconciliation never appends `uncertain` for a refused acquire.
+      if (ctlOpId && this.#auditGate) {
+        this.#auditGate.recordOutcome('term-ctl-outcome', {
+          opId: ctlOpId,
+          outcome: 'refused',
+          reason: 'revoked-during-audit-wait',
+          nodeId: channel.node.attachment.nodeId,
+          sid: channel.sid,
+          connectionId: browser.id,
+        });
+      }
       channel.acquireChecking = undefined;
       return;
     }
@@ -1940,11 +1967,43 @@ export class RemoteBroker {
     // is deliberately no `await` between this recheck and `#sendTrunk`.
     const lateDecision = this.#recheck(channel, browser, channel.acquireGrantSource, false);
     if (!lateDecision.ok) {
+      // MAJOR-4 / SAT-16: a kill, lease deadline, opt-out or logout during
+      // the audit wait forwards zero bytes; the correlated refused outcome
+      // records exactly that.
+      if (ctlOpId && this.#auditGate) {
+        const decisionReason = lateDecision.reason;
+        this.#auditGate.recordOutcome('term-ctl-outcome', {
+          opId: ctlOpId,
+          outcome: 'refused',
+          reason:
+            decisionReason === 'killed' || decisionReason === 'node-quarantined' ||
+            decisionReason === 'recovery-required' || decisionReason === 'not-controller' ||
+            decisionReason === 'stale-incarnation' || decisionReason === 'not-opted-in' ||
+            decisionReason === 'step-up-required'
+              ? 'revoked-during-audit-wait'
+              : this.#refusalReason(lateDecision),
+          nodeId: channel.node.attachment.nodeId,
+          sid: channel.sid,
+          connectionId: browser.id,
+        });
+      }
       channel.acquireGrantSource = undefined;
       return fail(this.#refusalReason(lateDecision));
     }
     const leaseExpiresAtMs = this.#lateLeaseDeadline(browser);
     if (leaseExpiresAtMs === undefined) {
+      // MAJOR-4 / SAT-16: a lease too short after the intent commit is a
+      // refusal, not an `uncertain`: record the correlated outcome.
+      if (ctlOpId && this.#auditGate) {
+        this.#auditGate.recordOutcome('term-ctl-outcome', {
+          opId: ctlOpId,
+          outcome: 'refused',
+          reason: 'lease-too-short',
+          nodeId: channel.node.attachment.nodeId,
+          sid: channel.sid,
+          connectionId: browser.id,
+        });
+      }
       channel.acquireGrantSource = undefined;
       return fail('lease-too-short');
     }
@@ -2521,9 +2580,49 @@ export class RemoteBroker {
         return;
       }
     }
-    if (!this.#accepting || channel.mapping !== mapping || !mapping.opened || !channel.lease) return;
+    if (!this.#accepting || channel.mapping !== mapping || !mapping.opened || !channel.lease) {
+      // MAJOR-4 / SAT-16: torn down while the intent was in flight (kill,
+      // logout, opt-out, lease loss) — zero bytes forwarded, and the
+      // correlated refused outcome closes the intent so reconciliation
+      // never appends `uncertain` for a refused resize/stop.
+      if (opId && this.#auditGate) {
+        this.#auditGate.recordOutcome(outcomeEvent, {
+          opId,
+          outcome: 'refused',
+          reason: 'revoked-during-audit-wait',
+          nodeId: channel.node.attachment.nodeId,
+          sid: channel.sid,
+          epoch: channel.lease?.epoch,
+          connectionId: browser.id,
+        });
+      }
+      return;
+    }
     const mutate = this.#mutateDecision(browser, channel, 1);
     if (!mutate.ok) {
+      // MAJOR-4 / SAT-16: a kill, lease deadline, opt-out or logout during
+      // the audit wait forwards zero bytes; the correlated refused outcome
+      // records exactly that.
+      if (opId && this.#auditGate) {
+        const decisionReason = mutate.reason;
+        this.#auditGate.recordOutcome(outcomeEvent, {
+          opId,
+          outcome: 'refused',
+          reason:
+            decisionReason === 'lease-expired'
+              ? 'timebox-expired'
+              : decisionReason === 'killed' || decisionReason === 'node-quarantined' ||
+                decisionReason === 'recovery-required' || decisionReason === 'not-controller' ||
+                decisionReason === 'stale-incarnation' || decisionReason === 'not-opted-in' ||
+                decisionReason === 'step-up-required'
+                ? 'revoked-during-audit-wait'
+                : this.#refusalReason(mutate),
+          nodeId: channel.node.attachment.nodeId,
+          sid: channel.sid,
+          epoch: channel.lease?.epoch,
+          connectionId: browser.id,
+        });
+      }
       sendErr(this.#mutateErrorCode(mutate));
       if (mutate.reason === 'lease-expired') this.#release(channel, leaseExpiredLoss);
       else if (mutate.reason !== 'not-controller') this.#release(channel, 'released');
