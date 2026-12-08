@@ -29,10 +29,10 @@ test-remote-smoke: TEST_PATTERN := *smoke*
 # exports the server coordinates (REMOTE_DB_SERVER_URL) instead of a database URL.
 REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts apps/remote/tests/step-up-pg.test.ts apps/remote/tests/control-state-schema-pg.test.ts
 # The TAP witness at the end of this target pins the exact test total of the DB
-# leg — 14 audit-pg + 4 step-up-pg + 17 control-state-schema-pg = 35 — so a test
+# leg — 14 audit-pg + 4 step-up-pg + 23 control-state-schema-pg = 41 — so a test
 # that silently stops running (or a new one that appears) fails the target
 # instead of passing unnoticed. Update the number together with any test change.
-REMOTE_DB_EXPECTED_PASS := 35
+REMOTE_DB_EXPECTED_PASS := 41
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 REMOTE_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
 

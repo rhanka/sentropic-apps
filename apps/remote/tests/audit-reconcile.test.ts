@@ -146,6 +146,12 @@ class FakeAuditDatabase {
         const inserted = this.reconcile(generation, bootId);
         return { rows: [{ reconcile_unmatched_intents: inserted }], rowCount: 1 };
       }
+      // The pass's own transaction control: the server-side statement timeout
+      // is set before the reconciliation query and the pass rolls back on
+      // failure. None of it touches the trail.
+      if (/^(?:begin|commit|rollback)$/iu.test(text) || /^set local statement_timeout = \d+$/iu.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
       // Anything else is a frame this module must never issue.
       throw new Error('unexpected statement: ' + text);
     },
@@ -156,9 +162,16 @@ class FakeAuditDatabase {
     return this.rows.filter((row) => row.opId === opId && row.phase === 'outcome');
   }
 
-  /** Every statement the fake saw that was not a reconciliation. */
+  /**
+   * Every statement the fake saw that was neither the reconciliation call nor
+   * the pass's own transaction control (`begin` / `set local
+   * statement_timeout` / `commit` / `rollback`).
+   */
   nonReconcileQueries(): RecordedQuery[] {
-    return this.queries.filter((query) => query.text !== reconcileSql);
+    return this.queries.filter((query) =>
+      query.text !== reconcileSql &&
+      !/^(?:begin|commit|rollback)$/iu.test(query.text) &&
+      !/^set local statement_timeout = \d+$/iu.test(query.text));
   }
 }
 
@@ -204,7 +217,7 @@ test('should insert exactly one uncertain outcome for an intent of an earlier ge
   await reconciler.close();
 });
 
-test('should replay zero mutating frames: every statement is the restricted reconcile call (SAT-18)', async () => {
+test('should replay zero mutating frames: each pass is one transaction that sets the server-side statement timeout before the restricted call (SAT-18)', async () => {
   const database = new FakeAuditDatabase();
   database.control = { broker_generation: 4, boot_id: 'boot-a', run_state: 'running', fenced_through_generation: 3 };
   database.commitIntent({ event: 'term-in-intent', opId: 'op-1', brokerGeneration: 3, bootId: 'boot-a' });
@@ -212,12 +225,64 @@ test('should replay zero mutating frames: every statement is the restricted reco
   await reconciler.runOnce(4, 'boot-a');
   await reconciler.runOnce(4, 'boot-a');
 
-  assert.equal(database.queries.length, 2, 'one statement per pass and nothing else');
-  assert.deepEqual(database.nonReconcileQueries(), [], 'no frame, no retry, no update, no delete');
+  const setLocal = 'set local statement_timeout = 5000';
+  assert.deepEqual(database.queries.map((query) => query.text), [
+    'begin', setLocal, reconcileSql, 'commit',
+    'begin', setLocal, reconcileSql, 'commit',
+  ], 'one transaction per pass: the server-side statement timeout is set BEFORE the reconciliation query');
+  assert.deepEqual(database.nonReconcileQueries(), [],
+    'no frame, no update, no delete, no retry inside a pass — only transaction control around the restricted call');
   for (const query of database.queries) {
-    assert.equal(query.text, reconcileSql);
-    assert.deepEqual(query.values, [4, 'boot-a'], 'generation and boot are bound as parameters, never interpolated');
+    if (query.text === reconcileSql) {
+      assert.deepEqual(query.values, [4, 'boot-a'], 'generation and boot are bound as parameters, never interpolated');
+    }
   }
+  await reconciler.close();
+});
+
+test('M2: a pass cancelled by the server statement timeout (57014) logs the fixed label and is retried on the next tick', async () => {
+  const queries: RecordedQuery[] = [];
+  const logs: string[] = [];
+  let reconcileCalls = 0;
+  const pool = {
+    query: async (text: string, values?: unknown[]) => {
+      queries.push({ text, values: values ?? [] });
+      if (text === reconcileSql) {
+        reconcileCalls += 1;
+        if (reconcileCalls === 1) {
+          // The server cancels a statement that outlives statement_timeout.
+          const canceled = new Error('canceling statement due to statement timeout') as Error & { code: string };
+          canceled.code = '57014';
+          throw canceled;
+        }
+        return { rows: [{ reconcile_unmatched_intents: 0 }], rowCount: 1 };
+      }
+      if (/^(?:begin|commit|rollback)$/iu.test(text) || /^set local statement_timeout = \d+$/iu.test(text)) {
+        return { rows: [], rowCount: 0 };
+      }
+      throw new Error('unexpected statement: ' + text);
+    },
+  } as unknown as ReconcilerPool;
+  const reconciler = createAuditReconciler({
+    pool,
+    log: (message) => logs.push(message),
+    intervalMs: 20,
+  });
+
+  // The stalled pass: cancelled by the server, answered 0, logged as the fixed
+  // label only — never the error, which can carry the DSN.
+  assert.equal(await reconciler.runOnce(1, 'boot-a'), 0);
+  assert.deepEqual(logs, ['Remote audit reconcile pass failed']);
+  assert.deepEqual(queries.map((query) => query.text), [
+    'begin', 'set local statement_timeout = 5000', reconcileSql, 'rollback',
+  ], 'the timeout is set before the query and the failed pass rolls back');
+
+  // The next tick retries the pass.
+  reconciler.start(() => ({ brokerGeneration: 1, bootId: 'boot-a' }));
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  reconciler.stop();
+  assert.ok(reconcileCalls >= 2, `the timer tick retried the cancelled pass (${reconcileCalls} reconcile calls)`);
+  assert.deepEqual(logs, ['Remote audit reconcile pass failed'], 'only the cancelled pass was logged');
   await reconciler.close();
 });
 
@@ -332,9 +397,12 @@ test('should arm and clear an unref\'d 30 s timer and skip a pass it cannot attr
   reconciler.stop();
   assert.deepEqual(queries, [], 'a throwing getter is skipped, not propagated');
 
-  // One manual pass still works after a stop.
+  // One manual pass still works after a stop: a transaction that sets the
+  // server-side statement timeout before the one restricted call.
   assert.equal(await reconciler.runOnce(5, 'boot-5'), 0);
-  assert.deepEqual(queries.map((query) => query.text), [reconcileSql]);
+  assert.deepEqual(queries.map((query) => query.text), [
+    'begin', 'set local statement_timeout = 5000', reconcileSql, 'commit',
+  ]);
   await reconciler.close();
 });
 

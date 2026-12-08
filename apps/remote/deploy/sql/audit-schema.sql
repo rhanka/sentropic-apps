@@ -133,12 +133,18 @@ drop function if exists audit.reconcile_unmatched_intents(bigint);
 --
 -- Timeouts, stated precisely: `lock_timeout = '5s'` bounds only lock waits —
 -- today the FOR UPDATE wait on the control row — and is NOT a deadline for the
--- pass or its transaction. `statement_timeout = '5s'` bounds each individual
--- statement inside the function. The wall-clock `v_budget` below bounds the
--- batch loop. There is no whole-transaction deadline: a pass that cannot take
--- the row lock within lock_timeout raises (55P03), and the server caller
--- (src/audit/reconciler.ts) logs a fixed label, answers 0 and retries on its
--- next 30 s tick; the pool's query_timeout bounds the outer statement itself.
+-- pass or its transaction. The wall-clock `v_budget` below bounds the batch
+-- loop between statements. The `set statement_timeout = '5s'` on this function
+-- CANNOT bound the outer `select audit.reconcile_unmatched_intents(...)`
+-- statement: PostgreSQL fixes a statement's deadline when the statement
+-- starts, so a SET inside PL/pgSQL only affects later statements, never the
+-- already-running caller. The server-side bound on the outer statement is set
+-- by the caller itself: src/audit/reconciler.ts opens the pass's transaction
+-- and issues `set local statement_timeout = <ms>` BEFORE the reconciliation
+-- query, so a stalled pass is cancelled by the server with 57014. There is no
+-- whole-transaction deadline: a pass that cannot take the row lock within
+-- lock_timeout raises (55P03), and the server caller logs a fixed label,
+-- answers 0 and retries on its next 30 s tick.
 create or replace function audit.reconcile_unmatched_intents(p_current_generation bigint, p_boot_id text)
 returns integer
 language plpgsql

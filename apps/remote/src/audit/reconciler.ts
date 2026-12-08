@@ -35,7 +35,18 @@ const defaultIntervalMs = 30_000;
 
 const queryTimeoutMs = 5_000;
 
+/**
+ * A checked-out pool client. One pass holds it for its whole transaction, so
+ * the statements of one pass can never interleave with another pass's on the
+ * same connection.
+ */
+export interface ReconcilerClient {
+  query(text: string, values?: unknown[]): Promise<pg.QueryResult>;
+  release?(): void;
+}
+
 export type ReconcilerPool = Pick<pg.Pool, 'query'> & {
+  connect?(): Promise<ReconcilerClient>;
   end?(): Promise<void>;
   on?(event: 'error', listener: (error: Error) => void): unknown;
 };
@@ -54,6 +65,15 @@ export interface AuditReconcilerOptions {
   readonly log?: (message: string) => void;
   /** Period of the reconciliation timer (default 30 000 ms). */
   readonly intervalMs?: number;
+  /**
+   * Server-side `statement_timeout` the pass sets on its own connection and
+   * transaction BEFORE issuing the reconciliation query (default 5 000 ms).
+   * A pass stalled past it is cancelled by the server (57014). The
+   * function-level `SET statement_timeout` inside the SQL cannot bound the
+   * already-running outer statement, so the caller sets it itself;
+   * `lock_timeout` (set inside the function) still bounds only lock waits.
+   */
+  readonly statementTimeoutMs?: number;
 }
 
 /** The caller identity a reconciliation pass is attributed to (r4 M6). */
@@ -66,9 +86,10 @@ export interface AuditReconciler {
   /**
    * Runs one reconciliation pass for `(brokerGeneration, bootId)` and returns
    * the number of outcome rows the restricted function inserted. Never throws:
-   * an unreachable database, a rejected caller, a lost lock wait or a bad
-   * identity logs a fixed label and returns `0`, and the fail-closed decisions
-   * stay the caller's own. The next timer tick retries the pass.
+   * an unreachable database, a rejected caller, a lost lock wait, a statement
+   * cancelled by the server-side statement timeout or a bad identity logs a
+   * fixed label and returns `0`, and the fail-closed decisions stay the
+   * caller's own. The next timer tick retries the pass.
    */
   runOnce(brokerGeneration: number, bootId: string): Promise<number>;
   /**
@@ -106,6 +127,10 @@ function insertedCount(result: { readonly rows?: readonly unknown[] }): number {
 
 export function createAuditReconciler(options: AuditReconcilerOptions = {}): AuditReconciler {
   const log = options.log ?? (() => {});  const intervalMs = options.intervalMs ?? defaultIntervalMs;
+  const statementTimeoutMs =
+    Number.isSafeInteger(options.statementTimeoutMs) && (options.statementTimeoutMs as number) > 0
+      ? (options.statementTimeoutMs as number)
+      : queryTimeoutMs;
   const pool: ReconcilerPool = options.pool ?? new pg.Pool({
     ...(options.connectionString === undefined ? {} : { connectionString: options.connectionString }),
     max: 1,
@@ -113,7 +138,10 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
     // An idle backend disconnect emits 'error' on the pool; without a listener
     // Node treats it as an uncaught exception and exits.
     query_timeout: queryTimeoutMs,
-    statement_timeout: queryTimeoutMs,
+    // Defense in depth on top of the per-pass `set local` below: the startup
+    // packet already arms the server-side statement timeout on every pooled
+    // connection before any query runs.
+    statement_timeout: statementTimeoutMs,
   });
   // The pool error object is discarded: it can carry the DSN.
   pool.on?.('error', () => log('Remote audit reconciler pool error'));
@@ -127,19 +155,46 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
   async function reconcile(caller: ReconcilerCaller): Promise<number> {
     if (!Number.isSafeInteger(caller.brokerGeneration) || caller.brokerGeneration < 0) return 0;
     if (typeof caller.bootId !== 'string' || caller.bootId.length === 0) return 0;
+    // The pass runs in one transaction on one connection (checked out of the
+    // pool when it offers connect()), so its statements cannot interleave
+    // with another pass's. A server-side statement timeout is set on that
+    // transaction BEFORE the reconciliation query is issued: a stalled pass
+    // is cancelled by the server (57014), not by a client-side timer. The
+    // value is an integer validated above, never a caller string.
+    const client = pool.connect === undefined ? undefined : await pool.connect();
+    const run = (text: string, values?: unknown[]): Promise<pg.QueryResult> =>
+      client === undefined ? pool.query(text, values) : client.query(text, values);
     try {
-      const result = await pool.query(reconcileSql, [caller.brokerGeneration, caller.bootId]);
+      await run('begin');
+      await run(`set local statement_timeout = ${statementTimeoutMs}`);
+      const result = await run(reconcileSql, [caller.brokerGeneration, caller.bootId]);
+      await run('commit');
       return insertedCount(result ?? { rows: [] });
     } catch {
       // Audit-only and best-effort: a failed or rejected pass — a lock wait
-      // that outlived lock_timeout (55P03), a statement or query timeout, a
-      // rejected caller, an unreachable database — is logged as a fixed label
-      // (never the error itself, which can carry the DSN), answers 0, and is
-      // retried by the next tick; nothing is forwarded, replayed or un-fenced
-      // by it.
+      // that outlived lock_timeout (55P03), a statement cancelled by the
+      // server-side statement timeout (57014), a rejected caller, an
+      // unreachable database — is logged as a fixed label (never the error
+      // itself, which can carry the DSN), answers 0, and is retried by the
+      // next tick; nothing is forwarded, replayed or un-fenced by it.
+      try {
+        await run('rollback');
+      } catch {
+        // The pass already failed; a rollback that cannot run changes nothing.
+      }
       log('Remote audit reconcile pass failed');
       return 0;
+    } finally {
+      client?.release?.();
     }
+  }
+
+  function launch(caller: ReconcilerCaller): Promise<number> {
+    const pass = reconcile(caller);
+    running = pass;
+    return pass.finally(() => {
+      if (running === pass) running = undefined;
+    });
   }
 
   function currentCaller(getCaller: () => ReconcilerCaller | undefined): ReconcilerCaller | undefined {
@@ -158,21 +213,20 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
 
   return {
     runOnce(brokerGeneration: number, bootId: string): Promise<number> {
-      const pass = reconcile({ brokerGeneration, bootId });
-      running = pass;
-      return pass.finally(() => {
-        if (running === pass) running = undefined;
-      });
+      return launch({ brokerGeneration, bootId });
     },
 
     start(getCaller: () => ReconcilerCaller | undefined): void {
       if (timer || closed) return;
       timer = setInterval(() => {
         // Never a mutating frame: the pass only executes the restricted,
-        // insert-only reconciliation function.
+        // insert-only reconciliation function. One pass at a time, enforced
+        // on the timer too: a pass holds its connection's transaction open,
+        // so a tick that fires while a pass runs is skipped, not queued.
+        if (running !== undefined) return;
         const caller = currentCaller(getCaller);
         if (caller === undefined) return;
-        void reconcile(caller);
+        void launch(caller);
       }, intervalMs);
       // Reconciliation must not keep the process alive on its own.
       timer.unref();

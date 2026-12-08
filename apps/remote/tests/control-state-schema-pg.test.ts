@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import pg from 'pg';
+import { createAuditReconciler } from '../src/audit/reconciler.ts';
 import {
   createWitnessDatabase,
   dropWitnessDatabase,
   password,
   skip,
+  uniqueRole,
   type WitnessDatabase,
 } from './fixtures/pg-database.ts';
 
@@ -15,10 +17,11 @@ import {
  * reconciliation surface (MONDAY §4.3.5 / §4.3.8 / §4.3.9, SAT-13 / SAT-16 /
  * SAT-17). Runs under `make test-remote-db`.
  *
- * The file owns a private database and creates both cluster roles under a
+ * The file owns a private database and binds every cluster role the reviewed
+ * DDL names — the two login roles and both NOLOGIN owners — under a
  * per-database suffix, so it shares no role with `audit-pg.test.ts` or
- * `step-up-pg.test.ts` and the three files run concurrently. The reviewed DDL of
- * both schema files is applied with those names bound; nothing else changes.
+ * `step-up-pg.test.ts`. The reviewed DDL of both schema files is applied with
+ * those names bound; nothing else changes.
  */
 const stepUpSchemaUrl = new URL('../deploy/sql/step-up-schema.sql', import.meta.url);
 const auditSchemaUrl = new URL('../deploy/sql/audit-schema.sql', import.meta.url);
@@ -29,8 +32,14 @@ const auditSchema = readFileSync(auditSchemaUrl, 'utf8');
 const appSuffix = 'app';
 /** Audit writer suffix: `remote_audit_writer`, INSERT-only. */
 const writerSuffix = 'audit_w';
+/** Schema owner suffix: `remote_owner`, NOLOGIN. */
+const ownerSuffix = 'owner';
+/** Audit schema owner suffix: `audit_owner`, NOLOGIN. */
+const auditOwnerSuffix = 'audit_own';
 
 let witness: WitnessDatabase;
+let owner: string;
+let auditOwner: string;
 let app: string;
 let writer: string;
 /** The two reviewed DDL files with this file's cluster role names. */
@@ -38,21 +47,24 @@ let stepUpDdl: string;
 let auditDdl: string;
 
 /**
- * Substitutes this file's role names for the production ones and drops the
- * comments: prose may name a production role, a statement may not. The owner
- * roles (`remote_owner`, `audit_owner`) and the schema names stay literal — the
- * DDL creates each owner itself and the guards compare against those exact names.
- * Both reviewed files name the application login role `remote_app`.
+ * Substitutes this file's role names for the production ones: prose may name
+ * a production role, a statement may not, or the file would silently touch a
+ * shared cluster role. All four roles the DDL names are bound — the two login
+ * roles and both NOLOGIN owners — so every statement below uses the bound
+ * variables, never a hardcoded production name. The schema names stay
+ * literal.
  */
 function bindRoles(source: string): string {
   const bound = source
     .replaceAll('remote_audit_writer', writer)
-    .replaceAll('remote_app', app);
+    .replaceAll('remote_app', app)
+    .replaceAll('audit_owner', auditOwner)
+    .replaceAll('remote_owner', owner);
   const statements = bound
     .split('\n')
     .filter((line) => !line.trimStart().startsWith('--'))
     .join('\n');
-  const production = new Set(['remote_app', 'remote_audit_writer']);
+  const production = new Set(['remote_app', 'remote_audit_writer', 'audit_owner', 'remote_owner']);
   for (const identifier of statements.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []) {
     assert.ok(!production.has(identifier),
       `the DDL still names ${identifier} after binding this file's roles`);
@@ -133,9 +145,11 @@ async function columns(table: string): Promise<Map<string, ColumnRow>> {
 before(async () => {
   if (skip) return;
   witness = await createWitnessDatabase('remote_ctl');
+  owner = witness.role(ownerSuffix);
+  auditOwner = witness.role(auditOwnerSuffix);
   app = witness.role(appSuffix);
   writer = witness.role(writerSuffix);
-  // Both files name the application login role `remote_app`.
+  // All four roles the DDL names are bound to this file's cluster names.
   stepUpDdl = bindRoles(stepUpSchema);
   auditDdl = bindRoles(auditSchema);
 });
@@ -285,6 +299,7 @@ test('remote.v1_control_state matches §4.3.8 column for column', { skip }, asyn
     'v1_control_state_fenced_through_generation_check: CHECK ((fenced_through_generation >= 0))',
     'v1_control_state_fenced_through_le_broker_check: CHECK ((fenced_through_generation <= broker_generation))',
     'v1_control_state_pkey: PRIMARY KEY (singleton_id)',
+    'v1_control_state_reconcile_lock_check: CHECK ((reconcile_lock = 0))',
     'v1_control_state_run_state_check: CHECK ((run_state = ANY (ARRAY[\'running\'::text, \'clean\'::text])))',
     'v1_control_state_singleton_id_check: CHECK (singleton_id)',
     'v1_control_state_state_generation_check: CHECK ((state_generation >= 0))',
@@ -416,7 +431,7 @@ test('the purge function is restricted: pinned search_path, owner-owned, no othe
     );
     return rows[0];
   });
-  assert.equal(routine.owner, 'remote_owner');
+  assert.equal(routine.owner, owner);
   assert.equal(routine.security_definer, true);
   assert.deepEqual(routine.config, ['search_path=pg_catalog, pg_temp']);
   // The fixed predicate lives in the body; no dynamic SQL, no caller hook.
@@ -455,25 +470,56 @@ const claimSql = `update remote.v1_control_state
 /** The restricted function call, as the application role issues it. */
 const reconcileCallSql = 'select audit.reconcile_unmatched_intents($1::bigint, $2::text) as reconciled';
 
+/** One row of a `pg_locks` wait, as the witness sees it. */
+interface LockWait {
+  readonly locktype: string;
+  readonly relation: string | null;
+  readonly mode: string;
+}
+
 /**
- * Polls pg_locks until `pid` is waiting on a lock, bounded so a test can never
- * hang: the lock holder commits only when the test says so, so the wait is
- * guaranteed to appear. Returns false if the wait never shows up.
+ * Polls pg_locks until `pid` is waiting on a ROW lock of the control row and
+ * returns that wait row. Bounded so a test can never hang: the lock holder
+ * commits only when the test says so, so the wait is guaranteed to appear.
+ *
+ * A row-lock wait on PostgreSQL 17 reads as two pg_locks entries for the
+ * waiting pid: a `locktype = 'tuple'` request whose `relation` is the table
+ * containing the locked row (granted — the wait itself is not on the tuple
+ * lock), plus a `locktype = 'transactionid'` request on the holder's xid with
+ * `not granted`. The tuple entry with `relation = remote.v1_control_state` is
+ * what distinguishes this row-lock wait from a wait on the unique audit
+ * index, which shows only the ungranted `transactionid` and no tuple entry
+ * on the control table.
  */
-async function waitsOnLock(pid: number): Promise<boolean> {
+async function controlRowWait(pid: number): Promise<LockWait | undefined> {
   for (let attempt = 0; attempt < 200; attempt++) {
-    const blocked = await inspect(async (client) => {
-      const { rows } = await client.query<{ n: string }>(
-        `select count(*)::text as n from pg_locks
-         where pid = $1 and not granted and locktype in ('tuple', 'transactionid')`,
+    const wait = await inspect(async (client) => {
+      const { rows } = await client.query<LockWait>(
+        `select l.locktype, l.relation::regclass::text as relation, l.mode
+         from pg_locks l
+         where l.pid = $1
+           and l.locktype = 'tuple'
+           and l.relation = 'remote.v1_control_state'::regclass
+           and exists (select 1 from pg_locks w
+                       where w.pid = $1 and w.locktype = 'transactionid' and not w.granted)
+         limit 1`,
         [pid],
       );
-      return Number(rows[0].n) > 0;
+      return rows[0];
     });
-    if (blocked) return true;
+    if (wait !== undefined) return wait;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  return false;
+  return undefined;
+}
+
+/** Asserts that `pid` is waiting on the control row's tuple lock. */
+async function assertWaitingOnControlRow(pid: number, what: string): Promise<void> {
+  const wait = await controlRowWait(pid);
+  assert.ok(wait !== undefined, `${what} is blocked on the control row lock`);
+  assert.equal(wait.locktype, 'tuple');
+  assert.equal(wait.relation, 'remote.v1_control_state',
+    `${what} waits on a row lock of the control table, not on an index`);
 }
 
 /** Claims generation `gen` for `boot` and advances the watermark, as the broker does after the barrier. */
@@ -730,8 +776,7 @@ test('a generation claim blocks on the control row lock while a reconciliation p
         claimSql + ' returning broker_generation::text as broker_generation', [3, 'boot-c'],
       );
       claiming.catch(() => undefined);
-      assert.ok(await waitsOnLock(pid),
-        'the claim on connection B is blocked on the row lock the open pass holds');
+      await assertWaitingOnControlRow(pid, 'the claim on connection B');
       await pass.query('commit');
       const claimed = await claiming;
       assert.equal(claimed.rows[0].broker_generation, '3',
@@ -781,8 +826,7 @@ test('two passes on two connections serialize on the control row lock; the secon
       const pid = Number((await b.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0].pid);
       const secondPass = b.query<{ reconciled: string }>(reconcileCallSql, [2, 'boot-b']);
       secondPass.catch(() => undefined);
-      assert.ok(await waitsOnLock(pid),
-        'pass B is blocked on the control row lock pass A holds');
+      await assertWaitingOnControlRow(pid, 'pass B');
       await a.query('commit');
       const second = await secondPass;
       assert.equal(Number(second.rows[0].reconciled), 0,
@@ -834,19 +878,21 @@ test('the audit owner holds exactly SELECT plus UPDATE on the inert lock column 
     }>(
       // information_schema columns are domains over varchar; the cast makes the
       // aggregate a real text[] that node-postgres parses into ['SELECT'], not the
-      // raw '{SELECT}' literal of an array OID it has no parser for.
+      // raw '{SELECT}' literal of an array OID it has no parser for. The owner
+      // role is bound as $1: no statement here names a production role.
       `select (select array_agg(privilege_type::text order by privilege_type::text)
                  from information_schema.role_table_grants
                 where table_schema = 'remote' and table_name = 'v1_control_state'
-                  and grantee = 'audit_owner') as table_privileges,
-              has_column_privilege('audit_owner', 'remote.v1_control_state', 'reconcile_lock', 'UPDATE') as lock_column_update,
+                  and grantee = $1) as table_privileges,
+              has_column_privilege($1, 'remote.v1_control_state', 'reconcile_lock', 'UPDATE') as lock_column_update,
               (select count(*)::text from information_schema.columns c
                  where c.table_schema = 'remote' and c.table_name = 'v1_control_state'
                    and c.column_name <> 'reconcile_lock'
-                   and has_column_privilege('audit_owner', 'remote.v1_control_state', c.column_name, 'UPDATE')) as other_column_update,
-              has_table_privilege('audit_owner', 'remote.v1_control_state', 'UPDATE') as table_update,
-              has_table_privilege('audit_owner', 'remote.v1_control_state', 'INSERT') as table_insert,
-              has_table_privilege('audit_owner', 'remote.v1_control_state', 'DELETE') as table_delete`,
+                   and has_column_privilege($1, 'remote.v1_control_state', c.column_name, 'UPDATE')) as other_column_update,
+              has_table_privilege($1, 'remote.v1_control_state', 'UPDATE') as table_update,
+              has_table_privilege($1, 'remote.v1_control_state', 'INSERT') as table_insert,
+              has_table_privilege($1, 'remote.v1_control_state', 'DELETE') as table_delete`,
+      [auditOwner],
     );
     return rows[0];
   });
@@ -863,20 +909,20 @@ test('the audit owner holds exactly SELECT plus UPDATE on the inert lock column 
   // superuser): every control-state column but the lock column is unwritable,
   // and the row lock itself is available — that is all the grant buys.
   await inspect(async (client) => {
-    await client.query('set role audit_owner');
+    await client.query(`set role ${auditOwner}`);
     try {
       const locked = await client.query(
         'select singleton_id from remote.v1_control_state where singleton_id = true for update',
       );
       assert.equal(locked.rowCount, 1, 'the audit owner can take the control row lock (FOR UPDATE)');
       for (const [capability, statement] of [
-        ['audit_owner UPDATE killed', 'update remote.v1_control_state set killed = true where singleton_id = true'],
-        ['audit_owner UPDATE broker_generation', 'update remote.v1_control_state set broker_generation = 99 where singleton_id = true'],
-        ['audit_owner UPDATE fenced_through_generation', 'update remote.v1_control_state set fenced_through_generation = 0 where singleton_id = true'],
-        ['audit_owner UPDATE run_state', "update remote.v1_control_state set run_state = 'clean' where singleton_id = true"],
-        ['audit_owner UPDATE boot_id', "update remote.v1_control_state set boot_id = 'forged' where singleton_id = true"],
-        ['audit_owner INSERT control row', 'insert into remote.v1_control_state (singleton_id) values (false)'],
-        ['audit_owner DELETE control row', 'delete from remote.v1_control_state'],
+        ['audit owner UPDATE killed', 'update remote.v1_control_state set killed = true where singleton_id = true'],
+        ['audit owner UPDATE broker_generation', 'update remote.v1_control_state set broker_generation = 99 where singleton_id = true'],
+        ['audit owner UPDATE fenced_through_generation', 'update remote.v1_control_state set fenced_through_generation = 0 where singleton_id = true'],
+        ['audit owner UPDATE run_state', "update remote.v1_control_state set run_state = 'clean' where singleton_id = true"],
+        ['audit owner UPDATE boot_id', "update remote.v1_control_state set boot_id = 'forged' where singleton_id = true"],
+        ['audit owner INSERT control row', 'insert into remote.v1_control_state (singleton_id) values (false)'],
+        ['audit owner DELETE control row', 'delete from remote.v1_control_state'],
       ] as const) {
         await assert.rejects(() => client.query(statement), (error) => expectDenied(error, capability));
       }
@@ -1045,6 +1091,16 @@ test('r4 privileges: remote_app holds SELECT/UPDATE only on the control row, and
       () => client.query('delete from remote.v1_control_state'),
       (error) => expectDenied(error, 'remote_app DELETE control state'),
     );
+    // The inert lock column is pinned to 0 by CHECK: even the table-level
+    // UPDATE grant cannot write a value into it.
+    await assert.rejects(
+      () => client.query('update remote.v1_control_state set reconcile_lock = 1 where singleton_id = true'),
+      (error) => {
+        assert.equal((error as { code?: string }).code, '23514',
+          'the lock column stays 0: the CHECK rejects any other value');
+        return true;
+      },
+    );
     // The permitted pair still works.
     await client.query('select state_generation from remote.v1_control_state where singleton_id = true');
     await client.query("update remote.v1_control_state set heartbeat_at = now() where singleton_id = true");
@@ -1080,4 +1136,376 @@ test('the shipped DDL leaks no production credential', { skip }, async () => {
   for (const source of [stepUpSchema, auditSchema]) {
     assert.ok(!source.includes(password), 'a schema file embeds the witness password');
   }
+});
+
+/** Inserts orphan intents of generation 1 under boot-a. */
+async function seedOrphans(opIds: string[]): Promise<void> {
+  await inspect(async (client) => {
+    await client.query(
+      `insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+       select 'term.in', 1, jsonb_build_object('opId', op_id), op_id, 'intent', 1, 'boot-a'
+       from unnest($1::text[]) as op_id`,
+      [opIds],
+    );
+  });
+}
+
+/** The outcome rows of the trail, grouped per op_id. */
+async function outcomeRows(): Promise<Array<{ op_id: string; n: string }>> {
+  return inspect(async (client) => {
+    const { rows } = await client.query<{ op_id: string; n: string }>(
+      `select op_id, count(*)::text as n from audit.events
+       where phase = 'outcome' group by op_id order by op_id`,
+    );
+    return rows;
+  });
+}
+
+/** The backend pid of an open client. */
+async function backendPid(client: pg.Client): Promise<number> {
+  const { rows } = await client.query<{ pid: number }>('select pg_backend_pid() as pid');
+  return Number(rows[0].pid);
+}
+
+test('M2: a stalled pass is cancelled by the server-side statement timeout, logged as a fixed label, and retried cleanly', { skip }, async () => {
+  await resetSchema();
+  await claimGeneration(2, 'boot-b'); // watermark now covers generation 1
+  await seedOrphans(['op-stall-1']);
+
+  // A holder keeps the control row locked in an open transaction, past the
+  // reconciler's statement timeout (but under the function's 5 s lock_timeout
+  // only if the outer timeout did not fire first).
+  const holder = new pg.Client({ connectionString: witness.urlFor(app) });
+  await holder.connect();
+  try {
+    await holder.query('begin');
+    await holder.query("update remote.v1_control_state set heartbeat_at = now() where singleton_id = true");
+
+    const logs: string[] = [];
+    const reconciler = createAuditReconciler({
+      connectionString: witness.urlFor(app),
+      log: (message) => logs.push(message),
+      statementTimeoutMs: 1_000,
+    });
+    try {
+      // The stalled pass: the server cancels the outer statement at 1 s
+      // (57014) — well before the 5 s lock_timeout would raise 55P03 — the
+      // caller logs the fixed label only and answers 0.
+      const started = Date.now();
+      const first = await reconciler.runOnce(2, 'boot-b');
+      const elapsedMs = Date.now() - started;
+      assert.equal(first, 0, 'the stalled pass answers 0');
+      assert.deepEqual(logs, ['Remote audit reconcile pass failed'],
+        'the caller logs the fixed label, never the error (which can carry the DSN)');
+      assert.ok(elapsedMs < 4_000,
+        `the pass was cancelled by the server-side statement timeout after ${elapsedMs} ms, not by lock_timeout (5 s)`);
+
+      // Server-side witness on a raw connection: the same stall raises 57014
+      // (query_canceled), proving the cancellation came from the server.
+      const probe = new pg.Client({ connectionString: witness.urlFor(app) });
+      await probe.connect();
+      try {
+        await probe.query('begin');
+        await probe.query('set local statement_timeout = 1000');
+        await assert.rejects(
+          () => probe.query(reconcileCallSql, [2, 'boot-b']),
+          (error) => {
+            assert.equal((error as { code?: string }).code, '57014',
+              'the server cancels the stalled statement (statement timeout), not the lock wait');
+            return true;
+          },
+        );
+      } finally {
+        await probe.query('rollback').catch(() => undefined);
+        await probe.end();
+      }
+
+      // Release the lock: the retry (next tick / next pass) succeeds and
+      // reconciles the orphan exactly once.
+      await holder.query('rollback');
+      const second = await reconciler.runOnce(2, 'boot-b');
+      assert.equal(second, 1, 'the retry after the stall reconciles the orphan');
+      assert.deepEqual(logs, ['Remote audit reconcile pass failed'], 'only the stalled pass was logged');
+      assert.deepEqual(await outcomeRows(), [{ op_id: 'op-stall-1', n: '1' }],
+        'no duplicate outcome after the cancelled pass and the retry');
+    } finally {
+      await reconciler.close();
+    }
+  } finally {
+    await holder.end();
+  }
+});
+
+test('two passes over an empty backlog still serialize on the control row lock, never on an index', { skip }, async () => {
+  await resetSchema();
+  await claimGeneration(2, 'boot-b');
+  // No orphan intents at all: nothing can contend on the unique (op_id, phase)
+  // index, so any wait pass B shows can only be the control row lock.
+  const a = new pg.Client({ connectionString: witness.urlFor(app) });
+  await a.connect();
+  const b = new pg.Client({ connectionString: witness.urlFor(app) });
+  await b.connect();
+  try {
+    await a.query('begin');
+    const first = await a.query<{ reconciled: string }>(reconcileCallSql, [2, 'boot-b']);
+    assert.equal(Number(first.rows[0].reconciled), 0,
+      'pass A reconciles nothing on an empty backlog but still takes the row lock in its guard read');
+    await b.query('begin');
+    const pid = await backendPid(b);
+    const secondPass = b.query<{ reconciled: string }>(reconcileCallSql, [2, 'boot-b']);
+    secondPass.catch(() => undefined);
+    await assertWaitingOnControlRow(pid, 'pass B on the empty backlog');
+    await a.query('commit');
+    const second = await secondPass;
+    assert.equal(Number(second.rows[0].reconciled), 0,
+      'after A commits, B runs to completion on the same empty backlog');
+    await b.query('commit');
+  } finally {
+    await a.end();
+    await b.end();
+  }
+  assert.deepEqual(await outcomeRows(), [], 'two serialized passes over an empty backlog append nothing');
+});
+
+test('a generation claim that takes the row first rejects the waiting superseded reconciler after its commit', { skip }, async () => {
+  await resetSchema();
+  await claimGeneration(2, 'boot-b'); // watermark now covers generation 1
+  await seedOrphans(['op-superseded-1']);
+
+  // Connection A claims generation 3 and holds the control row lock in an
+  // open transaction; connection B's pass is still the superseded
+  // generation 2 / boot-b.
+  const a = new pg.Client({ connectionString: witness.urlFor(app) });
+  await a.connect();
+  const b = new pg.Client({ connectionString: witness.urlFor(app) });
+  await b.connect();
+  try {
+    await a.query('begin');
+    const claiming = a.query<{ broker_generation: string }>(
+      claimSql + ' returning broker_generation::text as broker_generation', [3, 'boot-c'],
+    );
+    await b.query('begin');
+    const pid = await backendPid(b);
+    const superseded = b.query<{ reconciled: string }>(reconcileCallSql, [2, 'boot-b']);
+    superseded.catch(() => undefined);
+    await assertWaitingOnControlRow(pid, 'the superseded pass');
+    const claimed = await claiming;
+    assert.equal(claimed.rows[0].broker_generation, '3', 'the claim took the row first');
+    await a.query('commit');
+    // After the claim commits, the guard re-evaluates under READ COMMITTED
+    // against the new row version: generation 2 / boot-b matches no row any
+    // more, so the waiting pass is rejected — not timed out, not run.
+    await assert.rejects(
+      () => superseded,
+      (error) => {
+        assert.match((error as Error).message, /reconciliation caller rejected/u);
+        return true;
+      },
+    );
+    await b.query('rollback');
+  } finally {
+    await a.end();
+    await b.end();
+  }
+  assert.deepEqual(await outcomeRows(), [], 'the rejected superseded pass appended no outcome');
+
+  // The new generation's pass reconciles the orphan exactly once.
+  const reconciled = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ reconciled: number }>(reconcileCallSql, [3, 'boot-c']);
+    return rows[0].reconciled;
+  });
+  assert.equal(reconciled, 1, 'the current generation reconciles the orphan');
+  assert.deepEqual(await outcomeRows(), [{ op_id: 'op-superseded-1', n: '1' }],
+    'exactly one outcome, appended only by the accepted caller');
+});
+
+test('a pass that outlives lock_timeout is rejected (55P03) and the retry reconciles each orphan exactly once', { skip }, async () => {
+  await resetSchema();
+  await claimGeneration(2, 'boot-b'); // watermark now covers generation 1
+  const opIds = ['op-lock-1', 'op-lock-2'];
+  await seedOrphans(opIds);
+
+  // A holder keeps the control row locked in an open transaction.
+  const holder = new pg.Client({ connectionString: witness.urlFor(app) });
+  await holder.connect();
+  const waiter = new pg.Client({ connectionString: witness.urlFor(app) });
+  await waiter.connect();
+  try {
+    await holder.query('begin');
+    await holder.query("update remote.v1_control_state set heartbeat_at = now() where singleton_id = true");
+    await waiter.query('begin');
+    const pid = await backendPid(waiter);
+    const stalled = waiter.query<{ reconciled: string }>(reconcileCallSql, [2, 'boot-b']);
+    stalled.catch(() => undefined);
+    await assertWaitingOnControlRow(pid, 'the pass waiting on the holder');
+    // lock_timeout (5 s, set inside the function) bounds only this lock wait:
+    // the pass is rejected with 55P03 — no outer deadline cancels it first
+    // (this raw connection sets no statement_timeout).
+    await assert.rejects(
+      () => stalled,
+      (error) => {
+        assert.equal((error as { code?: string }).code, '55P03',
+          'the lock wait ended in lock timeout, not in a statement cancellation');
+        return true;
+      },
+    );
+    await waiter.query('rollback');
+    // Release the lock: the retry succeeds and appends each orphan exactly once.
+    await holder.query('rollback');
+  } finally {
+    await holder.end();
+    await waiter.end();
+  }
+
+  const retried = await asRole(app, async (client) => {
+    const { rows } = await client.query<{ reconciled: number }>(reconcileCallSql, [2, 'boot-b']);
+    return rows[0].reconciled;
+  });
+  assert.equal(retried, opIds.length, 'the retry after the lock timeout reconciles the whole backlog');
+  assert.deepEqual(await outcomeRows(), opIds.map((op_id) => ({ op_id, n: '1' })),
+    'no duplicate outcomes after the lock timeout and the successful retry');
+});
+
+/** Column ACL entries of a remote table, as `grantee|column|privilege[|grantable]`. */
+async function columnAcl(table: string): Promise<string[]> {
+  return inspect(async (client) => {
+    const { rows } = await client.query<{ entry: string }>(
+      `select coalesce(r.rolname, 'PUBLIC') || '|' || a.attname || '|' || acl.privilege_type ||
+              case when acl.is_grantable then '|grantable' else '' end as entry
+       from pg_class t
+       join pg_namespace n on n.oid = t.relnamespace
+       join pg_attribute a on a.attrelid = t.oid and a.attnum > 0 and not a.attisdropped
+       cross join lateral aclexplode(a.attacl) acl
+       left join pg_roles r on r.oid = acl.grantee
+       where n.nspname = 'remote' and t.relname = $1 and t.relkind = 'r'
+       order by 1`,
+      [table],
+    );
+    return rows.map((row) => row.entry);
+  });
+}
+
+test('replaying the migration rejects or removes an injected unauthorized column grant, another grantee, and a grant option on reconcile_lock', { skip }, async () => {
+  await resetSchema();
+  const allowed = [`${auditOwner}|reconcile_lock|UPDATE`];
+  assert.deepEqual(await columnAcl('v1_control_state'), allowed,
+    'a clean install holds exactly the one lock-column grant');
+
+  /**
+   * Injects `inject`, replays the migration and requires the replay to reject
+   * it (the shipped guard raises) or remove it (the entry is gone from the
+   * catalog); then removes the injection and requires a clean replay to
+   * converge on exactly the allowed ACL.
+   */
+  const expectReplayRejectsOrRemoves = async (
+    label: string,
+    inject: string,
+    remove: string,
+    present: () => Promise<boolean>,
+  ): Promise<void> => {
+    await inspect(async (client) => { await client.query(inject); });
+    assert.ok(await present(), `${label}: the violation is in place before the replay`);
+    let rejected = false;
+    try {
+      await applySchema();
+    } catch (error) {
+      assert.match((error as Error).message, /unexpected column privilege/u,
+        `${label}: the guard rejected the replay`);
+      rejected = true;
+    }
+    if (!rejected) {
+      assert.equal(await present(), false, `${label}: the replay removed the violation`);
+    }
+    await inspect(async (client) => { await client.query(remove); });
+    await applySchema();
+    assert.deepEqual(await columnAcl('v1_control_state'), allowed,
+      `${label}: a clean replay converges on exactly the allowed column ACL`);
+  };
+
+  // An unauthorized column grant to the audit owner: UPDATE on a real state
+  // column, not the inert lock column.
+  await expectReplayRejectsOrRemoves(
+    'an unauthorized column grant',
+    `grant update (killed) on remote.v1_control_state to ${auditOwner}`,
+    `revoke update (killed) on remote.v1_control_state from ${auditOwner}`,
+    async () => (await columnAcl('v1_control_state')).some((entry) => entry.includes('|killed|')),
+  );
+
+  // Another grantee on the lock column itself.
+  const probe = uniqueRole(witness, 'probe');
+  await witness.ensureOwnerRole(probe);
+  try {
+    await expectReplayRejectsOrRemoves(
+      'another grantee on the lock column',
+      `grant update (reconcile_lock) on remote.v1_control_state to ${probe}`,
+      `revoke update (reconcile_lock) on remote.v1_control_state from ${probe}`,
+      async () => (await columnAcl('v1_control_state')).some((entry) => entry.startsWith(`${probe}|`)),
+    );
+  } finally {
+    await witness.dropRole(probe);
+  }
+
+  // WITH GRANT OPTION on the lock column: the allowed shape has no grant option.
+  await expectReplayRejectsOrRemoves(
+    'a WITH GRANT OPTION on the lock column',
+    `grant update (reconcile_lock) on remote.v1_control_state to ${auditOwner} with grant option`,
+    `revoke update (reconcile_lock) on remote.v1_control_state from ${auditOwner}`,
+    async () => (await columnAcl('v1_control_state'))
+      .includes(`${auditOwner}|reconcile_lock|UPDATE|grantable`),
+  );
+});
+
+test('replaying the migration rejects a column grant on remote.step_up_jti and a schema USAGE grant option on remote', { skip }, async () => {
+  await resetSchema();
+  // A column-level UPDATE on expires_at for the application role would let it
+  // extend a single-use proof's lifetime while every table-level grant stays
+  // green; the new column guard must catch it on replay.
+  await inspect(async (client) => {
+    await client.query(`grant update (expires_at) on remote.step_up_jti to ${app}`);
+  });
+  await assert.rejects(
+    () => applySchema(),
+    (error) => {
+      assert.match((error as Error).message,
+        /unexpected column privilege UPDATE on remote\.step_up_jti\.expires_at/u);
+      return true;
+    },
+  );
+  await inspect(async (client) => {
+    await client.query(`revoke update (expires_at) on remote.step_up_jti from ${app}`);
+  });
+
+  // USAGE on schema remote WITH GRANT OPTION for a role that may hold USAGE:
+  // pg_namespace.nspacl is the only place the grant option is visible.
+  await inspect(async (client) => {
+    await client.query(`grant usage on schema remote to ${app} with grant option`);
+  });
+  await assert.rejects(
+    () => applySchema(),
+    (error) => {
+      assert.match((error as Error).message, /unexpected schema USAGE grant option on remote/u);
+      return true;
+    },
+  );
+  await inspect(async (client) => {
+    await client.query(`revoke usage on schema remote from ${app}`);
+  });
+
+  // A clean replay converges: no column privilege on the JTI table, and only
+  // the schema owner holds a grant option in nspacl.
+  await applySchema();
+  assert.deepEqual(await columnAcl('step_up_jti'), [], 'no column privilege exists on remote.step_up_jti');
+  const nspacl = await inspect(async (client) => {
+    const { rows } = await client.query<{ entry: string }>(
+      `select coalesce(r.rolname, 'PUBLIC') || '|' || acl.privilege_type ||
+              case when acl.is_grantable then '|grantable' else '' end as entry
+       from pg_namespace n, lateral aclexplode(n.nspacl) acl
+       left join pg_roles r on r.oid = acl.grantee
+       where n.nspname = 'remote' order by 1`,
+    );
+    return rows.map((row) => row.entry);
+  });
+  assert.ok(nspacl.includes(`${app}|USAGE`), 'the application role still holds plain USAGE on remote');
+  assert.ok(!nspacl.some((entry) => entry.endsWith('|grantable') && !entry.startsWith(`${owner}|`)),
+    'only the schema owner may hold a grant option on remote');
 });

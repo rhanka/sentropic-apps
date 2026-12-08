@@ -60,7 +60,8 @@ create table if not exists remote.v1_control_state (
   -- UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE) requires the UPDATE
   -- privilege on at least one column of each table so selected, so the
   -- reconciler's row lock on the control row is carried by a column-scoped
-  -- grant on this one column instead of a table-level UPDATE grant.
+  -- grant on this one column instead of a table-level UPDATE grant. The CHECK
+  -- pins it to 0: no statement ever writes it, and now no statement can.
   reconcile_lock smallint not null default 0,
   -- Named exactly as the corrective migration below adds them, so a fresh
   -- install and an r3 upgrade end with the same constraint names (and the
@@ -68,7 +69,8 @@ create table if not exists remote.v1_control_state (
   constraint v1_control_state_state_generation_check check (state_generation >= 0),
   constraint v1_control_state_broker_generation_check check (broker_generation >= 0),
   constraint v1_control_state_fenced_through_generation_check check (fenced_through_generation >= 0),
-  constraint v1_control_state_fenced_through_le_broker_check check (fenced_through_generation <= broker_generation)
+  constraint v1_control_state_fenced_through_le_broker_check check (fenced_through_generation <= broker_generation),
+  constraint v1_control_state_reconcile_lock_check check (reconcile_lock = 0)
 );
 
 -- The r2 single-enum shape is gone. Dropped before the singleton row is
@@ -84,9 +86,10 @@ alter table remote.v1_control_state
   add column if not exists fenced_through_generation bigint not null default 0;
 
 -- §4.3.5 lock column, added idempotently so an existing install gets it too.
--- Semantically inert: no statement reads or writes it; it exists only so the
--- audit owner can hold the column-scoped UPDATE grant that the reconciler's
--- FOR UPDATE on this row requires (see the grant and the guard below).
+-- Semantically inert: no statement reads or writes it (the CHECK added below
+-- pins it to 0); it exists only so the audit owner can hold the column-scoped
+-- UPDATE grant that the reconciler's FOR UPDATE on this row requires (see the
+-- grant and the guard below).
 alter table remote.v1_control_state
   add column if not exists reconcile_lock smallint not null default 0;
 
@@ -103,6 +106,10 @@ begin
   end if;
   if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_fenced_through_le_broker_check') then
     alter table remote.v1_control_state add constraint v1_control_state_fenced_through_le_broker_check check (fenced_through_generation <= broker_generation);
+  end if;
+  -- The lock column is pinned to its inert value on existing installs too.
+  if not exists (select 1 from pg_constraint where conrelid = 'remote.v1_control_state'::regclass and conname = 'v1_control_state_reconcile_lock_check') then
+    alter table remote.v1_control_state add constraint v1_control_state_reconcile_lock_check check (reconcile_lock = 0);
   end if;
 end
 $$;
@@ -245,6 +252,22 @@ begin
     raise exception 'unexpected schema CREATE on remote for %', leaking.grantee;
   end loop;
 
+  -- Schema USAGE with the grant option on `remote` would let a grantee re-grant
+  -- access to the namespace: only its owner holds it. pg_namespace.nspacl is
+  -- inspected directly because information_schema.role_usage_grants reports
+  -- the privilege but not its grant option.
+  for leaking in
+    select distinct coalesce(roles.rolname, 'PUBLIC') as grantee
+    from pg_namespace namespaces,
+    lateral aclexplode(namespaces.nspacl) acl
+    left join pg_roles roles on roles.oid = acl.grantee
+    where namespaces.nspname = 'remote' and acl.privilege_type = 'USAGE'
+      and acl.is_grantable
+      and coalesce(roles.rolname, 'PUBLIC') <> 'remote_owner'
+  loop
+    raise exception 'unexpected schema USAGE grant option on remote for %', leaking.grantee;
+  end loop;
+
   -- Functions are not tables: their EXECUTE grant lives in the routine ACL.
   -- Only remote_app may execute the purge. The ACL is read directly, so the
   -- IMPLICIT owner grant (see the routine_acls note in audit-schema.sql) is
@@ -324,6 +347,30 @@ begin
                and not acl.is_grantable)
   loop
     raise exception 'unexpected column privilege % on remote.v1_control_state.% for %',
+      leaking.privilege, leaking.column_name, leaking.grantee;
+  end loop;
+
+  -- Column-level ACLs of the step-up JTI table are policed the same way:
+  -- table-level grants live in pg_class.relacl, column grants in
+  -- pg_attribute.attacl, and information_schema.role_table_grants only sees
+  -- the former. An unauthorized column grant — for example UPDATE on
+  -- expires_at for remote_app — would let the application role extend a
+  -- single-use proof's lifetime while every table-level loop stays green.
+  -- No grantee holds any column privilege on this table.
+  for leaking in
+    select distinct coalesce(roles.rolname, 'PUBLIC') as grantee,
+           attrs.attname as column_name, acl.privilege_type as privilege
+    from pg_class tables
+    join pg_namespace namespaces on namespaces.oid = tables.relnamespace
+    join pg_attribute attrs on attrs.attrelid = tables.oid
+      and attrs.attnum > 0 and not attrs.attisdropped
+    cross join lateral aclexplode(attrs.attacl) acl
+    left join pg_roles roles on roles.oid = acl.grantee
+    where namespaces.nspname = 'remote' and tables.relname = 'step_up_jti'
+      and tables.relkind = 'r'
+      and coalesce(roles.rolname, 'PUBLIC') <> 'remote_owner'
+  loop
+    raise exception 'unexpected column privilege % on remote.step_up_jti.% for %',
       leaking.privilege, leaking.column_name, leaking.grantee;
   end loop;
 
