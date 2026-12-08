@@ -4,7 +4,7 @@ import { BrokerAudit, sanitizeReceipt } from '../src/audit/broker.ts';
 import type { BrokerReceipt } from '../src/audit/broker.ts';
 import { AuditPgSink } from '../src/audit/pg-sink.ts';
 import { createAuditReconciler, reconcileSql } from '../src/audit/reconciler.ts';
-import type { ReconcilerPool } from '../src/audit/reconciler.ts';
+import type { ReconcilerClient, ReconcilerPool } from '../src/audit/reconciler.ts';
 
 /**
  * SAT-18 at the unit level (MONDAY.md §4.3.5): a broker dies after the intent
@@ -47,6 +47,24 @@ interface FakeRow {
 interface RecordedQuery {
   readonly text: string;
   readonly values: readonly unknown[];
+}
+
+/**
+ * A pool double for the M6 contract: the reconciler always drives a dedicated
+ * checked-out client, never `pool.query`. When `releases` is given it records
+ * every `release()` argument — `undefined` means the client went back to the
+ * pool, an error means the client was discarded.
+ */
+function clientPool(
+  query: (text: string, values?: unknown[]) => Promise<unknown>,
+  releases?: unknown[],
+): ReconcilerPool {
+  return {
+    connect: async () => ({
+      query,
+      release: (error?: unknown) => { releases?.push(error); },
+    }),
+  } as unknown as ReconcilerPool;
 }
 
 /**
@@ -136,8 +154,14 @@ class FakeAuditDatabase {
     return inserted;
   }
 
-  /** Everything the pool was asked to run, in order. */
-  readonly pool: ReconcilerPool = {
+  /** Every release() argument: `undefined` = back to the pool, error = discarded. */
+  readonly releases: unknown[] = [];
+
+  /**
+   * The checked-out client a pass drives for its whole transaction (M6). All
+   * statements it is given are recorded in order.
+   */
+  readonly client = {
     query: async (text: string, values?: unknown[]) => {
       this.queries.push({ text, values: values ?? [] });
       if (text === reconcileSql) {
@@ -155,7 +179,13 @@ class FakeAuditDatabase {
       // Anything else is a frame this module must never issue.
       throw new Error('unexpected statement: ' + text);
     },
-  } as ReconcilerPool;
+    release: (error?: unknown) => { this.releases.push(error); },
+  } as unknown as ReconcilerClient;
+
+  /** The pool double: it checks out the dedicated client (M6), nothing else. */
+  readonly pool: ReconcilerPool = {
+    connect: async () => this.client,
+  };
 
   /** The rows that carry an outcome, which is what SAT-18 counts. */
   outcomes(opId: string): FakeRow[] {
@@ -244,25 +274,23 @@ test('M2: a pass cancelled by the server statement timeout (57014) logs the fixe
   const queries: RecordedQuery[] = [];
   const logs: string[] = [];
   let reconcileCalls = 0;
-  const pool = {
-    query: async (text: string, values?: unknown[]) => {
-      queries.push({ text, values: values ?? [] });
-      if (text === reconcileSql) {
-        reconcileCalls += 1;
-        if (reconcileCalls === 1) {
-          // The server cancels a statement that outlives statement_timeout.
-          const canceled = new Error('canceling statement due to statement timeout') as Error & { code: string };
-          canceled.code = '57014';
-          throw canceled;
-        }
-        return { rows: [{ reconcile_unmatched_intents: 0 }], rowCount: 1 };
+  const pool = clientPool(async (text: string, values?: unknown[]) => {
+    queries.push({ text, values: values ?? [] });
+    if (text === reconcileSql) {
+      reconcileCalls += 1;
+      if (reconcileCalls === 1) {
+        // The server cancels a statement that outlives statement_timeout.
+        const canceled = new Error('canceling statement due to statement timeout') as Error & { code: string };
+        canceled.code = '57014';
+        throw canceled;
       }
-      if (/^(?:begin|commit|rollback)$/iu.test(text) || /^set local statement_timeout = \d+$/iu.test(text)) {
-        return { rows: [], rowCount: 0 };
-      }
-      throw new Error('unexpected statement: ' + text);
-    },
-  } as unknown as ReconcilerPool;
+      return { rows: [{ reconcile_unmatched_intents: 0 }], rowCount: 1 };
+    }
+    if (/^(?:begin|commit|rollback)$/iu.test(text) || /^set local statement_timeout = \d+$/iu.test(text)) {
+      return { rows: [], rowCount: 0 };
+    }
+    throw new Error('unexpected statement: ' + text);
+  });
   const reconciler = createAuditReconciler({
     pool,
     log: (message) => logs.push(message),
@@ -283,6 +311,147 @@ test('M2: a pass cancelled by the server statement timeout (57014) logs the fixe
   reconciler.stop();
   assert.ok(reconcileCalls >= 2, `the timer tick retried the cancelled pass (${reconcileCalls} reconcile calls)`);
   assert.deepEqual(logs, ['Remote audit reconcile pass failed'], 'only the cancelled pass was logged');
+  await reconciler.close();
+});
+
+test('B1: a connection failure logs the fixed label, never rejects (timer path included), and the next pass succeeds', async () => {
+  const logs: string[] = [];
+  const queries: string[] = [];
+  const releases: unknown[] = [];
+  let connectAttempts = 0;
+  let connectFails = true;
+  const pool = {
+    connect: async () => {
+      connectAttempts += 1;
+      if (connectFails) throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+      return {
+        query: async (text: string) => {
+          queries.push(text);
+          if (text === reconcileSql) return { rows: [{ reconcile_unmatched_intents: 3 }], rowCount: 1 };
+          return { rows: [], rowCount: 0 };
+        },
+        release: (error?: unknown) => { releases.push(error); },
+      };
+    },
+  } as unknown as ReconcilerPool;
+  const reconciler = createAuditReconciler({ pool, log: (message) => logs.push(message), intervalMs: 20 });
+
+  // No rejection may escape to the process on the timer path.
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    reconciler.start(() => ({ brokerGeneration: 1, bootId: 'boot-a' }));
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    reconciler.stop();
+    assert.equal(unhandled.length, 0, 'no unhandled rejection escaped from the timer ticks');
+    assert.ok(connectAttempts >= 2, `several ticks tried to connect (${connectAttempts} attempts)`);
+    assert.ok(logs.length >= 2 && logs.every((message) => message === 'Remote audit reconcile pass failed'),
+      'every failed acquisition logged the fixed label only, never the error');
+    assert.equal(logs.length, connectAttempts, 'one log per failed connect, none escaped');
+
+    // A manual pass while the pool still cannot connect: answers 0, never throws.
+    assert.equal(await reconciler.runOnce(1, 'boot-a'), 0);
+    assert.equal(logs.length, connectAttempts, 'the manual pass logged the fixed label too');
+    assert.equal(unhandled.length, 0, 'still no unhandled rejection');
+
+    // The next pass after the pool recovers succeeds, on one checked-out client.
+    connectFails = false;
+    assert.equal(await reconciler.runOnce(1, 'boot-a'), 3, 'the next pass succeeds once connect works');
+    assert.deepEqual(queries, ['begin', 'set local statement_timeout = 5000', reconcileSql, 'commit'],
+      'the whole pass ran on the dedicated client');
+    assert.deepEqual(releases, [undefined], 'the healthy client went back to the pool');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await reconciler.close();
+  }
+});
+
+test('M7: a rollback that fails discards the client with release(error) instead of returning it to the pool', async () => {
+  const logs: string[] = [];
+  const rollbackError = new Error('rollback failed: connection reset');
+  const queries: string[] = [];
+  const releases: unknown[] = [];
+  const pool = clientPool(async (text: string) => {
+    queries.push(text);
+    if (text === reconcileSql) {
+      const canceled = new Error('canceling statement due to statement timeout') as Error & { code: string };
+      canceled.code = '57014';
+      throw canceled;
+    }
+    if (text === 'rollback') throw rollbackError;
+    return { rows: [], rowCount: 0 };
+  }, releases);
+  const reconciler = createAuditReconciler({ pool, log: (message) => logs.push(message) });
+
+  assert.equal(await reconciler.runOnce(1, 'boot-a'), 0, 'the cancelled pass answers 0');
+  assert.deepEqual(queries, ['begin', 'set local statement_timeout = 5000', reconcileSql, 'rollback']);
+  assert.deepEqual(logs, ['Remote audit reconcile pass failed']);
+  assert.equal(releases.length, 1, 'the client was released exactly once');
+  assert.equal(releases[0], rollbackError,
+    'release carried the rollback error: the pool drops the connection instead of pooling an unsafe client');
+  await reconciler.close();
+
+  // Control: when the rollback is confirmed, the client goes back to the pool plain.
+  const okQueries: string[] = [];
+  const okReleases: unknown[] = [];
+  const okPool = clientPool(async (text: string) => {
+    okQueries.push(text);
+    if (text === reconcileSql) {
+      const canceled = new Error('canceling statement due to statement timeout') as Error & { code: string };
+      canceled.code = '57014';
+      throw canceled;
+    }
+    return { rows: [], rowCount: 0 };
+  }, okReleases);
+  const okReconciler = createAuditReconciler({ pool: okPool, log: () => {} });
+  assert.equal(await okReconciler.runOnce(1, 'boot-a'), 0);
+  assert.deepEqual(okQueries, ['begin', 'set local statement_timeout = 5000', reconcileSql, 'rollback']);
+  assert.deepEqual(okReleases, [undefined], 'a confirmed rollback returns the client to the pool');
+  await okReconciler.close();
+});
+
+test('M8: concurrent manual and scheduled passes join one in-flight pass; the tracked promise is never overwritten', async () => {
+  const queries: string[] = [];
+  let begins = 0;
+  let reconcileCalls = 0;
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const pool = clientPool(async (text: string) => {
+    queries.push(text);
+    if (text === 'begin') begins += 1;
+    if (text === reconcileSql) {
+      reconcileCalls += 1;
+      await gate; // hold the pass open until the test releases it
+      return { rows: [{ reconcile_unmatched_intents: 7 }], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+  const reconciler = createAuditReconciler({ pool, log: () => {}, intervalMs: 15 });
+  reconciler.start(() => ({ brokerGeneration: 1, bootId: 'boot-a' }));
+  // Let a scheduled tick start the in-flight pass.
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  assert.equal(begins, 1, 'one scheduled pass is in flight');
+  assert.equal(reconcileCalls, 1);
+
+  // Concurrent manual passes join the in-flight pass instead of starting new ones.
+  const manualA = reconciler.runOnce(1, 'boot-a');
+  const manualB = reconciler.runOnce(1, 'boot-a');
+  // More ticks fire while the pass is held open: none may start a second pass.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(begins, 1, 'no manual call or tick started a second pass while one is in flight');
+  assert.equal(reconcileCalls, 1, 'the reconciliation statement ran exactly once');
+
+  reconciler.stop();
+  releaseGate();
+  assert.equal(await manualA, 7, 'the first manual caller joined the in-flight pass');
+  assert.equal(await manualB, 7, 'the second manual caller joined the same pass');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Once the pass settles, a later pass runs normally.
+  assert.equal(await reconciler.runOnce(1, 'boot-a'), 7);
+  assert.equal(begins, 2, 'a pass after the in-flight one settled starts normally');
+  assert.equal(reconcileCalls, 2, 'the reconciliation statement ran once per pass');
   await reconciler.close();
 });
 
@@ -319,9 +488,7 @@ test('r4 M6: a stale caller, an uncovered watermark and an aged live intent are 
 
 test('should swallow pool errors, invalid generations and readiness probes without throwing', async () => {
   const failing = createAuditReconciler({
-    pool: {
-      query: async () => { throw new Error('pg unreachable'); },
-    } as unknown as ReconcilerPool,
+    pool: clientPool(async () => { throw new Error('pg unreachable'); }),
     log: () => {},
   });
   // A database outage during reconciliation is best effort: the caller's
@@ -344,7 +511,7 @@ test('should swallow pool errors, invalid generations and readiness probes witho
     [[], 0],
   ] as const) {
     const reconciler = createAuditReconciler({
-      pool: { query: async () => ({ rows, rowCount: rows.length }) } as unknown as ReconcilerPool,
+      pool: clientPool(async () => ({ rows, rowCount: rows.length })),
       log: () => {},
     });
     assert.equal(await reconciler.runOnce(1, 'boot'), expected);
@@ -354,12 +521,10 @@ test('should swallow pool errors, invalid generations and readiness probes witho
 
 test('should arm and clear an unref\'d 30 s timer and skip a pass it cannot attribute', async () => {
   const queries: RecordedQuery[] = [];
-  const pool = {
-    query: async (text: string, values?: unknown[]) => {
-      queries.push({ text, values: values ?? [] });
-      return { rows: [{ reconcile_unmatched_intents: 0 }], rowCount: 1 };
-    },
-  } as unknown as ReconcilerPool;
+  const pool = clientPool(async (text: string, values?: unknown[]) => {
+    queries.push({ text, values: values ?? [] });
+    return { rows: [{ reconcile_unmatched_intents: 0 }], rowCount: 1 };
+  });
   const reconciler = createAuditReconciler({ pool, log: () => {} });
 
   const interval = setInterval(() => {}, 30_000);

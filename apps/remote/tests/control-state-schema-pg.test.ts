@@ -1182,8 +1182,13 @@ test('M2: a stalled pass is cancelled by the server-side statement timeout, logg
     await holder.query("update remote.v1_control_state set heartbeat_at = now() where singleton_id = true");
 
     const logs: string[] = [];
+    // r3 MINOR: an injected real pool WITHOUT the pool startup timeout and
+    // without the driver query_timeout, so the cancellation below is proven
+    // to come from the pass's own `set local statement_timeout` (57014) alone,
+    // not from the startup packet's defense-in-depth timeout.
+    const pool = new pg.Pool({ connectionString: witness.urlFor(app) });
     const reconciler = createAuditReconciler({
-      connectionString: witness.urlFor(app),
+      pool,
       log: (message) => logs.push(message),
       statementTimeoutMs: 1_000,
     });
@@ -1281,16 +1286,18 @@ test('a generation claim that takes the row first rejects the waiting superseded
   await b.connect();
   try {
     await a.query('begin');
-    const claiming = a.query<{ broker_generation: string }>(
+    // Await the generation-claim UPDATE before launching the competing pass:
+    // the claim deterministically holds the control-row lock first, so the
+    // pass's wait on that lock is not a scheduling race.
+    const claimed = await a.query<{ broker_generation: string }>(
       claimSql + ' returning broker_generation::text as broker_generation', [3, 'boot-c'],
     );
+    assert.equal(claimed.rows[0].broker_generation, '3', 'the claim took the row first');
     await b.query('begin');
     const pid = await backendPid(b);
     const superseded = b.query<{ reconciled: string }>(reconcileCallSql, [2, 'boot-b']);
     superseded.catch(() => undefined);
     await assertWaitingOnControlRow(pid, 'the superseded pass');
-    const claimed = await claiming;
-    assert.equal(claimed.rows[0].broker_generation, '3', 'the claim took the row first');
     await a.query('commit');
     // After the claim commits, the guard re-evaluates under READ COMMITTED
     // against the new row version: generation 2 / boot-b matches no row any

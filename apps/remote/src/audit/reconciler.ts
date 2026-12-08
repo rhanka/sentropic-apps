@@ -38,15 +38,23 @@ const queryTimeoutMs = 5_000;
 /**
  * A checked-out pool client. One pass holds it for its whole transaction, so
  * the statements of one pass can never interleave with another pass's on the
- * same connection.
+ * same connection. `release(error)` discards the client — the pool drops the
+ * connection — instead of returning it to the pool.
  */
 export interface ReconcilerClient {
   query(text: string, values?: unknown[]): Promise<pg.QueryResult>;
-  release?(): void;
+  release?(error?: unknown): void;
 }
 
-export type ReconcilerPool = Pick<pg.Pool, 'query'> & {
-  connect?(): Promise<ReconcilerClient>;
+/**
+ * M6: the reconciler requires a pool that checks out a dedicated client. A
+ * query-only pool cannot guarantee transaction affinity — successive
+ * `pool.query()` calls may run on different connections — so `connect()` is
+ * mandatory and BEGIN, SET LOCAL statement_timeout, the pass and COMMIT always
+ * run on one and the same connection.
+ */
+export type ReconcilerPool = {
+  connect(): Promise<ReconcilerClient>;
   end?(): Promise<void>;
   on?(event: 'error', listener: (error: Error) => void): unknown;
 };
@@ -89,7 +97,9 @@ export interface AuditReconciler {
    * an unreachable database, a rejected caller, a lost lock wait, a statement
    * cancelled by the server-side statement timeout or a bad identity logs a
    * fixed label and returns `0`, and the fail-closed decisions stay the
-   * caller's own. The next timer tick retries the pass.
+   * caller's own. The next timer tick retries the pass. Single-flight (M8):
+   * a call made while a pass is still in flight joins that pass instead of
+   * starting a second one.
    */
   runOnce(brokerGeneration: number, bootId: string): Promise<number>;
   /**
@@ -148,39 +158,47 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
 
   let timer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
-  // One pass at a time: a slow pass must not overlap the next tick and double
-  // the load on a database that is already struggling.
+  // One pass at a time (M8, enforced in launch() for every caller): a slow pass
+  // must not overlap the next tick and double the load on a database that is
+  // already struggling.
   let running: Promise<number> | undefined;
 
   async function reconcile(caller: ReconcilerCaller): Promise<number> {
     if (!Number.isSafeInteger(caller.brokerGeneration) || caller.brokerGeneration < 0) return 0;
     if (typeof caller.bootId !== 'string' || caller.bootId.length === 0) return 0;
-    // The pass runs in one transaction on one connection (checked out of the
-    // pool when it offers connect()), so its statements cannot interleave
-    // with another pass's. A server-side statement timeout is set on that
-    // transaction BEFORE the reconciliation query is issued: a stalled pass
-    // is cancelled by the server (57014), not by a client-side timer. The
-    // value is an integer validated above, never a caller string.
-    const client = pool.connect === undefined ? undefined : await pool.connect();
-    const run = (text: string, values?: unknown[]): Promise<pg.QueryResult> =>
-      client === undefined ? pool.query(text, values) : client.query(text, values);
+    // M6/B1: the pass checks out one dedicated client and runs its whole
+    // transaction on it — BEGIN, SET LOCAL statement_timeout, the restricted
+    // call and COMMIT can never land on different connections. Acquisition is
+    // inside the protected block: a connect failure is handled like any other
+    // pass failure (fixed label, answer 0, retried by the next tick), never an
+    // unhandled rejection on the timer path. A server-side statement timeout
+    // is set on that transaction BEFORE the reconciliation query is issued: a
+    // stalled pass is cancelled by the server (57014), not by a client-side
+    // timer. The value is an integer validated above, never a caller string.
+    let client: ReconcilerClient | undefined;
     try {
-      await run('begin');
-      await run(`set local statement_timeout = ${statementTimeoutMs}`);
-      const result = await run(reconcileSql, [caller.brokerGeneration, caller.bootId]);
-      await run('commit');
+      client = await pool.connect();
+      await client.query('begin');
+      await client.query(`set local statement_timeout = ${statementTimeoutMs}`);
+      const result = await client.query(reconcileSql, [caller.brokerGeneration, caller.bootId]);
+      await client.query('commit');
       return insertedCount(result ?? { rows: [] });
     } catch {
       // Audit-only and best-effort: a failed or rejected pass — a lock wait
       // that outlived lock_timeout (55P03), a statement cancelled by the
       // server-side statement timeout (57014), a rejected caller, an
-      // unreachable database — is logged as a fixed label (never the error
-      // itself, which can carry the DSN), answers 0, and is retried by the
-      // next tick; nothing is forwarded, replayed or un-fenced by it.
+      // unreachable database, a failed connection acquisition — is logged as
+      // a fixed label (never the error itself, which can carry the DSN),
+      // answers 0, and is retried by the next tick; nothing is forwarded,
+      // replayed or un-fenced by it.
       try {
-        await run('rollback');
-      } catch {
-        // The pass already failed; a rollback that cannot run changes nothing.
+        await client?.query('rollback');
+      } catch (rollbackError) {
+        // M7: a client whose rollback cannot be confirmed may still hold an
+        // open transaction and row locks. Discard it — release(error) makes
+        // the pool drop the connection — instead of returning it to the pool.
+        client?.release?.(rollbackError);
+        client = undefined;
       }
       log('Remote audit reconcile pass failed');
       return 0;
@@ -190,11 +208,20 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
   }
 
   function launch(caller: ReconcilerCaller): Promise<number> {
+    // M8: single-flight is enforced here, centrally, for every caller — a
+    // manual runOnce or a timer tick. A pass still in flight is joined (its
+    // tracked promise is returned, never overwritten), so two passes can never
+    // overlap or interleave on the database.
+    if (running !== undefined) return running;
     const pass = reconcile(caller);
     running = pass;
-    return pass.finally(() => {
-      if (running === pass) running = undefined;
-    });
+    // Both handlers: the derived promise never rejects, so the cleanup itself
+    // cannot become an unhandled rejection on the timer path.
+    pass.then(
+      () => { if (running === pass) running = undefined; },
+      () => { if (running === pass) running = undefined; },
+    );
+    return pass;
   }
 
   function currentCaller(getCaller: () => ReconcilerCaller | undefined): ReconcilerCaller | undefined {
@@ -220,10 +247,9 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
       if (timer || closed) return;
       timer = setInterval(() => {
         // Never a mutating frame: the pass only executes the restricted,
-        // insert-only reconciliation function. One pass at a time, enforced
-        // on the timer too: a pass holds its connection's transaction open,
-        // so a tick that fires while a pass runs is skipped, not queued.
-        if (running !== undefined) return;
+        // insert-only reconciliation function. Single-flight lives in
+        // launch(): a tick that fires while a pass runs joins it, never
+        // starts a second one.
         const caller = currentCaller(getCaller);
         if (caller === undefined) return;
         void launch(caller);
