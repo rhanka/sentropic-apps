@@ -1,9 +1,7 @@
-// I3 test double: the pinned agent rewritten to the frozen 0.3.0 protocol (0.3.0 spec + RULING §9) — DS window
-// handshake (hello/ready/bind + port ack) so the pinned shell host binds, plus evaluation-time token capture, challenge
-// echo on READY, one early-CHALLENGE slot drained after the unbound initial READY (RULING 4), pre-hello answers to the
-// validated event.origin (RULING 2), and the persisted-pageshow announcement with anchored silence (RULING 3).
-// Deviations, both named: challenge on port messages is NOT emitted (the pinned host rejects unknown port fields);
-// a post-restoration re-hello gets the port ack only, no state reBind. Densified (focus-csp.ts style) for the ceiling.
+// I3 test double: the pinned agent rewritten to the frozen 0.3.0 protocol (spec + RULING §9) — handshake,
+// token capture, challenge echo, early-CHALLENGE slot drained at init regardless of phase (RULING 4), pre-hello
+// answers to validated event.origin (RULING 2), pageshow: save origin, clear, then announce (RULING 3). Named
+// deviations: no challenge on port messages; post-restoration re-hello gets the ack only. Densified for the ceiling.
 const agentDouble = String.raw`
 (function () {
   var PROTOCOL = 'stp.review/1';
@@ -51,7 +49,8 @@ const agentDouble = String.raw`
     if (data === null || typeof data !== 'object' || Array.isArray(data) || data.protocol !== PROTOCOL) return;
     if (data.type === 'challenge') {
       if (phase === 'disposed' || !validChallenge(data.challenge, event.origin)) return;
-      if (phase === 'idle' && !inited) { buffer = { value: data.challenge, origin: event.origin }; return; }
+      // Pre-init the single buffer slot holds the latest valid value regardless of phase (RULING 4).
+      if (!inited) { buffer = { value: data.challenge, origin: event.origin }; return; }
       storeChallenge(data.challenge, event.origin); mismatchDiscard();
       if (challenge !== null) readyBound();
       return;
@@ -82,24 +81,33 @@ const agentDouble = String.raw`
   };
   var onPageshow = function (event) {
     if (!event.persisted) return;
-    // Announce to the current target BEFORE clearing it: a pre-hello
-    // restoration announcement must not be dropped by its own clearing.
-    readyUnbound();
+    // RULING 3 / SPEC §4: save the destination origin, clear challenge+buffer FIRST, then send the unbound announcement.
+    var dest = target();
     challenge = null; challengeOrigin = null; buffer = null; armed = null;
+    if (dest) window.parent.postMessage({ protocol: PROTOCOL, kind: 'ready', nonce: nonce }, dest);
   };
   var b64url = function (bytes) {
     var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_', out = '';
-    for (var i = 0; i < bytes.length; i += 3) {
-      var n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+    var i = 0;
+    for (; i + 2 < bytes.length; i += 3) {
+      var n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
       out += alphabet[(n >>> 18) & 63] + alphabet[(n >>> 12) & 63] + alphabet[(n >>> 6) & 63] + alphabet[n & 63];
     }
-    return out.replace(/=+$/, '');
+    // Unpadded base64url tail, byte-identical to the pinned encoder (a 4-char partial tail fails decodeAnchor).
+    if (i < bytes.length) {
+      var tail = bytes[i] << 16;
+      out += alphabet[(tail >>> 18) & 63] + alphabet[(tail >>> 12) & 63];
+      if (i + 1 < bytes.length) out += alphabet[((tail | (bytes[i + 1] << 8)) >>> 6) & 63];
+    }
+    return out;
   };
   var encodeAnchor = function (element) {
     var aid = element.getAttribute('data-anchor-id'), tag = element.localName.toLowerCase(), index = 1;
     var sibling = element.previousElementSibling;
     while (sibling) { if (sibling.localName.toLowerCase() === tag) index += 1; sibling = sibling.previousElementSibling; }
-    var payload = aid ? { t: 'element', sel: tag + ':nth-of-type(' + index + ')', aid: aid, v: release }
+    // Canonical field order (t, sel, v, aid) matches the codec's re-encode, so
+    // the host's canonical round-trip check accepts the pick.
+    var payload = aid ? { t: 'element', sel: tag + ':nth-of-type(' + index + ')', v: release, aid: aid }
       : { t: 'element', sel: tag + ':nth-of-type(' + index + ')', v: release };
     return 'a1:' + b64url(new TextEncoder().encode(JSON.stringify(payload)));
   };
@@ -123,8 +131,11 @@ const agentDouble = String.raw`
     if (phase === 'idle') {
       if (buffer !== null) window.parent.postMessage({ protocol: PROTOCOL, kind: 'ready', nonce: nonce }, buffer.origin);
       else readyUnbound();
-      drainBuffer();
     }
+    // The early-challenge buffer is drained at deferred initialization
+    // regardless of phase (RULING 4): a challenge buffered after hello but
+    // before init is answered here, not lost.
+    drainBuffer();
   };
   window.addEventListener('message', onMessage);
   window.addEventListener('pageshow', onPageshow);

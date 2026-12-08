@@ -100,6 +100,19 @@ test('hello before deferred init: the drain answers once and init adds no traili
   assert.equal(readys[1].msg.nonce, 'n'.repeat(20));
 });
 
+test('a CHALLENGE buffered after hello but before deferred init is drained at init, regardless of phase (RULING 4 timing)', () => {
+  const r = realm('loading');
+  r.deliver(hello); // binds first: the unbound initial READY is emitted here
+  assert.equal(r.readys().length, 1);
+  assert.ok(!('challenge' in r.readys()[0].msg));
+  r.deliver(challenge('c9')); // post-hello, pre-init: buffered, NOT answered yet
+  assert.equal(r.readys().length, 1, 'no synchronous answer before deferred init (emission timing)');
+  r.fireInit(); // the drain runs at init regardless of phase
+  assert.equal(r.readys().length, 2, 'exactly one challenge-elicited READY at init');
+  assert.equal(r.readys()[1].msg.challenge, 'c9');
+  assert.equal(r.readys()[1].msg.nonce, 'n'.repeat(20));
+});
+
 test('a pre-hello restoration announcement is delivered to the held challenge origin, unbound', () => {
   const r = realm();
   r.deliver(challenge('c1')); // post-init pre-hello: stored, challengeOrigin = SHELL
