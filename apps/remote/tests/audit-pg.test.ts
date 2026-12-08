@@ -16,13 +16,14 @@ import {
 /**
  * Live witness for the append-only audit trail. `make test-remote-db` starts a
  * pinned PostgreSQL 17 container and exports REMOTE_DB_SERVER_URL for the
- * superuser; the test then creates a private database and applies
- * deploy/sql/audit-schema.sql as the owner-applying role.
+ * superuser; the test then creates a private database and applies both
+ * reviewed SQL files in the migration Job's order (step-up / control-state
+ * first, then the extended audit schema) as the owner-applying role.
  *
  * The cluster roles the DDL expects (`remote_app`, `remote_audit_writer`) are
  * created under a per-database suffix here, so this file never shares a role
- * with `step-up-pg.test.ts`: the two files run concurrently, each on its own
- * database, each with its own role names.
+ * with the other live-DB files: each file runs on its own database with its
+ * own role names.
  */
 const schemaUrl = new URL('../deploy/sql/audit-schema.sql', import.meta.url);
 const schema = readFileSync(schemaUrl, 'utf8');
@@ -90,8 +91,10 @@ async function applySchema(role = witness.adminUrl): Promise<void> {
   const client = new pg.Client({ connectionString: role });
   await client.connect();
   try {
-    await client.query(ddl);
+    // The Job's order: the step-up / control-state migration first, then the
+    // audit schema whose reconciler reads remote.v1_control_state.
     await client.query(stepUpDdl);
+    await client.query(ddl);
     // Seed a claimed control row so the reconciler's barrier guard passes for
     // generation 1 / boot-x with the watermark covering generation 0.
     await client.query(
@@ -203,6 +206,22 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   assert.match(schema, /revoke all on audit\.events from public/i);
   assert.match(schema, /grant usage on schema audit to remote_audit_writer/i);
   assert.match(schema, /grant insert on audit\.events to remote_audit_writer/i);
+  // r4 extended schema: write-ahead intent/outcome pairs and the corrected
+  // two-argument reconciler; the reason lives in the payload, not a column.
+  assert.match(schema, /add column if not exists op_id text/);
+  assert.match(schema, /add column if not exists phase text/);
+  assert.match(schema, /events_op_id_phase_key/);
+  assert.match(schema, /drop function if exists audit\.reconcile_unmatched_intents\(bigint\)/);
+  assert.match(schema, /create or replace function audit\.reconcile_unmatched_intents\(p_current_generation bigint, p_boot_id text\)/);
+  assert.match(schema, /'reason', 'reconciled-no-outcome'/);
+  assert.doesNotMatch(schema, /add column if not exists reason/i);
+  // r4 item 18: the barrier guard inside the function.
+  assert.match(schema, /run_state = 'running'/);
+  assert.match(schema, /broker_generation = p_current_generation/);
+  assert.match(schema, /boot_id = p_boot_id/);
+  assert.match(schema, /fenced_through_generation >= p_current_generation - 1/);
+  // The maintenance function loses PUBLIC EXECUTE.
+  assert.match(schema, /revoke execute on function audit\.reconcile_unmatched_intents\(bigint, text\) from public/i);
   // The application role reaches the audit trail only through the restricted
   // reconciliation function: schema USAGE (PostgreSQL resolves the routine's
   // schema before it checks EXECUTE) plus EXECUTE, never a table privilege.
@@ -215,6 +234,10 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   // An identity insert needs no sequence privilege, so the writer gets none.
   assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+sequence[^;]*remote_audit_writer/i);
   assert.doesNotMatch(schema, /grant\s+(?:select|update|delete|truncate|all)\s+on\s+audit\.events\s+to/i);
+  // remote_app specifically holds no table or sequence grant on the audit trail at all,
+  // INSERT included.
+  assert.doesNotMatch(schema, /grant\s+(?:select|update|delete|truncate|insert|all)\s+on\s+audit\.events\s+to\s+remote_app/i);
+  assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+sequence[^;]*remote_app/i);
   // The only thing remote_app may be granted on the audit table or its schema is
   // USAGE (needed to resolve the function) — no SELECT, INSERT, UPDATE, DELETE or
   // TRUNCATE, and nothing at all on the table.
@@ -225,6 +248,25 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   // inside its guard; nothing may reference remote_app unguarded.
   assert.match(schema,
     /if exists \(select 1 from pg_roles where rolname = 'remote_app'\) then[^$]*revoke all on all sequences in schema audit from remote_app;/i);
+  // The SECURITY DEFINER reconciler reads and locks the control row through
+  // explicit USAGE + SELECT + UPDATE on exactly the one inert lock column —
+  // never through membership in remote_owner (membership would carry effective
+  // DELETE and TRUNCATE through inheritance while staying invisible to the
+  // direct-grant guards) and never through a table-level UPDATE, which the
+  // step-up guard rejects as a leak. The column-scoped UPDATE on
+  // `reconcile_lock` is what carries the FOR UPDATE row lock.
+  assert.match(schema, /grant usage on schema remote to audit_owner/i);
+  assert.match(schema, /grant select on remote\.v1_control_state to audit_owner/i);
+  assert.match(schema, /grant update \(reconcile_lock\) on remote\.v1_control_state to audit_owner/i);
+  assert.doesNotMatch(schema, /grant select, update on remote\.v1_control_state to audit_owner/i);
+  assert.doesNotMatch(schema, /grant\s+remote_owner\s+to\s+audit_owner/i);
+  assert.match(schema, /pg_has_role\('audit_owner', 'remote_owner', 'member'\)/);
+  // The same grants are mirrored in the step-up file for the opposite apply
+  // order, which owns the lock column, its CHECK and the fail-closed guard.
+  assert.match(stepUpSchema, /reconcile_lock smallint not null default 0/);
+  assert.match(stepUpSchema, /check \(reconcile_lock = 0\)/);
+  assert.match(stepUpSchema, /grant update \(reconcile_lock\) on remote\.v1_control_state to audit_owner/i);
+  assert.match(stepUpSchema, /audit_owner lacks UPDATE on remote\.v1_control_state\.reconcile_lock/);
   assert.match(schema,
     /if not exists \(select 1 from pg_roles where rolname = 'remote_audit_writer'\) then[\s\S]*?create role remote_audit_writer login[\s\S]*?end if;\s*end\s*\$\$;/i);
   assert.match(schema,
@@ -459,7 +501,7 @@ test('the writer appends through the sink and cannot read, rewrite or erase', { 
   assert.equal(await rowCount(), 2);
 });
 
-test('the application role has no privilege on the audit trail', { skip }, async () => {
+test('the application role holds no table privilege on the audit trail and only the guarded reconciler', { skip }, async () => {
   await ensureDatabase();
   // A writer append gives the revoked SELECT something to hide.
   const sink = new AuditPgSink<BrokerReceipt>({ connectionString: writerUrl() });
@@ -521,6 +563,19 @@ test('the application role has no privilege on the audit trail', { skip }, async
         await client.query(`grant usage on schema audit to ${app}`);
       });
     }
+    // The barrier guard refuses a caller whose generation or boot identity does
+    // not match the claimed control row: a guard refusal, not a privilege
+    // denial — the EXECUTE grant exists.
+    await assert.rejects(
+      application.query("select audit.reconcile_unmatched_intents(0::bigint, 'audit-witness-probe')"),
+      (error: unknown) => {
+        const failure = error as { code?: string; message?: string };
+        assert.ok(failure instanceof Error);
+        assert.notEqual(failure.code, '42501', 'the EXECUTE grant exists; the barrier guard refuses the call');
+        assert.match(failure.message ?? '', /reconciliation caller rejected/u);
+        return true;
+      },
+    );
     // The restricted function is the one path the role holds, on the DDL's own grant.
     assert.equal(
       (await application.query<{ result: number }>("select audit.reconcile_unmatched_intents(1::bigint, 'boot-x') as result")).rows[0].result,

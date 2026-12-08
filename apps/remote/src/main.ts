@@ -53,23 +53,18 @@ const isoUtcPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/u;
 const secretRefPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
 const cookieNamePattern = /^__Host-[A-Za-z0-9_-]+$/u;
 
-const mondayKeys = new Set([
-  'REMOTE_TENANT_ID',
-  'REMOTE_OWNER_USER_ID',
-  'REMOTE_PINNED_NODE_ID',
-  'REMOTE_PINNED_NODE_PUBLIC_KEY_REF',
+// Composition-root keys the merged base parser does not know: they are stripped
+// before invoking it. The tenant-scope keys (tenant, owner, pinned node, v1
+// deadline, pinned-node public key ref, previous session key, auth allowlists, UTC
+// bound) are first-class in the merged base parser, which requires and validates
+// them; the scope reader re-validates them first, before invoking it, so
+// this scope's own messages are the ones thrown.
+const compositionKeys = new Set([
   'REMOTE_ENROLMENT_REF',
-  'REMOTE_V1_EXPIRES_AT',
   'REMOTE_COOKIE_NAME',
   'REMOTE_PUBLIC_PORT',
   'REMOTE_HEALTH_PORT',
   'REMOTE_UI_DIST_DIR',
-  // BLOCKER-5/BLOCKER-6: stripped before the strict base parser (the OIDC and
-  // session key refs stay in `baseEnv`: they are required secret references).
-  'REMOTE_PREVIOUS_SESSION_KEY_REF',
-  'REMOTE_AUTH_ALLOWED_USER_IDS',
-  'REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS',
-  'REMOTE_UTC_ERROR_BOUND_MS',
 ]);
 
 const contentTypes: Readonly<Record<string, string>> = {
@@ -261,16 +256,11 @@ export function readMondayServerConfig(
   const readCredential = options.readCredential ?? ((file: string) => readFileSync(file, 'utf8'));
   const now = options.now ?? Date.now;
 
-  // Strip only the declared Monday keys before invoking the strict base parser.
+  // Strip only the composition-root keys the merged base parser does not know; the
+  // tenant-scope keys stay in `baseEnv` because the base parser requires them.
   const baseEnv: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (!mondayKeys.has(key)) baseEnv[key] = value;
-  }
-  const base = readRemoteConfig(baseEnv);
-
-  // Review #9: Monday deployment requires probing PostgreSQL audit sink.
-  if (base.audit.backend !== 'postgres') {
-    invalid('REMOTE_AUDIT_BACKEND', 'must be postgres for Monday deployment');
+    if (!compositionKeys.has(key)) baseEnv[key] = value;
   }
 
   const tenantId = env.REMOTE_TENANT_ID ?? 'sentropic';
@@ -309,6 +299,16 @@ export function readMondayServerConfig(
   const deltaMs = v1ExpiresAtMs - now();
   if (deltaMs <= 0 || deltaMs > maxTimeboxMs) {
     invalid('REMOTE_V1_EXPIRES_AT', 'must be within the mandatory 14-day timebox');
+  }
+
+  // The base parser runs after this scope's own validations so their specific
+  // messages are the ones thrown; it re-validates the same keys, requires them,
+  // and enforces the strict unknown-key check on everything else.
+  const base = readRemoteConfig(baseEnv, { now: now() });
+
+  // Review #9: this deployment requires probing the database audit sink.
+  if (base.audit.backend !== 'postgres') {
+    invalid('REMOTE_AUDIT_BACKEND', 'must be postgres for this deployment');
   }
 
   const cookieName = env.REMOTE_COOKIE_NAME ?? '__Host-remote_session';

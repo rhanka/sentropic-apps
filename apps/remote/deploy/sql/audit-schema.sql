@@ -295,14 +295,22 @@ revoke execute on function audit.reconcile_unmatched_intents(bigint, text) from 
 -- FOR UPDATE (see the function body); it needs schema USAGE on `remote`
 -- (PostgreSQL checks the schema before the table) plus SELECT on the control
 -- row and UPDATE on exactly one inert lock column of it (`reconcile_lock`),
--- and nothing else. The grant is mirrored here (audit_owner is created above)
--- for the apply order where the remote schema already exists.
--- step-up-schema.sql holds the mirrored grant.
+-- and nothing else — never a table-level UPDATE. Membership in remote_owner is
+-- forbidden on purpose: with default inheritance it would carry effective
+-- UPDATE, DELETE and TRUNCATE on the control-state tables while staying
+-- invisible to the direct-grant guards, so the reconciler gets exactly the
+-- object grants its body needs and nothing else. The grant is mirrored here
+-- (audit_owner is created above) for the apply order where the remote schema
+-- already exists. step-up-schema.sql holds the mirrored grant.
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'remote_owner')
+     and exists (select 1 from pg_roles where rolname = 'audit_owner')
      and to_regnamespace('remote') is not null
      and to_regclass('remote.v1_control_state') is not null then
+    if pg_has_role('audit_owner', 'remote_owner', 'member') then
+      raise exception 'audit_owner must not be a member of remote_owner: use the explicit control-row grants';
+    end if;
     grant usage on schema remote to audit_owner;
     -- Clean table ACL on replay, then exactly the read plus the one lock
     -- column. The column-scoped UPDATE is what lets the reconciler's FOR UPDATE
@@ -531,12 +539,18 @@ begin
 
   -- The obsolete one-argument overload must be gone, including any remaining
   -- grants: only the two-argument (generation, boot) signature may exist.
+  -- Identity is tested both by the argument type list and by regprocedure,
+  -- never by the display text, which includes the parameter names and can
+  -- never match a bare type list.
   if exists (
     select 1 from pg_proc procedures
     join pg_namespace namespaces on namespaces.oid = procedures.pronamespace
     where namespaces.nspname = 'audit'
       and procedures.proname = 'reconcile_unmatched_intents'
-      and pg_get_function_identity_arguments(procedures.oid) = 'bigint'
+      and (
+        pg_get_function_identity_arguments(procedures.oid) = 'bigint'
+        or procedures.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint)')
+      )
   ) then
     raise exception 'the one-argument reconcile_unmatched_intents(bigint) overload still exists';
   end if;

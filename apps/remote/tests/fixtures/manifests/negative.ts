@@ -24,6 +24,18 @@ export const negativeFixtures = [
     change: ({ service }) => { service.spec.ports.push({ name: 'admin', port: 80, targetPort: 'health' }); },
   },
   {
+    violation: 'the site-login allowlist must include the tier owner',
+    change: ({ config }) => { config.data.REMOTE_AUTH_ALLOWED_USER_IDS = 'someone-else'; },
+  },
+  {
+    violation: 'the step-up return paths must include the done page',
+    change: ({ config }) => { config.data.REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS = '/elsewhere'; },
+  },
+  {
+    violation: 'the OIDC redirect must equal the tier origin callback',
+    change: ({ config }) => { config.data.REMOTE_OIDC_REDIRECT_URI = 'https://remote.sent-tech.ca/auth/callback'; },
+  },
+  {
     violation: 'MMDB is forbidden',
     change: ({ config }) => { config.data.REMOTE_GEOIP_FILE = '/opt/remote/asn.mmdb'; },
   },
@@ -37,6 +49,109 @@ export const negativeFixtures = [
       const sources = deployment.spec.template.spec.volumes[0].projected.sources;
       deployment.spec.template.spec.volumes[0].projected.sources =
         sources.filter(({ secret }) => secret.name !== 'remote-refresh');
+    },
+  },
+  {
+    // Volume mount: the migration Secret projected into the app pod, by name.
+    // The item key and destination are unrelated to the migration DSN, so
+    // rejection comes exclusively from the Secret name.
+    violation: 'the schema-owning migration credential must not be mounted on the app pod',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.volumes[0].projected.sources.push({
+        secret: {
+          name: 'remote-db-migration',
+          items: [{ key: 'UNRELATED_KEY', path: 'unrelated-destination' }],
+        },
+      });
+    },
+  },
+  {
+    // Any key, optional or not: the migration Secret name alone is rejected.
+    violation: 'the schema-owning migration credential must not be mounted on the app pod',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.volumes[0].projected.sources.push({
+        secret: {
+          name: 'remote-db-migration',
+          optional: true,
+          items: [{ key: 'OTHER_KEY', path: 'other' }],
+        },
+      });
+    },
+  },
+  {
+    // Indirect env injection: valueFrom.secretKeyRef exposes the migration
+    // Secret without a mount, from any application container of the app pod —
+    // initContainers included.
+    violation: 'the schema-owning migration credential must not be mounted on the app pod',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.initContainers = [{
+        name: 'migration-env',
+        env: [{
+          name: 'REMOTE_DB_MIGRATION_URL',
+          valueFrom: { secretKeyRef: { name: 'remote-db-migration', key: 'REMOTE_DB_MIGRATION_URL' } },
+        }],
+      }];
+    },
+  },
+  {
+    // envFrom.secretRef injects every key of the migration Secret as env.
+    violation: 'the schema-owning migration credential must not be mounted on the app pod',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.containers[0].envFrom.push({ secretRef: { name: 'remote-db-migration' } });
+    },
+  },
+  {
+    // The postgres DSN projection must not be optional. `optional` belongs to
+    // the Secret projection (projected.sources[].secret.optional), not to
+    // individual items, so the DSN moves into its own optional source.
+    violation: 'missing REMOTE_AUDIT_DB_URL binding',
+    change: ({ deployment }) => {
+      const sources = deployment.spec.template.spec.volumes[0].projected.sources;
+      const audit = sources.find(({ secret }) => secret.name === 'remote-audit');
+      const index = audit.secret.items.findIndex(({ key }) => key === 'REMOTE_AUDIT_DB_URL');
+      sources.push({ secret: { name: 'remote-audit', optional: true, items: audit.secret.items.splice(index, 1) } });
+    },
+  },
+  {
+    // The postgres DSN must come from the Secret the env reference names.
+    violation: 'missing REMOTE_AUDIT_DB_URL binding',
+    change: ({ deployment }) => {
+      const sources = deployment.spec.template.spec.volumes[0].projected.sources;
+      const audit = sources.find(({ secret }) => secret.name === 'remote-audit');
+      const index = audit.secret.items.findIndex(({ key }) => key === 'REMOTE_AUDIT_DB_URL');
+      sources.push({ secret: { name: 'remote-audit-dsn', items: audit.secret.items.splice(index, 1) } });
+    },
+  },
+  {
+    // A second projection writing the same destination file would shadow the
+    // postgres DSN the REMOTE_AUDIT_DB_URL_REF env points at.
+    violation: 'conflicting projection path REMOTE_AUDIT_DB_URL in the credentials volume',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.volumes[0].projected.sources.push({
+        secret: { name: 'remote-audit-shadow', items: [{ key: 'OTHER_KEY', path: 'REMOTE_AUDIT_DB_URL' }] },
+      });
+    },
+  },
+  {
+    // A Secret projection without `items` exposes every key of the Secret,
+    // including a potential REMOTE_AUDIT_DB_URL.
+    violation: 'a Secret projection in the credentials volume must list its items explicitly',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.volumes[0].projected.sources.push({
+        secret: { name: 'remote-audit-shadow' },
+      });
+    },
+  },
+  {
+    // A ConfigMap (or any non-Secret) projection may target the DSN file.
+    violation: 'the credentials volume must project Secrets only',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.volumes[0].projected.sources.push({
+        configMap: {
+          name: 'remote-config-v1',
+          items: [{ key: 'REMOTE_AUDIT_DB_URL', path: 'REMOTE_AUDIT_DB_URL' }],
+        },
+      });
     },
   },
   {

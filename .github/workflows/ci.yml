@@ -87,6 +87,9 @@ jobs:
           if [[ "$APP" == pages || "$APP" == remote ]]; then
             make "test-$APP-manifests" ENV="test-$APP"
           fi
+          if [[ "$APP" == remote ]]; then
+            make test-remote-db ENV=test-remote-db
+          fi
       - name: Pages database tests (pinned PostgreSQL 17)
         if: matrix.scope == 'pages'
         run: make test-pages-db ENV=test-pages-db
