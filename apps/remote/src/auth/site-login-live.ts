@@ -164,7 +164,19 @@ export function createLibraryProofSource(
       // never-seen targets stay `null` (pending); looking never burns the
       // ticket. The gate never grants from this branch.
       const previous = seen.get(key);
-      if (previous) return previous.composed;
+      if (previous) {
+        // Evict expired entries on read (including this one) so the table
+        // cannot grow for the life of the process; this expired proof is
+        // still surfaced once, so the gate distinguishes expiry through
+        // its checked path. Later reads find no entry and answer pending.
+        if (previous.expiresAtMs <= now()) {
+          seen.delete(key);
+          for (const [k, entry] of seen) {
+            if (entry.expiresAtMs <= now()) seen.delete(k);
+          }
+        }
+        return previous.composed;
+      }
       return null;
     },
   };

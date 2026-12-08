@@ -132,6 +132,9 @@ export class WriteAheadAuditGate {
 
   resetHealthy(): void {
     this.#healthy = true;
+    // The deliberate health signal (a successful sink readiness probe):
+    // end the audit fence episode too, so a later failure fences again.
+    this.#audit.clearSaturated();
   }
 
   newOpId(): string {

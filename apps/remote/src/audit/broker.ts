@@ -177,19 +177,30 @@ export function sanitizeReceipt(
   return Object.freeze(clean as unknown as BrokerReceipt);
 }
 
-/** Bounded pending registry capacity (§4.3.5): 64 in-flight appends. */
-const maxPending = 64;
+/**
+ * Bounded pending registry capacity (§4.3.5). Strictly larger than the
+ * `term.in` group-commit batch bound (64) plus headroom for in-flight
+ * outcomes and standalone intents: a full healthy batch flush must never
+ * reach capacity on its own, so occupancy alone never fences — the fence
+ * fires only when a durable write actually has to be refused at capacity
+ * or an append fails/stalls.
+ */
+export const maxPending = 256;
 
 /**
- * Bounded pending registry (MONDAY.md §4.3.5). The registry tracks every
- * in-flight audit append through the five §4.3.5 states: the write-ahead
- * `intent` is pending, then its correlated `outcome` lands as `applied`,
- * `refused` or `uncertain`, or is later `reconciled-no-outcome` by the next
- * generation. At capacity the broker refuses new mutations (the durable
- * intent returns `false`) instead of shedding any bookkeeping row — every
- * admitted intent's outcome is always appended. Saturation and an
- * outcome-append failure share one fence: write control is invalidated
- * through `onSaturated` exactly once per episode.
+ * Bounded pending registry (MONDAY.md §4.3.5). The registry holds the set
+ * of in-flight audit appends; the §4.3.5 states themselves (intent, outcome,
+ * `reconciled-no-outcome`) live in the stored rows and the reconciler. At
+ * capacity the broker refuses new mutations (the durable intent returns
+ * `false`) instead of shedding any bookkeeping row — every admitted row is
+ * always appended. `record()` always appends and never sheds, so with a hung
+ * sink the set grows with whatever still calls `record()`; the fence
+ * (failure, stall/timeout, or refusal at real capacity) stops the mutation
+ * paths that produce outcomes. Saturation and an outcome-append failure
+ * share one fence: write control is invalidated through `onSaturated`
+ * exactly once per episode, and the episode ends only on a deliberate
+ * health signal (`clearSaturated`, reached through `resetHealthy` on a
+ * successful readiness probe) — never on a concurrent append's settle.
  */
 export class BrokerAudit {
   readonly #pending = new Set<Promise<unknown>>();
@@ -200,9 +211,19 @@ export class BrokerAudit {
     this.#sinks = sinks;
   }
 
-  /** `true` while the append queue is saturated; new mutations are refused. */
+  /** `true` while the fence episode is active; new mutations are refused. */
   isSaturated(): boolean {
     return this.#saturated;
+  }
+
+  /**
+   * Ends a fence episode on a deliberate health signal (a successful sink
+   * readiness probe): the flag clears and `onSaturated` may fire again on
+   * the next failure/refusal. Never called on append settle — a concurrent
+   * success must not flap the episode back to healthy.
+   */
+  clearSaturated(): void {
+    this.#saturated = false;
   }
 
   record(event: BrokerEvent, count = 1, meta?: BrokerReceiptMeta): void {
@@ -213,21 +234,17 @@ export class BrokerAudit {
     // append failure is treated like saturation: it sets the saturated flag
     // and fences through the same `onSaturated` transition the
     // operation-authorizer uses, so `recordOutcome`'s saturation check can
-    // see it and the next mutation is refused. The flag persists through a
-    // failure (only a later success that drains below capacity clears it),
-    // so the failure stays visible instead of flapping back to healthy.
-    let failed = false;
+    // see it and the next mutation is refused. Occupancy alone never
+    // fences: a full batch in flight on a healthy sink is designed
+    // capacity, not saturation.
     const write = Promise.resolve().then(() => this.#sinks.audit.append(receipt))
       .catch(() => {
-        failed = true;
         this.#fail();
       })
       .finally(() => {
         this.#pending.delete(write);
-        if (!failed && this.#pending.size < maxPending) this.#saturated = false;
       });
     this.#pending.add(write);
-    if (this.#pending.size >= maxPending) this.#fence();
   }
 
   /**
@@ -242,9 +259,11 @@ export class BrokerAudit {
   ): Promise<boolean> {
     const receipt = sanitizeReceipt(event, options.count ?? 1, meta);
     this.#emit(receipt);
-    // MAJOR-4: bounded pending registry — at capacity refuse the new
-    // mutation instead of appending another row or shedding. The caller
-    // fails closed (no forward) and the fence has already fired.
+    // MAJOR-4: bounded pending registry — at REAL capacity (before
+    // admitting this write) refuse the new mutation instead of appending
+    // another row or shedding. The caller fails closed (no forward) and
+    // the fence fires here, at the refusal point. A just-admitted write
+    // never fires the fence for its own occupancy.
     if (this.#saturated || this.#pending.size >= maxPending) {
       this.#fail();
       return false;
@@ -258,20 +277,14 @@ export class BrokerAudit {
       // Uniform with the batch-flush and kill-deadline timers.
       void timer;
     });
-    let failed = false;
     const appendTracked = Promise.resolve()
       .then(() => this.#sinks.audit.append(receipt))
       .then(() => true as const)
-      .catch(() => {
-        failed = true;
-        return false as const;
-      })
+      .catch(() => false as const)
       .finally(() => {
         this.#pending.delete(appendTracked);
-        if (!failed && this.#pending.size < maxPending) this.#saturated = false;
       });
     this.#pending.add(appendTracked);
-    if (this.#pending.size >= maxPending) this.#fence();
     try {
       const committed = await Promise.race([appendTracked, timeout]);
       if (!committed) {

@@ -528,6 +528,7 @@ export function createMondayRemoteRuntime(
     proofSource: deps.stepUpProofSource ?? liveAuth?.proofSource ?? createUnavailableStepUpProofSource(),
     jtiStore,
     clock,
+    log,
     // BLOCKER-5: the gate consumes through the library handle so the live
     // proof is pruned, consumption is recorded and `revokeStepUpAuthorizations`
     // on kill actually drops the per-binding authorization. The shared row

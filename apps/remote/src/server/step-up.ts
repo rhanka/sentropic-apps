@@ -237,6 +237,11 @@ export interface StepUpGateOptions {
    * library's `markConsumed`; the gate never inserts a second time.
    */
   readonly libraryConsume?: (request: StepUpConsumeRequest) => Promise<LibraryStepUpConsumeResult>;
+  /**
+   * Telemetry for diagnosable proof-shape refusals (e.g. a present proof
+   * whose `jti` is not in UUID form). Never carries proof material.
+   */
+  readonly log?: (message: string) => void;
 }
 
 function validBinding(binding: StepUpBinding | undefined): binding is StepUpBinding {
@@ -309,6 +314,13 @@ export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
         return { ok: false, reason: 'step-up-store-unavailable' };
       }
       if (!proof || !uuidPattern.test(proof.jti)) {
+        if (proof) {
+          // A proof is present but its `jti` is not in UUID form: pending
+          // polls stay pending (never a terminal mismatch), and this line
+          // distinguishes that from "user has not completed the ceremony
+          // yet". No proof material is logged.
+          try { options.log?.('Remote step-up proof present with unusable jti form'); } catch { /* Telemetry must not interrupt the gate. */ }
+        }
         // NEW-MAJOR-1: never consume from the no-proof branch. The proof
         // source returns `null` whenever the library's latest proof is for
         // another purpose/target (the peek returns only the latest proof) or

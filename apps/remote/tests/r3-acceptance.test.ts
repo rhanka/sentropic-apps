@@ -431,6 +431,7 @@ test('MAJOR-4: an acquire torn down during the audit wait records refused/revoke
   const outcome = h.auditRows.findLast((r) => r.event === 'term-ctl-outcome' && r.phase === 'outcome' && r.opId === intent!.opId);
   assert.ok(outcome, 'the ctl intent has a correlated outcome');
   assert.equal(outcome!.outcome, 'refused');
+  assert.equal((outcome as { reason?: string }).reason, 'revoked-during-audit-wait');
   await h.broker.drain();
   h.clock.advance(5_000);
 });
