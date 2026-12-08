@@ -4,10 +4,8 @@ import { test } from 'node:test';
 import { loadReaderAgent } from '../server/reader-agent-pin.ts';
 import { readerAgentPayload } from '../server/reader-agent-payload.ts';
 
-// T3 core (DESIGN §7, §4.1 head-execution safety): the pinned bytes evaluated inline in <head>
-// must touch no DOM until DOMContentLoaded, then initialize exactly once. The constructed fixture
-// is the inline splice unit in a <head>; its script content runs in a real engine against a page
-// stub that counts DOM reads and records the document-level mutation observer the agent installs.
+// T3 core (DESIGN §7, §4.1): the real pinned bytes, spliced as the INLINE unit in a <head>, run
+// in a real engine against a page stub that counts DOM reads and records the installed observer.
 const pinned = loadReaderAgent(readFileSync(new URL('../server/router.ts', import.meta.url), 'utf8')
   .match(/const readerAgentDigest = '([0-9a-f]{64})';/)?.[1] ?? '');
 const inline = readerAgentPayload(pinned, 'inline').slice('<script>'.length, -'</script>'.length);
@@ -38,11 +36,14 @@ function page(readyState: string, source = inline) {
 }
 
 test('evaluating the pinned bytes in <head> initializes nothing before DOMContentLoaded', () => {
-  const { listeners, observers, reads, run } = page('loading');
-  run();
-  assert.deepEqual([reads(), observers.length], [0, 0]);
-  assert.equal(listeners.get('DOMContentLoaded')?.length, 1);
-  assert.equal(listeners.get('load'), undefined);
+  const deferred = page('loading');
+  deferred.run();
+  assert.deepEqual([deferred.reads(), deferred.observers.length], [0, 0]);
+  assert.equal(deferred.listeners.get('DOMContentLoaded')?.length, 1);
+  assert.equal(deferred.listeners.get('load'), undefined);
+  for (const listener of deferred.listeners.get('DOMContentLoaded') ?? []) listener();
+  for (const listener of deferred.listeners.get('DOMContentLoaded') ?? []) listener();
+  assert.deepEqual(deferred.observers, [deferred.document]);
 });
 
 test('the harness catches an agent that initializes at evaluation time', () => {
@@ -53,12 +54,7 @@ test('the harness catches an agent that initializes at evaluation time', () => {
   assert.deepEqual(listeners.get('DOMContentLoaded'), undefined);
 });
 
-test('the deferred initialisation runs exactly once, at once when the document is already parsed', () => {
-  const deferred = page('loading');
-  deferred.run();
-  for (const listener of deferred.listeners.get('DOMContentLoaded') ?? []) listener();
-  for (const listener of deferred.listeners.get('DOMContentLoaded') ?? []) listener();
-  assert.deepEqual(deferred.observers, [deferred.document]);
+test('the deferred initialisation runs at once when the document is already parsed', () => {
   for (const readyState of ['interactive', 'complete']) {
     const early = page(readyState);
     early.run();

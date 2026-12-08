@@ -9,10 +9,7 @@ export const readerAgentUnsafe = (bytes: Buffer) => unsafe.some((pattern) => pat
 
 export type ReaderAgentDelivery = 'src' | 'inline';
 
-/**
- * The INLINE form is exactly `<script>` + startup-buffer bytes + `</script>`, with no added
- * whitespace, no attribute and no escaping, so its wire slice stays byte-identical to the pin.
- */
+// INLINE is exactly `<script>` + buffer + `</script>`: no whitespace, attribute or escaping added.
 export function readerAgentPayload(agent: ReaderAgentBuffer, delivery: ReaderAgentDelivery) {
   if (delivery === 'src') return readerAgentSrcTag;
   if (readerAgentUnsafe(agent.bytes)) throw new Error('Pages reader agent cannot be spliced inline');
