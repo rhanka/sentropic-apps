@@ -268,9 +268,11 @@ function proofAssurance(proof: StepUpProof): 'ok' | 'refused' {
 }
 
 /**
- * MAJOR-6: tenant, mesh and binding presence is mandatory. Either side
- * defining the claim requires both sides to carry the same value; a proof
- * that cannot say which tenant, mesh or connection it authorizes is refused.
+ * MAJOR-6: tenant and mesh presence is mandatory. Either side defining the
+ * claim requires both sides to carry the same value; a proof that cannot say
+ * which tenant or mesh it authorizes is refused. The binding is server-derived
+ * on every call site (validated above and bound at consumption), so an absent
+ * proof binding is accepted — the gate grants exactly the request binding.
  */
 function proofScopeMatches(proof: StepUpProof, request: StepUpConsumeRequest): boolean {
   if (proof.tenantId !== undefined || request.tenantId !== undefined) {
@@ -307,38 +309,19 @@ export function createStepUpGate(options: StepUpGateOptions): StepUpGatePort {
         return { ok: false, reason: 'step-up-store-unavailable' };
       }
       if (!proof || !uuidPattern.test(proof.jti)) {
-        // BLOCKER-5: with library consumption wired, distinguish a replayed
-        // (already-consumed) proof from "no proof yet" through the library's
-        // own consumed record. With no live matching proof this never grants,
-        // except when a proof for the same target was minted between the peek
-        // and this call (or an older matching proof the peek missed): the
-        // library verified its mint and consume, so the grant is safe with
-        // the server-derived binding.
-        if (options.libraryConsume) {
-          try {
-            const lib = await options.libraryConsume(request);
-            if (!lib.ok) return { ok: false, reason: lib.code };
-            const jti = lib.jti.toLowerCase();
-            if (!uuidPattern.test(jti)) return { ok: false, reason: 'step-up-required' };
-            const loginJtiNull = request.loginJti;
-            if (loginJtiNull && jti === loginJtiNull.toLowerCase()) {
-              return { ok: false, reason: 'step-up-already-consumed' };
-            }
-            return {
-              ok: true,
-              jti,
-              binding: effectiveBinding,
-              expiresAtMs: lib.authorizationExpiresAtMs,
-              authorization: {
-                jti,
-                binding: effectiveBinding,
-                expiresAt: lib.authorizationExpiresAtMs,
-              },
-            };
-          } catch {
-            return { ok: false, reason: 'step-up-store-unavailable' };
-          }
-        }
+        // NEW-MAJOR-1: never consume from the no-proof branch. The proof
+        // source returns `null` whenever the library's latest proof is for
+        // another purpose/target (the peek returns only the latest proof) or
+        // the claims registry has no entry — both mean "no matching proof
+        // yet", not a terminal mismatch. Consuming here would turn every
+        // pending poll into a terminal `step-up-target-mismatch` whenever
+        // any other live proof exists for the session, cancelling the polled
+        // challenge, and would grant a proof the gate never evaluated
+        // (no ACR/AMR, scope, or `auth_time` window check). Replay is
+        // distinguished without consuming: the proof source surfaces the
+        // previously seen proof for this exact target through the checked
+        // path below, where library consumption must equal the evaluated
+        // `jti` after every mandatory check. Pending stays pending.
         return { ok: false, reason: 'step-up-required' };
       }
       const normalizedJti = proof.jti.toLowerCase();

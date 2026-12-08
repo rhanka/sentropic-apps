@@ -311,3 +311,126 @@ test('SAT-19: term.closed opt-out closes the browser subscription and revokes th
   await h.broker.drain();
   h.clock.advance(5_000);
 });
+
+/** Harness holding the Nth term-ctl / resize / stop intent commit for MAJOR-4. */
+function makeLateRefusalHarness(heldEvent: 'term-ctl-intent' | 'term-resize-intent' | 'term-stop-intent', holdAfterCount = 0) {
+  const clock = new Clock();
+  clock.advance(startMs);
+  const consumed = new Set<string>();
+  const jtiPool: StepUpPool = {
+    query: (async (sql: string, values: unknown[] = []) => {
+      if (sql === 'select 1') return { rows: [{ x: 1 }], rowCount: 1 };
+      const jti = values[0] as string;
+      if (consumed.has(jti)) return { rows: [], rowCount: 0 };
+      consumed.add(jti);
+      return { rows: [{ jti }], rowCount: 1 };
+    }) as StepUpPool['query'],
+  };
+  const jtiStore = new PgStepUpJtiStore({ pool: jtiPool, now: () => clock.now() });
+  const proofs = new Map<string, unknown>();
+  const proofSource: StepUpProofSource = {
+    readProof: async (req) => (proofs.get(req.targetId) ?? null) as never,
+  };
+  const stepUpGate = createStepUpGate({ proofSource, jtiStore, clock });
+  const controlState = new InMemoryControlStateStore({ now: () => clock.now() });
+  const auditRows: BrokerReceipt[] = [];
+  let releaseIntent: (() => void) | undefined;
+  let intentHeld: Promise<void> | undefined;
+  const auditSink = {
+    isReady: () => true,
+    append: async (receipt: BrokerReceipt) => {
+      auditRows.push(receipt);
+      if (receipt.event === heldEvent) {
+        const seen = auditRows.filter((r) => r.event === heldEvent && r.phase === 'intent').length;
+        if (seen > holdAfterCount) {
+          intentHeld = new Promise<void>((resolve) => { releaseIntent = resolve; });
+          await intentHeld;
+        }
+      }
+    },
+  };
+  const audit = new BrokerAudit({ log: () => {}, metric: () => {}, audit: auditSink });
+  const broker = new RemoteBroker(clock, audit, {
+    stepUpGate, durableAudit: true, termInBatchMs: 0, auditTimeoutMs: 60_000, v1ExpiresAtMs, controlState,
+  });
+  const trunkFrames: TrunkFrame[] = [];
+  const trunk = broker.connectTrunk(
+    { meshId: 'remote-preprod', tenantId: 'sentropic', userId: 'owner-1', enrolmentRef: 'e', nodeId: 'ws-1' },
+    { write: (f) => { trunkFrames.push(f); return true; }, flush: () => Promise.resolve(), close: () => {} },
+    () => true,
+  )!;
+  const frames: BrowserFrame[] = [];
+  const session: BrowserSession = {
+    siteSessionId: 'site-1', expiresAt: startMs + 8 * 3_600_000,
+    meshId: 'remote-preprod', tenantId: 'sentropic', userId: 'owner-1', loginJti,
+  };
+  const conn = broker.connectBrowser(session, {
+    write: (f) => { frames.push(f); return true; }, flush: () => Promise.resolve(), close: () => {},
+  })!;
+  trunk.receive({
+    v: 1, s: 1, t: 'cat.snapshot.part', ch: 1, catSeq: 1, nodeId: 'ws-1', snapId: 's1', part: 0,
+    rows: [{ sid: 'sess-1', operable: true, generation: 1, incarnation: 'inc-1' }],
+  }, 100);
+  trunk.receive({
+    v: 1, s: 2, t: 'cat.snapshot.end', ch: 1, catSeq: 2, nodeId: 'ws-1', snapId: 's1',
+    partCount: 1, totalRows: 1, truncatedRows: 0,
+  }, 50);
+  conn.receive({ t: 'term.open', ch: 2, sid: 'sess-1', nodeId: 'ws-1', mode: 'observe', afterSeq: null, receivedSegBytes: 0, cols: 80, rows: 24 });
+  const trunkCh = trunkFrames.findLast((f) => f.t === 'term.open')!.ch;
+  trunk.receive({
+    t: 'term.opened', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1',
+    status: 'running', latestSeq: 0, gap: false, modePrefix: '', controllerEpoch: 0, holderKind: 'none',
+    size: { cols: 80, rows: 24 },
+  });
+  return {
+    clock, broker, trunk, trunkFrames, frames, conn, proofs, controlState, auditRows,
+    releaseGate: () => releaseIntent?.(),
+    waitGate: () => new Promise<void>((r) => { const i = setInterval(() => { if (intentHeld) { clearInterval(i); r(); } }, 5); }),
+  };
+}
+
+test('MAJOR-4: a resize torn down during the audit wait records refused/revoked-during-audit-wait', async () => {
+  const h = makeLateRefusalHarness('term-resize-intent');
+  await acquireGranted(h as unknown as ReturnType<typeof makeSat16Harness>);
+  const before = h.trunkFrames.filter((f) => f.t === 'term.resize').length;
+  h.conn.receive({ t: 'term.resize', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', cols: 120, rows: 40 });
+  await h.waitGate();
+  h.broker.killAll();
+  h.controlState.restrict('killed', { reason: 'owner-kill' });
+  h.releaseGate();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.resize').length, before, 'zero bytes forwarded');
+  const intent = h.auditRows.findLast((r) => r.event === 'term-resize-intent' && r.phase === 'intent');
+  assert.ok(intent?.opId, 'the resize intent committed');
+  const outcome = h.auditRows.findLast((r) => r.phase === 'outcome' && r.opId === intent!.opId);
+  assert.ok(outcome, 'the resize intent has a correlated outcome');
+  assert.equal(outcome!.outcome, 'refused');
+  assert.equal((outcome as { reason?: string }).reason, 'revoked-during-audit-wait');
+  await h.broker.drain();
+  h.clock.advance(5_000);
+});
+
+test('MAJOR-4: an acquire torn down during the audit wait records refused/revoked-during-audit-wait', async () => {
+  const h = makeLateRefusalHarness('term-ctl-intent', 1);
+  await acquireGranted(h as unknown as ReturnType<typeof makeSat16Harness>);
+  // Release and re-acquire: the second acquire holds a grant, so it goes
+  // straight to the term-ctl-intent commit (the held second intent).
+  const trunkCh = h.trunkFrames.findLast((f) => f.t === 'term.open')!.ch;
+  h.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'release', epoch: 1 });
+  h.trunk.receive({ t: 'term.ctl.state', ch: trunkCh, sid: 'sess-1', generation: 1, incarnation: 'inc-1', state: 'released' });
+  const before = h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length;
+  h.conn.receive({ t: 'term.ctl', ch: 2, sid: 'sess-1', generation: 1, incarnation: 'inc-1', action: 'acquire' });
+  await h.waitGate();
+  h.broker.killAll();
+  h.controlState.restrict('killed', { reason: 'owner-kill' });
+  h.releaseGate();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(h.trunkFrames.filter((f) => f.t === 'term.ctl' && f.action === 'acquire').length, before, 'zero bytes forwarded');
+  const intent = h.auditRows.findLast((r) => r.event === 'term-ctl-intent' && r.phase === 'intent');
+  assert.ok(intent?.opId, 'the ctl intent committed');
+  const outcome = h.auditRows.findLast((r) => r.event === 'term-ctl-outcome' && r.phase === 'outcome' && r.opId === intent!.opId);
+  assert.ok(outcome, 'the ctl intent has a correlated outcome');
+  assert.equal(outcome!.outcome, 'refused');
+  await h.broker.drain();
+  h.clock.advance(5_000);
+});

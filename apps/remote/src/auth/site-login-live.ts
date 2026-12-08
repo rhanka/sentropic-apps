@@ -14,17 +14,21 @@ import type { StepUpCeremonyBackend } from './auth-hono-adapter.ts';
 import type { StepUpProof, StepUpProofSource } from '../server/step-up.ts';
 
 /**
- * BLOCKER-5: the production `@sentropic/auth-hono` 0.19.0 wiring. No stub is
- * left in this path: the site-login backend, the step-up ceremony backend and
- * the non-consuming proof source are all backed by the real `SiteLoginHandle`.
+ * BLOCKER-5 / NEW-MAJOR-1: the production `@sentropic/auth-hono` 0.19.0 wiring.
+ * No stub is left in this path: the site-login backend, the step-up ceremony
+ * backend and the non-consuming proof source are all backed by the real
+ * `SiteLoginHandle`.
  *
- * The proof source uses `verifyStepUpProof` semantics through the handle's
- * non-consuming inspection (`peekStepUpProof`): polling for a proof that is
- * not minted yet answers `null` (pending) without burning anything, and a
- * consumed proof stays visible in the library's live store (only the server
- * gate consumes, through the shared JTI store) so a late poll reports
- * `step-up-already-consumed` instead of pending forever. Expiry is tracked in
- * the seen table below because the library prunes expired proofs on read.
+ * The proof source uses `peekStepUpProof` (non-consuming inspection):
+ * polling for a proof that is not minted yet answers `null` (pending) without
+ * burning anything, and a live proof for another target answers `null` as
+ * well — pending stays pending, never a terminal mismatch. The gate never
+ * consumes from the no-proof branch; a previously seen proof for this exact
+ * target is surfaced from the seen table below so a replay or an expired
+ * proof is distinguished through the gate's checked path (where library
+ * consumption must equal the evaluated `jti` after every mandatory check),
+ * instead of polling pending forever. Consumption prunes the live proof and
+ * records the consumed entry through the shared JTI store.
  */
 
 export interface SessionClaims {
@@ -151,13 +155,16 @@ export function createLibraryProofSource(
         seen.set(key, { composed, expiresAtMs: live.expiresAt });
         return composed;
       }
-      // No live matching proof. A previously seen proof that has since left
-      // the live store without being consumed by this gate expired: surface
-      // it so the gate reports `step-up-expired` instead of pending forever.
-      // Anything else (never minted, or minted for another target) stays
-      // pending — the ticket is not burned by looking.
+      // No live matching proof. A previously seen proof for this exact target
+      // (since consumed and pruned from the live store, since expired, or an
+      // older matching proof behind a newer one for another target) is
+      // surfaced so the gate distinguishes a replay or expiry through its
+      // checked path — where every mandatory check runs before any library
+      // consumption — instead of polling pending forever. Never-minted or
+      // never-seen targets stay `null` (pending); looking never burns the
+      // ticket. The gate never grants from this branch.
       const previous = seen.get(key);
-      if (previous && now() >= previous.expiresAtMs) return previous.composed;
+      if (previous) return previous.composed;
       return null;
     },
   };
