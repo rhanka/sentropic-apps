@@ -279,6 +279,8 @@ async function openCommentsProbe(t: TestContext, options: {
   delayThreadsByResourceMs?: number;
   // Restrict the by-resource delay to these 1-based listing calls.
   delayByResourceOnCalls?: readonly number[];
+  // Hold these 1-based by-resource calls until releaseByResourceCall() runs.
+  holdByResourceCalls?: readonly number[];
   // Fail the comments context call, so no client is ever opened.
   contextFails?: boolean;
   // Fail the by-resource listing, so the first list() rejects.
@@ -298,6 +300,7 @@ async function openCommentsProbe(t: TestContext, options: {
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
   const commentsEnabled = options.commentsEnabled ?? true;
   let byResourceCalls = 0;
+  const heldByResourceCalls: Array<() => void> = [];
   let releaseId = id;
   const sectionKey = () => options.anchor === 'aid'
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
@@ -332,6 +335,7 @@ async function openCommentsProbe(t: TestContext, options: {
     if (pathname.endsWith('/threads/by-resource')) {
       const call = byResourceCalls += 1;
       const planned = options.byResourceFailures?.find((failure) => failure.call === call);
+      if (options.holdByResourceCalls?.includes(call)) await new Promise<void>((resolve) => heldByResourceCalls.push(resolve));
       if (options.byResourceFails || planned) return route.fulfill({ status: planned?.status ?? 503, json: { code: 'unavailable' } });
       if (options.delayThreadsByResourceMs && (!options.delayByResourceOnCalls || options.delayByResourceOnCalls.includes(call))) {
         await new Promise((resolve) => setTimeout(resolve, options.delayThreadsByResourceMs));
@@ -393,7 +397,7 @@ async function openCommentsProbe(t: TestContext, options: {
   });
   if (options.clock) await page.clock.install();
   await page.goto(`${site}/p/${id}`);
-  return { page, byResourceCalls: () => byResourceCalls, changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; } };
+  return { page, byResourceCalls: () => byResourceCalls, releaseByResourceCall: () => heldByResourceCalls.splice(0).forEach((release) => release()), changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; } };
 }
 
 async function liveText(page: import('playwright-core').Page): Promise<string> {
@@ -415,11 +419,11 @@ async function openHeaderProbe(t: TestContext, options: Partial<Parameters<typeo
 }
 
 // Single-flight listing: a write-triggered relisting requested while another listing
-// is in flight queues and runs once after it settles — never overlapping. Every
-// asserted count differs from the one before it, so each listing's completion is
-// actually established (the final count differs from the initial one).
+// is in flight queues and runs once after it settles — never overlapping. Call 2 is
+// held behind an explicit probe gate (no timer), so the counts asserted while it is
+// held cannot race: exactly 2 while held, exactly 3 once the gate releases it.
 test('a write-triggered relisting is serialized behind the in-flight listing', { timeout: 120_000 }, async (t) => {
-  const { page, button, byResourceCalls } = await openHeaderProbe(t, { lifecycle: 'open', openThreads: 2, delayThreadsByResourceMs: 4_000, byResourceFailures: [{ call: 2, status: 403 }] });
+  const { page, button, byResourceCalls, releaseByResourceCall } = await openHeaderProbe(t, { lifecycle: 'open', openThreads: 2, holdByResourceCalls: [2], byResourceFailures: [{ call: 2, status: 403 }] });
   assert.equal(await waitForLabel(button, 'Commentaires, 2 fils ouverts'), 'Commentaires, 2 fils ouverts');
   const post = () => page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
   const write = async (card: number) => {
@@ -430,10 +434,12 @@ test('a write-triggered relisting is serialized behind the in-flight listing', {
   };
   await button.click();
   await page.locator('button.st-review-panel__thread-card').first().waitFor({ timeout: 15_000 });
-  await write(0); // relist call 2 starts (delayed)
+  await write(0); // relist call 2 starts and is held by the probe gate
   for (const end = Date.now() + 10_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100);
-  await write(1); // the second thread's write settles while the delayed relist (call 2) is still in flight
+  assert.equal(byResourceCalls(), 2); // call 2 arrived and stays held
+  await write(1); // the second thread's write settles while held call 2 is still in flight
   assert.equal(byResourceCalls(), 2); // queued, not started: still exactly one listing in flight
+  releaseByResourceCall(); // held call 2 settles (403), freeing the queued relist
   for (const end = Date.now() + 20_000; byResourceCalls() < 3 && Date.now() < end;) await sleep(100);
   assert.equal(byResourceCalls(), 3); // the queued relist started exactly once, after call 2 settled
   // Call 2 failed 403 (header went bare); only the queued relist (call 3) can name
