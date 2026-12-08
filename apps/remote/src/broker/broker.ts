@@ -812,6 +812,27 @@ export class RemoteBroker {
   }
 
   /**
+   * MAJOR-1 (r4 §4.3.4): the exact catalogue identity a fresh `term.open`
+   * must carry. Every forwarded session operation carries the captured
+   * `(generation, incarnation, shareRevision)` the workstation must match —
+   * a fresh open with no capturable identity is refused, never forwarded
+   * bare.
+   */
+  #freshObserveIdentity(attachment: CatalogueAttachment, sid: string): Identity | undefined {
+    const rows = this.#readModel.read(attachment)?.rows.filter(
+      (row) => row.sid === sid && row.operable,
+    ) ?? [];
+    if (rows.length === 0) return undefined;
+    const row = rows[0]!;
+    const gen = typeof row.generation === 'number' ? row.generation : Number(row.generation);
+    if (!Number.isSafeInteger(gen) || gen < 1) return undefined;
+    if (typeof row.incarnation !== 'string' || row.incarnation.length === 0) return undefined;
+    const identity: Identity = { generation: gen, incarnation: row.incarnation };
+    if (row.shareRevision !== undefined) identity.shareRevision = row.shareRevision;
+    return identity;
+  }
+
+  /**
    * Opt-in lookup bound to the exact `(sid, generation, incarnation)` of the
    * live catalogue row (§4.3.4). A `sid` present under another incarnation or
    * generation is `stale`, never a match.
@@ -1151,7 +1172,17 @@ export class RemoteBroker {
       this.#sendBrowser(browser, { t: 'err', ch, code: 'not-available', retryable: true });
       return;
     }
-    const observe = this.#observeOpen(browser, node.attachment, sid, previous?.identity);
+    // MAJOR-1 (r4 §4.3.4): a fresh open carries the captured catalogue
+    // identity — BASE + the exact SHARED row — so the forward, the relayed
+    // output and the publication all evaluate the same authority.
+    const freshIdentity = previous === undefined
+      ? this.#freshObserveIdentity(node.attachment, sid)
+      : undefined;
+    if (previous === undefined && freshIdentity === undefined) {
+      this.#sendBrowser(browser, { t: 'err', ch, code: 'not-available', retryable: true });
+      return;
+    }
+    const observe = this.#observeOpen(browser, node.attachment, sid, previous?.identity ?? freshIdentity);
     if (!observe.ok) {
       const code = this.#observeErrorCode(observe);
       this.#sendBrowser(browser, { t: 'err', ch, code, retryable: code === 'not-available' });
@@ -1167,6 +1198,7 @@ export class RemoteBroker {
       browserReady: true, epochFloor: 0,
       size: record.t === 'term.open' ? { cols: record.cols, rows: record.rows } : { cols: 80, rows: 24 },
       acquireOnOpen: record.t === 'term.open' && record.mode === 'control',
+      identity: freshIdentity,
     };
     if (previous) {
       if (channel.lease && resume?.epoch !== channel.lease.epoch) this.#release(channel, 'released');
@@ -1216,8 +1248,9 @@ export class RemoteBroker {
     this.#sendTrunk(link, {
       t: 'term.open', ch, sid: channel.sid, mode: 'observe',
       afterSeq: channel.delivered.seq, receivedSegBytes: channel.delivered.bytes, ...channel.size,
-      // r4 §4.3.4: a resumed forward carries the captured identity the
-      // workstation must match; a fresh open carries no identity yet.
+      // r4 §4.3.4: every forward carries the captured identity the
+      // workstation must match — fresh opens captured it at admission,
+      // resumes re-captured it from the resume record.
       ...(channel.identity === undefined ? {} : {
         generation: channel.identity.generation,
         incarnation: channel.identity.incarnation,
@@ -1294,19 +1327,16 @@ export class RemoteBroker {
       return;
     }
     // MAJOR-1: the workstation-reported identity authorizes the subscription
-    // now. The (sid, generation) must be present and operable, and a share
-    // revision captured from the exact current row travels with the channel;
-    // a rebooted incarnation under a known generation opens (the catalogue
-    // catches up), while an unknown generation never does.
+    // now. SHARED is the exact (sid, generation, incarnation, shareRevision):
+    // a rebooted incarnation under a known generation is a different terminal
+    // and is refused `stale-incarnation` until it is opted in again.
     {
-      const rows = this.#readModel.read(channel.node.attachment)?.rows.filter(
-        (row) => row.sid === channel.sid && row.operable,
-      ) ?? [];
-      const shared = rows.length === 0
-        ? { ok: false as const, reason: 'not-opted-in' as const }
-        : rows.some((row) => String(row.generation ?? '') === String(record.generation))
-          ? { ok: true as const }
-          : { ok: false as const, reason: 'stale-incarnation' as const };
+      const shared = evaluateOptIn(this.#optInOf(channel.node.attachment), {
+        sid: channel.sid,
+        generation: record.generation,
+        incarnation: record.incarnation,
+        ...(record.shareRevision !== undefined ? { shareRevision: record.shareRevision } : {}),
+      });
       const observe = evaluateObserve(this.#base(channel.browser), shared);
       if (!observe.ok) {
         const code = this.#observeErrorCode(observe);
@@ -1362,8 +1392,10 @@ export class RemoteBroker {
         !mapping.credit.canSend(bytes)) return this.#dropLink(mapping.link, 'protocol-error');
     // MAJOR-1: output is authorized per relay, not by admission. While the
     // predicate fails (fence, authority/barrier loss, revoked share) the
-    // bytes stall here — nothing streams to a fenced screen. (`term.out`
-    // carries no generation; the authorized identity does.)
+    // channel closes explicitly — nothing streams to a fenced screen, and no
+    // sequence error poisons the link: the next `term.out` arrives for a
+    // closed mapping and is ignored, instead of killing a healthy trunk.
+    // (`term.out` carries no generation; the authorized identity does.)
     if (channel.identity !== undefined) {
       const observe = evaluateObserve(
         this.#base(channel.browser),
@@ -1374,7 +1406,11 @@ export class RemoteBroker {
           shareRevision: channel.identity.shareRevision,
         }),
       );
-      if (!observe.ok) return;
+      if (!observe.ok) {
+        this.#sendChannel(channel, { t: 'term.exit', ch: channel.ch, sid: channel.sid });
+        this.#remove(channel);
+        return;
+      }
     }
     mapping.credit.sent(bytes);
     const browserOpen = channel.browserReady && channel.browser.socket !== undefined;
@@ -2296,9 +2332,10 @@ export class RemoteBroker {
   }
 
   /**
-   * MAJOR-1 (§4.3.7): observe is `BASE + SHARED`. With an established identity
-   * the exact opt-in/share check runs; before the workstation reports one
-   * (fresh `term.open`), the sid must at least be present and operable.
+   * MAJOR-1 (§4.3.7): observe is `BASE + SHARED`. Callers pass the captured
+   * catalogue identity (fresh opens) or the established channel identity, so
+   * the exact opt-in/share check always runs; the sid-present fallback only
+   * remains for defensive direct calls.
    */
   #observeOpen(
     browser: Browser,

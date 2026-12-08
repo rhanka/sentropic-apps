@@ -127,10 +127,29 @@ test('should close a channel when the terminal incarnation changes and require a
   assert.equal(node.socket.all('term.open').length, 1);
   assert.equal(node.socket.all('term.in.sync').length, 0);
 
+  // MAJOR-1: the rebooted incarnation is a different terminal until the
+  // workstation publishes it — the broker captures the fresh catalogue
+  // identity at open time and the workstation must match it exactly.
+  node.receive({
+    v: 1, ch: 1, s: 1, catSeq: 1, t: 'cat.snapshot.part', nodeId: attachment.nodeId,
+    snapId: 'snapshot-2', part: 0, rows: [{
+      sid: terminal.sid, operable: true, workStatus: 'working',
+      generation: terminal.generation, incarnation,
+    }],
+  }, 300);
+  node.receive({
+    v: 1, ch: 1, s: 2, catSeq: 2, t: 'cat.snapshot.end', nodeId: attachment.nodeId,
+    snapId: 'snapshot-2', partCount: 1, totalRows: 1, truncatedRows: 0,
+  }, 180);
+
   browser.open();
   const fresh = node.socket.last('term.open');
   assert.notEqual(fresh.ch, retired);
   assert.equal(fresh.afterSeq, null);
+  // MAJOR-1: the fresh forward carries the captured catalogue identity.
+  const freshIdentity = fresh as unknown as Record<string, unknown>;
+  assert.equal(freshIdentity.generation, terminal.generation);
+  assert.equal(freshIdentity.incarnation, incarnation);
   opened(fresh.ch);
   assert.equal(browser.socket.last('term.opened').incarnation, incarnation);
   assert.deepEqual(browser.socket.all('err'), []);
