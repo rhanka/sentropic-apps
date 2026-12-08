@@ -52,16 +52,15 @@ export const negativeFixtures = [
     },
   },
   {
+    // Volume mount: the migration Secret projected into the app pod, by name.
     violation: 'the schema-owning migration credential must not be mounted on the app pod',
     change: ({ deployment }) => {
-      const pod = deployment.spec.template.spec;
-      pod.volumes[0].projected.sources.push({
+      deployment.spec.template.spec.volumes[0].projected.sources.push({
         secret: {
           name: 'remote-db-migration',
           items: [{ key: 'REMOTE_DB_MIGRATION_URL', path: 'REMOTE_DB_MIGRATION_URL' }],
         },
       });
-      pod.containers[0].env.push({ name: 'REMOTE_DB_MIGRATION_URL_REF', value: 'remote-db-migration' });
     },
   },
   {
@@ -78,24 +77,25 @@ export const negativeFixtures = [
     },
   },
   {
-    // Indirect env injection: valueFrom secretKeyRef and envFrom secretRef
-    // expose the migration Secret without a mount, from any application
-    // container of the app pod — initContainers included.
+    // Indirect env injection: valueFrom.secretKeyRef exposes the migration
+    // Secret without a mount, from any application container of the app pod —
+    // initContainers included.
     violation: 'the schema-owning migration credential must not be mounted on the app pod',
     change: ({ deployment }) => {
-      const pod = deployment.spec.template.spec;
-      pod.containers[0].env.push({
-        name: 'REMOTE_DB_MIGRATION_URL',
-        valueFrom: { secretKeyRef: { name: 'remote-db-migration', key: 'REMOTE_DB_MIGRATION_URL' } },
-      });
-      pod.containers[0].envFrom.push({ secretRef: { name: 'remote-db-migration' } });
-      pod.initContainers = [{
+      deployment.spec.template.spec.initContainers = [{
         name: 'migration-env',
         env: [{
           name: 'REMOTE_DB_MIGRATION_URL',
           valueFrom: { secretKeyRef: { name: 'remote-db-migration', key: 'REMOTE_DB_MIGRATION_URL' } },
         }],
       }];
+    },
+  },
+  {
+    // envFrom.secretRef injects every key of the migration Secret as env.
+    violation: 'the schema-owning migration credential must not be mounted on the app pod',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.containers[0].envFrom.push({ secretRef: { name: 'remote-db-migration' } });
     },
   },
   {
@@ -127,6 +127,28 @@ export const negativeFixtures = [
     change: ({ deployment }) => {
       deployment.spec.template.spec.volumes[0].projected.sources.push({
         secret: { name: 'remote-audit-shadow', items: [{ key: 'OTHER_KEY', path: 'REMOTE_AUDIT_DB_URL' }] },
+      });
+    },
+  },
+  {
+    // A Secret projection without `items` exposes every key of the Secret,
+    // including a potential REMOTE_AUDIT_DB_URL.
+    violation: 'a Secret projection in the credentials volume must list its items explicitly',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.volumes[0].projected.sources.push({
+        secret: { name: 'remote-audit-shadow' },
+      });
+    },
+  },
+  {
+    // A ConfigMap (or any non-Secret) projection may target the DSN file.
+    violation: 'the credentials volume must project Secrets only',
+    change: ({ deployment }) => {
+      deployment.spec.template.spec.volumes[0].projected.sources.push({
+        configMap: {
+          name: 'remote-config-v1',
+          items: [{ key: 'REMOTE_AUDIT_DB_URL', path: 'REMOTE_AUDIT_DB_URL' }],
+        },
       });
     },
   },

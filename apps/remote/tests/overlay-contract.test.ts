@@ -81,8 +81,21 @@ function violations(resources, namespace: string): string[] {
   const credentials = pod?.volumes?.find(({ name }) => name === 'remote-credentials');
   const bindings = new Map<string, string>();
   const destinations = new Set<string>();
-  for (const { secret } of credentials?.projected?.sources ?? []) {
-    for (const { key, path } of secret?.items ?? []) {
+  for (const source of credentials?.projected?.sources ?? []) {
+    // The credentials volume projects Secrets only: a ConfigMap (or any
+    // other) projection could write the same destination files.
+    const { secret } = source ?? {};
+    if (!secret || Object.keys(source ?? {}).some((key) => key !== 'secret')) {
+      problems.push('the credentials volume must project Secrets only');
+      continue;
+    }
+    // A Secret projection without `items` exposes every key of the Secret,
+    // so each projection must list the keys it writes explicitly.
+    if (!Array.isArray(secret.items) || secret.items.length === 0) {
+      problems.push('a Secret projection in the credentials volume must list its items explicitly');
+      continue;
+    }
+    for (const { key, path } of secret.items) {
       // Two projections may not write the same destination file: a later
       // source would shadow the credential the *_REF env points at.
       if (destinations.has(path)) {
@@ -95,8 +108,7 @@ function violations(resources, namespace: string): string[] {
     }
   }
   // PostgreSQL audit is part of the same contract: the projected Secret name
-  // must equal the staged *_REF value, the item key must equal its path, and
-  // the projection must not be optional at either level.
+  // must equal the staged *_REF value, and the item key must equal its path.
   for (const key of [
     'REMOTE_OIDC_CLIENT_SECRET', 'REMOTE_SESSION_KEY', 'REMOTE_REFRESH_NONCE_KEY',
     'REMOTE_DB_URL', 'REMOTE_AUDIT_APPEND_URL', 'REMOTE_AUDIT_APPEND_CREDENTIAL',
