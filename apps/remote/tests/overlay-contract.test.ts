@@ -150,10 +150,39 @@ function checkOverlay(resources, tier: string, namespace: string, origin: string
     }
   }
   const env = Object.fromEntries(container.env.map(({ name, value }) => [name, value]));
-  const startup = readRemoteConfig({ ...config.data, ...env });
+  // Bind the real staged env: no synthetic secret name is injected. The base
+  // manifests carry no backend yet (the deploy stack adds the postgres switch
+  // and its projection); declare the http switch only when the manifests do
+  // not, so the stack is checked as postgres without a test change.
+  const startup = readRemoteConfig({
+    ...config.data,
+    ...env,
+    ...(env.REMOTE_AUDIT_BACKEND ? {} : { REMOTE_AUDIT_BACKEND: 'http' }),
+  });
   assert.equal(startup.meshId, 'remote-' + tier);
   assert.equal(startup.publicOrigin, origin);
   assert.equal(startup.oidcRedirectUri, origin + '/auth/callback');
+  // Every audit *Path must name a projected item `path`: the manifests
+  // project files by key, not by Secret name.
+  const credentials = pod.volumes.find(({ name }) => name === 'remote-credentials');
+  const projectedPaths = new Set<string>();
+  for (const { secret } of credentials?.projected?.sources ?? []) {
+    for (const { path } of secret?.items ?? []) projectedPaths.add(path);
+  }
+  if (startup.audit.backend === 'http') {
+    assert.notEqual(startup.audit.endpointPath, startup.audit.credentialPath,
+      'the two HTTP credential files must be distinct');
+    for (const file of [startup.audit.endpointPath, startup.audit.credentialPath]) {
+      assert.ok(projectedPaths.has(file.slice(file.lastIndexOf('/') + 1)),
+        'audit file must be projected: ' + file);
+    }
+  } else {
+    assert.ok(projectedPaths.has('REMOTE_AUDIT_DB_URL'),
+      'the postgres DSN file must be projected');
+    assert.ok(projectedPaths.has(startup.audit.credentialPath.slice(
+      startup.audit.credentialPath.lastIndexOf('/') + 1)),
+      'audit file must be projected: ' + startup.audit.credentialPath);
+  }
 }
 
 for (const [tier, origin] of Object.entries(tiers)) {

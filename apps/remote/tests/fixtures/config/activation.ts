@@ -12,8 +12,12 @@ export const preprodConfig = {
   REMOTE_REFRESH_NONCE_KEY_REF: 'preprod-refresh',
   REMOTE_DB_URL_REF: 'preprod-app-db',
   REMOTE_DB_MIGRATION_URL_REF: 'preprod-migration-db',
-  REMOTE_AUDIT_APPEND_URL_REF: 'preprod-audit-url',
-  REMOTE_AUDIT_APPEND_CREDENTIAL_REF: 'preprod-audit-writer',
+  REMOTE_AUDIT_BACKEND: 'http',
+  // One Secret name for every audit credential, as in the manifests: the
+  // `*_REF` value is the Secret name, not the file name.
+  REMOTE_AUDIT_APPEND_URL_REF: 'remote-audit',
+  REMOTE_AUDIT_APPEND_CREDENTIAL_REF: 'remote-audit',
+  REMOTE_AUDIT_DB_URL_REF: 'remote-audit',
 };
 
 export function activationFixture() {
