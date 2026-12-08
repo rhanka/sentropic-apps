@@ -45,5 +45,6 @@ test-remote-db: check-env
 		--workdir /repo "$(NODE_IMAGE)" \
 		sh -ec '(cd "apps/remote" && npm ci); node --disable-warning=ExperimentalWarning --test --test-timeout=300000 -- "$$@"' sh $$present 2>&1) || status=$$?; \
 	printf '%s\n' "$$out"; \
-	[ $$status -eq 0 ]; printf '%s\n' "$$out" | grep -q '^# pass [1-9][0-9]*$$'
+	[ $$status -eq 0 ] && printf '%s\n' "$$out" | grep -q '^# pass [1-9][0-9]*$$' && \
+	printf '%s\n' "$$out" | grep -q '^# skipped 0$$' && printf '%s\n' "$$out" | grep -q '^# fail 0$$'
 endif
