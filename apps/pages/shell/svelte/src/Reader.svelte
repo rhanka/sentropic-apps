@@ -331,23 +331,26 @@
     resetReview();
     const access = gate;
     const id = access?.artifactId ?? artifactId;
-    if (disposed || !reading || !access?.commentsEnabled || !id) {
-      // No listing will be issued for this release, so the header must
-      // leave the loading name for the plain one instead of loading forever.
-      if (!disposed) {
-        commentsSettled = true;
-        commentsFailed = true;
-      }
+    if (disposed) return;
+    if (!reading || !id) {
+      // Reader not yet activated (or no page id): threads are not loaded
+      // yet, not failed. Keep the header on loading; a later frame load
+      // may still issue the listing and name the count.
+      return;
+    }
+    if (!access?.commentsEnabled) {
+      // Comments off for this release: no listing will ever be issued, so
+      // the header leaves the loading name for the plain one (reserved for
+      // comments-off, though the button itself stays hidden).
+      commentsSettled = true;
+      commentsFailed = true;
       return;
     }
     const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; },
       { onHandshake: () => agentPresence.noteHandshake() });
     if (!close) {
-      // The frame cannot be bound; no listing will run.
-      if (!disposed) {
-        commentsSettled = true;
-        commentsFailed = true;
-      }
+      // Frame not yet bindable on this load: threads are not loaded yet.
+      // Keep the header on loading; a later load may bind and list.
       return;
     }
     stopReview = close;
