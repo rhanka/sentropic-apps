@@ -573,6 +573,70 @@ test('a 503 then other-release settles bare with no further retry', { timeout: 1
   assert.equal(await button.getAttribute('aria-label'), 'Commentaires'); // never stuck on loading
 });
 
+// A successful relisting cancels a retry timer armed by the previous transient
+// failure: no further listing happens once it settles.
+test('a successful relisting cancels an armed retry timer', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, byResourceFailures: [{ call: 2 }] });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  const post = () => page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  await Promise.all([page.getByRole('button', { name: 'Reopen', exact: true }).first().click(), post()]); // relist call 2 fails 503, arms ~2 s
+  for (const end = Date.now() + 10_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100);
+  await Promise.all([page.getByRole('button', { name: 'Reopen', exact: true }).first().click(), post()]); // relist call 3 succeeds, cancels the timer
+  for (const end = Date.now() + 10_000; byResourceCalls() < 3 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 3);
+  await sleep(3_000); // past the armed ~2 s delay
+  assert.equal(byResourceCalls(), 3); // the armed timer was cancelled: no 4th listing
+  assert.equal(await waitForLabel(button, 'Commentaires, 1 fil ouvert', 15_000), 'Commentaires, 1 fil ouvert');
+});
+
+// A queued automatic retry must not survive terminal settlement: the 503 arms a
+// ~2 s timer; a write-triggered relist (call 3, delayed 5 s) is in flight when the
+// timer fires and queues the retry behind it; call 3 then succeeds — the queued
+// retry is stale and dropped.
+test('a queued automatic retry does not run after a successful relisting', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, byResourceFailures: [{ call: 2 }], delayThreadsByResourceMs: 5_000, delayByResourceOnCalls: [3] });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  const post = () => page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  await Promise.all([page.getByRole('button', { name: 'Reopen', exact: true }).first().click(), post()]); // relist call 2 fails 503, arms ~2 s
+  for (const end = Date.now() + 10_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100);
+  await Promise.all([page.getByRole('button', { name: 'Reopen', exact: true }).first().click(), post()]); // relist call 3 starts (delayed); the timer fires mid-flight and queues the retry
+  for (const end = Date.now() + 10_000; byResourceCalls() < 3 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 3);
+  assert.equal(await waitForLabel(button, 'Commentaires, 1 fil ouvert', 20_000), 'Commentaires, 1 fil ouvert'); // call 3 succeeded
+  await sleep(3_500); // past when the queued retry would have run
+  assert.equal(byResourceCalls(), 3); // the queued automatic retry was dropped: no 4th listing
+});
+
+// Disposal during a pending retry: the session reset (release switch) cancels the
+// armed timer and invalidates its token, so only B's own listing runs afterwards.
+test('a pending retry is cancelled when the frame session resets', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, changeRelease } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, byResourceFailures: [{ call: 2 }] });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  await page.clock.fastForward(39_000); // page-time 39 s: the 40 s renewal is the next timer
+  changeRelease();
+  const post = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  await page.getByRole('button', { name: 'Reopen', exact: true }).first().click();
+  await post; // the write settles; relist call 2 fails 503 at page-time ~39 s, arming the 2 s retry (due ~41 s)
+  for (const end = Date.now() + 10_000; byResourceCalls() < 2 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 2);
+  await page.clock.fastForward(1_500); // page-time ~40.5 s: the 40 s renewal fires (the ~41 s retry is not due yet)
+  await sleep(1_000); // let refresh() complete: openRelease → resetReview cancels the armed retry
+  for (const end = Date.now() + 15_000; byResourceCalls() < 3 && Date.now() < end;) await sleep(100);
+  assert.equal(byResourceCalls(), 3); // A's call 1, A's failed relist, B's own listing — nothing else
+  await page.clock.fastForward(20_000); // past the stale retry's ~41 s slot
+  assert.equal(byResourceCalls(), 3); // the armed retry never fired: no 4th listing
+  assert.equal(await waitForLabel(button, 'Commentaires, 1 fil ouvert', 20_000), 'Commentaires, 1 fil ouvert'); // B settled on its own count (the write reopened the thread)
+});
+
 test('the composer on a block without data-anchor-id shows a human label, never a CSS selector', { timeout: 60_000 }, async (t) => {
   const { page } = await openCommentsProbe(t, { anchor: 'sel', lifecycle: 'open' });
   const paragraph = page.frameLocator('iframe.published-page').getByText('Intro paragraph');
