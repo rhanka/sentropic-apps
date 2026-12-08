@@ -151,8 +151,11 @@ begin
   -- Reconciliation barrier guard (MONDAY r4 §4.3.5/§4.3.9; stepup §R4 item 18):
   -- run_state = 'running' AND broker_generation = p_current_generation AND
   -- boot_id = p_boot_id AND fenced_through_generation >= p_current_generation - 1.
-  -- The singleton control row is read and locked FOR UPDATE for the duration of
-  -- this bounded transaction, so the watermark cannot move under the pass.
+  -- The singleton control row is read and locked FOR SHARE for the duration of
+  -- this bounded transaction, so the watermark cannot move under the pass. FOR
+  -- SHARE conflicts with the row lock any concurrent UPDATE takes, and it needs
+  -- only the SELECT privilege this file grants the owner — FOR UPDATE would
+  -- demand UPDATE on the control row and break the least-privilege grant.
   select 1 into v_lock
   from remote.v1_control_state
   where singleton_id = true
@@ -160,7 +163,7 @@ begin
     and broker_generation = p_current_generation
     and boot_id = p_boot_id
     and fenced_through_generation >= p_current_generation - 1
-  for update;
+  for share;
   if not found then
     raise exception 'reconciliation caller rejected: generation or boot identity mismatch';
   end if;

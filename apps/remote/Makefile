@@ -20,10 +20,13 @@ test-remote-smoke: TEST_PATTERN := *smoke*
 # Remote append-only audit and step-up witnesses. Uses its own container,
 # network and credentials so it never touches the Pages database project.
 #
-# Each test file owns a PostgreSQL database and a per-file role suffix, which it
-# creates and drops itself; the cluster roles of one file never collide with
-# another's, so the files need no ordering. The target therefore exports the
-# server coordinates (REMOTE_DB_SERVER_URL) instead of a database URL.
+# Each test file owns a PostgreSQL database and a per-file login-role suffix, so
+# no two files share a database or a login role. The reviewed DDL still creates
+# the fixed NOLOGIN owner roles with a non-atomic "if not exists" guard, and
+# cluster roles are shared by every database of the container: two files applying
+# the DDL at the same time race on pg_authid (duplicate key in the role catalog),
+# so the files run one at a time (--test-concurrency=1). The target therefore
+# exports the server coordinates (REMOTE_DB_SERVER_URL) instead of a database URL.
 REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts apps/remote/tests/step-up-pg.test.ts apps/remote/tests/control-state-schema-pg.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 REMOTE_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -48,7 +51,7 @@ test-remote-db: check-env
 		--user "$$(id -u):$$(id -g)" \
 		--mount "type=bind,source=$(REPO_ROOT),target=/repo" \
 		--workdir /repo "$(NODE_IMAGE)" \
-		sh -ec '(cd "apps/remote" && npm ci); node --disable-warning=ExperimentalWarning --test --test-timeout=300000 -- "$$@"' sh $$present 2>&1) || status=$$?; \
+		sh -ec '(cd "apps/remote" && npm ci); node --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-timeout=300000 -- "$$@"' sh $$present 2>&1) || status=$$?; \
 	printf '%s\n' "$$out"; \
 	[ $$status -eq 0 ] && printf '%s\n' "$$out" | grep -q '^# pass [1-9][0-9]*$$' && \
 	printf '%s\n' "$$out" | grep -q '^# skipped 0$$' && printf '%s\n' "$$out" | grep -q '^# fail 0$$'

@@ -78,15 +78,18 @@ async function applySchema(): Promise<void> {
 }
 
 /**
- * Empties both schemas and replays the DDL from scratch. The schemas are the two
- * files' own, so dropping them never reaches the cluster's shared objects.
- *
- * Dropping a schema leaves the roles behind, and neither fixture helper is
- * idempotent (`create role`, `create database`), so this file only ever runs it
- * once, in `before`. Every later reset replays the DDL over the existing schemas,
- * which is the idempotency property being proven anyway.
+ * Empties both schemas and replays the DDL from scratch. The schemas live in
+ * this file's own database, so dropping them never reaches the cluster's shared
+ * objects or another file's database; the roles are cluster objects and survive,
+ * and the replay re-grants them, which is the idempotency property being proven
+ * anyway. Every test starts from the seeded singleton row and empty tables, so
+ * row counts below are exact.
  */
 async function resetSchema(): Promise<void> {
+  await witness.inspect(async (client) => {
+    await client.query('drop schema if exists audit cascade');
+    await client.query('drop schema if exists remote cascade');
+  });
   await applySchema();
 }
 
@@ -686,7 +689,7 @@ test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail'
     return rows[0].body;
   });
   assert.doesNotMatch(body, /\bdelete\b/iu, 'the reconciler must not delete');
-  // r4 §4.3.5 normatively locks the control row (`for update`), so the witness
+  // r4 §4.3.5 normatively locks the control row (`for share`), so the witness
   // forbids UPDATE *statements* (`update <table> set ...`), not the lock clause.
   assert.doesNotMatch(body, /\bupdate\s+\w[\w.]*\s+set\b/iu, 'the reconciler must not update');
   assert.doesNotMatch(body, /\bexecute\b/iu, 'the reconciler must not use dynamic SQL');

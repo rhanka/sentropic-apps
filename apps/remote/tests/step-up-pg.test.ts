@@ -190,7 +190,9 @@ test('should enforce atomic single-use JTI consumption across 2 concurrent Postg
     assert.equal(await consumerB.pruneExpired(), 0, 'the purge is idempotent');
     const remaining = await witness.inspect(async (client) => client.query<{ jti: string }>(
       'select jti::text from remote.step_up_jti order by jti'));
-    assert.deepEqual(remaining.rows.map((row) => row.jti).sort(), [expiredJti, jti],
+    // `order by jti` puts the digit-leading uuid first ('1' < 'a' in both the
+    // SQL collation and the JS default sort).
+    assert.deepEqual(remaining.rows.map((row) => row.jti), [jti, expiredJti],
       'the recently expired row and the consumed row remain; the stale row is gone');
     // A direct table DELETE is refused: the purge function is the only path.
     const appClient = new pg.Client({ connectionString: appUrl });

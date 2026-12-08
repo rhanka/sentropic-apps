@@ -317,8 +317,8 @@ test('the guard rejects a column grant on audit.events', { skip }, async () => {
       create role audit_probe nologin; end if; end $$;`);
   });
   for (const statement of [
-    'grant select (payload) on audit.events to remote_audit_writer',
-    'grant update (event) on audit.events to remote_audit_writer',
+    `grant select (payload) on audit.events to ${writer}`,
+    `grant update (event) on audit.events to ${writer}`,
     'grant select (payload) on audit.events to audit_probe',
   ]) {
     await ensureDatabase();
@@ -328,8 +328,8 @@ test('the guard rejects a column grant on audit.events', { skip }, async () => {
       /unexpected column privilege .* on audit\.events/u, statement);
   }
   await grantAsOwner('revoke all (payload) on audit.events from audit_probe');
-  await grantAsOwner('revoke all (payload) on audit.events from remote_audit_writer');
-  await grantAsOwner('revoke all (event) on audit.events from remote_audit_writer');
+  await grantAsOwner(`revoke all (payload) on audit.events from ${writer}`);
+  await grantAsOwner(`revoke all (event) on audit.events from ${writer}`);
   await inspect(async (client) => client.query('drop role if exists audit_probe'));
   await ensureDatabase();
 });
@@ -342,7 +342,7 @@ test('the guard rejects a schema USAGE grant option', { skip }, async () => {
   });
   for (const statement of [
     'grant usage on schema audit to audit_probe with grant option',
-    'grant usage on schema audit to remote_audit_writer with grant option',
+    `grant usage on schema audit to ${writer} with grant option`,
   ]) {
     await ensureDatabase();
     assert.equal(await replayGuard(), undefined, 'the clean DDL must pass the guard');
