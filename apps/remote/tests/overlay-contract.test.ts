@@ -80,9 +80,18 @@ function violations(resources, namespace: string): string[] {
 
   const credentials = pod?.volumes?.find(({ name }) => name === 'remote-credentials');
   const bindings = new Map<string, string>();
+  const destinations = new Set<string>();
   for (const { secret } of credentials?.projected?.sources ?? []) {
-    for (const { key, path, optional } of secret?.items ?? []) {
-      if (path === key && !secret.optional && !optional) bindings.set(key, secret.name);
+    for (const { key, path } of secret?.items ?? []) {
+      // Two projections may not write the same destination file: a later
+      // source would shadow the credential the *_REF env points at.
+      if (destinations.has(path)) {
+        problems.push('conflicting projection path ' + path + ' in the credentials volume');
+      } else {
+        destinations.add(path);
+      }
+      // `optional` lives on the Secret projection, not on individual items.
+      if (path === key && !secret.optional) bindings.set(key, secret.name);
     }
   }
   // PostgreSQL audit is part of the same contract: the projected Secret name
@@ -102,17 +111,22 @@ function violations(resources, namespace: string): string[] {
   }
 
   // The schema-owning migration credential is reserved for the pre-deploy
-  // Job: the running app must never mount it, so a file-read or code-exec
+  // Job: the running app must never reach it, so a file-read or code-exec
   // flaw in the app cannot connect as the owning role. Reject the migration
   // Secret itself — by name, under any key, optional or not — in any app pod
-  // volume and in the app env, not only the exact REMOTE_DB_MIGRATION_URL
-  // projection.
+  // volume and in the app env: by plain value, by valueFrom secretKeyRef and
+  // by envFrom secretRef, in every application container (initContainers
+  // included), not only the exact REMOTE_DB_MIGRATION_URL projection.
   const migrationSecret = 'remote-db-migration';
   const mountsMigrationSecret = (pod?.volumes ?? []).some((volume) =>
     volume.secret?.secretName === migrationSecret ||
     (volume.projected?.sources ?? []).some(({ secret }) => secret?.name === migrationSecret));
-  const envNamesMigrationSecret = (container?.env ?? []).some(({ name, value }) =>
-    name === 'REMOTE_DB_MIGRATION_URL_REF' || value === migrationSecret) ||
+  const appContainers = [...(pod?.containers ?? []), ...(pod?.initContainers ?? [])];
+  const envNamesMigrationSecret = appContainers.some((appContainer) =>
+    (appContainer.env ?? []).some(({ name, value, valueFrom }) =>
+      name === 'REMOTE_DB_MIGRATION_URL_REF' || value === migrationSecret ||
+      valueFrom?.secretKeyRef?.name === migrationSecret) ||
+    (appContainer.envFrom ?? []).some(({ secretRef }) => secretRef?.name === migrationSecret)) ||
     Object.hasOwn(config?.data ?? {}, 'REMOTE_DB_MIGRATION_URL_REF') ||
     Object.values(config?.data ?? {}).some((value) => value === migrationSecret);
   if (bindings.has('REMOTE_DB_MIGRATION_URL') || mountsMigrationSecret || envNamesMigrationSecret) {
