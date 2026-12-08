@@ -25,6 +25,11 @@ export type BrokerEvent =
 /**
  * Strictly allowlisted metadata carried on durable audit receipts (S5).
  * Never carries `dataB64`, typed bytes, prompts, pastes, tokens, keys, or raw IPs.
+ *
+ * This is the **input** shape: a caller may hand the broker generation over as
+ * the internal counter (a number) or already as text. `sanitizeReceipt`
+ * normalizes it, so the **stored** shape narrows it to a canonical decimal
+ * string — see `BrokerReceiptMetaStored`.
  */
 export interface BrokerReceiptMeta {
   readonly opId?: string;
@@ -45,13 +50,34 @@ export interface BrokerReceiptMeta {
    * key, so the field no longer claims "simultaneous custody".
    */
   readonly priorLinkResponsive?: boolean;
-  /** Durable broker generation that emitted the intent (MONDAY.md §4.3.9). */
-  readonly brokerGeneration?: number;
+  /**
+   * Durable broker generation that emitted the intent (MONDAY.md §4.3.9).
+   *
+   * A caller may supply the generation as a number or as text; `sanitizeReceipt`
+   * normalizes either to the canonical decimal string, so the stored shape is
+   * narrower than this one.
+   */
+  readonly brokerGeneration?: number | string;
   /** Opaque per-boot identifier of the emitting broker process. */
   readonly bootId?: string;
 }
 
-export interface BrokerReceipt extends BrokerReceiptMeta {
+/**
+ * The metadata a stored receipt carries: the input shape with the generation
+ * narrowed to §4.3.8's canonical decimal string.
+ *
+ * The generation is the only field whose input and stored shapes differ. Keeping
+ * that difference explicit lets a caller holding the internal counter stay
+ * untouched while every payload that reaches a sink, a log line or
+ * `audit.events` renders the same string the SQL side renders
+ * (`broker_generation::text`).
+ */
+export interface BrokerReceiptMetaStored
+  extends Omit<BrokerReceiptMeta, 'brokerGeneration'> {
+  readonly brokerGeneration?: string;
+}
+
+export interface BrokerReceipt extends BrokerReceiptMetaStored {
   readonly event: BrokerEvent;
   readonly count: number;
 }
@@ -76,6 +102,34 @@ const defaultDurableTimeoutMs = 500;
  * secret into the audit trail.
  */
 const bootIdPattern = /^[A-Za-z0-9._:-]{1,64}$/u;
+
+/**
+ * Canonical decimal form of a broker generation (§4.3.8): digits only, no sign,
+ * no leading zero, no exponent — the exact string PostgreSQL renders for the
+ * `bigint` column, so the app payload and the SQL payload of an outcome row
+ * carry the same value.
+ */
+const decimalDigitsPattern = /^\d+$/u;
+
+/**
+ * Normalizes a generation to its canonical decimal string.
+ *
+ * A caller may hold the generation as a number or as a text DTO; both are
+ * accepted so no call site has to be migrated at once, and both leave as the
+ * same string. A fractional, negative, unsafe or non-numeric value yields
+ * `undefined` and the field is dropped rather than rounded or coerced.
+ */
+export function canonicalGeneration(
+  value: unknown,
+): string | undefined {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? value.toString(10) : undefined;
+  }
+  if (typeof value !== 'string' || !decimalDigitsPattern.test(value)) return undefined;
+  const digits = value.replace(/^0+(?=\d)/u, '');
+  const parsed = Number(digits);
+  return Number.isSafeInteger(parsed) ? digits : undefined;
+}
 
 /**
  * Copies ONLY explicitly allowlisted metadata fields so no terminal bytes,
@@ -107,12 +161,13 @@ export function sanitizeReceipt(
     if (typeof meta.priorLinkResponsive === 'boolean') {
       clean.priorLinkResponsive = meta.priorLinkResponsive;
     }
-    // The generation is a monotonically increasing counter: a non-negative safe
-    // integer only, so a fractional or negative value is dropped, never rounded.
-    if (typeof meta.brokerGeneration === 'number' &&
-        Number.isSafeInteger(meta.brokerGeneration) && meta.brokerGeneration >= 0) {
-      clean.brokerGeneration = meta.brokerGeneration;
-    }
+    // The generation is a monotonically increasing counter. §4.3.8 wants a
+    // canonical decimal string in structured audit metadata, matching the SQL
+    // payload (`broker_generation::text`), so a numeric caller value is rendered
+    // as a string and a string value is re-canonicalized. A fractional,
+    // negative or malformed value is dropped, never rounded.
+    const generation = canonicalGeneration(meta.brokerGeneration);
+    if (generation !== undefined) clean.brokerGeneration = generation;
     // Opaque per-boot identifier: bounded, printable ASCII without spaces, so a
     // pasted secret (a token, a DSN, terminal bytes) has no shape to hide in.
     if (typeof meta.bootId === 'string' && bootIdPattern.test(meta.bootId)) {

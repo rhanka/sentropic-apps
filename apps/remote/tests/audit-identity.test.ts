@@ -41,10 +41,10 @@ test('BLOCKER-2: the gate stamps intents and outcomes with the claimed identity'
   gate.recordOutcome('term-ctl-outcome', { opId: 'op-1', outcome: 'applied' });
   await new Promise((r) => setTimeout(r, 10));
   const intent = receipts.find((r) => r.event === 'term-ctl-intent');
-  assert.equal(intent?.brokerGeneration, 7);
+  assert.equal(intent?.brokerGeneration, '7', 'MINOR-3: decimal text, never a JSON number');
   assert.equal(intent?.bootId, 'boot-live-1');
   const outcome = receipts.find((r) => r.event === 'term-ctl-outcome');
-  assert.equal(outcome?.brokerGeneration, 7);
+  assert.equal(outcome?.brokerGeneration, '7');
   assert.equal(outcome?.bootId, 'boot-live-1');
   gate.close();
 });
@@ -61,7 +61,7 @@ test('BLOCKER-2: a caller-supplied generation never overrides the choke-point st
   );
   await new Promise((r) => setTimeout(r, 10));
   const intent = receipts.find((r) => r.opId === 'op-2');
-  assert.equal(intent?.brokerGeneration, 7);
+  assert.equal(intent?.brokerGeneration, '7', 'the choke-point stamp wins, as decimal text');
   assert.equal(intent?.bootId, 'boot-live-1');
   gate.close();
 });
@@ -92,7 +92,7 @@ test('BLOCKER-2: the batched term.in path carries the stamp too', async () => {
   const committed = await gate.commitIntent('term-in-intent', { opId: 'op-4' }, { batch: true });
   assert.equal(committed, true);
   const intent = receipts.find((r) => r.opId === 'op-4');
-  assert.equal(intent?.brokerGeneration, 9);
+  assert.equal(intent?.brokerGeneration, '9');
   gate.close();
 });
 

@@ -479,9 +479,11 @@ test('should bind step-up strictly to connectionId and isolate concurrent socket
   const ctlOutcome = auditRows.find((r) => r.event === 'term-ctl-outcome' && r.phase === 'outcome' && r.opId === ctlIntent?.opId);
   assert.ok(ctlIntent?.opId);
   assert.ok(ctlOutcome);
-  // BLOCKER-2: every broker intent/outcome carries the claimed generation and boot identity.
+  // BLOCKER-2: every broker intent/outcome carries the claimed generation and boot
+  // identity. MINOR-3: the generation is the canonical decimal string of §4.3.8,
+  // never a JSON number.
   for (const row of auditRows.filter((r) => r.phase === 'intent' || r.phase === 'outcome')) {
-    assert.equal(row.brokerGeneration, 7, `${row.event} carries the claimed generation`);
+    assert.equal(row.brokerGeneration, '7', `${row.event} carries the claimed generation as decimal text`);
     assert.equal(row.bootId, 'boot-live-1', `${row.event} carries the claimed boot identity`);
   }
 

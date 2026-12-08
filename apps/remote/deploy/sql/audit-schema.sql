@@ -110,6 +110,17 @@ drop function if exists audit.reconcile_unmatched_intents(bigint);
 --
 -- Only a `phase = 'intent'` row can be orphaned. A `phase = 'outcome'` row
 -- without an intent is the writer's problem, not this function's.
+--
+-- Bounded batches (MINOR-6). One unbounded INSERT over the whole orphan backlog
+-- has no ceiling: a large crash backlog can run past the 5 s statement timeout
+-- on every pass, so the function fails as a unit and reconciles nothing, silently
+-- (the caller answers 0). The pass therefore appends at most
+-- `v_batch_size` rows per statement, at most `v_max_batches` statements, and
+-- gives up cleanly once it has spent `v_budget` of wall clock. Each batch
+-- returns the rows it appended, so the loop always makes progress and never
+-- re-reads an intent it already answered; whatever is left is reconciled by the
+-- next pass. The caller gets the number of rows this pass appended, which may be
+-- lower than the backlog — that is the bound, not a partial failure.
 create or replace function audit.reconcile_unmatched_intents(p_current_generation bigint, p_boot_id text)
 returns integer
 language plpgsql
@@ -119,10 +130,24 @@ set lock_timeout = '5s'
 set statement_timeout = '5s'
 as $$
 declare
+  -- Rows appended per statement. Each batch is one INSERT, so the statement
+  -- timeout applies to a bounded row count instead of an unbounded backlog.
+  v_batch_size constant integer := 100;
+  -- Statements per pass: 20 * 100 = 2000 rows, leaving margin for the guard and
+  -- the index work inside the 5 s statement timeout.
+  v_max_batches constant integer := 20;
+  -- Wall-clock budget for the whole pass, below the statement timeout so a slow
+  -- batch stops the loop instead of being cancelled by PostgreSQL. The first
+  -- batch always runs, so a pass never ends without doing its share.
+  v_budget constant interval := interval '4 seconds';
+  v_started timestamptz;
   v_lock integer;
   v_fenced_through bigint;
-  v_count integer;
+  v_count integer := 0;
+  v_batch integer;
+  v_batches integer := 0;
 begin
+  v_started := clock_timestamp();
   -- Reconciliation barrier guard (MONDAY r4 §4.3.5/§4.3.9; stepup §R4 item 18):
   -- run_state = 'running' AND broker_generation = p_current_generation AND
   -- boot_id = p_boot_id AND fenced_through_generation >= p_current_generation - 1.
@@ -144,44 +169,61 @@ begin
   from remote.v1_control_state
   where singleton_id = true;
 
-  with orphans as (
-    select intents.op_id, intents.broker_generation, intents.boot_id, intents.event
-    from audit.events intents
-    where intents.phase = 'intent'
-      and intents.op_id is not null
-      and intents.broker_generation is not null
-      and intents.broker_generation < p_current_generation
-      and intents.broker_generation <= v_fenced_through
-      and not exists (
-        select 1 from audit.events outcomes
-        where outcomes.op_id = intents.op_id
-          and outcomes.phase = 'outcome'
-      )
-  ),
-  inserted as (
-    insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
-    select
-      'operation-outcome',
-      1,
-      jsonb_build_object(
-        'opId', orphans.op_id,
-        'operation', orphans.event,
-        'outcome', 'uncertain',
-        'reason', 'reconciled-no-outcome',
-        -- MINOR-3 (§4.3.8): generations are canonical decimal strings, never
-        -- JSON numbers, in durable audit metadata.
-        'brokerGeneration', orphans.broker_generation::text,
-        'bootId', orphans.boot_id
-      ),
-      orphans.op_id,
-      'outcome',
-      orphans.broker_generation,
-      orphans.boot_id
-    from orphans
-    on conflict (op_id, phase) where op_id is not null do nothing
-    returning 1
-  )
-  select count(*)::integer into v_count from inserted;
+  -- One bounded batch per iteration. The predicate is re-evaluated every time,
+  -- so the rows the previous batch appended drop out of the candidate set and
+  -- the loop converges.
+  loop
+    exit when v_batches >= v_max_batches;
+    exit when v_batches > 0
+      and clock_timestamp() - v_started > v_budget;
+
+    with orphans as (
+      select intents.op_id, intents.broker_generation, intents.boot_id, intents.event
+      from audit.events intents
+      where intents.phase = 'intent'
+        and intents.op_id is not null
+        and intents.broker_generation is not null
+        and intents.broker_generation < p_current_generation
+        and intents.broker_generation <= v_fenced_through
+        and not exists (
+          select 1 from audit.events outcomes
+          where outcomes.op_id = intents.op_id
+            and outcomes.phase = 'outcome'
+        )
+      limit v_batch_size
+    ),
+    inserted as (
+      insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+      select
+        'operation-outcome',
+        1,
+        jsonb_build_object(
+          'opId', orphans.op_id,
+          'operation', orphans.event,
+          'outcome', 'uncertain',
+          'reason', 'reconciled-no-outcome',
+          -- MINOR-3 (§4.3.8): generations are canonical decimal strings, never
+          -- JSON numbers, in durable audit metadata.
+          'brokerGeneration', orphans.broker_generation::text,
+          'bootId', orphans.boot_id
+        ),
+        orphans.op_id,
+        'outcome',
+        orphans.broker_generation,
+        orphans.boot_id
+      from orphans
+      on conflict (op_id, phase) where op_id is not null do nothing
+      returning 1
+    )
+    select count(*)::integer into v_batch from inserted;
+
+    v_count := v_count + v_batch;
+    v_batches := v_batches + 1;
+    -- A batch that appended nothing means every candidate was answered by a
+    -- concurrent writer (`ON CONFLICT DO NOTHING`) or the backlog is exhausted:
+    -- the next statement could not add a row either.
+    exit when v_batch = 0;
+  end loop;
   return v_count;
 end
 $$;

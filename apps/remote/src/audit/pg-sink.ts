@@ -1,5 +1,6 @@
 import pg from 'pg';
 import type { AuditSinkPort } from '../ports/remote.ts';
+import { canonicalGeneration } from './broker.ts';
 
 /**
  * The audit table. Only `audit_owner` may own it; the writer role may only insert.
@@ -134,9 +135,14 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
     return value === 'intent' || value === 'outcome' ? value : null;
   }
 
-  /** `broker_generation` is `bigint`: pg binds a JS number as a safe integer. */
+  /**
+   * `broker_generation` is a `bigint` column, so the bound parameter is a number
+   * and PostgreSQL reads the column as a number. The receipt carries the
+   * canonical decimal string of §4.3.8 (the payload shape); the column keeps its
+   * own type. A value that is not a canonical generation inserts NULL.
+   */
   #optionalGeneration(receipt: Receipt, field: 'brokerGeneration'): number | null {
-    const value = (receipt as unknown as Record<string, unknown>)[field];
-    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+    const value = canonicalGeneration((receipt as unknown as Record<string, unknown>)[field]);
+    return value === undefined ? null : Number(value);
   }
 }

@@ -570,6 +570,105 @@ test('reconcile_unmatched_intents appends exactly one uncertain outcome for an o
   });
 });
 
+test('MINOR-6: the reconciliation insert is bounded into a batch loop, not one unbounded statement', () => {
+  // The shipped body, read from the reviewed file so the rule holds without a
+  // database: one unbounded INSERT over the whole orphan backlog can outlive the
+  // function's 5 s statement timeout and reconcile nothing at all. The pass must
+  // append a bounded number of rows per statement inside a bounded loop.
+  const body = auditSchema;
+  const functionBody = body.slice(
+    body.indexOf('create or replace function audit.reconcile_unmatched_intents'),
+    body.indexOf('alter function audit.reconcile_unmatched_intents'),
+  );
+  assert.ok(functionBody.length > 0, 'the reconciler function is defined in the file');
+  // A loop, and a statement-level row bound inside it.
+  assert.match(functionBody, /^\s*loop\s*$/mu, 'the pass appends in a loop of bounded batches');
+  assert.match(functionBody, /^\s*end loop;\s*$/mu);
+  assert.match(functionBody, /\blimit v_batch_size\b/iu,
+    'each batch selects a bounded number of orphan intents');
+  // The bound is a constant, and the loop has a statement ceiling and a clock
+  // budget, so no one run can issue an unbounded amount of work.
+  assert.match(functionBody, /v_batch_size\s+constant\s+integer\s*:=\s*\d+/iu,
+    'the batch size is a constant');
+  assert.match(functionBody, /v_max_batches\s+constant\s+integer\s*:=\s*\d+/iu,
+    'the number of batches per pass is capped');
+  assert.match(functionBody, /v_budget\s+constant\s+interval\s*:=\s*interval\s+'[^']+'/iu,
+    'the pass stops on a wall-clock budget below the statement timeout');
+  assert.match(functionBody, /clock_timestamp\(\)\s*-\s*v_started\s*>\s*v_budget/iu);
+  // The count returned is the sum of the batches, not one statement's result.
+  assert.match(functionBody, /v_count\s*:=\s*v_count\s*\+\s*v_batch/iu);
+  // Still insert-only, still idempotent, still no dynamic SQL: the batching did
+  // not become a second write path.
+  assert.match(functionBody, /insert into audit\.events/iu);
+  assert.match(functionBody, /on conflict \(op_id, phase\) where op_id is not null do nothing/iu);
+  assert.doesNotMatch(functionBody, /\bdelete\b/iu);
+  assert.doesNotMatch(functionBody, /\bupdate\s+\w[\w.]*\s+set\b/iu);
+  assert.doesNotMatch(functionBody, /\bexecute\b/iu);
+  // The statement timeout the batching exists to stay under is unchanged.
+  assert.match(functionBody, /set statement_timeout = '5s'/iu);
+});
+
+test('MINOR-6: a backlog larger than one batch is reconciled across passes, never one unbounded statement', { skip }, async () => {
+  await resetSchema();
+  // Generation 1 owns far more orphan intents than one batch can append, so a
+  // single unbounded pass would have to do all of it in one statement.
+  const orphans = 260;
+  await claimGeneration(2, 'boot-b'); // watermark now covers generation 1
+  await inspect(async (client) => {
+    const opIds = Array.from({ length: orphans }, (_, index) => `op-bulk-${index}`);
+    await client.query(
+      `insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+       select 'term.in', 1, jsonb_build_object('opId', op_id), op_id, 'intent', 1, 'boot-a'
+       from unnest($1::text[]) as op_id`,
+      [opIds],
+    );
+  });
+
+  const pass = async (): Promise<number> =>
+    asRole(app, async (client) => {
+      const { rows } = await client.query<{ reconciled: number }>(
+        'select audit.reconcile_unmatched_intents($1::bigint, $2::text) as reconciled', [2, 'boot-b'],
+      );
+      return rows[0].reconciled;
+    });
+  const outcomeCount = async (): Promise<number> =>
+    inspect(async (client) => {
+      const { rows } = await client.query<{ n: string }>(
+        "select count(*)::text as n from audit.events where phase = 'outcome'",
+      );
+      return Number(rows[0].n);
+    });
+
+  // One pass is bounded: it appends its batch and reports that count, not the
+  // whole backlog. A pass that timed out would have raised and reconciled 0.
+  const first = await pass();
+  assert.ok(first > 0, 'the first pass reconciles a bounded batch');
+  assert.ok(first <= orphans, 'the pass reports what it appended');
+  assert.equal(await outcomeCount(), first, 'the first pass appended exactly what it reported');
+
+  // Repeated passes drain the backlog, and no intent is answered twice.
+  let passes = 1;
+  let total = first;
+  while (total < orphans && passes < 20) {
+    total += await pass();
+    passes += 1;
+  }
+  assert.equal(total, orphans, 'the backlog is fully reconciled over successive passes');
+  assert.equal(await outcomeCount(), orphans, 'exactly one outcome per orphan intent');
+  const duplicates = await inspect(async (client) => {
+    const { rows } = await client.query<{ n: string }>(
+      `select count(*)::text as n from (
+         select op_id from audit.events where phase = 'outcome' group by op_id having count(*) > 1
+       ) as repeated`,
+    );
+    return Number(rows[0].n);
+  });
+  assert.equal(duplicates, 0, 'the unique (op_id, phase) index held across every batch');
+
+  // A drained backlog reconciles nothing on the next pass.
+  assert.equal(await pass(), 0, 'a drained backlog appends nothing');
+});
+
 test('reconcile_unmatched_intents issues no UPDATE or DELETE on the audit trail', { skip }, async () => {
   await resetSchema();
   // A trigger-free oracle: two snapshot-restoring readers cannot see the

@@ -957,12 +957,12 @@ test('r4 §2.4 frozen recovery HTTP contract: challenge refused before the barri
   assert.equal(controlState.snapshot().recoveryRequired, false, 'the targeted latch is cleared');
   // BLOCKER-2: the recovery intent and its outcome carry the claimed generation and boot identity.
   const reactivateIntent = auditRows.find((r) => r.event === 'site-reactivate' && r.phase === 'intent');
-  assert.equal(reactivateIntent?.brokerGeneration, 1);
+  assert.equal(reactivateIntent?.brokerGeneration, '1', 'MINOR-3: decimal text in the payload');
   assert.equal(reactivateIntent?.bootId, 'boot-test');
   const reactivateOutcome = auditRows.find(
     (r) => r.event === 'site-reactivate' && r.phase === 'outcome' && r.opId === reactivateIntent?.opId,
   );
-  assert.equal(reactivateOutcome?.brokerGeneration, 1);
+  assert.equal(reactivateOutcome?.brokerGeneration, '1', 'MINOR-3: decimal text in the payload');
   assert.equal(reactivateOutcome?.bootId, 'boot-test');
 
   // Stale state: a fresh challenge is captured, then a kill lands before execution.

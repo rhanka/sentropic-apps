@@ -81,7 +81,7 @@ class FakeAuditDatabase {
     this.rows.push({
       event: input.event,
       count: 1,
-      payload: { opId: input.opId, phase: 'intent', brokerGeneration: input.brokerGeneration },
+      payload: { opId: input.opId, phase: 'intent', brokerGeneration: String(input.brokerGeneration) },
       opId: input.opId,
       phase: 'intent',
       brokerGeneration: input.brokerGeneration,
@@ -120,7 +120,9 @@ class FakeAuditDatabase {
           operation: orphan.event,
           outcome: 'uncertain',
           reason: 'reconciled-no-outcome',
-          brokerGeneration: orphan.brokerGeneration,
+          // §4.3.8 / MINOR-3: the shipped function renders the generation as a
+          // canonical decimal string in the payload; the column stays bigint.
+          brokerGeneration: String(orphan.brokerGeneration),
           bootId: orphan.bootId,
         },
         opId: orphan.opId,
@@ -182,7 +184,9 @@ test('should insert exactly one uncertain outcome for an intent of an earlier ge
     operation: crashed.event,
     outcome: 'uncertain',
     reason: 'reconciled-no-outcome',
-    brokerGeneration: crashed.brokerGeneration,
+    // MINOR-3: the SQL payload renders the generation as text, and the fake
+    // mirrors the shipped function (`broker_generation::text`).
+    brokerGeneration: String(crashed.brokerGeneration),
     bootId: crashed.bootId,
   });
   assert.equal(outcomes[0].bootId, crashed.bootId, 'the outcome names the broker that emitted the intent');
@@ -351,7 +355,7 @@ test('should round-trip brokerGeneration and bootId through sanitizeReceipt with
   assert.equal(receipt.count, 1);
   assert.equal(receipt.opId, '7f9c2f5e-0b1f-4a1f-9f2e-0d1c2b3a4e5f');
   assert.equal(receipt.phase, 'intent');
-  assert.equal(receipt.brokerGeneration, 4);
+  assert.equal(receipt.brokerGeneration, '4', 'MINOR-3: the receipt carries the canonical decimal string');
   assert.equal(receipt.bootId, '1a2b3c4d-0000-4000-8000-abcdefabcdef');
   assert.equal(receipt.sid, 'sid-1');
   assert.equal(receipt.byteCount, 12);
@@ -432,4 +436,56 @@ test('should keep the durable receipt path identical for the reconciliation even
   assert.equal(appended[1].phase, undefined, 'a lifecycle event carries no write-ahead phase');
   assert.equal(appended[1].reason, 'reconciled-no-outcome');
   assert.equal(appended[1].opId, 'op-9');
+});
+
+test('MINOR-3: the app payload renders the generation as canonical decimal text, matching the SQL payload', async () => {
+  // The SQL side builds the outcome payload with `broker_generation::text`
+  // (deploy/sql/audit-schema.sql). The app side must produce the same shape, or
+  // a reader of `audit.events` sees one field with two JSON types.
+  const queries: RecordedQuery[] = [];
+  const sink = new AuditPgSink<BrokerReceipt>({
+    pool: {
+      query: async (text: string, values?: unknown[]) => {
+        queries.push({ text, values: values ?? [] });
+        return { rows: [], rowCount: 0 };
+      },
+    } as unknown as ConstructorParameters<typeof AuditPgSink<BrokerReceipt>>[0]['pool'],
+    log: () => {},
+  });
+
+  // The gate holds the generation as the internal numeric counter.
+  const receipt = sanitizeReceipt('term-in-intent', 1, {
+    opId: 'op-7', phase: 'intent', brokerGeneration: 7, bootId: 'boot-a',
+  });
+  assert.equal(receipt.brokerGeneration, '7', 'the receipt never carries a JSON number');
+
+  await sink.append(receipt);
+  const payload = JSON.parse(String(queries[0].values[2])) as Record<string, unknown>;
+  assert.equal(payload.brokerGeneration, '7', 'the serialized payload carries text');
+  assert.equal(typeof payload.brokerGeneration, 'string', 'never a JSON number');
+  // The column keeps its bigint type: the text rendering is a payload rule, not
+  // a schema change, so the bound parameter stays numeric.
+  assert.equal(queries[0].values[5], 7);
+  assert.equal(typeof queries[0].values[5], 'number');
+
+  // A caller that already holds text is canonicalized, not double-wrapped: a
+  // leading zero, a plus sign or an exponent is not the canonical decimal form.
+  for (const [input, expected] of [
+    ['12', '12'],
+    ['0', '0'],
+    ['007', '7'],
+    [0, '0'],
+    [12, '12'],
+    ['+7', undefined],
+    ['1e3', undefined],
+    ['-1', undefined],
+    ['', undefined],
+    ['7.0', undefined],
+  ] as const) {
+    const value = sanitizeReceipt('clean-stop', 1, {
+      brokerGeneration: input,
+    } as Parameters<typeof sanitizeReceipt>[2]).brokerGeneration;
+    assert.equal(value, expected, 'generation ' + JSON.stringify(input));
+  }
+  await sink.close();
 });
