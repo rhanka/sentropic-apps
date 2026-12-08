@@ -271,6 +271,10 @@ async function openCommentsProbe(t: TestContext, options: {
   contextFails?: boolean;
   // Fail the by-resource listing, so the first list() rejects.
   byResourceFails?: boolean;
+  // Fail only the first N context / by-resource calls (transient), then answer.
+  contextFailsFirst?: number;
+  byResourceFailsFirst?: number;
+  contextFailsStatus?: number; // status of a failing context call (default 503)
   // Answer the context with a different release, so no listing is issued.
   releaseMismatch?: boolean;
 }) {
@@ -283,6 +287,9 @@ async function openCommentsProbe(t: TestContext, options: {
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
   const commentsEnabled = options.commentsEnabled ?? true;
   let closed = options.lifecycle === 'closed';
+  let contextFailsLeft = options.contextFailsFirst ?? 0;
+  let byResourceFailsLeft = options.byResourceFailsFirst ?? 0;
+  let contextCalls = 0;
   const sectionKey = () => options.anchor === 'aid'
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
     : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
@@ -300,8 +307,10 @@ async function openCommentsProbe(t: TestContext, options: {
     const request = route.request();
     const { origin, pathname } = new URL(request.url());
     if (pathname.endsWith('/context') && pathname.startsWith('/api/comments/')) {
-      if (options.contextFails) {
-        return route.fulfill({ status: 503, json: { code: 'unavailable' } });
+      contextCalls += 1;
+      if (options.contextFails || contextFailsLeft > 0) {
+        contextFailsLeft -= 1;
+        return route.fulfill({ status: options.contextFailsStatus ?? 503, json: { code: 'unavailable' } });
       }
       const contextRelease = options.releaseMismatch ? 'b0000000-0000-4000-8000-000000000002' : id;
       return route.fulfill({ json: {
@@ -312,7 +321,8 @@ async function openCommentsProbe(t: TestContext, options: {
       } });
     }
     if (pathname.endsWith('/threads/by-resource')) {
-      if (options.byResourceFails) {
+      if (options.byResourceFails || byResourceFailsLeft > 0) {
+        byResourceFailsLeft -= 1;
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
       if (options.delayThreadsByResourceMs) {
@@ -366,7 +376,7 @@ async function openCommentsProbe(t: TestContext, options: {
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
   });
   await page.goto(`${site}/p/${id}`);
-  return { page };
+  return { page, contextCalls: () => contextCalls };
 }
 
 async function liveText(page: import('playwright-core').Page): Promise<string> {
@@ -725,6 +735,59 @@ test('the header comments entry shows a plain name when no client will list for 
   }
   assert.equal(otherLabel, 'Commentaires');
   assert.equal(await mismatched.locator('.comments-button .st-badge').count(), 0);
+});
+
+test('a transient comments failure retries automatically at 1280 and names the count; a 403 settles bare with no retry', { timeout: 180_000 }, async (t) => {
+  // Acceptance replay at 1280 px: /context blocked once (503) then released;
+  // the automatic retry must name the count with no user action, no bare name.
+  const sampleUntil = async (
+    page: import('playwright-core').Page, button: import('playwright-core').Locator, expected: string, ms: number,
+  ) => {
+    const deadline = Date.now() + ms;
+    const seen: string[] = [];
+    let label = await button.getAttribute('aria-label');
+    while (label !== expected && Date.now() < deadline) {
+      seen.push(label ?? '');
+      await page.waitForTimeout(250);
+      label = await button.getAttribute('aria-label');
+    }
+    return { label, seen };
+  };
+  const open = async (options: Omit<Parameters<typeof openCommentsProbe>[1], 'anchor' | 'lifecycle' | 'openThreads' | 'viewport'>) => {
+    const probe = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', openThreads: 4, viewport: { width: 1280, height: 800 }, ...options });
+    await probe.page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor({ timeout: 30_000 });
+    const button = probe.page.getByRole('button', { name: /Commentaires/ });
+    await button.waitFor({ timeout: 15_000 });
+    return { ...probe, button };
+  };
+  // Context or listing 503 once, then success: the retry names the count with
+  // no panel interaction and no bare/zero name in between.
+  for (const fail of [{ contextFailsFirst: 1 }, { byResourceFailsFirst: 1 }] as const) {
+    const { page, button, contextCalls } = await open(fail);
+    const { label, seen } = await sampleUntil(page, button, 'Commentaires, 4 fils ouverts', 30_000);
+    assert.equal(label, 'Commentaires, 4 fils ouverts', `count never named: ${seen.join(' | ')}`);
+    assert.ok(seen.every((name) => name !== 'Commentaires' && !name.includes('0 fil')), `bare or zero name during the retry: ${seen.join(' | ')}`);
+    assert.equal(((await page.locator('.comments-button .st-badge').textContent()) ?? '').trim(), '4');
+    if ('contextFailsFirst' in fail) assert.equal(contextCalls(), 2);
+  }
+  // Context 403: non-transient — settles bare at once, no second request
+  // past the first retry delay (2 s).
+  {
+    const { page, button, contextCalls } = await open({ contextFails: true, contextFailsStatus: 403 });
+    assert.equal((await sampleUntil(page, button, 'Commentaires', 10_000)).label, 'Commentaires');
+    await page.waitForTimeout(3000);
+    assert.equal(contextCalls(), 1);
+    assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
+  }
+  // Listing 503 x3: initial load + two automatic retries fail, header settles
+  // bare — the panel-open retry still recovers.
+  {
+    const { page, button } = await open({ byResourceFailsFirst: 3 });
+    assert.equal((await sampleUntil(page, button, 'Commentaires', 30_000)).label, 'Commentaires');
+    await button.click({ timeout: 20_000 });
+    const recovered = await sampleUntil(page, button, 'Commentaires, 4 fils ouverts', 30_000);
+    assert.equal(recovered.label, 'Commentaires, 4 fils ouverts', `panel retry did not recover: ${recovered.seen.join(' | ')}`);
+  }
 });
 
 test('the header keeps its no-wrap posture with the Share action visible', { timeout: 120_000 }, async (t) => {

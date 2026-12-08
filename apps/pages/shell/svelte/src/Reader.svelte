@@ -38,6 +38,10 @@
   // Generation guard so a list() still in flight across resetReview() cannot
   // repopulate the previous release's threads (PR #53 MINOR 4).
   let reviewGeneration = 0;
+  // Automatic bounded retry after a transient failure (max 2, ~2 s then ~8 s).
+  const RETRY_DELAYS_MS = [2_000, 8_000];
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryAttempts = 0;
   // First-listing gate for review mode: the layer judges attachment against
   // the agent the moment it renders in review mode, so entering review before
   // the frame is bound (or before the first listing settled) misjudges every
@@ -48,6 +52,8 @@
   let contextDone = $state(false);
   let commentsSettled = $state(false);
   let commentsFailed = $state(false);
+  // Pending automatic retry: the header reads loading (null), not the bare name.
+  let commentsRetrying = $state(false);
   let reviewMode = $state<ReviewMode>('view');
   // Write callbacks stay withheld unless the context grants them: read-only
   // readers see threads but no composer and no lifecycle buttons (PR #53 M1),
@@ -66,7 +72,8 @@
   // leaves the loading name for the plain one.
   $effect(() => {
     let next: number | null | 'unavailable' = null;
-    if (commentsFailed) next = 'unavailable';
+    if (commentsRetrying) next = null;
+    else if (commentsFailed) next = 'unavailable';
     else if (commentsSettled) {
       const seen = new Set<string>();
       for (const row of comments) {
@@ -131,6 +138,7 @@
       stopReview?.();
       agentPresence.reset();
       clearTimeout(renewal);
+      clearTimeout(retryTimer);
       window.removeEventListener('message', onMessage);
     };
   });
@@ -203,27 +211,31 @@
     commentsFailed = false;
     reviewMode = 'view';
     reviewGeneration += 1;
+    clearTimeout(retryTimer); retryAttempts = 0; commentsRetrying = false;
     agentPresence.reset();
   }
 
   async function reloadComments() {
     const client = commentsClient;
-    if (!client || disposed) return;
+    const close = stopReview;
+    if (!client || !close || disposed) return;
     const generation = reviewGeneration;
     try {
       const rows = await client.list();
       if (!disposed && generation === reviewGeneration) {
         comments = rows;
         commentsFailed = false;
+        // A later success also clears a previous load error: the retry (e.g.
+        // panel open) must not leave a stale Alert above recovered threads.
+        commentError = ''; commentErrorSignIn = false; commentsRetrying = false;
+        commentsSettled = true;
       }
     } catch (cause) {
       if (!disposed && generation === reviewGeneration) {
         commentError = commentsLoadError(cause);
         commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
-        commentsFailed = true;
+        settleCommentsFailure(close, cause);
       }
-    } finally {
-      if (!disposed && generation === reviewGeneration) commentsSettled = true;
     }
   }
 
@@ -233,6 +245,30 @@
       return t('Reconnectez-vous pour voir les commentaires.', 'Sign in to view comments.');
     }
     return t('Les commentaires ne sont pas disponibles.', 'Comments are unavailable.');
+  }
+
+  // Transient = fetch threw with no HTTP status, or a status worth retrying;
+  // 401/403/404 and the like settle immediately.
+  function isTransientCommentsFailure(cause: unknown): boolean {
+    return !(cause instanceof CommentsRequestError) || [408, 429, 500, 502, 503, 504].includes(cause.status);
+  }
+
+  // Settle a failed pipeline: a transient failure with retries left re-issues
+  // after a bounded delay (header loading meanwhile), still guarded by the
+  // frame session; anything else settles on 'unavailable' now.
+  function settleCommentsFailure(close: () => void, cause: unknown) {
+    commentsSettled = true;
+    commentsFailed = true;
+    commentsRetrying = false;
+    if (disposed || stopReview !== close || !isTransientCommentsFailure(cause) || retryAttempts >= RETRY_DELAYS_MS.length) return;
+    const delay = RETRY_DELAYS_MS[retryAttempts];
+    retryAttempts += 1;
+    commentsRetrying = true;
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      if (!disposed && stopReview === close) void (commentsClient ? reloadComments() : loadComments(close));
+    }, delay);
   }
 
   function commentsWriteError(cause: unknown, kind: 'post' | 'resolve' | 'reopen' = 'post'): string {
@@ -355,6 +391,15 @@
     }
     stopReview = close;
     agentPresence.arm();
+    await loadComments(close);
+  }
+
+  // Context → client → first listing for one frame session, guarded by that
+  // session's `close` (a stale call never writes); shared by the retries below.
+  async function loadComments(close: () => void) {
+    const access = gate;
+    const id = access?.artifactId ?? artifactId;
+    if (disposed || !access || !id || stopReview !== close) return;
     // The context outcome unblocks review mode (with the first listing when
     // a client exists); a failed context still unblocks it, without threads.
     const markContextDone = () => { if (!disposed && stopReview === close) contextDone = true; };
@@ -373,19 +418,30 @@
       markContextDone();
     } catch (cause) {
       markContextDone();
-      // No client will ever list for this release, so the header leaves the
-      // loading name for the plain one; the error below stays the signal.
-      if (!disposed && stopReview === close) {
-        commentsSettled = true;
-        commentsFailed = true;
-      }
       // The published page stays usable, but a failed comments context must
       // say so instead of silently hiding threads and the composer (PR #53 B3).
       if (disposed || stopReview !== close) return;
+      settleCommentsFailure(close, cause);
       commentError = commentsLoadError(cause);
       commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
     }
   }
+
+  // Opening the panel is an explicit request for threads: re-issue the
+  // pipeline once per opening; while the retry is in flight the header reads
+  // loading (never a false zero) until the listing settles.
+  let panelWasOpen = false;
+  $effect(() => {
+    const open = panelOpen;
+    const close = open && !panelWasOpen && commentsFailed && !commentsRetrying && !disposed ? stopReview : undefined;
+    if (close) {
+      commentsFailed = false;
+      commentsSettled = false;
+      if (commentsClient) void reloadComments();
+      else void loadComments(close);
+    }
+    panelWasOpen = open;
+  });
 
   async function load() {
     try {
