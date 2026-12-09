@@ -93,7 +93,11 @@ export async function fetchCommentsContext(pageId: string, releaseId: string): P
   // Request preparation (URL encoding, headers) runs outside the transport
   // try/catch: a local encoding error is definitive, never transient.
   const url = `/api/comments/${encodeURIComponent(pageId)}/context`;
-  const init: RequestInit = { credentials: 'same-origin', headers: { 'x-pages-release': releaseId } };
+  // Header values are request preparation too: the Headers constructor validates them
+  // synchronously, so an invalid release header throws a raw TypeError HERE, outside
+  // the transport try/catch — definitive, never wrapped as transient.
+  const headers = new Headers({ 'x-pages-release': releaseId });
+  const init: RequestInit = { credentials: 'same-origin', headers };
   let response: Response;
   try {
     response = await fetch(url, init);
@@ -126,10 +130,13 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
   async function request(path: string, body?: object): Promise<Response> {
     // Preparation (URL, headers, JSON body) is local and runs outside the
     // transport try/catch: a serialization error here stays raw and definitive.
+    // Same local validation as the context call: the Headers constructor rejects an
+    // invalid header value with a raw TypeError before fetch is ever called.
+    const headers = new Headers({ ...releaseHeaders, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) });
     const init: RequestInit = {
       credentials: 'same-origin',
       method: body === undefined ? 'GET' : 'POST',
-      headers: { ...releaseHeaders, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     };
     try {

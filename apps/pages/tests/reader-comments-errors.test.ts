@@ -55,6 +55,20 @@ test('request-preparation failures stay raw and definitive, with zero fetch call
   assert.equal(calls, 0);
 });
 
+// An invalid header VALUE is request preparation, validated by the Headers
+// constructor outside the transport try/catch: fetch is never called and the raw
+// TypeError stays definitive, never wrapped as transient.
+test('an invalid release header value fails request construction locally: raw TypeError, zero fetch calls', async () => {
+  let calls = 0;
+  globalThis.fetch = stubFetch(() => { calls += 1; return jsonResponse(context); });
+  await assert.rejects(fetchCommentsContext('p1', 'bad\nrelease'),
+    (c: unknown) => c instanceof TypeError && !(c instanceof CommentsTransportError) && !isTransientCommentsFailure(c));
+  assert.equal(calls, 0);
+  await assert.rejects(openReaderComments('p1', 'bad\nrelease', { ...context, releaseId: 'bad\nrelease' }).list(),
+    (c: unknown) => c instanceof TypeError && !(c instanceof CommentsTransportError) && !isTransientCommentsFailure(c));
+  assert.equal(calls, 0);
+});
+
 // A network interruption while consuming an already-accepted 200 body is a
 // transport failure (transient), not a payload error.
 test('an interrupted response body is transport, never payload', async () => {
