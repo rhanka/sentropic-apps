@@ -17,3 +17,4 @@ coverage/
 *.pem
 *.key
 !**/*.env.example
+.h2a-report*.md
