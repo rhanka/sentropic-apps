@@ -2,7 +2,7 @@ import type { PagesApiPort, ReaderActivation } from '../../../core/src/ports/pag
 
 type ReaderMessage = { type: 'reader-nonce'; nonce: string }
   | { type: 'reader-active' }
-  | { type: 'reader-failed'; code: 'activation_failed' };
+  | { type: 'reader-failed'; code: 'activation_failed' | 'transient' };
 
 function readMessage(value: unknown): ReaderMessage | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return;
@@ -18,7 +18,7 @@ function readMessage(value: unknown): ReaderMessage | undefined {
       if (keys === 1) return { type: message.type };
       return;
     case 'reader-failed':
-      if (keys === 2 && message.code === 'activation_failed') return { type: message.type, code: message.code };
+      if (keys === 2 && (message.code === 'activation_failed' || message.code === 'transient')) return { type: message.type, code: message.code };
   }
 }
 
@@ -27,7 +27,7 @@ export function controlReaderBridge(
   state: Omit<ReaderActivation, 'nonce'>,
   api: Pick<PagesApiPort, 'activateReader'>,
   active: () => void,
-  failed: () => void,
+  failed: (transient: boolean) => void,
 ): (event: MessageEvent) => Promise<void> {
   let currentSource: Window | undefined;
   let phase: 'nonce' | 'activating' | 'ack' = 'nonce';
@@ -45,7 +45,7 @@ export function controlReaderBridge(
       if (phase !== 'ack') return;
       phase = 'nonce';
       if (message.type === 'reader-active') active();
-      else failed();
+      else failed(message.code === 'transient');
       return;
     }
     const now = performance.now();
@@ -58,10 +58,11 @@ export function controlReaderBridge(
       if (ticket.targetOrigin !== state.targetOrigin) throw new Error('Reader origin mismatch');
       phase = 'ack';
       source.postMessage({ type: 'reader-ticket', flowId: ticket.flowId, ticketId: ticket.ticketId }, state.targetOrigin);
-    } catch {
+    } catch (cause) {
       if (bridge()?.contentWindow !== source) return;
       phase = 'nonce';
-      failed();
+      // An HTTP refusal is definitive; a fetch that never completed is transient.
+      failed(!(cause instanceof Error && 'status' in cause));
     }
   };
 }

@@ -113,7 +113,10 @@
   let handleMessage: ((event: MessageEvent) => Promise<void>) | undefined;
   let renewal: ReturnType<typeof setTimeout> | undefined;
   let agentMissing = $state(false);
-  const agentPresence = createReaderAgentPresence((missing) => { agentMissing = missing; });
+  const agentPresence = createReaderAgentPresence((missing) => {
+    agentMissing = missing;
+    if (missing) retryTransient(true);
+  });
   // Dismissed banner stays dismissed for this page view: only a new gate
   // (openRelease) clears it, never a re-arm within the same view.
   let agentBannerDismissed = $state(false);
@@ -167,24 +170,59 @@
     }
   }
 
-  function openRelease(id: string, access: ReaderGate) {
-    resetReview();
-    agentBannerDismissed = false;
+  // Bounded recovery for transient load failures: the nonce → activation →
+  // frame-load flow re-runs at most twice (about 1 s, then 3 s) on a fresh
+  // bridge (fresh nonce, fresh controller); definitive refusals never land here.
+  const RETRY_DELAYS_MS = [1_000, 3_000];
+  let transientRetries = 0;
+  let retryPending = $state(false);
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let viewId = '';
+
+  function retryTransient(reloadFrame: boolean) {
+    if (disposed || !gate || transientRetries >= RETRY_DELAYS_MS.length) return false;
+    const access = gate;
+    const delay = RETRY_DELAYS_MS[transientRetries];
+    transientRetries += 1;
+    retryPending = true;
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      if (disposed) return;
+      retryPending = false;
+      // A fresh bridge means a fresh nonce and a fresh controller, so a stale nonce cannot 403-loop.
+      connectBridge(access);
+      handshake += 1;
+      if (reloadFrame) { frameKey += 1; agentPresence.arm(); }
+    }, delay);
+    return true;
+  }
+
+  function connectBridge(access: ReaderGate) {
     handleMessage = controlReaderBridge(
       () => bridge,
-      { artifactId: access.artifactId ?? id, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: access.channel ?? 'stable' },
+      { artifactId: access.artifactId ?? viewId, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: access.channel ?? 'stable' },
       pages,
       () => {
         reading = true;
         error = '';
         renew();
       },
-      () => {
+      (transient) => {
+        if (transient && retryTransient(false)) return;
         if (!artifactId) reading = false;
         error = reading ? 'Impossible de renouveler l’accès à la page.' : readerError;
         renew();
       },
     );
+  }
+
+  function openRelease(id: string, access: ReaderGate) {
+    resetReview();
+    agentBannerDismissed = false;
+    // A new gate view resets the retry budget; a retry keeps what is left.
+    if (access !== gate) { transientRetries = 0; retryPending = false; clearTimeout(retryTimer); }
+    viewId = id;
+    connectBridge(access);
     gate = access;
   }
 
@@ -468,7 +506,7 @@
     {/key}
     {#if reading}
       {@const { targetOrigin } = gate}
-      {#if agentMissing && gate?.commentsEnabled && !agentBannerDismissed}
+      {#if agentMissing && gate?.commentsEnabled && !agentBannerDismissed && !retryPending}
         <!-- Neutral copy: from the cross-origin parent a failed frame load and a CSP-blocked agent are indistinguishable. -->
         <div class="reader-agent-missing"><Notification title="Les commentaires ne sont pas disponibles sur cette page." dismissible dismissLabel="Fermer" onDismiss={dismissAgentBanner}>
           {#snippet actions()}

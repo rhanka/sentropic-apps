@@ -11,10 +11,12 @@ window.addEventListener('message', async ({ source, origin, data }) => {
       headers: { 'X-Artifact-Activation': '1', 'Content-Type': 'application/json' },
       body: JSON.stringify({ flowId: data.flowId, ticketId: data.ticketId }),
     });
-    if (!response.ok) throw new Error('Activation failed.');
-    window.parent.postMessage({ type: 'reader-active' }, parentOrigin);
+    // Mirrors the router bridge: an answered refusal is definitive, a fetch reject is transient.
+    window.parent.postMessage(response.ok
+      ? { type: 'reader-active' }
+      : { type: 'reader-failed', code: 'activation_failed' }, parentOrigin);
   } catch {
-    window.parent.postMessage({ type: 'reader-failed', code: 'activation_failed' }, parentOrigin);
+    window.parent.postMessage({ type: 'reader-failed', code: 'transient' }, parentOrigin);
   } finally {
     activating = false;
   }
