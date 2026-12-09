@@ -63,13 +63,16 @@ window.addEventListener('message', async ({ source, origin, data }) => {
     window.parent.postMessage({ type: 'reader-failed', code: 'transient' }, parentOrigin);
   }
 });
-const response = await fetch('/_reader/nonce');
-if (response.ok) {
+const response = await fetch('/_reader/nonce').catch(() => null);
+if (response && response.ok) {
   const result = await response.json();
   if (typeof result.nonce === 'string' && /^[A-Za-z0-9_-]{43}$/.test(result.nonce)) {
     nonce = result.nonce;
     window.parent.postMessage({ type: 'reader-nonce', nonce }, parentOrigin);
   }
+} else {
+  // A nonce fetch that never completed is transient; an answered refusal is not.
+  window.parent.postMessage({ type: 'reader-failed', code: response ? 'activation_failed' : 'transient' }, parentOrigin);
 }
 `;
 

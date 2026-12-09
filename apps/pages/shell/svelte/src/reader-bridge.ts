@@ -22,17 +22,27 @@ function readMessage(value: unknown): ReaderMessage | undefined {
   }
 }
 
+// The shell adapter answers an HTTP refusal of activateReader (403/404) with
+// an Error bearing a numeric `status`; any other rejection means the fetch
+// never completed, which is the only transient outcome.
+const answeredRefusal = (cause: unknown): boolean =>
+  cause instanceof Error && typeof (cause as Error & { status?: unknown }).status === 'number';
+
 export function controlReaderBridge(
   bridge: () => HTMLIFrameElement | undefined,
   state: Omit<ReaderActivation, 'nonce'>,
   api: Pick<PagesApiPort, 'activateReader'>,
   active: () => void,
   failed: (transient: boolean) => void,
-): (event: MessageEvent) => Promise<void> {
+): ((event: MessageEvent) => Promise<void>) & { dispose: () => void } {
   let currentSource: Window | undefined;
   let phase: 'nonce' | 'activating' | 'ack' = 'nonce';
   let lastActivation = -Infinity;
-  return async (event) => {
+  // A superseded controller (a fresh bridge mount) is a no-op at once, even
+  // while an older activation is still in flight.
+  let disposed = false;
+  const handleMessage = async (event: MessageEvent) => {
+    if (disposed) return;
     const source = bridge()?.contentWindow;
     if (!source || event.source !== source || event.origin !== state.targetOrigin) return;
     const message = readMessage(event.data);
@@ -42,6 +52,8 @@ export function controlReaderBridge(
       phase = 'nonce';
     }
     if (message.type !== 'reader-nonce') {
+      // A bridge that could not even fetch its nonce fails in the nonce phase.
+      if (message.type === 'reader-failed' && phase === 'nonce') { failed(message.code === 'transient'); return; }
       if (phase !== 'ack') return;
       phase = 'nonce';
       if (message.type === 'reader-active') active();
@@ -54,15 +66,16 @@ export function controlReaderBridge(
     lastActivation = now;
     try {
       const ticket = await api.activateReader({ ...state, nonce: message.nonce });
-      if (bridge()?.contentWindow !== source) return;
-      if (ticket.targetOrigin !== state.targetOrigin) throw new Error('Reader origin mismatch');
+      if (disposed || bridge()?.contentWindow !== source) return;
+      // A ticket naming another origin is a definitive refusal, never a retry.
+      if (ticket.targetOrigin !== state.targetOrigin) { phase = 'nonce'; failed(false); return; }
       phase = 'ack';
       source.postMessage({ type: 'reader-ticket', flowId: ticket.flowId, ticketId: ticket.ticketId }, state.targetOrigin);
     } catch (cause) {
-      if (bridge()?.contentWindow !== source) return;
+      if (disposed || bridge()?.contentWindow !== source) return;
       phase = 'nonce';
-      // An HTTP refusal is definitive; a fetch that never completed is transient.
-      failed(!(cause instanceof Error && 'status' in cause));
+      failed(!answeredRefusal(cause));
     }
   };
+  return Object.assign(handleMessage, { dispose: () => { disposed = true; } });
 }

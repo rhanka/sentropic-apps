@@ -110,12 +110,14 @@
   let handshake = $state(0);
   let saving = $state(false);
   let error = $state('');
-  let handleMessage: ((event: MessageEvent) => Promise<void>) | undefined;
+  let handleMessage: ReturnType<typeof controlReaderBridge> | undefined;
   let renewal: ReturnType<typeof setTimeout> | undefined;
   let agentMissing = $state(false);
   const agentPresence = createReaderAgentPresence((missing) => {
     agentMissing = missing;
     if (missing) retryTransient(true);
+    // A handshake, even a late one, retires a pending retry: never tear down a working frame.
+    else { clearTimeout(retryTimer); retryPending = false; }
   });
   // Dismissed banner stays dismissed for this page view: only a new gate
   // (openRelease) clears it, never a re-arm within the same view.
@@ -172,15 +174,20 @@
 
   // Bounded recovery for transient load failures: the nonce → activation →
   // frame-load flow re-runs at most twice (about 1 s, then 3 s) on a fresh
-  // bridge (fresh nonce, fresh controller); definitive refusals never land here.
+  // bridge (fresh nonce, fresh controller); a definitive refusal locks the view.
   const RETRY_DELAYS_MS = [1_000, 3_000];
   let transientRetries = 0;
   let retryPending = $state(false);
+  // Sticky frame-reload debt: owed until an agent handshake confirms a healthy frame.
+  let pendingFrameReload = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let viewId = '';
 
   function retryTransient(reloadFrame: boolean) {
     if (disposed || !gate || transientRetries >= RETRY_DELAYS_MS.length) return false;
+    if (reloadFrame) pendingFrameReload = true;
+    // Concurrent transient signals share one backoff window, never two slots.
+    if (retryPending) return true;
     const access = gate;
     const delay = RETRY_DELAYS_MS[transientRetries];
     transientRetries += 1;
@@ -192,12 +199,16 @@
       // A fresh bridge means a fresh nonce and a fresh controller, so a stale nonce cannot 403-loop.
       connectBridge(access);
       handshake += 1;
-      if (reloadFrame) { frameKey += 1; agentPresence.arm(); }
+      if (pendingFrameReload) { frameKey += 1; agentPresence.arm(); }
     }, delay);
     return true;
   }
 
+  // A bridge document that never loads posts nothing: bounded handshake wait.
+  let bridgeWatchdog: ReturnType<typeof setTimeout> | undefined;
+
   function connectBridge(access: ReaderGate) {
+    handleMessage?.dispose();
     handleMessage = controlReaderBridge(
       () => bridge,
       { artifactId: access.artifactId ?? viewId, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: access.channel ?? 'stable' },
@@ -205,22 +216,35 @@
       () => {
         reading = true;
         error = '';
+        // The bridge handshaked on its own: a pending bridge-only retry is obsolete.
+        if (!pendingFrameReload) { clearTimeout(retryTimer); retryPending = false; }
+        clearTimeout(bridgeWatchdog);
         renew();
       },
       (transient) => {
         if (transient && retryTransient(false)) return;
+        if (!transient) {
+          // A definitive refusal locks the gate: no retry and no presence wait after it.
+          transientRetries = RETRY_DELAYS_MS.length;
+          clearTimeout(retryTimer); clearTimeout(bridgeWatchdog);
+          retryPending = false;
+          pendingFrameReload = false;
+          agentPresence.reset();
+        }
         if (!artifactId) reading = false;
         error = reading ? 'Impossible de renouveler l’accès à la page.' : readerError;
         renew();
       },
     );
+    clearTimeout(bridgeWatchdog);
+    if (!access.consentRequired) bridgeWatchdog = setTimeout(() => { if (!disposed) retryTransient(false); }, 8_000);
   }
 
   function openRelease(id: string, access: ReaderGate) {
     resetReview();
     agentBannerDismissed = false;
     // A new gate view resets the retry budget; a retry keeps what is left.
-    if (access !== gate) { transientRetries = 0; retryPending = false; clearTimeout(retryTimer); }
+    if (access !== gate) { transientRetries = 0; retryPending = false; pendingFrameReload = false; clearTimeout(retryTimer); clearTimeout(bridgeWatchdog); }
     viewId = id;
     connectBridge(access);
     gate = access;
@@ -385,7 +409,7 @@
       return;
     }
     const close = connectReviewFrame(event.currentTarget as HTMLIFrameElement, access, (source) => { anchorSource = source; },
-      { onHandshake: () => agentPresence.noteHandshake() });
+      { onHandshake: () => { pendingFrameReload = false; agentPresence.noteHandshake(); } });
     if (!close) {
       // Frame not yet bindable on this load: threads are not loaded yet.
       // Keep the header on loading; a later load may bind and list.
