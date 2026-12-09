@@ -287,6 +287,9 @@ async function openCommentsProbe(t: TestContext, options: {
   releaseMismatch?: boolean;
   // Fail specific 1-based listing calls (default 503); a held call fails only after its gate released.
   byResourceFailures?: readonly { call: number; status?: number }[];
+  // Hold the lifecycle POST answer until releaseLifecyclePost() runs (write in flight on a release switch).
+  holdLifecyclePosts?: boolean;
+  clock?: boolean; // install the page clock before load (fast-forward the renewal)
 }) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
@@ -298,6 +301,8 @@ async function openCommentsProbe(t: TestContext, options: {
   const commentsEnabled = options.commentsEnabled ?? true;
   let byResourceCalls = 0;
   const heldByResourceCalls: Array<() => void> = [];
+  const heldLifecyclePosts: Array<() => void> = [];
+  let releaseId = id;
   const sectionKey = () => options.anchor === 'aid'
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
     : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
@@ -319,7 +324,7 @@ async function openCommentsProbe(t: TestContext, options: {
       if (options.contextFails) {
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
-      const contextRelease = options.releaseMismatch ? 'b0000000-0000-4000-8000-000000000002' : id;
+      const contextRelease = options.releaseMismatch ? 'b0000000-0000-4000-8000-000000000002' : releaseId;
       return route.fulfill({ json: {
         releaseId: contextRelease, principal: 'camille', canComment: true, lifecycle: true,
         scope: polishScope, resource: resource(),
@@ -358,6 +363,7 @@ async function openCommentsProbe(t: TestContext, options: {
     if (pathname.endsWith('/lifecycle') && request.method() === 'POST') {
       const threadId = pathname.split('/threads/')[1]?.split('/lifecycle')[0] ?? '';
       closedByThread.set(threadId, (request.postDataJSON() as { action?: string } | null)?.action !== 'restore');
+      if (options.holdLifecyclePosts) await new Promise<void>((resolve) => heldLifecyclePosts.push(resolve));
       return route.fulfill({ json: { hash: 'lh9' } });
     }
     if (pathname.endsWith('/labels')) return route.fulfill({ json: { camille: 'Camille' } });
@@ -367,7 +373,7 @@ async function openCommentsProbe(t: TestContext, options: {
       return route.fulfill({ json: { output: { currentReleaseId: id, versions: [], nextCursor: null } } });
     }
     if (pathname === '/reader-gate') {
-      return route.fulfill({ json: { releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled,
+      return route.fulfill({ json: { releaseId, targetOrigin: raw, consentRequired: false, commentsEnabled,
         ...(options.pageTitle ? { page: { title: options.pageTitle, author: 'Camille', createdAt: '2026-01-01', canDelete: false } } : {}),
         // The server pairs owner with canShare (owner present exactly when
         // the manager may share); the share dialog requires it, so the probe
@@ -389,11 +395,14 @@ async function openCommentsProbe(t: TestContext, options: {
     const response = await shell.render(pathname, id);
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
   });
+  if (options.clock) await page.clock.install();
   await page.goto(`${site}/p/${id}`);
   return {
     page, byResourceCalls: () => byResourceCalls,
     relistDemands: () => page.evaluate(() => (globalThis as { __readerRelistDemands?: { count: number } }).__readerRelistDemands?.count ?? -1),
     releaseByResourceCall: () => heldByResourceCalls.splice(0).forEach((release) => release()),
+    releaseLifecyclePost: () => heldLifecyclePosts.splice(0).forEach((release) => release()),
+    changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; },
   };
 }
 
@@ -416,6 +425,8 @@ async function openHeaderProbe(t: TestContext, options: Partial<Parameters<typeo
 // The app's listing coordinator has recorded at least `count` relist demands.
 const waitForDemands = (page: import('playwright-core').Page, count: number) =>
   page.waitForFunction((n) => ((globalThis as { __readerRelistDemands?: { count: number } }).__readerRelistDemands?.count ?? -1) >= (n ?? 0), count);
+// Drain the app's pending promise continuations (microtask barrier, no timer).
+const drainApp = (page: import('playwright-core').Page) => page.evaluate(async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); });
 // One panel write (lifecycle action on the nth thread card); resolves once the POST answer arrived.
 async function panelWrite(page: import('playwright-core').Page, card: number, action: 'Resolve' | 'Reopen' = 'Resolve') {
   const back = page.getByRole('button', { name: 'All threads', exact: true });
@@ -445,6 +456,79 @@ test('a write-triggered relisting is serialized behind the in-flight listing', {
   assert.equal(byResourceCalls(), 3); // the queued relist started exactly once, after call 2 settled
   // Call 2 failed 403 (header went bare); only the queued relist (call 3) names a count again.
   assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert', 20_000), 'Commentaires, 0 fil ouvert');
+});
+
+// A write started on release A must not relist against B once B has loaded: the
+// write's POST answer is held by a gate, the release switches while it is in
+// flight, and B's own listing is established (call count + label + demand)
+// before the stale write completes.
+test('a write started on release A that completes after B loads does not list against B', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, relistDemands, changeRelease, releaseLifecyclePost } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, holdLifecyclePosts: true });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  const post = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  const sent = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'));
+  await page.getByRole('button', { name: 'Reopen', exact: true }).first().click();
+  await sent; // the write is in flight, its answer held by the probe gate
+  changeRelease();
+  await page.clock.fastForward(40_000); // the renewal picks the new gate release up: resetReview drops session A
+  await until(() => byResourceCalls() >= 2);
+  assert.equal(byResourceCalls(), 2); // A's listing plus B's own initial listing, nothing else
+  assert.equal(await waitForLabel(button, 'Commentaires, 1 fil ouvert', 15_000), 'Commentaires, 1 fil ouvert'); // B settled on its own count
+  assert.equal(await relistDemands(), 2); // exactly A's and B's initial listing demands
+  releaseLifecyclePost(); // the stale write's answer lands only now, after B loaded
+  await post;
+  await drainApp(page); // the app's write continuation ran: no relist demand may appear
+  assert.equal(await relistDemands(), 2); // no relist demand from the stale write
+  assert.equal(byResourceCalls(), 2); // nothing listed against B
+});
+
+// Session isolation: a held listing of release A must not block B's first
+// listing, and A's late (failing) completion must not write anything into B.
+// The hold is an explicit probe gate — the planned 403 is served only once the
+// gate releases the call, so A really is still in flight while B settles.
+test('a pending listing of A neither blocks nor pollutes B after a release switch', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, releaseByResourceCall, changeRelease } = await openHeaderProbe(t, {
+    lifecycle: 'open', openThreads: 4, clock: true, holdByResourceCalls: [1], byResourceFailures: [{ call: 1, status: 403 }],
+  });
+  await until(() => byResourceCalls() >= 1);
+  assert.equal(byResourceCalls(), 1); // A's listing is in flight, held by the gate
+  changeRelease();
+  await page.clock.fastForward(40_000); // the renewal picks the new gate release up
+  await until(() => byResourceCalls() >= 2);
+  assert.equal(byResourceCalls(), 2); // B's first listing was issued while A's held call 1 is still pending
+  assert.equal(await waitForLabel(button, 'Commentaires, 4 fils ouverts', 30_000), 'Commentaires, 4 fils ouverts'); // B settled on its own count
+  releaseByResourceCall(); // A's held call 1 now completes with 403
+  await drainApp(page);
+  assert.equal(byResourceCalls(), 2); // nothing relisted
+  assert.equal(await button.getAttribute('aria-label'), 'Commentaires, 4 fils ouverts'); // A's 403 wrote nothing: no 'unavailable'
+});
+
+// A relist queued behind A's in-flight listing is owned by A's session: after
+// the switch to B it must not run against B. Call 2 is held by the gate, the
+// second write's relist queues behind it (demand observed), then the release
+// switch drops A's flight and queue.
+test('a relist queued in session A does not run in session B', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, relistDemands, releaseByResourceCall, changeRelease } = await openHeaderProbe(t, { lifecycle: 'open', openThreads: 2, clock: true, holdByResourceCalls: [2] });
+  assert.equal(await waitForLabel(button, 'Commentaires, 2 fils ouverts'), 'Commentaires, 2 fils ouverts');
+  await button.click();
+  await page.locator('button.st-review-panel__thread-card').first().waitFor({ timeout: 15_000 });
+  await panelWrite(page, 0); // demand 2 starts call 2, held by the gate
+  await until(() => byResourceCalls() >= 2);
+  await panelWrite(page, 1); // the second write's relist queues behind held call 2
+  await waitForDemands(page, 3);
+  assert.equal(byResourceCalls(), 2); // queued, not started
+  changeRelease();
+  await page.clock.fastForward(40_000); // switch to B: resetReview drops A's flight and queue
+  await until(() => byResourceCalls() >= 3);
+  assert.equal(byResourceCalls(), 3); // A's held call 2 plus B's own initial listing, nothing else
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert', 20_000), 'Commentaires, 0 fil ouvert'); // B settled (both threads resolved by the two writes)
+  releaseByResourceCall(); // A's held call 2 settles now
+  await drainApp(page);
+  assert.equal(byResourceCalls(), 3); // the queued relist did not run against B
+  assert.equal(await relistDemands(), 4); // A initial + two writes + B initial — the queued relist added none
 });
 
 test('the composer on a block without data-anchor-id shows a human label, never a CSS selector', { timeout: 60_000 }, async (t) => {
