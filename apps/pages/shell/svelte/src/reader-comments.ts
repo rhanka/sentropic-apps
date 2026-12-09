@@ -28,9 +28,8 @@ export interface CommentsContext {
 }
 
 export class CommentsRequestError extends Error {
-  constructor(readonly status: number, readonly code?: string) {
-    super(`Comments request failed (${status}).`);
-  }
+  readonly status: number; readonly code?: string;
+  constructor(status: number, code?: string) { super(`Comments request failed (${status}).`); this.status = status; this.code = code; }
 }
 
 const CREATION = { kind: 'creation', aggregateVersion: 0 } as const;

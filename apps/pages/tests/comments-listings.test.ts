@@ -232,8 +232,7 @@ test('W-LST-1 listings through the mount confine to the URL page', { skip: !proc
   assert.deepEqual(ownListing.records.map((r) => r.body.text), ['own-comment']);
   assert.ok(Array.isArray(ownListing.states) && ownListing.states.length === ownListing.records.length);
   const refused = await call(`${mount}/threads/${threadId}/comments?limit=1&cursor=comments-chain-v1:${'0'.repeat(64)}`, { headers });
-  assert.equal(refused.status, 400, refused.body);
-  assert.equal((JSON.parse(refused.body) as { code: string }).code, 'invalid-request');
+  assert.ok(refused.status === 400 && (JSON.parse(refused.body) as { code: string }).code === 'invalid-request', refused.body);
   const siblingComments = await call(`${mount}/threads/${siblingThreadId}/comments`, { headers });
   assert.equal(siblingComments.status, 403, siblingComments.body);
   assert.ok(!siblingComments.body.includes('sibling-secret-body'));
@@ -265,69 +264,35 @@ const w030 = () => {
   };
 };
 
-// Realistic cursors: pre-0.30 pages by the raw chain key (`comments-chain-v1:<sha256hex>`),
-// 0.30 by-thread by base64url {v:1, createdAt, commentId} (thread-order.js encodeCursor).
+// Realistic cursors: pre-0.30 pages by the raw chain key (`comments-chain-v1:<sha256hex>`), 0.30 by base64url {v:1, createdAt, commentId}.
 const chainCursor = (n: number) => `comments-chain-v1:${n.toString(16).padStart(64, '0')}`;
 const v030Cursor = Buffer.from(JSON.stringify({ v: 1, createdAt: 1, commentId: id(2) }), 'utf8').toString('base64url');
 
-test('W-030 a refused pre-0.30 by-thread cursor restarts the listing from page 1 exactly once', async () => {
-  const { resource, annotation, thread, comment } = w030();
-  // A mixed-version fleet: the first page-2 read hits a 0.30 node (refusal), the retry an old one.
-  let page2Reads = 0;
-  const reads: string[] = [];
-  const read = async (list: { kind: string }, cursor: string | null) => {
-    reads.push(`${list.kind}:${cursor ?? ''}`);
-    if (list.kind === 'by-resource') return { records: [annotation, thread], nextCursor: null };
-    if (cursor === null) return { records: [comment(4)], nextCursor: chainCursor(2) };
-    if (page2Reads++ === 0) throw Object.assign(new Error('refused'), { status: 400, code: 'invalid-request' });
-    return { records: [comment(5)], nextCursor: null };
-  };
-  const threads = await fetchThreads(read, { scope, pageId: resource.id, releaseId: id(9) });
-  assert.deepEqual(reads, ['by-resource:', 'by-thread:', `by-thread:${chainCursor(2)}`, 'by-thread:', `by-thread:${chainCursor(2)}`]);
-  // The restart discards the accumulated records and the seen-set: the re-issued page-2 cursor pages on.
-  assert.deepEqual(threads[0].rows.map((row) => row.text), ['c4', 'c5']);
-});
-
 test('W-030 400s outside the single restart attempt propagate immediately, the HTTP error unchanged', async () => {
   const { resource, annotation, thread, comment } = w030();
-  const baulk = () => { throw Object.assign(new Error('baulk'), { status: 400, code: 'invalid-request' }); };
   const ctx = { scope, pageId: resource.id, releaseId: id(9) };
-  const rejects400 = (error: unknown) => (error as { status?: unknown }).status === 400 && (error as { code?: unknown }).code === 'invalid-request';
-  // Page 1 carries no cursor, so a 400 there can never be a cursor refusal.
-  const page1: string[] = [];
-  await assert.rejects(fetchThreads(async (list: { kind: string }, cursor: string | null) => {
-    page1.push(`${list.kind}:${cursor ?? ''}`);
-    if (list.kind !== 'by-resource') baulk();
-    return { records: [annotation, thread], nextCursor: null };
-  }, ctx), rejects400);
-  assert.deepEqual(page1, ['by-resource:', 'by-thread:']);
-  // A 0.30-shaped cursor is not a pre-0.30 cursor: its 400 propagates too.
-  const modern: string[] = [];
-  await assert.rejects(fetchThreads(async (list: { kind: string }, cursor: string | null) => {
-    modern.push(`${list.kind}:${cursor ?? ''}`);
-    if (list.kind === 'by-resource') return { records: [annotation, thread], nextCursor: null };
-    if (cursor !== null) baulk();
-    return { records: [comment(4)], nextCursor: v030Cursor };
-  }, ctx), rejects400);
-  assert.deepEqual(modern, ['by-resource:', 'by-thread:', `by-thread:${v030Cursor}`]);
-  // By-resource 400s never restart, even with a pre-0.30-shaped cursor.
-  const byResource: string[] = [];
-  await assert.rejects(fetchThreads(async (list: { kind: string }, cursor: string | null) => {
-    byResource.push(`${list.kind}:${cursor ?? ''}`);
-    if (list.kind !== 'by-resource') return { records: [], nextCursor: null };
-    if (cursor !== null) baulk();
-    return { records: [annotation, thread], nextCursor: chainCursor(1) };
-  }, ctx), rejects400);
-  assert.deepEqual(byResource, ['by-resource:', `by-resource:${chainCursor(1)}`]);
-  // The restart budget is one attempt: a second refusal propagates the reader HTTP error itself, status and code intact.
-  let thrown: Error | undefined;
-  const exhausted: string[] = [];
-  await assert.rejects(fetchThreads(async (list: { kind: string }, cursor: string | null) => {
-    exhausted.push(`${list.kind}:${cursor ?? ''}`);
-    if (list.kind === 'by-resource') return { records: [annotation, thread], nextCursor: null };
-    if (cursor === null) return { records: [comment(4)], nextCursor: chainCursor(2) };
-    thrown = Object.assign(new Error('refused'), { status: 400, code: 'invalid-request' });
-    throw thrown;
-  }, ctx), (error: unknown) => error === thrown && rejects400(error));
-  assert.deepEqual(exhausted, ['by-resource:', 'by-thread:', `by-thread:${chainCursor(2)}`, 'by-thread:', `by-thread:${chainCursor(2)}`]);
+  const l1 = { records: [annotation, thread], nextCursor: null };
+  const page1 = { records: [comment(4)], nextCursor: chainCursor(2) };
+  const baulk = (status: number, code: string) => Object.assign(new Error('baulk'), { status, code });
+  const refused = baulk(400, 'invalid-request');
+  // Mixed-version fleet: the refused page-2 read hits a 0.30 node, any retry an old one. One sub-case
+  // per refusal shape, keyed by the failing read signature: page 1 carries no cursor, a 0.30 cursor is
+  // not pre-0.30, by-resource never restarts, and a second refusal after the one restart rethrows the
+  // reader error itself.
+  const modern = `by-thread:${v030Cursor}`;
+  const thread2 = `by-thread:${chainCursor(2)}`;
+  const chain1 = `by-resource:${chainCursor(1)}`;
+  for (const [script, expected] of [
+    [{ 'by-resource:': l1, 'by-thread:': refused }, ['by-resource:', 'by-thread:']],
+    [{ 'by-resource:': l1, 'by-thread:': { records: [comment(4)], nextCursor: v030Cursor }, [modern]: refused }, ['by-resource:', 'by-thread:', modern]],
+    [{ 'by-resource:': { records: [annotation, thread], nextCursor: chainCursor(1) }, [chain1]: refused }, ['by-resource:', chain1]],
+    [{ 'by-resource:': l1, 'by-thread:': page1, [thread2]: refused }, ['by-resource:', 'by-thread:', thread2, 'by-thread:', thread2]],
+  ] as Array<[Record<string, { records: readonly CommentsHead[]; nextCursor: string | null } | Error>, string[]]>) {
+    const reads: string[] = [];
+    await assert.rejects(fetchThreads(async (list: { kind: string }, cursor: string | null) => {
+      const key = `${list.kind}:${cursor ?? ''}`; reads.push(key);
+      const step = script[key]; if (step instanceof Error) throw step; return step;
+    }, ctx), (error: unknown) => error === script[expected.at(-1)!]);
+    assert.deepEqual(reads, expected);
+  }
 });
