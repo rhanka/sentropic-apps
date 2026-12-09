@@ -62,7 +62,7 @@ function clientPool(
   return {
     connect: async () => ({
       query,
-      release: (error?: unknown) => { releases?.push(error); },
+      release: (error?: Error) => { releases?.push(error); },
     }),
   } as unknown as ReconcilerPool;
 }
@@ -179,7 +179,7 @@ class FakeAuditDatabase {
       // Anything else is a frame this module must never issue.
       throw new Error('unexpected statement: ' + text);
     },
-    release: (error?: unknown) => { this.releases.push(error); },
+    release: (error?: Error) => { this.releases.push(error); },
   } as unknown as ReconcilerClient;
 
   /** The pool double: it checks out the dedicated client (M6), nothing else. */
@@ -330,7 +330,7 @@ test('B1: a connection failure logs the fixed label, never rejects (timer path i
           if (text === reconcileSql) return { rows: [{ reconcile_unmatched_intents: 3 }], rowCount: 1 };
           return { rows: [], rowCount: 0 };
         },
-        release: (error?: unknown) => { releases.push(error); },
+        release: (error?: Error) => { releases.push(error); },
       };
     },
   } as unknown as ReconcilerPool;
@@ -411,6 +411,37 @@ test('M7: a rollback that fails discards the client with release(error) instead 
   await okReconciler.close();
 });
 
+test('M7: a rollback failure releases an Error and the discarded client is never reused', async () => {
+  // A pool with the real discard semantics: release() returns the connection to
+  // the idle queue, release(error) destroys it — the next checkout proves which.
+  const handouts: number[] = [];
+  const releases: Array<Error | undefined> = [];
+  const idle: number[] = [];
+  let created = 0;
+  const makeClient = (id: number) => ({
+    id,
+    query: async (text: string) => {
+      if (text === reconcileSql) {
+        if (id === 1) { const canceled = new Error('canceling statement due to statement timeout') as Error & { code: string }; canceled.code = '57014'; throw canceled; }
+        return { rows: [{ reconcile_unmatched_intents: 5 }], rowCount: 1 };
+      }
+      if (text === 'rollback' && id === 1) throw 'connection terminated'; // not an Error
+      return { rows: [], rowCount: 0 };
+    },
+    release: (error?: Error) => { releases.push(error); if (error === undefined) idle.push(id); },
+  });
+  const pool = { connect: async () => { const id = idle.pop() ?? ++created; handouts.push(id); return makeClient(id); } } as unknown as ReconcilerPool;
+  const reconciler = createAuditReconciler({ pool, log: () => {} });
+
+  assert.equal(await reconciler.runOnce(1, 'boot-a'), 0, 'the cancelled pass answers 0');
+  assert.ok(releases[0] instanceof Error, 'release carried an Error although the rollback failed with a non-Error');
+  assert.equal(await reconciler.runOnce(1, 'boot-a'), 5, 'the next pass succeeds');
+  assert.deepEqual(handouts, [1, 2], 'the discarded client never returned: a new client was built');
+  assert.equal(await reconciler.runOnce(1, 'boot-a'), 5);
+  assert.deepEqual(handouts, [1, 2, 2], 'a healthy client is pooled and reused — the discard is targeted');
+  await reconciler.close();
+});
+
 test('M8: concurrent manual and scheduled passes join one in-flight pass; the tracked promise is never overwritten', async () => {
   const queries: string[] = [];
   let begins = 0;
@@ -452,6 +483,46 @@ test('M8: concurrent manual and scheduled passes join one in-flight pass; the tr
   assert.equal(await reconciler.runOnce(1, 'boot-a'), 7);
   assert.equal(begins, 2, 'a pass after the in-flight one settled starts normally');
   assert.equal(reconcileCalls, 2, 'the reconciliation statement ran once per pass');
+  await reconciler.close();
+});
+
+test('M9: launch validates the identity before joining: each caller receives only its own result, an invalid caller is rejected', async () => {
+  let reconcileCalls = 0;
+  let releaseGate!: () => void;
+  let firstStarted!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const started = new Promise<void>((resolve) => { firstStarted = resolve; });
+  // Each identity's pass answers its own marker count, so a caller attributed
+  // another caller's pass fails the assertion.
+  const pool = clientPool(async (text: string, values?: unknown[]) => {
+    if (text === reconcileSql) {
+      reconcileCalls += 1;
+      if (reconcileCalls === 1) {
+        firstStarted();
+        await gate; // hold the first pass open until the test releases it
+      }
+      return { rows: [{ n: String(values?.[1]) === 'boot-a' ? 7 : 9 }], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+  const reconciler = createAuditReconciler({ pool, log: () => {} });
+
+  const passA = reconciler.runOnce(1, 'boot-a'); // the in-flight pass
+  await started;
+  const passB = reconciler.runOnce(2, 'boot-b'); // different identity: waits
+  const joinA = reconciler.runOnce(1, 'boot-a'); // identical identity: coalesces
+  // Invalid identities are rejected WITHOUT joining: they answer 0 while A's
+  // pass is still held on the gate — joining would have made them wait.
+  assert.equal(await reconciler.runOnce(-1, 'boot-b'), 0, 'an invalid generation is rejected without joining');
+  assert.equal(await reconciler.runOnce(1, ''), 0, 'an empty boot id is rejected without joining');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(reconcileCalls, 1, 'no other caller started or joined a pass while A is in flight');
+
+  releaseGate();
+  assert.equal(await passA, 7, 'caller A receives its own pass result');
+  assert.equal(await joinA, 7, 'the identical identity coalesced into A\'s pass');
+  assert.equal(await passB, 9, 'the different identity waited for A\'s pass, then ran its own');
+  assert.equal(reconcileCalls, 2, 'exactly two passes ran: one per identity, serialized');
   await reconciler.close();
 });
 

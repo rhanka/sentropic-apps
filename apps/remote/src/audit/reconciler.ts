@@ -43,7 +43,7 @@ const queryTimeoutMs = 5_000;
  */
 export interface ReconcilerClient {
   query(text: string, values?: unknown[]): Promise<pg.QueryResult>;
-  release?(error?: unknown): void;
+  release(error?: Error): void;
 }
 
 /**
@@ -97,9 +97,9 @@ export interface AuditReconciler {
    * an unreachable database, a rejected caller, a lost lock wait, a statement
    * cancelled by the server-side statement timeout or a bad identity logs a
    * fixed label and returns `0`, and the fail-closed decisions stay the
-   * caller's own. The next timer tick retries the pass. Single-flight (M8):
-   * a call made while a pass is still in flight joins that pass instead of
-   * starting a second one.
+   * caller's own. The next timer tick retries the pass. Single-flight (M8/M9):
+   * only the identical in-flight caller identity is joined; a different one
+   * waits and runs its own; an invalid one is rejected (`0`) without joining.
    */
   runOnce(brokerGeneration: number, bootId: string): Promise<number>;
   /**
@@ -135,6 +135,12 @@ function insertedCount(result: { readonly rows?: readonly unknown[] }): number {
   return count;
 }
 
+/** The identity a pass accepts (r5 M9): a non-negative integer generation and a non-empty boot id. */
+function isCallerIdentity(caller: ReconcilerCaller): boolean {
+  return Number.isSafeInteger(caller.brokerGeneration) && caller.brokerGeneration >= 0 &&
+    typeof caller.bootId === 'string' && caller.bootId.length > 0;
+}
+
 export function createAuditReconciler(options: AuditReconcilerOptions = {}): AuditReconciler {
   const log = options.log ?? (() => {});  const intervalMs = options.intervalMs ?? defaultIntervalMs;
   const statementTimeoutMs =
@@ -162,10 +168,10 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
   // must not overlap the next tick and double the load on a database that is
   // already struggling.
   let running: Promise<number> | undefined;
+  let runningCaller: ReconcilerCaller | undefined;
 
   async function reconcile(caller: ReconcilerCaller): Promise<number> {
-    if (!Number.isSafeInteger(caller.brokerGeneration) || caller.brokerGeneration < 0) return 0;
-    if (typeof caller.bootId !== 'string' || caller.bootId.length === 0) return 0;
+    if (!isCallerIdentity(caller)) return 0;
     // M6/B1: the pass checks out one dedicated client and runs its whole
     // transaction on it — BEGIN, SET LOCAL statement_timeout, the restricted
     // call and COMMIT can never land on different connections. Acquisition is
@@ -197,29 +203,34 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
         // M7: a client whose rollback cannot be confirmed may still hold an
         // open transaction and row locks. Discard it — release(error) makes
         // the pool drop the connection — instead of returning it to the pool.
-        client?.release?.(rollbackError);
+        // The discard argument is normalized to an Error even when the
+        // rollback failed with a non-Error rejection.
+        client?.release(rollbackError instanceof Error ? rollbackError : new Error('rollback failed'));
         client = undefined;
       }
       log('Remote audit reconcile pass failed');
       return 0;
     } finally {
-      client?.release?.();
+      client?.release();
     }
   }
 
   function launch(caller: ReconcilerCaller): Promise<number> {
-    // M8: single-flight is enforced here, centrally, for every caller — a
-    // manual runOnce or a timer tick. A pass still in flight is joined (its
-    // tracked promise is returned, never overwritten), so two passes can never
-    // overlap or interleave on the database.
-    if (running !== undefined) return running;
+    // M9: the identity is validated BEFORE joining — an invalid caller is
+    // rejected (0) without joining; only the identical in-flight identity
+    // coalesces (M8); a different one waits for the current pass.
+    if (!isCallerIdentity(caller)) return Promise.resolve(0);
+    if (running !== undefined && runningCaller?.brokerGeneration === caller.brokerGeneration &&
+        runningCaller?.bootId === caller.bootId) return running;
+    if (running !== undefined) return running.then(() => launch(caller));
     const pass = reconcile(caller);
     running = pass;
+    runningCaller = caller;
     // Both handlers: the derived promise never rejects, so the cleanup itself
     // cannot become an unhandled rejection on the timer path.
     pass.then(
-      () => { if (running === pass) running = undefined; },
-      () => { if (running === pass) running = undefined; },
+      () => { if (running === pass) { running = undefined; runningCaller = undefined; } },
+      () => { if (running === pass) { running = undefined; runningCaller = undefined; } },
     );
     return pass;
   }
@@ -228,11 +239,7 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
     try {
       const value = getCaller();
       if (value === undefined) return undefined;
-      if (typeof value.brokerGeneration === 'number' && Number.isSafeInteger(value.brokerGeneration) &&
-          value.brokerGeneration >= 0 && typeof value.bootId === 'string' && value.bootId.length > 0) {
-        return value;
-      }
-      return undefined;
+      return isCallerIdentity(value) ? value : undefined;
     } catch {
       return undefined;
     }
@@ -248,8 +255,8 @@ export function createAuditReconciler(options: AuditReconcilerOptions = {}): Aud
       timer = setInterval(() => {
         // Never a mutating frame: the pass only executes the restricted,
         // insert-only reconciliation function. Single-flight lives in
-        // launch(): a tick that fires while a pass runs joins it, never
-        // starts a second one.
+        // launch(): a tick joins only an in-flight pass of the same caller
+        // identity (M9); a tick naming another caller waits for it.
         const caller = currentCaller(getCaller);
         if (caller === undefined) return;
         void launch(caller);

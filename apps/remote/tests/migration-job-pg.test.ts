@@ -351,6 +351,18 @@ test('the Job probes hold end to end on real connections as each runtime role', 
   });
   assert.deepEqual(violations, [], 'the audit owner holds only SELECT on the control row plus the column UPDATE on reconcile_lock');
 
+  // r5 M10: the column list is read from information_schema at run time —
+  // never hard-coded — and NO UPDATE may exist on any other column.
+  const columnUpdates = await inspect(async (client) => {
+    const { rows } = await client.query<{ n: string }>(
+      `select count(*)::text as n from information_schema.columns c
+       where c.table_schema = 'remote' and c.table_name = 'v1_control_state'
+         and c.column_name <> 'reconcile_lock'
+         and has_column_privilege('${auditOwner}', 'remote.v1_control_state', c.column_name, 'UPDATE')`);
+    return Number(rows[0].n);
+  });
+  assert.equal(columnUpdates, 0, 'the audit owner holds NO UPDATE on any column outside reconcile_lock');
+
   // The state owner still owns both state tables: the matrix above is only
   // meaningful if ownership itself did not move.
   const misowned = await inspect(async (client) => {

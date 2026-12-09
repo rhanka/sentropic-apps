@@ -442,7 +442,7 @@ test('the migration Job is the single executable owner of both reviewed SQL file
   assert.match(script, /select count\(\*\) from pg_tables where schemaname = 'remote' and tablename in \('step_up_jti', 'v1_control_state'\)/u);
   assert.match(script, /\[ "\$\$present" = "2" \]/u);
   assert.ok(!/\| grep -q 1/u.test(script), 'the presence check must not accept half the schema');
-  assert.ok(!/table_name/u.test(script), 'the Job must not query the nonexistent table_name column');
+  assert.ok(!/from pg_tables[^\n]*table_name/u.test(script), 'the pg_tables presence check must not query the nonexistent table_name column of pg_tables');
   // remote_audit_writer stays INSERT-only: the forbidden statements are
   // probed on the writer DSN, not on the app DSN.
   for (const statement of ['UPDATE audit.events', 'DELETE FROM audit.events', 'TRUNCATE audit.events', 'SELECT count(*) FROM audit.events']) {
