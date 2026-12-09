@@ -259,8 +259,8 @@ const w030 = () => {
     resource,
     annotation: head('annotation-revision', { annotationId: id(3), secondary: [], visualAnchors: [anchor('s3')] }) as unknown as CommentsHead,
     thread: head('thread-structure-revision', { threadId: id(3), annotationId: id(3) }) as unknown as CommentsHead,
-    comment: (n: number, extra: Record<string, unknown> = {}) =>
-      head('comment-revision', { threadId: id(3), commentId: id(n), body: { text: `c${n}`, codec: {} }, ...extra }) as unknown as CommentsHead,
+    comment: (n: number) => head('comment-revision', { threadId: id(3), commentId: id(n),
+      provenance: { registration: { principal: 'p1', registeredAt: 1 } }, body: { text: `c${n}`, codec: {} } }) as unknown as CommentsHead,
   };
 };
 
@@ -277,8 +277,8 @@ test('W-030 400s outside the single restart attempt propagate immediately, the H
   const refused = baulk(400, 'invalid-request');
   // Mixed-version fleet: the refused page-2 read hits a 0.30 node, any retry an old one. One sub-case
   // per refusal shape, keyed by the failing read signature: page 1 carries no cursor, a 0.30 cursor is
-  // not pre-0.30, by-resource never restarts, and a second refusal after the one restart rethrows the
-  // reader error itself.
+  // not pre-0.30, by-resource never restarts, a 400 with another code and another status with code
+  // invalid-request both propagate, and a second refusal after the one restart rethrows the reader error itself.
   const modern = `by-thread:${v030Cursor}`;
   const thread2 = `by-thread:${chainCursor(2)}`;
   const chain1 = `by-resource:${chainCursor(1)}`;
@@ -286,6 +286,8 @@ test('W-030 400s outside the single restart attempt propagate immediately, the H
     [{ 'by-resource:': l1, 'by-thread:': refused }, ['by-resource:', 'by-thread:']],
     [{ 'by-resource:': l1, 'by-thread:': { records: [comment(4)], nextCursor: v030Cursor }, [modern]: refused }, ['by-resource:', 'by-thread:', modern]],
     [{ 'by-resource:': { records: [annotation, thread], nextCursor: chainCursor(1) }, [chain1]: refused }, ['by-resource:', chain1]],
+    [{ 'by-resource:': l1, 'by-thread:': page1, [thread2]: baulk(400, 'other-request') }, ['by-resource:', 'by-thread:', thread2]],
+    [{ 'by-resource:': l1, 'by-thread:': page1, [thread2]: baulk(503, 'invalid-request') }, ['by-resource:', 'by-thread:', thread2]],
     [{ 'by-resource:': l1, 'by-thread:': page1, [thread2]: refused }, ['by-resource:', 'by-thread:', thread2, 'by-thread:', thread2]],
   ] as Array<[Record<string, { records: readonly CommentsHead[]; nextCursor: string | null } | Error>, string[]]>) {
     const reads: string[] = [];
@@ -295,4 +297,30 @@ test('W-030 400s outside the single restart attempt propagate immediately, the H
     }, ctx), (error: unknown) => error === script[expected.at(-1)!]);
     assert.deepEqual(reads, expected);
   }
+});
+
+test('W-030 a real HTTP 400 invalid-request through the reader client restarts the legacy by-thread cursor', async (t) => {
+  const { annotation, thread, comment } = w030();
+  // list()'s own read()/expectOk() over a stubbed mount: the pre-0.30 by-thread page 2 answers a
+  // real 400 {"code":"invalid-request"}, so the restart needs both status and code at assemble.ts.
+  globalThis.localStorage ??= { getItem: () => null, setItem: () => undefined } as unknown as Storage;
+  const { openReaderComments } = await import('../shell/svelte/src/reader-comments.ts');
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const calls: string[] = []; let page2 = 0; const real = fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    calls.push(url.includes('by-resource') ? 'by-resource' : url.includes('/comments?') ? `comments${url.includes('cursor=') ? ':page2' : ''}`
+      : url.includes('/lifecycle') ? 'lifecycle' : 'labels');
+    if (url.includes('/labels')) return json({});
+    if (url.includes('/lifecycle')) return json({ records: [], nextCursor: null });
+    if (url.includes('by-resource')) return json({ records: [annotation, thread], nextCursor: null });
+    if (!url.includes('cursor=')) return json({ records: [comment(4)], nextCursor: chainCursor(2) });
+    return page2++ === 0 ? json({ code: 'invalid-request' }, 400) : json({ records: [comment(5)], nextCursor: null });
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = real; });
+  const context = { scope, resource: pageResource, principal: 'p1', canComment: true, releaseId: id(9),
+    bodyCodec: { format: 'text', codecId: 'text', specDigest: 'd', extensions: [] as readonly string[] }, attribution: {}, lifecycle: true };
+  const rows = await openReaderComments(page.id, id(9), context).list();
+  assert.deepEqual(calls, ['by-resource', 'comments', 'comments:page2', 'comments', 'comments:page2', 'lifecycle', 'labels']);
+  assert.deepEqual(rows.map((row) => row.body), ['c4', 'c5']);
 });
