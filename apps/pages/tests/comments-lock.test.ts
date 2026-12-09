@@ -9,7 +9,7 @@ const LOCK_URL = new URL('../server/comments/package-lock.json', import.meta.url
 const PLAN_URL = new URL('./fixtures/comments-lock-plan.json', import.meta.url);
 
 interface LockGroup { prefix: string; start: string; end: string; records: number; lines: number; sha256: string }
-interface LockPlan { pins: Record<string, string>; recordCount: number; groupCount: number; lockSha256: string; groups: LockGroup[] }
+interface LockPlan { pins: Record<string, string>; recordCount: number; recordLines: number; groupCount: number; lockSha256: string; groups: LockGroup[] }
 interface LockFile { name: string; lockfileVersion: number; packages: Record<string, Record<string, unknown>> }
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
@@ -57,6 +57,8 @@ test('committed lock prefixes match the plan', () => {
   if (next === undefined) {
     assert.equal(keys.length, plan.recordCount);
     assert.equal(sha256(raw), plan.lockSha256);
+    // recordLines = sum of the committed groups' line spans (a record's span includes the separator line after it).
+    assert.equal(plan.recordLines, expected.reduce((n, g) => n + g.lines, 0));
   } else {
     assert.ok(!keys.includes(next.start), `next prefix ${next.prefix} already present`);
   }
