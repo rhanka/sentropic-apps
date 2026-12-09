@@ -27,6 +27,8 @@ import type { BrokerGeneration } from './server/broker-generation.ts';
 import { mountControlRoutes, stepUpDonePath } from './server/control-routes.ts';
 import { PgControlStateStore } from './server/control-state-store.ts';
 import type { ControlStateStore } from './server/control-state-store.ts';
+import { createRemoteHandler } from './server/handler.ts';
+import type { RemoteHandler } from './server/handler.ts';
 import { createRemoteListeners, healthPort as defaultHealthPort, publicPort as defaultPublicPort } from './server/listeners.ts';
 import type { RemoteListeners } from './server/listeners.ts';
 import { createLinuxQualifiedClock } from './server/qualified-clock.ts';
@@ -403,6 +405,8 @@ export interface MondayRuntimeDeps {
   readonly reconciler?: AuditReconciler;
   readonly auditSink?: AuditSinkPort<BrokerReceipt> & { close?(): Promise<void> };
   readonly host?: string;
+  /** `public: false` skips the public bind (host owns the listener); `healthHost` binds health (loopback when embedded). Defaults: standalone unchanged. */
+  readonly listen?: { readonly public?: boolean; readonly healthHost?: string };
   readonly log?: (message: string) => void;
   readonly termInBatchMs?: number;
   readonly auditTimeoutMs?: number;
@@ -412,6 +416,8 @@ export interface MondayRuntimeDeps {
 
 export interface MondayRemoteRuntime {
   readonly config: MondayServerConfig;
+  /** Gated request-handler seam for host mounting (M0 H-2). */
+  readonly handler: RemoteHandler;
   readonly listeners: RemoteListeners;
   readonly trunk: StaticTrunkAdapter;
   readonly audit: BrokerAudit;
@@ -567,6 +573,7 @@ export function createMondayRemoteRuntime(
   // §4.3.9 broker-generation fencing. The hooks close sockets and fence the
   // broker the moment the generation can no longer be confirmed.
   let superseded = false;
+  let stopping = false;
   let generationLost = false;
   let clockFenced = false;
   const brokerGeneration = deps.brokerGeneration ?? createBrokerGeneration({
@@ -584,6 +591,8 @@ export function createMondayRemoteRuntime(
         server.releaseAllLeases();
         trunk.closeTrunk('superseded');
         listeners.closeBrowsers(1001);
+        // M0 H-2 gate: also refuse new admission, not only close sockets.
+        listeners.stopAccepting();
         deps.onSuperseded?.();
       },
       onGenerationLost: () => {
@@ -812,14 +821,23 @@ export function createMondayRemoteRuntime(
     };
   });
 
+  let handler!: RemoteHandler;
+  let runtimeRef!: MondayRemoteRuntime;
   const listeners = createRemoteListeners({
-    app,
+    app: { fetch: (request: Request) => handler.fetch(request) },
     audit,
     origin: config.base.publicOrigin,
     cookieName: config.cookieName,
     trunk,
     health: (request) => health.probe(request),
     host: deps.host,
+    healthHost: deps.listen?.healthHost,
+  });
+  handler = createRemoteHandler({
+    fetch: (request) => app.fetch(request),
+    handleUpgrade: (request, socket, head) => listeners.handleUpgrade(request, socket, head),
+    health: (request) => health.probe(request), start: () => runtimeRef.start(), stop: () => runtimeRef.stop(),
+    isSuperseded: () => superseded, isStopping: () => stopping,
   });
 
   // Mount popup step-up HTML and 2FA-gated recovery routes before auth wildcard fallback.
@@ -909,8 +927,9 @@ export function createMondayRemoteRuntime(
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
   let stopped: Promise<void> | undefined;
 
-  return {
+  const runtime: MondayRemoteRuntime = {
     config,
+    handler,
     listeners,
     trunk,
     audit,
@@ -965,10 +984,11 @@ export function createMondayRemoteRuntime(
       }, 1_000);
       sweepTimer.unref();
       const boundHealthPort = await listeners.listenHealth(config.healthPort);
-      const boundPublicPort = await listeners.listenPublic(config.publicPort);
+      const boundPublicPort = deps.listen?.public === false ? 0 : await listeners.listenPublic(config.publicPort);
       return { publicPort: boundPublicPort, healthPort: boundHealthPort };
     },
     stop() {
+      stopping = true;
       stopped ??= (async () => {
         if (pruneTimer) {
           clearInterval(pruneTimer);
@@ -1005,6 +1025,8 @@ export function createMondayRemoteRuntime(
       return stopped;
     },
   };
+  runtimeRef = runtime;
+  return runtime;
 }
 
 async function runCli(): Promise<void> {

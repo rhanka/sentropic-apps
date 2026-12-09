@@ -37,6 +37,8 @@ export interface ListenersOptions {
   readonly health: (request: Request) => Promise<Response | undefined>;
   /** Optional bind address; defaults to `0.0.0.0`. */
   readonly host?: string;
+  /** Health bind address; defaults to `host`. Host mounting passes loopback. */
+  readonly healthHost?: string;
 }
 
 export interface RemoteListeners {
@@ -44,6 +46,8 @@ export interface RemoteListeners {
   readonly browserPort: { install(path: typeof browserPath, upgrade: BrowserUpgrade): void };
   listenPublic(port?: number): Promise<number>;
   listenHealth(port?: number): Promise<number>;
+  /** `false` = socket not consumed and untouched (gate closed/unrouted); caller refuses it. */
+  handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): boolean;
   replaceTrunk(trunk: { readonly dial: TrunkDial }): void;
   stopAccepting(): void;
   closeBrowsers(code?: number): void;
@@ -288,23 +292,24 @@ export function createRemoteListeners(options: ListenersOptions): RemoteListener
     });
   }
 
-  function handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
-    if (!accepting) return rejectUpgrade(socket, '503 Service Unavailable');
+  // Refusal status line when unconsumed, `undefined` once a transport owns the socket. Writes nothing.
+  function routeUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): string | undefined {
+    if (!accepting) return '503 Service Unavailable';
     let parsed: Request;
     try {
       parsed = requestFromUpgrade(request);
     } catch {
-      return rejectUpgrade(socket);
+      return '400 Bad Request';
     }
     switch (new URL(parsed.url).pathname) {
       case browserPath:
         onBrowserUpgrade(request, parsed, socket, head);
-        return;
+        return undefined;
       case remoteMounts.trunk:
         onTrunkUpgrade(request, parsed, socket, head);
-        return;
+        return undefined;
       default:
-        rejectUpgrade(socket, '404 Not Found');
+        return '404 Not Found';
     }
   }
 
@@ -318,7 +323,10 @@ export function createRemoteListeners(options: ListenersOptions): RemoteListener
 
     listenPublic(port = publicPort) {
       const server = createServer(appListener);
-      server.on('upgrade', handleUpgrade);
+      server.on('upgrade', (request, socket, head) => {
+        const refusal = routeUpgrade(request, socket, head);
+        if (refusal !== undefined) rejectUpgrade(socket, refusal);
+      });
       servers.push(server);
       return listen(server, port, host);
     },
@@ -326,7 +334,11 @@ export function createRemoteListeners(options: ListenersOptions): RemoteListener
     listenHealth(port = healthPort) {
       const server = createServer(healthListener);
       servers.push(server);
-      return listen(server, port, host);
+      return listen(server, port, options.healthHost ?? host);
+    },
+
+    handleUpgrade(request, socket, head) {
+      return routeUpgrade(request, socket, head) === undefined;
     },
 
     replaceTrunk(next) {
