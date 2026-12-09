@@ -103,18 +103,42 @@ function assembleWithComments(visible: readonly VisibleThread[], comments: reado
   return assembled;
 }
 
-export interface ListingPage { records: readonly CommentsHead[]; nextCursor: string | null }
+/** Per-record listing state, aligned with `records` by index (cluster-mesh 0.30+). */
+export interface ListingState { readonly archived?: boolean; readonly author?: string; readonly createdAt?: number; readonly editedAt?: number | null }
+export interface ListingPage {
+  records: readonly CommentsHead[];
+  /** 0.30+ sends one state per record; older servers omit the field. */
+  states?: readonly (ListingState | undefined)[];
+  nextCursor: string | null;
+}
 // CP3a fetch half: LST1 paged to exhaustion, §4.5 applied once before LST2, then
 // LST2 paged to exhaustion in bounded batches of at most 8 concurrent reads; no
 // GET-by-id fallback exists (§6, REVIEW m10).
 export type ListingReader = (list: { kind: 'by-resource' } | { kind: 'by-thread'; threadId: string },
   cursor: string | null) => Promise<ListingPage>;
 
+// 0.30 refuses a pre-0.30 by-thread cursor with 400 invalid-request: pre-0.30 paged
+// by the raw chain key (`comments-chain-v1:<sha256>`), 0.30 decodes only base64url
+// {v:1, createdAt, commentId}. By-resource cursors are the same chain key in both
+// versions. The server sends no cursor-specific error code, so a same-shaped 400
+// from another cause still restarts: discrimination stays partial.
 async function pages(read: ListingReader, list: Parameters<ListingReader>[0]): Promise<CommentsHead[]> {
   const out: CommentsHead[] = [];
   const seen = new Set<string>();
+  let restarted = false;
   for (let cursor: string | null = null; ;) {
-    const page = await read(list, cursor);
+    let page: ListingPage;
+    try {
+      page = await read(list, cursor);
+    } catch (error) {
+      const e = error as { status?: unknown; code?: unknown } | null;
+      // A refused pre-0.30 by-thread cursor restarts from page 1 exactly once (no loop).
+      if (!restarted && list.kind === 'by-thread' && cursor !== null && cursor.startsWith('comments-chain-v1:') &&
+          e?.status === 400 && e?.code === 'invalid-request') {
+        restarted = true; out.length = 0; seen.clear(); cursor = null; continue;
+      }
+      throw error;
+    }
     out.push(...page.records);
     if (page.nextCursor === null || seen.has(page.nextCursor)) return out;
     seen.add(page.nextCursor);

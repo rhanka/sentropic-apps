@@ -83,7 +83,7 @@ test('live PostgreSQL 17 writes one receipt per asset, a second run writes none'
     });
     await t.test('listByResource includes the stored head in its envelope', async () => {
       const listing = await within(() => services.listByResource({ scope, resource }));
-      assert.deepEqual(listing, { records: [created], nextCursor: null });
+      assert.deepEqual(listing, { records: [created], states: [{ archived: false }], nextCursor: null });
     });
     const request = new Request(`http://pages.test/annotations/${annotationId}`);
     assert.equal((await router.fetch(request)).status, 401);

@@ -9,7 +9,7 @@ const LOCK_URL = new URL('../server/comments/package-lock.json', import.meta.url
 const PLAN_URL = new URL('./fixtures/comments-lock-plan.json', import.meta.url);
 
 interface LockGroup { prefix: string; start: string; end: string; records: number; lines: number; sha256: string }
-interface LockPlan { pins: Record<string, string>; recordCount: number; groupCount: number; lockSha256: string; groups: LockGroup[] }
+interface LockPlan { pins: Record<string, string>; recordCount: number; recordLines: number; largestRecord: number; groupCount: number; lockSha256: string; groups: LockGroup[] }
 interface LockFile { name: string; lockfileVersion: number; packages: Record<string, Record<string, unknown>> }
 
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
@@ -28,7 +28,7 @@ test('comments lock header pins the exact runtime set', () => {
     pg: plan.pins.pg,
   });
   assert.deepEqual(lock.packages[''].devDependencies, { '@types/pg': plan.pins['@types/pg'] });
-  assert.equal(plan.recordCount, 123);
+  assert.equal(plan.recordCount, 122);
   assert.equal(plan.groupCount, plan.groups.length);
 });
 
@@ -57,6 +57,9 @@ test('committed lock prefixes match the plan', () => {
   if (next === undefined) {
     assert.equal(keys.length, plan.recordCount);
     assert.equal(sha256(raw), plan.lockSha256);
+    // Line spans run key line through closing line: recordLines sums the committed groups' spans, largestRecord is the widest single record's.
+    assert.equal(plan.recordLines, expected.reduce((n, g) => n + g.lines, 0));
+    assert.equal(plan.largestRecord, Math.max(...raw.match(/\n {4}".+": \{[\s\S]*?\n {4}\},?/g)!.map((record) => record.split('\n').length - 1)));
   } else {
     assert.ok(!keys.includes(next.start), `next prefix ${next.prefix} already present`);
   }

@@ -37,7 +37,7 @@ test('clean nested install resolves the three runtime imports, with H2 peer shap
     assert.ok(resolveFromHere('pg').startsWith('file://'));
     const installed = (name: string): Installed =>
       JSON.parse(readFileSync(join(dir, 'node_modules', name, 'package.json'), 'utf8'));
-    assert.equal(installed('@sentropic/cluster-mesh').version, '0.28.4');
+    assert.equal(installed('@sentropic/cluster-mesh').version, '0.30.0');
     assert.equal(installed('@sentropic/comments').version, '0.4.0');
     assert.equal(installed('pg').version, '8.23.1');
     assert.ok(!existsSync(join(dir, 'node_modules/@sentropic/design-system-svelte')));
@@ -48,8 +48,8 @@ test('clean nested install resolves the three runtime imports, with H2 peer shap
     assert.ok(sdkJose && satisfiesCaret(sdkJose, (JSON.parse(readFileSync(nestedJose, 'utf8')) as Installed).version));
     const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8')) as { packages: Record<string, LockEntry> };
     assert.ok(!Object.keys(lock.packages).some((k) => k.includes('design-system')));
-    assert.equal(lock.packages['node_modules/jose']?.peer, true);
-    assert.equal(lock.packages['node_modules/jose']?.optional, true);
+    // 0.30.0 keeps the optional jose peer but the reified tree drops its record.
+    assert.equal(lock.packages['node_modules/jose'], undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

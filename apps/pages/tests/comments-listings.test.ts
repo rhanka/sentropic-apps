@@ -228,7 +228,11 @@ test('W-LST-1 listings through the mount confine to the URL page', { skip: !proc
   assert.equal(p2.nextCursor, null);
   const ownComments = await call(`${mount}/threads/${threadId}/comments`, { headers });
   assert.equal(ownComments.status, 200, ownComments.body);
-  assert.deepEqual((JSON.parse(ownComments.body) as { records: Array<{ body: { text: string } }> }).records.map((r) => r.body.text), ['own-comment']);
+  const ownListing = JSON.parse(ownComments.body) as { records: Array<{ body: { text: string } }>; states?: unknown[] };
+  assert.deepEqual(ownListing.records.map((r) => r.body.text), ['own-comment']);
+  assert.ok(Array.isArray(ownListing.states) && ownListing.states.length === ownListing.records.length);
+  const refused = await call(`${mount}/threads/${threadId}/comments?limit=1&cursor=comments-chain-v1:${'0'.repeat(64)}`, { headers });
+  assert.ok(refused.status === 400 && (JSON.parse(refused.body) as { code: string }).code === 'invalid-request', refused.body);
   const siblingComments = await call(`${mount}/threads/${siblingThreadId}/comments`, { headers });
   assert.equal(siblingComments.status, 403, siblingComments.body);
   assert.ok(!siblingComments.body.includes('sibling-secret-body'));
@@ -242,4 +246,53 @@ test('W-LST-1 listings through the mount confine to the URL page', { skip: !proc
   assert.equal((await call(`${mount}/annotations/${artifactId}${query(resource)}`, { headers })).status, 400);
   assert.equal((await call(`${mount}/threads/${threadId}?limit=1&cursor=c`, { headers })).status, 400);
   assert.equal((await call(`${mount}/threads/${threadId}/revisions${query(resource)}`, { headers })).status, 400);
+});
+
+// cluster-mesh 0.30 shapes: chronological listing, aligned states, refused pre-0.30 cursors.
+const w030 = () => {
+  const resource = { scope, namespace: 'artifacts', kind: 'artifact', id: id(1) };
+  const anchor = (surfaceKey: string) => ({
+    anchor: { kind: 'ui', resource, source: { variant: 'observed', sourceVersion: id(9), evidence: 'reader-consent' }, surfaceKey, renderVersion: id(9) },
+    frame: { width: 800, height: 600, digest: 'd' }, shape: { kind: 'box', x: 0, y: 0, width: 1, height: 1 }, shapeId: 'pick',
+  });
+  return {
+    resource,
+    annotation: head('annotation-revision', { annotationId: id(3), secondary: [], visualAnchors: [anchor('s3')] }) as unknown as CommentsHead,
+    thread: head('thread-structure-revision', { threadId: id(3), annotationId: id(3) }) as unknown as CommentsHead,
+    comment: (n: number, extra: Record<string, unknown> = {}) =>
+      head('comment-revision', { threadId: id(3), commentId: id(n), body: { text: `c${n}`, codec: {} }, ...extra }) as unknown as CommentsHead,
+  };
+};
+
+// Realistic cursors: pre-0.30 pages by the raw chain key (`comments-chain-v1:<sha256hex>`), 0.30 by base64url {v:1, createdAt, commentId}.
+const chainCursor = (n: number) => `comments-chain-v1:${n.toString(16).padStart(64, '0')}`;
+const v030Cursor = Buffer.from(JSON.stringify({ v: 1, createdAt: 1, commentId: id(2) }), 'utf8').toString('base64url');
+
+test('W-030 400s outside the single restart attempt propagate immediately, the HTTP error unchanged', async () => {
+  const { resource, annotation, thread, comment } = w030();
+  const ctx = { scope, pageId: resource.id, releaseId: id(9) };
+  const l1 = { records: [annotation, thread], nextCursor: null };
+  const page1 = { records: [comment(4)], nextCursor: chainCursor(2) };
+  const baulk = (status: number, code: string) => Object.assign(new Error('baulk'), { status, code });
+  const refused = baulk(400, 'invalid-request');
+  // Mixed-version fleet: the refused page-2 read hits a 0.30 node, any retry an old one. One sub-case
+  // per refusal shape, keyed by the failing read signature: page 1 carries no cursor, a 0.30 cursor is
+  // not pre-0.30, by-resource never restarts, and a second refusal after the one restart rethrows the
+  // reader error itself.
+  const modern = `by-thread:${v030Cursor}`;
+  const thread2 = `by-thread:${chainCursor(2)}`;
+  const chain1 = `by-resource:${chainCursor(1)}`;
+  for (const [script, expected] of [
+    [{ 'by-resource:': l1, 'by-thread:': refused }, ['by-resource:', 'by-thread:']],
+    [{ 'by-resource:': l1, 'by-thread:': { records: [comment(4)], nextCursor: v030Cursor }, [modern]: refused }, ['by-resource:', 'by-thread:', modern]],
+    [{ 'by-resource:': { records: [annotation, thread], nextCursor: chainCursor(1) }, [chain1]: refused }, ['by-resource:', chain1]],
+    [{ 'by-resource:': l1, 'by-thread:': page1, [thread2]: refused }, ['by-resource:', 'by-thread:', thread2, 'by-thread:', thread2]],
+  ] as Array<[Record<string, { records: readonly CommentsHead[]; nextCursor: string | null } | Error>, string[]]>) {
+    const reads: string[] = [];
+    await assert.rejects(fetchThreads(async (list: { kind: string }, cursor: string | null) => {
+      const key = `${list.kind}:${cursor ?? ''}`; reads.push(key);
+      const step = script[key]; if (step instanceof Error) throw step; return step;
+    }, ctx), (error: unknown) => error === script[expected.at(-1)!]);
+    assert.deepEqual(reads, expected);
+  }
 });
