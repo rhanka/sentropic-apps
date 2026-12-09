@@ -289,6 +289,10 @@ async function openCommentsProbe(t: TestContext, options: {
   byResourceFailures?: readonly { call: number; status?: number }[];
   // Hold the lifecycle POST answer until releaseLifecyclePost() runs (write in flight on a release switch).
   holdLifecyclePosts?: boolean;
+  // Fail the lifecycle POST with this status (write failure path).
+  lifecyclePostStatus?: number;
+  // Hold these 1-based context calls until releaseContextCall() runs (disposal with a pending context).
+  holdContextCalls?: readonly number[];
   clock?: boolean; // install the page clock before load (fast-forward the renewal)
 }) {
   const browser = await chromium.launch(await browserOptions(t));
@@ -296,9 +300,13 @@ async function openCommentsProbe(t: TestContext, options: {
   const page = await browser.newPage(options.viewport ? { viewport: options.viewport } : {});
   if (options.viewport) await page.setViewportSize(options.viewport);
   page.setDefaultTimeout(8000);
+  page.on('pageerror', (error) => pageErrors.push(String(error)));
   const shell = createShell(site, rawBase, 'v0');
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
   const commentsEnabled = options.commentsEnabled ?? true;
+  const pageErrors: string[] = [];
+  let contextCalls = 0;
+  const heldContextCalls: Array<() => void> = [];
   let byResourceCalls = 0;
   const heldByResourceCalls: Array<() => void> = [];
   const heldLifecyclePosts: Array<() => void> = [];
@@ -321,6 +329,8 @@ async function openCommentsProbe(t: TestContext, options: {
     const request = route.request();
     const { origin, pathname } = new URL(request.url());
     if (pathname.endsWith('/context') && pathname.startsWith('/api/comments/')) {
+      const call = contextCalls += 1;
+      if (options.holdContextCalls?.includes(call)) await new Promise<void>((resolve) => heldContextCalls.push(resolve));
       if (options.contextFails) {
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
@@ -364,6 +374,7 @@ async function openCommentsProbe(t: TestContext, options: {
       const threadId = pathname.split('/threads/')[1]?.split('/lifecycle')[0] ?? '';
       closedByThread.set(threadId, (request.postDataJSON() as { action?: string } | null)?.action !== 'restore');
       if (options.holdLifecyclePosts) await new Promise<void>((resolve) => heldLifecyclePosts.push(resolve));
+      if (options.lifecyclePostStatus) return route.fulfill({ status: options.lifecyclePostStatus, json: { code: 'boom' } });
       return route.fulfill({ json: { hash: 'lh9' } });
     }
     if (pathname.endsWith('/labels')) return route.fulfill({ json: { camille: 'Camille' } });
@@ -398,10 +409,11 @@ async function openCommentsProbe(t: TestContext, options: {
   if (options.clock) await page.clock.install();
   await page.goto(`${site}/p/${id}`);
   return {
-    page, byResourceCalls: () => byResourceCalls,
+    page, byResourceCalls: () => byResourceCalls, contextCalls: () => contextCalls, pageErrors: () => pageErrors,
     relistDemands: () => page.evaluate(() => (globalThis as { __readerRelistDemands?: { count: number } }).__readerRelistDemands?.count ?? -1),
     releaseByResourceCall: () => heldByResourceCalls.splice(0).forEach((release) => release()),
     releaseLifecyclePost: () => heldLifecyclePosts.splice(0).forEach((release) => release()),
+    releaseContextCall: () => heldContextCalls.splice(0).forEach((release) => release()),
     changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; },
   };
 }
@@ -529,6 +541,66 @@ test('a relist queued in session A does not run in session B', { timeout: 120_00
   await drainApp(page);
   assert.equal(byResourceCalls(), 3); // the queued relist did not run against B
   assert.equal(await relistDemands(), 4); // A initial + two writes + B initial — the queued relist added none
+});
+
+// Disposal with a pending context response: unmounting the reader while the
+// context answer is held must leave no live pipeline — releasing the gate
+// afterwards issues no listing and raises no page error.
+test('disposing the reader while the context response is pending issues no listing afterwards', { timeout: 60_000 }, async (t) => {
+  const { page, contextCalls, byResourceCalls, releaseContextCall, pageErrors } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', holdContextCalls: [1] });
+  await until(() => contextCalls() >= 1);
+  await page.goto(site); // unmount the Reader while the context answer is held
+  releaseContextCall();
+  await drainApp(page); // any (buggy) continuation of the old component would run here
+  assert.equal(contextCalls(), 1);
+  assert.equal(byResourceCalls(), 0); // no client opened, no listing issued
+  assert.deepEqual(pageErrors(), []);
+});
+
+// Disposal with a pending listing: the held listing settling into the disposed
+// component writes nothing, relists nothing and errors nowhere.
+test('disposing the reader while a listing is pending writes nothing and errors nowhere', { timeout: 60_000 }, async (t) => {
+  const { page, byResourceCalls, releaseByResourceCall, pageErrors } = await openHeaderProbe(t, { lifecycle: 'open', openThreads: 2, holdByResourceCalls: [1] });
+  await until(() => byResourceCalls() >= 1);
+  await page.goto(site); // unmount while the first listing is held
+  releaseByResourceCall();
+  await drainApp(page);
+  assert.equal(byResourceCalls(), 1); // no relist, no further listing
+  assert.deepEqual(pageErrors(), []);
+});
+
+// Write-completion contract: the callback settles on the WRITE itself. On success
+// the same action can be submitted again while the relist is still held (both
+// relists queue into exactly one run); on failure the callback rejects, the inline
+// error shows, no top Alert appears and no relist is issued.
+test('the write callback settles on the write itself, on success and on failure', { timeout: 120_000 }, async (t) => {
+  const ok = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, holdByResourceCalls: [2] });
+  assert.equal(await waitForLabel(ok.button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await ok.button.click();
+  await ok.page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await ok.page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  const reopen = ok.page.getByRole('button', { name: 'Reopen', exact: true }).first();
+  await reopen.click();
+  await until(() => ok.byResourceCalls() >= 2); // the post-write relist (call 2) is held by the gate
+  await reopen.click(); // the same action again, before refreshed state arrived
+  await until(() => ok.byResourceCalls() >= 2);
+  await waitForDemands(ok.page, 3); // both writes demanded a relist
+  assert.equal(ok.byResourceCalls(), 2); // both relists queued behind held call 2, none started
+  ok.releaseByResourceCall();
+  await until(() => ok.byResourceCalls() >= 3);
+  assert.equal(ok.byResourceCalls(), 3); // the queued relist ran exactly once for both writes
+  assert.equal(await waitForLabel(ok.button, 'Commentaires, 1 fil ouvert', 20_000), 'Commentaires, 1 fil ouvert');
+
+  const failing = await openHeaderProbe(t, { lifecycle: 'open', openThreads: 1, lifecyclePostStatus: 500 });
+  assert.equal(await waitForLabel(failing.button, 'Commentaires, 1 fil ouvert'), 'Commentaires, 1 fil ouvert');
+  await failing.button.click();
+  await failing.page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await failing.page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  await failing.page.getByRole('button', { name: 'Resolve', exact: true }).first().click();
+  await failing.page.getByText('La résolution a échoué.').waitFor({ timeout: 15_000 }); // inline error from the rejected callback
+  await drainApp(failing.page);
+  assert.equal(await failing.page.locator('.reader-error').count(), 0); // a write failure never raises the top Alert
+  assert.equal(failing.byResourceCalls(), 1); // no relist after a failed write
 });
 
 test('the composer on a block without data-anchor-id shows a human label, never a CSS selector', { timeout: 60_000 }, async (t) => {

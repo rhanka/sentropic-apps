@@ -132,3 +132,24 @@ test('an invalid or looping lifecycle cursor is a payload error', async () => {
   await assert.rejects(openReaderComments('p1', 'r1', context).list(), isPayload);
   assert.equal(lifecycleCalls, 2); // the repeated cursor is rejected, not silently swallowed
 });
+
+// A non-object labels body keeps the last good names instead of relabelling every
+// author (and never throws: the listing still succeeds).
+test('a non-object labels body keeps the last good names', async () => {
+  const serve = (labelsBody: unknown) => stubFetch((url) => {
+    if (url.includes('by-resource')) return jsonResponse({ records: [
+      { kind: 'annotation-revision', annotationId: 'a1', secondary: [], visualAnchors: [{ anchor: { kind: 'ui', resource: context.resource, surfaceKey: 'sk1' } }], hash: 'ah1' },
+      { kind: 'thread-structure-revision', threadId: 'th1', annotationId: 'a1', hash: 'sh1' }], nextCursor: null });
+    if (url.includes('/comments?')) return jsonResponse({ records: [{ kind: 'comment-revision', commentId: 'c1', threadId: 'th1', parentCommentId: null, body: { text: 'hi' }, provenance: { registration: { principal: 'camille', registeredAt: 1 } }, hash: 'ch1' }], nextCursor: null });
+    if (url.includes('/lifecycle?')) return jsonResponse({ records: [], nextCursor: null });
+    if (url.includes('/labels?')) return jsonResponse(labelsBody);
+    return jsonResponse({});
+  });
+  const client = openReaderComments('p1', 'r1', context);
+  globalThis.fetch = serve({ camille: 'Camille' });
+  const first = await client.list();
+  assert.match(JSON.stringify(first[0]?.authorship ?? {}), /Camille/);
+  globalThis.fetch = serve([42]); // valid JSON, not an object: cache kept, no throw
+  const second = await client.list();
+  assert.match(JSON.stringify(second[0]?.authorship ?? {}), /Camille/);
+});
