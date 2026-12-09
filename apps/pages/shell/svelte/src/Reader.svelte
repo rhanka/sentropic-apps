@@ -38,6 +38,13 @@
   // Generation guard so a list() still in flight across resetReview() cannot
   // repopulate the previous release's threads (PR #53 MINOR 4).
   let reviewGeneration = 0;
+  // Single-flight listing, owned per frame session (its `close`): a stalled
+  // listing of release A never blocks release B's first listing, and a queued
+  // relist dies with its session (flight deleted on reset, map cleared on unmount).
+  type ListingFlight = { inFlight: Promise<void> | undefined; queued: boolean; waiters: (() => void)[] };
+  const listingFlights = new Map<() => void, ListingFlight>();
+  const relistDemands = { count: 0 }; // read-only test seam: demands accepted by the coordinator
+  if (typeof window !== 'undefined') (window as unknown as { __readerRelistDemands?: { count: number } }).__readerRelistDemands = relistDemands;
   // First-listing gate for review mode: the layer judges attachment against
   // the agent the moment it renders in review mode, so entering review before
   // the frame is bound (or before the first listing settled) misjudges every
@@ -130,6 +137,7 @@
       disposed = true;
       stopReview?.();
       agentPresence.reset();
+      listingFlights.clear();
       clearTimeout(renewal);
       window.removeEventListener('message', onMessage);
     };
@@ -189,7 +197,9 @@
   }
 
   function resetReview() {
+    const previous = stopReview;
     stopReview?.();
+    if (previous) listingFlights.delete(previous); // a queued relist dies with its session
     stopReview = undefined;
     anchorSource = null;
     reviewAccess = undefined;
@@ -206,25 +216,48 @@
     agentPresence.reset();
   }
 
-  async function reloadComments() {
+  // One listing in flight per frame session; a superseded session's result is
+  // dropped, not written. A queued relist waits for its own run before the
+  // returned promise resolves.
+  function reloadComments(close: () => void): Promise<void> {
+    if (disposed || stopReview !== close) return Promise.resolve();
     const client = commentsClient;
-    if (!client || disposed) return;
-    const generation = reviewGeneration;
-    try {
-      const rows = await client.list();
-      if (!disposed && generation === reviewGeneration) {
-        comments = rows;
-        commentsFailed = false;
-      }
-    } catch (cause) {
-      if (!disposed && generation === reviewGeneration) {
-        commentError = commentsLoadError(cause);
-        commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
-        commentsFailed = true;
-      }
-    } finally {
-      if (!disposed && generation === reviewGeneration) commentsSettled = true;
+    if (!client) return Promise.resolve();
+    relistDemands.count += 1; // the demand is recorded here: started now, queued below
+    let flight = listingFlights.get(close);
+    if (!flight) { flight = { inFlight: undefined, queued: false, waiters: [] }; listingFlights.set(close, flight); }
+    if (flight.inFlight) {
+      flight.queued = true;
+      return new Promise<void>((resolve) => { flight.waiters.push(resolve); });
     }
+    const run = async () => {
+      try {
+        const rows = await client.list();
+        if (!disposed && stopReview === close) {
+          comments = rows;
+          commentError = ''; commentErrorSignIn = false;
+          commentsFailed = false;
+        }
+      } catch (cause) {
+        if (!disposed && stopReview === close) {
+          commentError = commentsLoadError(cause);
+          commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
+          commentsFailed = true;
+        }
+      } finally {
+        if (!disposed && stopReview === close) commentsSettled = true;
+      }
+    };
+    const listing = run();
+    flight.inFlight = listing.finally(() => {
+      flight.inFlight = undefined;
+      const queued = flight.queued;
+      const waiters = flight.waiters.splice(0);
+      flight.queued = false;
+      const next = queued && !disposed && stopReview === close ? reloadComments(close) : Promise.resolve();
+      for (const waiter of waiters) void next.then(waiter, waiter);
+    });
+    return listing;
   }
 
   function commentsLoadError(cause: unknown): string {
@@ -278,6 +311,8 @@
   // (R2-N1). A failed relist after a successful write only records the
   // listing error: the write itself must not read as failed.
   async function writeComment(run: () => Promise<void>, kind: 'post' | 'resolve' | 'reopen' = 'post') {
+    // Session capture: the post-write relist runs only if the frame session that started the write is still current.
+    const close = stopReview;
     commentError = '';
     commentErrorSignIn = false;
     try {
@@ -285,7 +320,10 @@
     } catch (cause) {
       throw new Error(commentsWriteError(cause, kind));
     }
-    await reloadComments();
+    if (disposed || !close || stopReview !== close) return; // a stale write never relists against the current session
+    // Not awaited: the DS callback contract depends only on the write itself;
+    // the relist updates `comments` reactively through $state.
+    void reloadComments(close);
   }
 
   // Without a comments client the callbacks below are unreachable (they are
@@ -363,7 +401,7 @@
       if (stopReview === close && context.releaseId === access.releaseId) {
         reviewAccess = { principal: context.principal, canComment: context.canComment, lifecycle: context.lifecycle === true };
         commentsClient = openReaderComments(id, access.releaseId, context);
-        void reloadComments();
+        void reloadComments(close);
       } else if (stopReview === close) {
         // The context names another release, so no client will ever list;
         // the header settles on the plain name, not on loading forever.
