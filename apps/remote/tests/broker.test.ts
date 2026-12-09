@@ -20,7 +20,9 @@ test('should guard upgrades, multiplex catalogue and terminals, and bind one con
   browser.credit(1);
   assert.deepEqual(browser.socket.all('cat.snapshot.part').map((record) => record.catSeq), [1]);
   assert.equal(browser.socket.last('cat.snapshot.end').catSeq, 2);
-  assert.deepEqual(browser.socket.frames.map((record) => record.s), [1, 2, 3, 4]);
+  // §2.4 step 0: `conn.state` travels first at connect, then the catalogue
+  // slice and the granted control state.
+  assert.deepEqual(browser.socket.frames.map((record) => record.s), [1, 2, 3, 4, 5]);
   const observers = [await s.browser(), await s.browser(), browser];
   const observerMappings: number[] = [];
   for (const [index, peer] of observers.entries()) {
@@ -125,10 +127,29 @@ test('should close a channel when the terminal incarnation changes and require a
   assert.equal(node.socket.all('term.open').length, 1);
   assert.equal(node.socket.all('term.in.sync').length, 0);
 
+  // MAJOR-1: the rebooted incarnation is a different terminal until the
+  // workstation publishes it — the broker captures the fresh catalogue
+  // identity at open time and the workstation must match it exactly.
+  node.receive({
+    v: 1, ch: 1, s: 1, catSeq: 1, t: 'cat.snapshot.part', nodeId: attachment.nodeId,
+    snapId: 'snapshot-2', part: 0, rows: [{
+      sid: terminal.sid, operable: true, workStatus: 'working',
+      generation: terminal.generation, incarnation,
+    }],
+  }, 300);
+  node.receive({
+    v: 1, ch: 1, s: 2, catSeq: 2, t: 'cat.snapshot.end', nodeId: attachment.nodeId,
+    snapId: 'snapshot-2', partCount: 1, totalRows: 1, truncatedRows: 0,
+  }, 180);
+
   browser.open();
   const fresh = node.socket.last('term.open');
   assert.notEqual(fresh.ch, retired);
   assert.equal(fresh.afterSeq, null);
+  // MAJOR-1: the fresh forward carries the captured catalogue identity.
+  const freshIdentity = fresh as unknown as Record<string, unknown>;
+  assert.equal(freshIdentity.generation, terminal.generation);
+  assert.equal(freshIdentity.incarnation, incarnation);
   opened(fresh.ch);
   assert.equal(browser.socket.last('term.opened').incarnation, incarnation);
   assert.deepEqual(browser.socket.all('err'), []);
@@ -257,7 +278,10 @@ test('should refuse step-up-required while preserving observe and keeping teleme
   for (const sink of [s.logs, s.metrics, s.audit]) {
     assert.ok(sink.length);
     const serialized = JSON.stringify(sink);
-    for (const needle of [output, typed, b64(output), b64(typed), address, forwarded, 'asn', 'country', 'AS64500', 'ZZ']) {
+    // The network-metadata needles are quoted so a random base64url
+    // connection/challenge identifier cannot collide by substring (`asn`
+    // and `ZZ` are short enough to appear inside those ids).
+    for (const needle of [output, typed, b64(output), b64(typed), address, forwarded, '"asn"', '"country"', '"AS64500"', '"ZZ"']) {
       assert.equal(serialized.includes(needle), false, needle);
     }
   }
@@ -310,4 +334,70 @@ test('should stop admission and input, release leases, and close both hops by th
   await drained;
   assert.equal(node.socket.closed, 'draining');
   assert.equal(browser.socket.closed, 'draining');
+});
+
+test('r4 §2.4 step 0 conn.state wire shape and §4.3.4 shareRevision on every forwarded session op', { timeout }, async (t) => {
+  const s = scenario(t);
+  const node = s.node();
+  const publish = (snapId: string, catSeq: number, shareRevision: string) => {
+    node.receive({
+      v: 1, ch: 1, s: catSeq, catSeq, t: 'cat.snapshot.part', nodeId: attachment.nodeId,
+      snapId, part: 0, rows: [{
+        sid: terminal.sid, operable: true, workStatus: 'working',
+        generation: terminal.generation, incarnation: terminal.incarnation, shareRevision,
+      }],
+    }, 300);
+    node.receive({
+      v: 1, ch: 1, s: catSeq + 1, catSeq: catSeq + 1, t: 'cat.snapshot.end', nodeId: attachment.nodeId,
+      snapId, partCount: 1, totalRows: 1, truncatedRows: 0,
+    }, 180);
+  };
+  const browser = await s.browser();
+  publish('s1', 1, 'rev-1');
+
+  // §2.4 step 0: conn.state travels first at connect with the complete r4 shape.
+  const connState = browser.socket.frames[0];
+  assert.equal(connState.t, 'conn.state');
+  assert.equal(connState.mode, 'full');
+  assert.equal(connState.control, 'active');
+  assert.deepEqual(connState.latches, []);
+  assert.equal(connState.controlGrant, false);
+  assert.equal(connState.persisted, true);
+  assert.ok(connState.stateGeneration === null || typeof connState.stateGeneration === 'string',
+    'stateGeneration is a decimal string or null, never a JSON number');
+  assert.equal(connState.brokerFencePending, false);
+  assert.equal(connState.recoveryAvailable, false);
+
+  browser.open();
+  const ch = node.socket.last('term.open').ch;
+  node.opened(ch);
+  browser.acquire();
+  node.receive({ t: 'term.ctl.state', ch, ...terminal, state: 'granted', epoch: 7 });
+  assert.equal(browser.socket.last('term.ctl.state').state, 'granted');
+  assert.equal(node.socket.last('term.ctl').shareRevision, 'rev-1',
+    'the forwarded acquire carries the captured current share revision');
+  browser.type(7, 1);
+  assert.equal(node.socket.last('term.in').shareRevision, 'rev-1',
+    'the forwarded input carries the captured current share revision');
+
+  // Off/on of the same incarnation publishes a FRESH share revision (never reused).
+  publish('s2', 3, 'rev-2');
+  // The old channel identity (rev-1) is stale now: mutation is refused `excluded`, zero bytes forwarded.
+  browser.type(7, 2);
+  assert.equal(browser.socket.last('term.in.ack').reason, 'excluded');
+  assert.equal(node.socket.all('term.in').length, 1, 'no frame with the stale share revision reaches the trunk');
+
+  // A fresh open re-captures the current revision and forwards again.
+  browser.open(3);
+  const ch2 = node.socket.last('term.open').ch;
+  node.opened(ch2);
+  browser.acquire(3);
+  node.receive({ t: 'term.ctl.state', ch: ch2, ...terminal, state: 'granted', epoch: 8 });
+  assert.equal(browser.socket.last('term.ctl.state').state, 'granted');
+  assert.equal(node.socket.last('term.ctl').shareRevision, 'rev-2');
+  browser.send({
+    t: 'term.in', ch: 3, ...terminal, epoch: 8, inSeq: 1, ackThrough: 0, origin: 'user', dataB64: b64(typed),
+  });
+  assert.equal(node.socket.last('term.in').shareRevision, 'rev-2');
+  assert.equal(node.socket.all('term.in').length, 2);
 });

@@ -267,7 +267,11 @@ test('should fence mutations immediately and recover when authority and audit re
     let ran = false;
     await assert.rejects(health.runMutation(() => { ran = true; }), RemoteMutationUnavailable);
     assert.equal(ran, false);
-    assert.equal(await probe('/readyz'), 503);
+    // R3-X1: audit outages never turn /readyz 503 — the pod must stay in the
+    // Service so kill and the recovery endpoints stay reachable. A placeholder
+    // or down auth backend is a configuration problem, so it does 503.
+    assert.equal(await probe('/readyz'), name === 'authority' ? 503 : 200);
+    assert.equal(await probe('/healthz/control'), 200);
     assert.equal(await probe('/startupz'), 503);
     assert.equal(await probe('/livez'), 200);
     restore();
@@ -295,7 +299,10 @@ test('should distinguish binding and schema startup checks from database and bro
   ] as const) {
     state[key] = false;
     assert.equal(await probe('/startupz'), startupStatus);
-    assert.equal(await probe('/readyz'), 503);
+    // R3-X1: /readyz only tracks listener + configuration + not superseded;
+    // database and audit failures are control-plane health, not readiness.
+    // Only `accepting: false` (drain / superseded) turns it 503.
+    assert.equal(await probe('/readyz'), key === 'accepting' ? 503 : 200);
     await assert.rejects(health.runMutation(() => assert.fail('mutation admitted')), RemoteMutationUnavailable);
     state[key] = true;
   }

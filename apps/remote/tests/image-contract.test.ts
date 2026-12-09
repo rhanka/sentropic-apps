@@ -16,7 +16,8 @@ test('Remote image uses the pinned base and installs the lockfile as a non-root 
   assert.deepEqual(instructions.filter((line) => /^(?:COPY|ADD)\b/iu.test(line)), [
     'COPY --chown=node:node apps/remote/package.json apps/remote/package-lock.json ./',
     'COPY apps/remote/src ./src',
-  ], 'only the package inputs and app source may enter the image');
+    'COPY apps/remote/deploy/sql ./deploy/sql',
+  ], 'only the package inputs, app source and deploy SQL may enter the image');
 
   const run = instructions.filter((line) => /^RUN\b/iu.test(line));
   assert.deepEqual(run, [
@@ -28,6 +29,46 @@ test('Remote image uses the pinned base and installs the lockfile as a non-root 
 
   const shipped = readdirSync(new URL('src/', remote), { recursive: true });
   assert.ok(shipped.every((path) => !/\.mmdb(?:$|\.)/iu.test(path)), 'no MMDB may be shipped');
+});
+
+test('Remote image layout contains every repo file read at module load (BLOCKER-1)', () => {
+  const instructions = read('Dockerfile').split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+  // `COPY <src...> <dest>`: map each repo-relative source to its image-relative dest.
+  const copies = instructions
+    .filter((line) => /^COPY\b/iu.test(line))
+    .map((line) => {
+      const parts = line.split(/\s+/u).slice(1);
+      const dest = parts[parts.length - 1];
+      const sources = parts.slice(0, -1).filter((part) => !part.startsWith('--'));
+      return { dest: dest.replace(/^\.\//u, ''), sources };
+    });
+  const destOf = (source: string): string | undefined =>
+    copies.find(({ sources }) => sources.includes(source))?.dest.replace(/^\.\//u, '');
+  // `src/server/step-up.ts` reads `../../deploy/sql/step-up-schema.sql` at
+  // module load: the image must carry it at the same relative location or the
+  // entrypoint crash-loops with ENOENT before reading any configuration.
+  // Assert the destination mapping, not just the source: a COPY to a wrong
+  // destination would otherwise pass.
+  const ddl = 'apps/remote/deploy/sql/step-up-schema.sql';
+  assert.equal(destOf('apps/remote/deploy/sql'), 'deploy/sql', 'deploy SQL must land at ./deploy/sql');
+  assert.equal(destOf('apps/remote/src'), 'src', 'app source must land at ./src');
+  const imagePath = 'deploy/sql/' + ddl.split('/').pop();
+  assert.equal(imagePath, 'deploy/sql/step-up-schema.sql');
+  // From the image loader `src/server/step-up.ts`, `../../deploy/sql/…`
+  // resolves to exactly that path (up twice from `src/server/`).
+  const fromLoader = 'src/server/../../deploy/sql/step-up-schema.sql'.split('/');
+  const resolved: string[] = [];
+  for (const part of fromLoader) {
+    if (part === '..') resolved.pop();
+    else if (part !== '.') resolved.push(part);
+  }
+  assert.equal(resolved.join('/'), imagePath);
+  assert.ok(
+    (() => { try { readFileSync(new URL('../deploy/sql/step-up-schema.sql', import.meta.url), 'utf8'); return true; } catch { return false; } })(),
+    'deploy SQL must exist in the repo at the copied location',
+  );
 });
 
 test('Remote package lock agrees with the manifest and pins package integrity', () => {

@@ -28,6 +28,20 @@ export interface CatalogueRow {
   readonly terminalHost?: string;
   readonly instanceId?: string;
   readonly instanceStatus?: 'live' | 'revoked';
+  /**
+   * MONDAY.md r3 §4.3.4 — the instance identity an opt-in is bound to. A `sid`
+   * alone is not enough: `(sid, generation, incarnation)` names one process, so
+   * a restarted CLI behind the same `sid` is `stale`, never the opted-in one.
+   */
+  readonly generation?: number | string;
+  readonly incarnation?: string;
+  /**
+   * r4 §4.3.4 — the fresh opaque `shareRevision` of the current opt-in
+   * (128-bit base64url, regenerated on each successful `h2a remote on`). An old
+   * queued frame, channel or lease carrying a previous revision is never valid
+   * again for this session incarnation.
+   */
+  readonly shareRevision?: string;
 }
 
 interface CatalogueEnvelope {
@@ -112,6 +126,9 @@ function copyRow(row: CatalogueRow): CatalogueRow {
     terminalHost: row.terminalHost,
     instanceId: row.instanceId,
     instanceStatus: row.instanceStatus,
+    generation: row.generation,
+    incarnation: row.incarnation,
+    shareRevision: row.shareRevision,
   });
 }
 
