@@ -38,6 +38,27 @@ test('fetchCommentsContext: fetch rejection, real status and malformed 200 class
   await assert.rejects(fetchCommentsContext('p1', 'r1'), (c: unknown) => isPayload(c));
 });
 
+test('list(): fetch rejection is transport, real status stays HTTP, malformed 2xx is payload — never a synthetic 503', async () => {
+  globalThis.fetch = stubFetch(() => Promise.reject(new TypeError('fetch failed')));
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => c instanceof CommentsTransportError && isTransientCommentsFailure(c));
+  globalThis.fetch = stubFetch(() => jsonResponse({ code: 'x' }, 503));
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => c instanceof CommentsRequestError && statusOf(c) === 503 && isTransientCommentsFailure(c));
+  globalThis.fetch = stubFetch(() => jsonResponse('{not json'));
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => isPayload(c));
+  globalThis.fetch = stubFetch(() => jsonResponse({ records: 42, nextCursor: null }));
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => isPayload(c));
+  // Valid LST1/LST2 but a malformed lifecycle page: the former synthetic-503 path.
+  globalThis.fetch = stubFetch((url) => {
+    if (url.includes('by-resource')) return jsonResponse({ records: [
+      { kind: 'annotation-revision', annotationId: 'a1', secondary: [], visualAnchors: [{ anchor: { kind: 'ui', resource: context.resource, surfaceKey: 'sk1' } }], hash: 'ah1' },
+      { kind: 'thread-structure-revision', threadId: 'th1', annotationId: 'a1', hash: 'sh1' }], nextCursor: null });
+    if (url.includes('/comments?')) return jsonResponse({ records: [{ kind: 'comment-revision', commentId: 'c1', threadId: 'th1', parentCommentId: null, body: { text: 'hi' }, provenance: { registration: { principal: 'camille', registeredAt: 1 } }, hash: 'ch1' }], nextCursor: null });
+    if (url.includes('/lifecycle?')) return jsonResponse({ records: 42, nextCursor: null });
+    return jsonResponse({});
+  });
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => isPayload(c));
+});
+
 // Request preparation (URL encoding, JSON.stringify of the POST envelope) runs
 // outside the transport try/catch: a local error stays raw and definitive, and
 // no network request is ever issued.
@@ -76,4 +97,38 @@ test('an interrupted response body is transport, never payload', async () => {
   globalThis.fetch = stubFetch(() => interrupted);
   await assert.rejects(fetchCommentsContext('p1', 'r1'), (c: unknown) => c instanceof CommentsTransportError && isTransientCommentsFailure(c));
   await assert.rejects(openReaderComments('p1', 'r1', context).list(), (c: unknown) => c instanceof CommentsTransportError && isTransientCommentsFailure(c));
+});
+
+test('fetchCommentsContext validates the envelope before accepting it', async () => {
+  globalThis.fetch = stubFetch(() => jsonResponse(null));
+  await assert.rejects(fetchCommentsContext('p1', 'r1'), isPayload);
+  globalThis.fetch = stubFetch(() => jsonResponse({ releaseId: 'r1', principal: 'u1' }));
+  await assert.rejects(fetchCommentsContext('p1', 'r1'), isPayload);
+  globalThis.fetch = stubFetch(() => jsonResponse({ ...context, scope: { tenantId: 1, workspaceId: 'w1' } }));
+  await assert.rejects(fetchCommentsContext('p1', 'r1'), isPayload);
+  globalThis.fetch = stubFetch(() => jsonResponse({ ...context, lifecycle: 'yes' }));
+  await assert.rejects(fetchCommentsContext('p1', 'r1'), isPayload);
+  globalThis.fetch = stubFetch(() => jsonResponse(context));
+  assert.deepEqual(await fetchCommentsContext('p1', 'r1'), context);
+});
+
+// An invalid (or endlessly repeating) lifecycle pagination cursor is a payload
+// error, never a silent stop that could report a closed thread as open.
+test('an invalid or looping lifecycle cursor is a payload error', async () => {
+  const serve = (lifecycleBody: () => unknown) => stubFetch((url) => {
+    if (url.includes('by-resource')) return jsonResponse({ records: [
+      { kind: 'annotation-revision', annotationId: 'a1', secondary: [], visualAnchors: [{ anchor: { kind: 'ui', resource: context.resource, surfaceKey: 'sk1' } }], hash: 'ah1' },
+      { kind: 'thread-structure-revision', threadId: 'th1', annotationId: 'a1', hash: 'sh1' }], nextCursor: null });
+    if (url.includes('/comments?')) return jsonResponse({ records: [{ kind: 'comment-revision', commentId: 'c1', threadId: 'th1', parentCommentId: null, body: { text: 'hi' }, provenance: { registration: { principal: 'camille', registeredAt: 1 } }, hash: 'ch1' }], nextCursor: null });
+    if (url.includes('/lifecycle?')) return jsonResponse(lifecycleBody());
+    return jsonResponse({});
+  });
+  for (const bad of [42, '', undefined, true]) {
+    globalThis.fetch = serve(() => ({ records: [], nextCursor: bad }));
+    await assert.rejects(openReaderComments('p1', 'r1', context).list(), isPayload, `cursor ${String(bad)}`);
+  }
+  let lifecycleCalls = 0;
+  globalThis.fetch = serve(() => { lifecycleCalls += 1; return { records: [], nextCursor: 'c1' }; });
+  await assert.rejects(openReaderComments('p1', 'r1', context).list(), isPayload);
+  assert.equal(lifecycleCalls, 2); // the repeated cursor is rejected, not silently swallowed
 });
