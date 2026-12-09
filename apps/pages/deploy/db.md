@@ -1,9 +1,10 @@
 # Pages preprod database
 
 PostgreSQL for the canonical comments module on the Pages v0 server (CP-ACCEL, hazard H1).
-Preprod only. In prod, Pages is `pages-static`, with no database.
+Preprod only. In prod, Pages is `pages-static`, with no database environment variable.
 
-Measured state on 09/12 (read-only `kubectl` in `sentropic-preprod`):
+Measured state on 09/12 (read-only `kubectl` read of the `deploy/pages`
+environment and its Secret reference, in `sentropic-preprod`):
 `deploy/pages` reads `DATABASE_URL` and `PAGES_SESSION_DATABASE_URL` from
 Secret `pages-pg-rehearsal`. That Secret points to
 `postgres.sentropic-preprod.svc:5432`, database `pages_rehearsal`: the shared
@@ -24,41 +25,42 @@ In use by Pages preprod:
   Owner: unknown. Image, PVC and storage class of the shared instance: unknown
   in this repo, not restated here.
 
-Leftover, to remove:
+Not referenced by Pages preprod (measured 09/12):
 
-- `StatefulSet/pages-postgres` still exists, but no Pages variable references
-  it. It is a rehearsal leftover, out of the M0 plan. Mark it for removal:
-  removing it requires no change to the data served by Pages, because Pages
-  preprod uses `pages_rehearsal` on the shared StatefulSet `postgres` above.
-  Do not point Pages back at `pages-postgres` as part of that removal.
+- `StatefulSet/pages-postgres` still exists, but no `deploy/pages` variable
+  references it. Removal eligibility of `pages-postgres`: unknown.
 
-Stale repo references (report only, manifests unchanged by this document):
+Repo manifest references to `pages-postgres` (report only, manifests
+unchanged by this document):
 
-- `apps/pages/deploy/k8s/db/preprod` still defines `pages-postgres`
-  (StatefulSet, Service, NetworkPolicy `pages-postgres-from-pages`, and a
-  `pages-postgres-auth` secretRef in the StatefulSet).
-- `apps/pages/deploy/k8s/overlays/preprod/egress.yaml` still allows egress to
-  `app.kubernetes.io/name: pages-postgres` on 5432, alongside the shared
-  `postgres` selector. Its comment already says to drop `pages-postgres`
-  when it is retired after the cutover.
+- `apps/pages/deploy/k8s/db/preprod/statefulset.yaml:4` names the
+  StatefulSet `pages-postgres`; `statefulset.yaml:28` has a `secretRef` to
+  `pages-postgres-auth`.
+- `apps/pages/deploy/k8s/db/preprod/service.yaml:4` names the Service
+  `pages-postgres`.
+- `apps/pages/deploy/k8s/db/preprod/network-policy.yaml:4` names the
+  NetworkPolicy `pages-postgres-from-pages`.
+- `apps/pages/deploy/k8s/overlays/preprod/egress.yaml:35` allows egress to
+  the `app.kubernetes.io/name: pages-postgres` selector, alongside the
+  shared `postgres` selector at `egress.yaml:36-39`, on port 5432 at
+  `egress.yaml:40-42`. The comment at `egress.yaml:31` says to drop
+  `pages-postgres` when it is retired after the cutover.
 
 ## Credentials
 
-The previous per-Pages secrets `pages-postgres-auth` and `pages-db`, and the
-`.env` names `PAGES_PREPROD_DB_USER`, `PAGES_PREPROD_DB_PASSWORD`,
-`PAGES_PREPROD_DB_NAME` and `PAGES_PREPROD_DB_ROTATED_AT`, described the
-leftover `pages-postgres`. They are not the preprod credentials in use:
-Pages preprod now reads `pages-pg-rehearsal`, pointing at `pages_rehearsal`
-on the shared instance.
+The previous documentation named the per-Pages secrets
+`pages-postgres-auth` and `pages-db`, and the `.env` names
+`PAGES_PREPROD_DB_USER`, `PAGES_PREPROD_DB_PASSWORD`, `PAGES_PREPROD_DB_NAME`
+and `PAGES_PREPROD_DB_ROTATED_AT`. Their association with the surviving
+StatefulSet `pages-postgres` is unverified. Pages preprod instead reads
+`pages-pg-rehearsal` (measured 09/12), pointing at `pages_rehearsal` on the
+shared instance.
 
 Credential values, the exact role name inside `pages-pg-rehearsal`, and the
-rotation procedure for the shared instance are unknown in this repo.
-Never print or log credential values. Rotation of the shared instance is
-with its managing bootstrap Job; the procedure here is unknown, so do not
-apply the former `pages-postgres-0` rotation steps to `postgres-0`.
+rotation procedure and responsibility for the shared instance are unknown
+in this repo. Never print or log credential values.
 
-Recovery check (any operator, human or agent): `kubectl -n sentropic-preprod exec postgres-0 -- pg_isready`,
-then a connection from a Pages pod with `DATABASE_URL` (`select 1`) must succeed.
+Recovery procedure: unknown.
 
 ## Runtime grant contract (comments self-heal)
 
@@ -111,8 +113,6 @@ Notes for operators:
 
 ## Backups
 
-No backup design for `pages_rehearsal` on the shared instance is documented in
-this repo: owner and policy unknown. The leftover `pages-postgres` is not the
-database Pages preprod serves from, so do not rely on it as a backup.
-A production database will need its own backup design (owner rule: backups are operated by the tenant).
-Prod Pages (`pages-static`) has no database.
+Backup policy and ownership for `pages_rehearsal` on the shared instance:
+unknown. Backup policy and ownership for a production database: unknown.
+Prod Pages (`pages-static`) has no database environment variable.
