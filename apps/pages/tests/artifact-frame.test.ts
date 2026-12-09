@@ -293,6 +293,11 @@ async function openCommentsProbe(t: TestContext, options: {
   lifecyclePostStatus?: number;
   // Hold these 1-based context calls until releaseContextCall() runs (disposal with a pending context).
   holdContextCalls?: readonly number[];
+  contextFailsFirst?: number;
+  contextFailsStatus?: number;
+  byResourceInvalidJsonOnCall?: number;
+  // Serve a comment record without body: a raw TypeError inside list(), after the by-resource request.
+  commentsRecordMalformed?: boolean;
   clock?: boolean; // install the page clock before load (fast-forward the renewal)
 }) {
   const browser = await chromium.launch(await browserOptions(t));
@@ -305,7 +310,7 @@ async function openCommentsProbe(t: TestContext, options: {
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
   const commentsEnabled = options.commentsEnabled ?? true;
   const pageErrors: string[] = [];
-  let contextCalls = 0;
+  let contextCalls = 0, contextFailsLeft = options.contextFailsFirst ?? 0;
   const heldContextCalls: Array<() => void> = [];
   let byResourceCalls = 0;
   const heldByResourceCalls: Array<() => void> = [];
@@ -331,8 +336,8 @@ async function openCommentsProbe(t: TestContext, options: {
     if (pathname.endsWith('/context') && pathname.startsWith('/api/comments/')) {
       const call = contextCalls += 1;
       if (options.holdContextCalls?.includes(call)) await new Promise<void>((resolve) => heldContextCalls.push(resolve));
-      if (options.contextFails) {
-        return route.fulfill({ status: 503, json: { code: 'unavailable' } });
+      if (options.contextFails || contextFailsLeft-- > 0) {
+        return route.fulfill({ status: options.contextFailsStatus ?? 503, json: { code: 'unavailable' } });
       }
       const contextRelease = options.releaseMismatch ? 'b0000000-0000-4000-8000-000000000002' : releaseId;
       return route.fulfill({ json: {
@@ -347,6 +352,7 @@ async function openCommentsProbe(t: TestContext, options: {
       const planned = options.byResourceFailures?.find((failure) => failure.call === call);
       if (options.holdByResourceCalls?.includes(call)) await new Promise<void>((resolve) => heldByResourceCalls.push(resolve));
       if (options.byResourceFails || planned) return route.fulfill({ status: planned?.status ?? 503, json: { code: 'unavailable' } });
+      if (options.byResourceInvalidJsonOnCall === call) return route.fulfill({ status: 200, contentType: 'application/json', body: '{not json' });
       if (options.delayThreadsByResourceMs) {
         await new Promise((resolve) => setTimeout(resolve, options.delayThreadsByResourceMs));
       }
@@ -361,7 +367,8 @@ async function openCommentsProbe(t: TestContext, options: {
       const thread = threads.find((entry) => entry.threadId === requested) ?? threads[0];
       return route.fulfill({ json: { records: [
         { kind: 'comment-revision', commentId: thread.commentId, threadId: thread.threadId, parentCommentId: null,
-          body: { text: 'Great heading' }, provenance: { registration: { principal: 'camille', registeredAt: Date.now() } }, hash: 'ch1' },
+          ...(options.commentsRecordMalformed ? {} : { body: { text: 'Great heading' } }),
+          provenance: { registration: { principal: 'camille', registeredAt: Date.now() } }, hash: 'ch1' },
       ], nextCursor: null } });
     }
     if (pathname.endsWith('/lifecycle') && request.method() === 'GET') {
@@ -445,6 +452,14 @@ async function panelWrite(page: import('playwright-core').Page, card: number, ac
   if (await back.count()) await back.click();
   await page.locator('button.st-review-panel__thread-card').nth(card).click({ timeout: 15_000 });
   await Promise.all([page.getByRole('button', { name: action, exact: true }).first().click(), page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/lifecycle'))]);
+}
+// Open the panel (if needed) and perform one lifecycle write on the first thread card.
+async function openAndWrite(page: import('playwright-core').Page, button: import('playwright-core').Locator, action: 'Resolve' | 'Reopen') {
+  if (await button.getAttribute('aria-expanded') !== 'true') await button.click();
+  const back = page.getByRole('button', { name: 'All threads', exact: true });
+  if (await back.count()) await back.click();
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  await panelWrite(page, 0, action);
 }
 
 // Single-flight listing: a write-triggered relisting demanded while another listing
@@ -671,6 +686,133 @@ test('a persistent 503 is attempted exactly three times and then settles bare', 
   await page.clock.fastForward(20_000); // past any further retry slot
   assert.equal(byResourceCalls(), 3); // exhausted: no fourth listing
   assert.equal(await waitForLabel(button, 'Commentaires', 20_000), 'Commentaires'); // settled bare, not stuck on loading
+});
+
+// Retry budget (per failure episode, consumed when a timer is armed): after a recovery the
+// budget replenishes, and a cancelled retry leaves no residue — both episodes use 3 attempts.
+test('the retry budget replenishes after a recovery and a cancelled retry leaves no residue', { timeout: 180_000 }, async (t) => {
+  const exhaust = async (page: import('playwright-core').Page, calls: () => number, start: number) => { // 2 s then 8 s delays
+    await page.clock.fastForward(2_000);
+    await until(() => calls() >= start + 1);
+    await page.clock.fastForward(8_000);
+    await until(() => calls() >= start + 2);
+    await page.clock.fastForward(20_000);
+    assert.equal(calls(), start + 2); // exactly two retries: the episode got the full budget
+  };
+  // Episode 1: 503, then recovery via the armed retry (call 2 succeeds, budget reset).
+  const recovered = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, byResourceFailures: [{ call: 1 }, { call: 3 }, { call: 4 }, { call: 5 }] });
+  await until(() => recovered.byResourceCalls() >= 1);
+  await recovered.page.clock.fastForward(2_000); // the armed retry runs: call 2 succeeds
+  await until(() => recovered.byResourceCalls() >= 2);
+  assert.equal(await waitForLabel(recovered.button, 'Commentaires, 0 fil ouvert', 20_000), 'Commentaires, 0 fil ouvert');
+  await openAndWrite(recovered.page, recovered.button, 'Reopen'); // relist call 3 fails 503: a NEW episode
+  await until(() => recovered.byResourceCalls() >= 3);
+  await exhaust(recovered.page, recovered.byResourceCalls, 3);
+  // Episode 2: an armed retry queued behind a held manual relist is cancelled when it succeeds.
+  const cancelled = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, byResourceFailures: [{ call: 2 }, { call: 4 }, { call: 5 }, { call: 6 }], holdByResourceCalls: [3] });
+  assert.equal(await waitForLabel(cancelled.button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await openAndWrite(cancelled.page, cancelled.button, 'Reopen'); // relist call 2 fails 503: retry armed
+  await until(() => cancelled.byResourceCalls() >= 2);
+  await openAndWrite(cancelled.page, cancelled.button, 'Reopen'); // relist call 3 starts, held; the timer queues the retry behind it
+  await until(() => cancelled.byResourceCalls() >= 3);
+  await cancelled.page.clock.fastForward(2_000);
+  cancelled.releaseByResourceCall(); // call 3 succeeds: settlement cancels the queued retry, resets the budget
+  await openAndWrite(cancelled.page, cancelled.button, 'Resolve'); // relist call 4 fails 503: new episode
+  await until(() => cancelled.byResourceCalls() >= 4);
+  await exhaust(cancelled.page, cancelled.byResourceCalls, 4);
+});
+// Panel-opening recovery after a definitive listing failure.
+test('opening the comments panel after a definitive failure re-issues the listing and recovers', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls } = await openHeaderProbe(t, { byResourceFailures: [{ call: 1, status: 403 }], clock: true });
+  assert.equal(await waitForLabel(button, 'Commentaires', 15_000), 'Commentaires'); // definitive: bare, no retry
+  await page.getByText('Les commentaires ne sont pas disponibles.').waitFor({ timeout: 15_000 });
+  await button.click(); // panel opens: the pipeline re-issues once
+  await until(() => byResourceCalls() >= 2);
+  assert.equal(byResourceCalls(), 2); // exactly one re-issue
+  assert.equal(await waitForLabel(button, 'Commentaires, 4 fils ouverts', 20_000), 'Commentaires, 4 fils ouverts');
+  assert.equal(await page.getByText('Les commentaires ne sont pas disponibles.').count(), 0); // Alert cleared
+});
+
+// Definitive failures settle bare with no retry (paused clock).
+test('403, a raw TypeError, a malformed 200 and a 503-then-mismatch settle bare with no retry', { timeout: 180_000 }, async (t) => {
+  const denied = await openHeaderProbe(t, { contextFails: true, contextFailsStatus: 403, clock: true });
+  assert.equal(await waitForLabel(denied.button, 'Commentaires', 10_000), 'Commentaires');
+  await denied.page.clock.fastForward(20_000); // past both retry delays
+  assert.equal(denied.contextCalls(), 1);
+  const broken = await openHeaderProbe(t, { commentsRecordMalformed: true, clock: true });
+  assert.equal(await waitForLabel(broken.button, 'Commentaires', 10_000), 'Commentaires');
+  await broken.page.clock.fastForward(20_000);
+  assert.equal(broken.byResourceCalls(), 1); // one attempt: no retry
+  const malformed = await openHeaderProbe(t, { byResourceInvalidJsonOnCall: 1, clock: true });
+  assert.equal(await waitForLabel(malformed.button, 'Commentaires', 10_000), 'Commentaires');
+  await malformed.page.clock.fastForward(20_000);
+  assert.equal(malformed.byResourceCalls(), 1);
+  const mismatched = await openHeaderProbe(t, { contextFailsFirst: 1, releaseMismatch: true, clock: true });
+  assert.equal(await waitForLabel(mismatched.button, 'Commentaires', 30_000), 'Commentaires');
+  await mismatched.page.clock.fastForward(20_000);
+  assert.equal(mismatched.contextCalls(), 2); // the single armed retry ran
+  assert.equal(await mismatched.button.getAttribute('aria-label'), 'Commentaires');
+});
+
+test('a definitive relisting failure cancels an armed retry timer', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, byResourceFailures: [{ call: 2 }, { call: 3, status: 403 }] });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await openAndWrite(page, button, 'Reopen'); // relist call 2 fails 503, arms ~2 s
+  await until(() => byResourceCalls() >= 2);
+  await panelWrite(page, 0, 'Reopen'); // relist call 3 fails 403
+  await until(() => byResourceCalls() >= 3);
+  await page.clock.fastForward(20_000); // past the armed ~2 s delay
+  assert.equal(byResourceCalls(), 3); // the armed timer was cancelled: no 4th listing
+  assert.equal(await waitForLabel(button, 'Commentaires', 10_000), 'Commentaires');
+});
+
+// A successful relisting cancels an armed retry timer (paused clock).
+test('a successful relisting cancels an armed retry timer', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, byResourceFailures: [{ call: 2 }] });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await openAndWrite(page, button, 'Reopen'); // relist call 2 fails 503, arms ~2 s
+  await until(() => byResourceCalls() >= 2);
+  await panelWrite(page, 0, 'Reopen'); // relist call 3 succeeds, cancels the timer
+  await until(() => byResourceCalls() >= 3);
+  await page.clock.fastForward(20_000); // past the armed ~2 s delay
+  assert.equal(byResourceCalls(), 3); // no 4th listing
+  assert.equal(await waitForLabel(button, 'Commentaires, 1 fil ouvert', 15_000), 'Commentaires, 1 fil ouvert');
+});
+
+// A queued automatic retry is dropped when the in-flight relisting succeeds: no 4th listing.
+test('a queued automatic retry is dropped after the in-flight relisting succeeds', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, releaseByResourceCall } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, byResourceFailures: [{ call: 2 }], holdByResourceCalls: [3] });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await openAndWrite(page, button, 'Reopen'); // relist call 2 fails 503, arms ~2 s
+  await until(() => byResourceCalls() >= 2);
+  await panelWrite(page, 0, 'Reopen'); // relist call 3 starts, held; the timer fires mid-flight and queues the retry
+  await until(() => byResourceCalls() >= 3);
+  await page.clock.fastForward(2_000);
+  await waitForDemands(page, 4); // the retry queued behind held call 3
+  assert.equal(byResourceCalls(), 3);
+  releaseByResourceCall(); // call 3 succeeds: settlement invalidates the retry token
+  await page.clock.fastForward(20_000); // past the queued retry's slot
+  assert.equal(byResourceCalls(), 3); // the queued automatic retry was dropped: no 4th listing
+  assert.equal(await waitForLabel(button, 'Commentaires, 1 fil ouvert', 20_000), 'Commentaires, 1 fil ouvert');
+});
+
+// Disposal during a pending retry: the session reset cancels the armed timer (paused clock).
+test('a pending retry is cancelled when the frame session resets', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, changeRelease } = await openHeaderProbe(t, { lifecycle: 'closed', openThreads: 1, clock: true, byResourceFailures: [{ call: 2 }] });
+  assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert'), 'Commentaires, 0 fil ouvert');
+  await button.click();
+  await page.getByText('Great heading').waitFor({ timeout: 15_000 });
+  await page.locator('button.st-review-panel__thread-card').first().click({ timeout: 15_000 });
+  await page.clock.fastForward(39_000); // page-time 39 s: the 40 s renewal is next
+  changeRelease();
+  await panelWrite(page, 0, 'Reopen'); // the write settles; relist call 2 fails 503 at ~39 s, arming the 2 s retry (due ~41 s)
+  await until(() => byResourceCalls() >= 2);
+  await page.clock.fastForward(1_500); // page-time ~40.5 s: the 40 s renewal fires (the ~41 s retry is not due yet)
+  await until(() => byResourceCalls() >= 3); // B's own listing: the reset cancelled the retry
+  assert.equal(byResourceCalls(), 3); // A's call 1, A's failed relist, B's listing
+  await page.clock.fastForward(20_000); // past the stale retry's slot
+  assert.equal(byResourceCalls(), 3); // the armed retry never fired: no 4th listing
+  assert.equal(await waitForLabel(button, 'Commentaires, 1 fil ouvert', 20_000), 'Commentaires, 1 fil ouvert'); // B settled on its own count
 });
 
 test('the composer on a block without data-anchor-id shows a human label, never a CSS selector', { timeout: 60_000 }, async (t) => {
