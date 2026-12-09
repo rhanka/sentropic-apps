@@ -213,10 +213,13 @@ main.reader .reader-error a {
 }
 .reader-error { top: var(--st-spacing-4); }
 /* The unavailable notice takes layout space above the review layer (row 1),
-   so it can never cover the published page. */
-.reader:has(> .reader-agent-missing) { grid-template-rows: auto minmax(0, 1fr); }
+   so it can never cover the published page. Reader.svelte sets the state
+   class exactly when it renders the notice, so the row allocation needs no
+   :has() — the repo declares no browser baseline covering it (the es2022
+   build target is JS-only). */
+.reader.agent-missing { grid-template-rows: auto minmax(0, 1fr); }
 .reader-agent-missing { grid-row: 1; justify-self: stretch; margin: var(--st-spacing-2) var(--st-spacing-4); }
-.reader:has(> .reader-agent-missing) > .reader-review { grid-row: 2; }
+.reader.agent-missing > .reader-review { grid-row: 2; }
 .reader-surface .header-feedback { bottom: var(--st-spacing-4); }
 .header-feedback { z-index: 31; }
 

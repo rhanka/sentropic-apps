@@ -117,6 +117,11 @@
   // Dismissed banner stays dismissed for this page view: only a new gate
   // (openRelease) clears it, never a re-arm within the same view.
   let agentBannerDismissed = $state(false);
+  // The notice reserves its layout row through a state class on the reader
+  // instead of :has(): the repo declares no browser baseline covering it.
+  // Mirrors the notice's own render condition (reading implies a non-consent
+  // gate, so the notice branch is the one taken).
+  const agentBannerShown = $derived(reading && agentMissing && gate?.commentsEnabled && !agentBannerDismissed);
   let frameKey = $state(0);
   let disposed = false;
   const sandbox = 'allow-scripts allow-same-origin';
@@ -450,7 +455,7 @@
   {/if}
 </svelte:head>
 
-<main class="reader" lang={artifactId ? undefined : 'en'}>
+<main class="reader" class:agent-missing={agentBannerShown} lang={artifactId ? undefined : 'en'}>
   {#if error}<Alert class="reader-error" tone="error" title={error} />{/if}
   {#if gate?.consentRequired}
     <section class="reader-consent" aria-labelledby="reader-heading">

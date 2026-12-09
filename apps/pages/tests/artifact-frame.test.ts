@@ -129,6 +129,27 @@ test('a page whose meta CSP blocks the agent shows the comments-unavailable mess
       || bannerBox.x + bannerBox.width <= headingBox.x || headingBox.x + headingBox.width <= bannerBox.x;
     assert.ok(apart, `notice must not intersect the page heading at ${width}px`);
   }
+  // Independent frame-sizing check on the phone viewport: the notice takes
+  // layout space, but the frame must still occupy the whole available reader
+  // space — the reader height minus the notice's outer height (margins
+  // included) minus the comment layer's reserved space — read from the DOM
+  // instead of hard-coding sizes, within 1 px. This cannot pass with a
+  // compressed frame whatever the notice does.
+  await page.setViewportSize({ width: 360, height: 800 });
+  const outerHeight = (element: Element) => {
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return rect.height + (Number.parseFloat(style.marginTop) || 0) + (Number.parseFloat(style.marginBottom) || 0);
+  };
+  const readerBox = await page.locator('.reader').boundingBox();
+  const phoneFrame = await frame.boundingBox();
+  const noticeOuter = await banner.evaluate(outerHeight);
+  // The comment layer always reserves space below the frame for its flow row
+  // (empty on a blocked page, but its margin still sizes the grid `auto` row).
+  const reserved = await page.locator('.reader-review .st-review-layer__flow').evaluate(outerHeight);
+  assert.ok(readerBox && phoneFrame);
+  assert.ok(Math.abs(phoneFrame.height - (readerBox.height - noticeOuter - reserved)) <= 1,
+    `published frame should fill the reader minus the notice and the comment layer's reserved space (${phoneFrame.height}px vs ${readerBox.height}px - ${noticeOuter}px - ${reserved}px)`);
 });
 
 test('dismissing the comments-unavailable banner hides it for the page view', { timeout: 60_000 }, async (t) => {
