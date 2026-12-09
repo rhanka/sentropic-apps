@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test, type TestContext } from 'node:test';
 import { encodeAnchor, FRAME_PROTOCOL } from '@sentropic/design-system-review-core';
-import { chromium, type Browser } from 'playwright-core';
+import { chromium, type Browser, type Page } from 'playwright-core';
 import { rawCsp } from '../server/router.ts';
 import { createShell } from '../shell/svelte/host.ts';
 import { browserOptions } from './fixtures/static-page/browser.ts';
@@ -33,16 +33,32 @@ const id = 'b0000000-0000-4000-8000-000000000001';
 const raw = `https://${id}.${rawBase}`;
 const attackerUrl = `${raw}/attacker.html`;
 
-async function openReviewPage(t: TestContext, inlineScript = '', head = '', reloadHead?: string) {
+// Advance virtual time in gated 100 ms steps: each step gives the renderer a
+// real turn to settle route answers, frame loads and postMessage chains, and
+// the barrier gates every step so the clock never runs past the observable
+// state. A step can land short of its jump, so the cap holds four times the
+// nominal step count before the barrier is declared unreached.
+const advance = async (page: Page, ms: number, reached: () => boolean | Promise<boolean>) => {
+  for (let step = 0; step * 25 < ms && !(await reached()); step += 1) await page.clock.fastForward(100);
+  assert.ok(await reached(), `barrier not reached within ${ms} ms of virtual time`);
+};
+
+async function openReviewPage(t: TestContext, inlineScript = '', head = '', reloadHead?: string,
+  flow?: { activate?: Array<'ok' | 'net' | 'refuse'>; frame?: Array<'ok' | 'net'>; nonce?: Array<'ok' | 'net'>;
+    bridge?: Array<'ok' | 'net'>; readerActivation?: Array<'ok' | 'net' | 'refuse' | 'gone' | 'foreign'> }) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
   const page = await browser.newPage();
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(30_000);
   const shell = createShell(site, rawBase, 'v0');
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
+  const bridgeScript = await readFile(new URL('./fixtures/static-page/bridge.js', import.meta.url));
   let releaseId = id;
   let pageLoads = 0;
   let bridgeLoads = 0;
+  let nonceLoads = 0;
+  let activations = 0;
+  const nonces: string[] = [];
   const commentWrites: string[] = [];
   await page.route('**/*', async (route) => {
     const request = route.request();
@@ -53,13 +69,37 @@ async function openReviewPage(t: TestContext, inlineScript = '', head = '', relo
     }
     if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
     if (pathname === '/reader-gate') return route.fulfill({ json: { releaseId, targetOrigin: raw, consentRequired: false, commentsEnabled: true } });
-    if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
+    if (pathname === '/reader-activation') {
+      const outcome = flow?.readerActivation?.[nonces.length];
+      nonces.push((request.postDataJSON() as { nonce: string }).nonce);
+      if (outcome === 'net') return route.abort('failed');
+      if (outcome === 'refuse') return route.fulfill({ status: 403, json: { code: 'forbidden' } });
+      if (outcome === 'gone') return route.fulfill({ status: 404, json: { code: 'page_not_found' } });
+      return route.fulfill({ json: { flowId: 'flow', ticketId: 'ticket', targetOrigin: outcome === 'foreign' ? 'https://foreign.example.test' : raw } });
+    }
     if (pathname.endsWith('/context')) return route.fulfill({ json: { releaseId, principal: 'camille', canComment: true } });
     if (origin === raw && pathname === '/_reader/bridge') {
       bridgeLoads += 1;
+      if (flow?.bridge?.[bridgeLoads - 1] === 'net') return route.abort('failed');
+      if (flow) return route.fulfill({ contentType: 'text/html',
+        body: `<meta name="pages-parent-origin" content="${site}"><script type="module" src="/_reader/bridge.js"></script>` });
       return route.fulfill({ contentType: 'text/html', body: `<script>
       parent.postMessage({type:'reader-nonce',nonce:'${'A'.repeat(43)}'}, '${site}');
       onmessage = () => parent.postMessage({type:'reader-active'}, '${site}');</script>` });
+    }
+    if (origin === raw && pathname === '/_reader/bridge.js') {
+      return route.fulfill({ contentType: 'text/javascript', body: bridgeScript });
+    }
+    if (origin === raw && pathname === '/_reader/nonce') {
+      if (flow?.nonce?.[nonceLoads] === 'net') { nonceLoads += 1; return route.abort('failed'); }
+      return route.fulfill({ json: { nonce: 'n'.repeat(42) + String(++nonceLoads % 10) } });
+    }
+    if (origin === raw && pathname === '/_reader/activate') {
+      const outcome = flow?.activate?.[activations];
+      activations += 1;
+      if (outcome === 'net') return route.abort('failed');
+      if (outcome === 'refuse') return route.fulfill({ status: 403, json: { code: 'forbidden' } });
+      return route.fulfill({ status: 204 });
     }
     if (origin === raw && pathname === '/_reader/agent.js') return route.fulfill({ contentType: 'text/javascript', body: agent });
     if (request.url() === attackerUrl) return route.fulfill({ contentType: 'text/html',
@@ -67,7 +107,9 @@ async function openReviewPage(t: TestContext, inlineScript = '', head = '', relo
     if (origin === raw && pathname === '/index.html') {
       // Later loads of the published frame can differ (e.g. a blocked first
       // load retried clean), while the other tests keep one head for every load.
+      const outcome = flow?.frame?.[pageLoads];
       const slot = pageLoads++ === 0 ? head : (reloadHead ?? head);
+      if (outcome === 'net') return route.abort('failed');
       return route.fulfill({ contentType: 'text/html', body:
       `<head>${slot}</head><h1 data-anchor-id="heading">Published page</h1>${inlineScript}<script defer src="/_reader/agent.js"></script>`,
       headers: { 'Content-Security-Policy': rawCsp(site) } });
@@ -85,6 +127,7 @@ async function openReviewPage(t: TestContext, inlineScript = '', head = '', relo
     changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; },
     frameLoads: () => pageLoads,
     bridgeLoads: () => bridgeLoads,
+    nonces,
   };
 }
 
@@ -110,9 +153,12 @@ test('a page whose meta CSP blocks the agent shows the comments-unavailable mess
     `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`);
   const frame = page.locator('iframe.published-page');
   await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
+  // Measure once the layer settled: its flow row attaches only in review mode.
+  await page.locator('.st-review-layer__flow').waitFor({ state: 'attached' });
   const before = await frame.boundingBox();
-  await page.clock.fastForward(5_000);
-  await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').waitFor();
+  const blockedBanner = page.getByText('Les commentaires ne sont pas disponibles sur cette page.');
+  await advance(page, 24_000, async () => (await blockedBanner.count()) > 0);
+  await blockedBanner.waitFor();
   const banner = page.locator('.reader-agent-missing');
   assert.equal(await banner.count(), 1);
   // The wrapper must win the cascade so the banner overlays the reader
@@ -154,31 +200,92 @@ test('dismissing the comments-unavailable banner hides it for the page view', { 
   const { page } = await openReviewPage(t, '',
     `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`);
   await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
-  await page.clock.fastForward(5_000);
-  const banner = page.getByText('Les commentaires ne sont pas disponibles sur cette page.');
-  await banner.waitFor();
+  const dismissedBanner = page.getByText('Les commentaires ne sont pas disponibles sur cette page.');
+  await advance(page, 24_000, async () => (await dismissedBanner.count()) > 0);
+  await dismissedBanner.waitFor();
   await page.getByRole('button', { name: 'Fermer' }).click();
-  assert.equal(await banner.count(), 0);
+  assert.equal(await dismissedBanner.count(), 0);
   // No re-arm happens in the same view, so a further wait must not re-show it.
   await page.clock.fastForward(10_000);
-  assert.equal(await banner.count(), 0);
+  assert.equal(await dismissedBanner.count(), 0);
 });
 
-test('reloading the frame re-arms the wait and a handshake clears the banner', { timeout: 60_000 }, async (t) => {
+test('a blocked first frame load recovers on its own with no banner', { timeout: 60_000 }, async (t) => {
   const { page, frameLoads, bridgeLoads } = await openReviewPage(t, '',
     `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`, '');
   await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
-  await page.clock.fastForward(5_000);
+  const addComment = page.getByRole('button', { name: 'Add comment' });
+  await advance(page, 10_000, async () => (await addComment.count()) > 0);
+  await addComment.waitFor();
+  assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').count(), 0);
+  assert.deepEqual([frameLoads(), bridgeLoads()], [2, 2]);
+});
+
+// A scripted network abort plays the transient error; every gate is a request
+// counter or DOM barrier, and definitive refusals keep today's signals.
+test('a transient activation failure recovers with no banner and a fresh nonce per retry', { timeout: 60_000 }, async (t) => {
+  const { page, nonces } = await openReviewPage(t, '', '', undefined, { activate: ['net', 'net', 'ok'] });
+  await advance(page, 5_000, () => nonces.length >= 2);
+  await advance(page, 6_000, () => nonces.length >= 3);
+  await page.getByRole('button', { name: 'Add comment' }).waitFor();
+  assert.equal(nonces.length, 3);
+  assert.equal(new Set(nonces).size, 3);
+  assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').count(), 0);
+  assert.equal(await page.getByText('Impossible d’ouvrir la page.').count(), 0);
+});
+
+test('two transient re-run failures keep the banner, and its reload button recovers', { timeout: 60_000 }, async (t) => {
+  const { page, frameLoads, bridgeLoads, nonces } = await openReviewPage(t, '', '', undefined,
+    { frame: ['net', 'net', 'net', 'ok'] });
   const banner = page.getByText('Les commentaires ne sont pas disponibles sur cette page.');
-  await banner.waitFor();
-  assert.equal(frameLoads(), 1);
-  assert.equal(bridgeLoads(), 1);
-  // The reload targets only the published frame: the bridge keeps its load.
+  // Presence wait (4 s) plus backoff per retry, each gated on the settled reload.
+  await advance(page, 8_000, () => frameLoads() >= 2);
+  await advance(page, 12_000, () => frameLoads() >= 3);
+  await advance(page, 8_000, async () => (await banner.count()) > 0);
+  assert.deepEqual([frameLoads(), bridgeLoads(), nonces.length], [3, 3, 3]);
+  assert.equal(new Set(nonces).size, 3);
   await page.getByRole('button', { name: 'Recharger' }).click();
-  await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
-  await banner.waitFor({ state: 'detached' });
-  assert.equal(frameLoads(), 2);
-  assert.equal(bridgeLoads(), 1);
+  await page.getByRole('button', { name: 'Add comment' }).waitFor();
+  // The manual reload still targets only the published frame: the bridge keeps its load.
+  assert.deepEqual([frameLoads(), bridgeLoads()], [4, 3]);
+});
+
+test('a definitive activation refusal shows the error and is never retried', { timeout: 60_000 }, async (t) => {
+  const { page, nonces, bridgeLoads } = await openReviewPage(t, '', '', undefined, { activate: ['refuse'] });
+  await page.getByText('Impossible d’ouvrir la page.').waitFor();
+  await page.clock.fastForward(10_000);
+  assert.deepEqual([nonces.length, bridgeLoads()], [1, 1]);
+  assert.equal(await page.locator('iframe.published-page').count(), 0);
+  assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').count(), 0);
+});
+
+test('a definitive reader-activation refusal classifies 403 and 404 and never retries', { timeout: 60_000 }, async (t) => {
+  for (const outcome of ['refuse', 'gone'] as const) {
+    const { page, nonces, bridgeLoads } = await openReviewPage(t, '', '', undefined, { readerActivation: [outcome] });
+    await page.getByText('Impossible d’ouvrir la page.').waitFor();
+    await page.clock.fastForward(10_000);
+    assert.deepEqual([nonces.length, bridgeLoads()], [1, 1]);
+  }
+});
+
+test('a transient reader-activation failure retries, and a foreign-origin ticket is definitive', { timeout: 60_000 }, async (t) => {
+  const { page, nonces, bridgeLoads, frameLoads } = await openReviewPage(t, '', '', undefined,
+    { readerActivation: ['net', 'foreign'] });
+  await advance(page, 6_000, () => nonces.length >= 2);
+  await page.getByText('Impossible d’ouvrir la page.').waitFor();
+  await page.clock.fastForward(10_000);
+  assert.deepEqual([nonces.length, bridgeLoads(), frameLoads()], [2, 2, 0]);
+});
+
+test('bridge-level transient failures recover on the bounded retry', { timeout: 60_000 }, async (t) => {
+  // A nonce fetch that never completes reports transient; a bridge document
+  // that never loads is caught by the bounded handshake wait.
+  const nonce = await openReviewPage(t, '', '', undefined, { nonce: ['net', 'ok'] });
+  await advance(nonce.page, 4_000, () => nonce.bridgeLoads() >= 2);
+  await nonce.page.getByRole('button', { name: 'Add comment' }).waitFor();
+  const doc = await openReviewPage(t, '', '', undefined, { bridge: ['net', 'ok'] });
+  await advance(doc.page, 12_000, () => doc.bridgeLoads() >= 2);
+  await doc.page.getByRole('button', { name: 'Add comment' }).waitFor();
 });
 
 test('a same-realm ready and forged picks can only open an empty composer for an in-viewport anchor', { timeout: 60_000 }, async (t) => {
