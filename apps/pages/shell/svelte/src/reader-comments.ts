@@ -28,9 +28,47 @@ export interface CommentsContext {
 }
 
 export class CommentsRequestError extends Error {
-  constructor(readonly status: number, readonly code?: string) {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(status: number, code?: string) {
     super(`Comments request failed (${status}).`);
+    this.status = status;
+    this.code = code;
   }
+}
+
+// Transport failure: the fetch promise itself rejected (network or abort/timeout only).
+// Only such a rejection is wrapped, so a TypeError from our own code stays raw.
+export class CommentsTransportError extends Error {
+  readonly cause: unknown;
+
+  constructor(cause: unknown) {
+    super('Comments request failed in transport.');
+    this.cause = cause;
+  }
+}
+
+// Invalid payload: a 2xx answer whose body is not usable JSON or not the expected
+// shape — distinct from every HTTP status, never a synthetic 503.
+export class CommentsPayloadError extends Error {
+  readonly cause?: unknown;
+
+  constructor(cause?: unknown) {
+    super('Comments response payload is malformed.');
+    this.cause = cause;
+  }
+}
+
+const TRANSIENT_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+// Pure classifier: transient = a transport failure, or a retryable HTTP status.
+// Everything else (other statuses, malformed 2xx payloads, raw TypeError/SyntaxError
+// from our own code) is definitive.
+export function isTransientCommentsFailure(cause: unknown): boolean {
+  if (cause instanceof CommentsTransportError) return true;
+  if (cause instanceof CommentsRequestError) return TRANSIENT_HTTP_STATUS.has(cause.status);
+  return false;
 }
 
 const CREATION = { kind: 'creation', aggregateVersion: 0 } as const;
@@ -44,15 +82,29 @@ export interface ReaderComments {
   setClosed(threadId: string, closed: boolean): Promise<void>;
 }
 
+// A body read on an already-accepted response: only a JSON SyntaxError means a
+// malformed payload; any other rejection is a network interruption mid-body,
+// which is transport.
+function bodyReadError(cause: unknown): Error {
+  return cause instanceof SyntaxError ? new CommentsPayloadError(cause) : new CommentsTransportError(cause);
+}
+
 export async function fetchCommentsContext(pageId: string, releaseId: string): Promise<CommentsContext> {
-  const response = await fetch(`/api/comments/${encodeURIComponent(pageId)}/context`, {
-    credentials: 'same-origin', headers: { 'x-pages-release': releaseId },
-  });
+  // Request preparation (URL encoding, headers) runs outside the transport
+  // try/catch: a local encoding error is definitive, never transient.
+  const url = `/api/comments/${encodeURIComponent(pageId)}/context`;
+  const init: RequestInit = { credentials: 'same-origin', headers: { 'x-pages-release': releaseId } };
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch (cause) { throw new CommentsTransportError(cause); }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
     throw new CommentsRequestError(response.status, error?.code ?? error?.error?.code);
   }
-  return await response.json() as CommentsContext;
+  let body: unknown;
+  try { body = await response.json(); } catch (cause) { throw bodyReadError(cause); }
+  return body as CommentsContext;
 }
 
 export function openReaderComments(pageId: string, releaseId: string, context: CommentsContext): ReaderComments {
@@ -72,16 +124,24 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
   let labelCache: Record<string, string> = {};
 
   async function request(path: string, body?: object): Promise<Response> {
-    return fetch(mount + path, {
+    // Preparation (URL, headers, JSON body) is local and runs outside the
+    // transport try/catch: a serialization error here stays raw and definitive.
+    const init: RequestInit = {
       credentials: 'same-origin',
       method: body === undefined ? 'GET' : 'POST',
       headers: { ...releaseHeaders, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    };
+    try {
+      return await fetch(mount + path, init);
+    } catch (cause) { throw new CommentsTransportError(cause); }
   }
 
   async function expectOk<T = Record<string, unknown>>(response: Response): Promise<T> {
-    if (response.ok) return (response.status === 204 ? {} : await response.json()) as T;
+    if (response.ok) {
+      if (response.status === 204) return {} as T;
+      try { return await response.json() as T; } catch (cause) { throw bodyReadError(cause); }
+    }
     const error = await response.json().catch(() => null);
     throw new CommentsRequestError(response.status, (error as { code?: string } | null)?.code);
   }
@@ -173,7 +233,11 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
     if (principals.length) {
       const query = principals.map((principal) => `principal=${encodeURIComponent(principal)}`).join('&');
       const response = await request(`/labels?${query}`);
-      if (response.ok) labelCache = { ...labelCache, ...(await response.json() as Record<string, string>) };
+      if (response.ok) {
+        try {
+          labelCache = { ...labelCache, ...(await response.json() as Record<string, string>) };
+        } catch (cause) { throw bodyReadError(cause); }
+      }
     }
     const labels = labelCache;
     const unknownLabel = get(translate)('Membre', 'Former participant');
