@@ -603,6 +603,76 @@ test('the write callback settles on the write itself, on success and on failure'
   assert.equal(failing.byResourceCalls(), 1); // no relist after a failed write
 });
 
+// B1: a manual (write-triggered) relist queued behind an in-flight listing
+// must survive an automatic retry queued behind the same listing. Both enqueue
+// orders are driven: manual-then-retry and retry-then-manual. In both, the
+// held listing A succeeds, the terminal settlement invalidates only the retry
+// token, and the queued MANUAL relist still runs exactly once.
+test('a queued manual relist survives a queued automatic retry, in both enqueue orders', { timeout: 180_000 }, async (t) => {
+  const run = async (retryFirst: boolean) => {
+    const probe = await openHeaderProbe(t, { lifecycle: 'open', openThreads: 3, clock: true, byResourceFailures: [{ call: 2 }], holdByResourceCalls: [3] });
+    const { page, button, byResourceCalls, releaseByResourceCall } = probe;
+    assert.equal(await waitForLabel(button, 'Commentaires, 3 fils ouverts'), 'Commentaires, 3 fils ouverts');
+    await button.click();
+    await page.locator('button.st-review-panel__thread-card').first().waitFor({ timeout: 15_000 });
+    await panelWrite(page, 0); // relist call 2 fails 503: a retry is armed (~2 s on the page clock)
+    await until(() => byResourceCalls() >= 2);
+    assert.equal(await waitForLabel(button, 'Commentaires, chargement'), 'Commentaires, chargement'); // retry armed: loading, not bare
+    await panelWrite(page, 1); // relist call 3 = listing A, held by the gate
+    await until(() => byResourceCalls() >= 3);
+    if (retryFirst) {
+      await page.clock.fastForward(2_000); // the retry timer fires and queues behind A
+      await waitForDemands(page, 4);
+      await panelWrite(page, 2); // the manual relist queues after the retry
+      await waitForDemands(page, 5);
+    } else {
+      await panelWrite(page, 2); // the manual relist queues first
+      await waitForDemands(page, 4);
+      await page.clock.fastForward(2_000); // the retry timer fires and queues behind A
+      await waitForDemands(page, 5);
+    }
+    assert.equal(byResourceCalls(), 3); // both demands queued, not started
+    releaseByResourceCall(); // listing A (call 3) succeeds: settlement invalidates only the retry token
+    await until(() => byResourceCalls() >= 4);
+    assert.equal(byResourceCalls(), 4); // the queued MANUAL relist still ran, exactly once
+    assert.equal(await waitForLabel(button, 'Commentaires, 0 fil ouvert', 20_000), 'Commentaires, 0 fil ouvert'); // all three threads resolved by the three writes
+  };
+  await run(false); // manual queued first, then the retry overwrites nothing
+  await run(true); // retry queued first, then the manual demand
+});
+
+// Bounded retry with the complete header sequence: loading while the first
+// listing is held, still loading (not bare) while the retry is armed, then the
+// recovered count — and the load Alert is shown on failure and cleared on recovery.
+test('a transient 503 listing recovers automatically, with the full header label sequence and alert clearance', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls, releaseByResourceCall } = await openHeaderProbe(t, { byResourceFailures: [{ call: 1 }], clock: true, holdByResourceCalls: [1] });
+  assert.equal(await waitForLabel(button, 'Commentaires, chargement'), 'Commentaires, chargement'); // first listing in flight
+  await until(() => byResourceCalls() >= 1); // call 1 arrived and is held
+  releaseByResourceCall(); // call 1 fails 503: retry armed
+  assert.equal(await waitForLabel(button, 'Commentaires, chargement'), 'Commentaires, chargement'); // retry armed: loading, not bare
+  await page.getByText('Les commentaires ne sont pas disponibles.').waitFor({ timeout: 15_000 }); // the Alert shows on failure
+  await page.clock.fastForward(2_000); // the armed retry runs
+  await until(() => byResourceCalls() >= 2);
+  assert.equal(byResourceCalls(), 2); // exactly one automatic retry, no more
+  assert.equal(await waitForLabel(button, 'Commentaires, 4 fils ouverts', 20_000), 'Commentaires, 4 fils ouverts');
+  assert.equal(await page.getByText('Les commentaires ne sont pas disponibles.').count(), 0); // the Alert cleared on recovery
+});
+
+// Exact retry exhaustion: a persistent transient 503 is attempted exactly three
+// times (initial + 2 retries) and then settles bare — never a fourth listing.
+test('a persistent 503 is attempted exactly three times and then settles bare', { timeout: 120_000 }, async (t) => {
+  const { page, button, byResourceCalls } = await openHeaderProbe(t, { byResourceFailures: [{ call: 1 }, { call: 2 }, { call: 3 }], clock: true });
+  await until(() => byResourceCalls() >= 1);
+  await page.clock.fastForward(2_000); // retry 1
+  await until(() => byResourceCalls() >= 2);
+  await page.clock.fastForward(8_000); // retry 2
+  await until(() => byResourceCalls() >= 3);
+  assert.equal(byResourceCalls(), 3);
+  await page.clock.fastForward(20_000); // past any further retry slot
+  assert.equal(byResourceCalls(), 3); // exhausted: no fourth listing
+  assert.equal(await waitForLabel(button, 'Commentaires', 20_000), 'Commentaires'); // settled bare, not stuck on loading
+});
+
 test('the composer on a block without data-anchor-id shows a human label, never a CSS selector', { timeout: 60_000 }, async (t) => {
   const { page } = await openCommentsProbe(t, { anchor: 'sel', lifecycle: 'open' });
   const paragraph = page.frameLocator('iframe.published-page').getByText('Intro paragraph');
