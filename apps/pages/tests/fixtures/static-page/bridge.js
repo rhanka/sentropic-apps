@@ -22,8 +22,11 @@ window.addEventListener('message', async ({ source, origin, data }) => {
   }
 });
 
-const response = await fetch('/_reader/nonce');
-if (response.ok) {
+const response = await fetch('/_reader/nonce').catch(() => null);
+if (response && response.ok) {
   const { nonce } = await response.json();
   window.parent.postMessage({ type: 'reader-nonce', nonce }, parentOrigin);
+} else {
+  // A nonce fetch that never completed is transient; an answered refusal is not.
+  window.parent.postMessage({ type: 'reader-failed', code: response ? 'activation_failed' : 'transient' }, parentOrigin);
 }
