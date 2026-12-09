@@ -109,45 +109,26 @@ test('a page whose meta CSP blocks the agent shows the comments-unavailable mess
   const { page } = await openReviewPage(t, '',
     `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">`);
   const frame = page.locator('iframe.published-page');
-  await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }).waitFor();
-  const before = await frame.boundingBox();
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor();
   await page.clock.fastForward(5_000);
   await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').waitFor();
   const banner = page.locator('.reader-agent-missing');
   assert.equal(await banner.count(), 1);
-  // The wrapper must win the cascade so the banner overlays the reader
-  // instead of entering the grid flow and shrinking the published page.
-  assert.equal(await banner.evaluate((element) => getComputedStyle(element).position), 'absolute');
-  const checkOverlay = async (frameBefore: { height: number } | null) => {
-    const readerBox = await page.locator('.reader').boundingBox();
+  // The notice takes layout space above the published page instead of
+  // overlaying it: it never covers the page's own heading, on desktop or phone.
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 800 });
     const bannerBox = await banner.boundingBox();
-    const frameAfter = await frame.boundingBox();
-    assert.ok(readerBox && bannerBox && frameBefore && frameAfter);
-    assert.ok(bannerBox.y - readerBox.y < 64, `banner should sit near the reader top (offset ${bannerBox.y - readerBox.y}px)`);
-    assert.ok(Math.abs(frameAfter.height - frameBefore.height) <= 8,
-      `published frame height should not shrink (${frameBefore.height}px -> ${frameAfter.height}px)`);
-  };
-  await checkOverlay(before);
-  // Same overlay contract on a narrow phone viewport: the banner stays an
-  // overlay near the reader top and the published frame still fills the reader.
-  await page.setViewportSize({ width: 360, height: 800 });
-  assert.equal(await banner.evaluate((element) => getComputedStyle(element).position), 'absolute');
-  const phoneReader = await page.locator('.reader').boundingBox();
-  const phoneBanner = await banner.boundingBox();
-  const phoneFrame = await frame.boundingBox();
-  assert.ok(phoneReader && phoneBanner && phoneFrame);
-  assert.ok(phoneBanner.y - phoneReader.y < 64,
-    `banner should sit near the reader top on a phone viewport (offset ${phoneBanner.y - phoneReader.y}px)`);
-  // The comment layer always reserves space below the frame for its flow row
-  // (empty on a blocked page, but its margin still sizes the grid `auto` row).
-  // Read that reservation from the DOM instead of hard-coding its size.
-  const reserved = await page.locator('.reader-review .st-review-layer__flow').evaluate((element) => {
-    const style = getComputedStyle(element);
-    const rect = element.getBoundingClientRect();
-    return rect.height + (Number.parseFloat(style.marginTop) || 0) + (Number.parseFloat(style.marginBottom) || 0);
-  });
-  assert.ok(Math.abs(phoneFrame.height - (phoneReader.height - reserved)) <= 8,
-    `published frame should fill the reader minus the comment layer's reserved space (${phoneFrame.height}px vs ${phoneReader.height}px - ${reserved}px)`);
+    const frameBox = await frame.boundingBox();
+    const headingBox = await heading.boundingBox();
+    assert.ok(bannerBox && frameBox && headingBox);
+    assert.ok(bannerBox.y + bannerBox.height <= frameBox.y + 1,
+      `notice should end above the frame at ${width}px (${bannerBox.y + bannerBox.height} vs ${frameBox.y})`);
+    const apart = bannerBox.y + bannerBox.height <= headingBox.y || headingBox.y + headingBox.height <= bannerBox.y
+      || bannerBox.x + bannerBox.width <= headingBox.x || headingBox.x + headingBox.width <= bannerBox.x;
+    assert.ok(apart, `notice must not intersect the page heading at ${width}px`);
+  }
 });
 
 test('dismissing the comments-unavailable banner hides it for the page view', { timeout: 60_000 }, async (t) => {
