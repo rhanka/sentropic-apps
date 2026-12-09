@@ -117,8 +117,11 @@ export interface ListingPage {
 export type ListingReader = (list: { kind: 'by-resource' } | { kind: 'by-thread'; threadId: string },
   cursor: string | null) => Promise<ListingPage>;
 
-// 0.30 refuses a pre-0.30 listing cursor with 400 invalid-request (thread-order.js
-// decodeCursor accepts only its {v:1, createdAt, commentId} shape).
+// 0.30 refuses a pre-0.30 by-thread cursor with 400 invalid-request: pre-0.30 paged
+// by the raw chain key (`comments-chain-v1:<sha256>`), 0.30 decodes only base64url
+// {v:1, createdAt, commentId}. By-resource cursors are the same chain key in both
+// versions. The server sends no cursor-specific error code, so a same-shaped 400
+// from another cause still restarts: discrimination stays partial.
 async function pages(read: ListingReader, list: Parameters<ListingReader>[0]): Promise<CommentsHead[]> {
   const out: CommentsHead[] = [];
   const seen = new Set<string>();
@@ -129,8 +132,9 @@ async function pages(read: ListingReader, list: Parameters<ListingReader>[0]): P
       page = await read(list, cursor);
     } catch (error) {
       const e = error as { status?: unknown; code?: unknown } | null;
-      // A refused cursor restarts this listing from page 1 exactly once (no loop).
-      if (!restarted && cursor !== null && e?.status === 400 && e?.code === 'invalid-request') {
+      // A refused pre-0.30 by-thread cursor restarts from page 1 exactly once (no loop).
+      if (!restarted && list.kind === 'by-thread' && cursor !== null && cursor.startsWith('comments-chain-v1:') &&
+          e?.status === 400 && e?.code === 'invalid-request') {
         restarted = true; out.length = 0; seen.clear(); cursor = null; continue;
       }
       throw error;
