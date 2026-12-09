@@ -17,10 +17,27 @@ test-remote-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 	done;
 test-remote-smoke: TEST_PATTERN := *smoke*
 
-# Remote append-only audit witness plus the migration Job probe witness. Each
-# uses its own container, network, database and role names so it never touches
-# the Pages database project or the other live-DB files.
-REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts apps/remote/tests/migration-job-pg.test.ts
+# Remote append-only audit and step-up witnesses plus the migration Job probe
+# witness. Each uses its own container, network, database and role names so it
+# never touches the Pages database project or the other live-DB files.
+#
+# Each test file owns a PostgreSQL database and a per-file login-role suffix, so
+# no two files share a database or a login role. The reviewed DDL still creates
+# the fixed NOLOGIN owner roles with a non-atomic "if not exists" guard, and
+# cluster roles are shared by every database of the container: two files applying
+# the DDL at the same time race on pg_authid (duplicate key in the role catalog),
+# so the files run one at a time (--test-concurrency=1). The target therefore
+# exports the server coordinates (REMOTE_DB_SERVER_URL) for those files — the
+# fixture prefers it over DATABASE_URL, so a leftover database URL cannot pin
+# two files to one database — and DATABASE_URL for the migration Job probe
+# witness, which drives the superuser itself.
+REMOTE_DB_TESTS := apps/remote/tests/audit-pg.test.ts apps/remote/tests/step-up-pg.test.ts apps/remote/tests/control-state-schema-pg.test.ts apps/remote/tests/migration-job-pg.test.ts
+# The TAP witness at the end of this target pins the exact test total of the DB
+# leg — 14 audit-pg + 4 step-up-pg + 23 control-state-schema-pg + 4
+# migration-job-pg = 45 — so a test that silently stops running (or a new one
+# that appears) fails the target instead of passing unnoticed. Update the
+# number together with any test change.
+REMOTE_DB_EXPECTED_PASS := 45
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
 REMOTE_PG_IMAGE := postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
 # Scratch output of the Job-script setup runner (extracted script, file-backed
@@ -83,12 +100,13 @@ test-remote-db: check-env
 	[ -n "$$present" ] || { echo "test-remote-db selection is empty" >&2; exit 1; }; \
 	status=0; out=$$(docker run --rm -i --network "$$n" --env ENV --env SCOPE --env HOME=$(NODE_HOME) \
 		--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec \
+		--env REMOTE_DB_SERVER_URL=postgres://postgres:postgres@remote-pg:5432/postgres \
 		--env DATABASE_URL=postgres://postgres:postgres@remote-pg:5432/postgres \
 		--user "$$(id -u):$$(id -g)" \
 		--mount "type=bind,source=$(REPO_ROOT),target=/repo" \
 		--workdir /repo "$(NODE_IMAGE)" \
-		sh -ec '(cd "apps/remote" && npm ci); node --disable-warning=ExperimentalWarning --test --test-timeout=300000 -- "$$@"' sh $$present 2>&1) || status=$$?; \
+		sh -ec '(cd "apps/remote" && npm ci); node --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-timeout=300000 -- "$$@"' sh $$present 2>&1) || status=$$?; \
 	printf '%s\n' "$$out"; \
-	[ $$status -eq 0 ] && printf '%s\n' "$$out" | grep -q '^# pass [1-9][0-9]*$$' && \
+	[ $$status -eq 0 ] && printf '%s\n' "$$out" | grep -q "^# pass $(REMOTE_DB_EXPECTED_PASS)$$" && \
 	printf '%s\n' "$$out" | grep -q '^# skipped 0$$' && printf '%s\n' "$$out" | grep -q '^# fail 0$$'
 endif

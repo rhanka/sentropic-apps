@@ -380,8 +380,8 @@ test('the migration Job probes are executed end to end by a real-database witnes
     'make test-remote-db renders both tiers before extraction');
   assert.ok(makefile.includes('apps/remote/tests/migration-job-pg.test.ts'),
     'make test-remote-db runs the Job probe witness');
-  assert.ok(makefile.includes("grep -q '^# pass [1-9][0-9]*$$'"),
-    'an all-skipped database run cannot read green');
+  assert.ok(makefile.includes('grep -q "^# pass $(REMOTE_DB_EXPECTED_PASS)$$"'),
+    'an all-skipped database run cannot read green: the pass count is pinned');
   const witnessText = readFileSync(witness, 'utf8');
   // The witness applies both reviewed files in the Job's order as the
   // non-superuser migration login and executes the per-role probes plus the
@@ -442,7 +442,7 @@ test('the migration Job is the single executable owner of both reviewed SQL file
   assert.match(script, /select count\(\*\) from pg_tables where schemaname = 'remote' and tablename in \('step_up_jti', 'v1_control_state'\)/u);
   assert.match(script, /\[ "\$\$present" = "2" \]/u);
   assert.ok(!/\| grep -q 1/u.test(script), 'the presence check must not accept half the schema');
-  assert.ok(!/table_name/u.test(script), 'the Job must not query the nonexistent table_name column');
+  assert.ok(!/from pg_tables[^\n]*table_name/u.test(script), 'the pg_tables presence check must not query the nonexistent table_name column of pg_tables');
   // remote_audit_writer stays INSERT-only: the forbidden statements are
   // probed on the writer DSN, not on the app DSN.
   for (const statement of ['UPDATE audit.events', 'DELETE FROM audit.events', 'TRUNCATE audit.events', 'SELECT count(*) FROM audit.events']) {

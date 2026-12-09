@@ -1,12 +1,15 @@
 import type { BrokerAudit } from '../audit/broker.ts';
 import { RemoteBroker } from '../broker/broker.ts';
+import type { RecoveryChallenge } from '../broker/broker.ts';
 import { systemClock } from '../broker/protocol.ts';
 import type {
   BrowserFrame, BrowserRecord, BrowserSession, BrokerClock, BrokerSocket, TrunkFrame, TrunkRecord,
 } from '../broker/protocol.ts';
+import type { RedeemResult } from '../auth/step-up-start.ts';
 import type { CatalogueAttachment } from '../catalogue/read-model.ts';
 import { remoteMounts } from '../ports/remote.ts';
-import type { SiteLoginPort, TrunkUpgradePort } from '../ports/remote.ts';
+import type { SiteLoginPort, StepUpGatePort, TrunkUpgradePort } from '../ports/remote.ts';
+import type { ControlStateStore } from './control-state-store.ts';
 
 const browserPath = '/ws/v1';
 
@@ -43,6 +46,30 @@ interface Options<Router> {
   trunk: TrunkUpgradePort<TrunkServer>;
   audit: BrokerAudit;
   clock?: BrokerClock;
+  stepUpGate?: StepUpGatePort;
+  canMutate?: () => boolean | Promise<boolean>;
+  durableAudit?: boolean;
+  auditTimeoutMs?: number;
+  termInBatchMs?: number;
+  v1ExpiresAtMs?: number;
+  controlState?: ControlStateStore;
+  onAuditUnavailable?: () => void;
+  /** §4.3.9: `false` while the broker generation is unconfirmed. */
+  isGenerationConfirmed?: () => boolean;
+  /** r4 §4.3.2/§4.3.9: the suspend-aware clock is currently qualified. */
+  clockQualified?: () => boolean;
+  /** r4 §4.3.9: the request-anchored generation-authority window is valid. */
+  authorityValid?: () => boolean;
+  /** r4 §4.3.9: absolute end of the current authority window, `null` when none. */
+  authorityExpiresAtMs?: () => number | null;
+  /** r4 §4.3.9: the predecessor barrier completed and the watermark committed. */
+  barrierComplete?: () => boolean;
+  /** r4 §4.3.9: the (generation, boot) identity this broker claimed. */
+  brokerIdentity?: () => { readonly brokerGeneration: number; readonly bootId: string } | undefined;
+  /** MINOR-2: the pinned workstation key fingerprint for predicate completeness. */
+  pinnedKeyFingerprint?: string;
+  /** M8: auth-hono 0.19.0 `revokeStepUpAuthorizations`, called on restrictive transitions. */
+  revokeStepUpAuthorizations?: (siteSessionId: string) => void;
 }
 
 function hasSessionCookie(request: Request, name: string): boolean {
@@ -56,7 +83,30 @@ export function createRemoteServer<Router>(options: Options<Router>) {
   if (!/^__Host-[A-Za-z0-9_-]+$/.test(cookieName) || new URL(origin).origin !== origin || !origin.startsWith('https://')) {
     throw new Error('Invalid Remote browser upgrade configuration');
   }
-  const broker = new RemoteBroker(options.clock ?? systemClock, audit);
+  // MAJOR-7 (server item 12): a step-up gate without durable write-ahead
+  // audit would expose the alternate unguarded forward path. Refuse it here
+  // (and in the broker constructor) instead of silently disabling S1+S5.
+  if (options.stepUpGate !== undefined && options.durableAudit !== true) {
+    throw new Error('Invalid Remote server configuration: durableAudit is required with a step-up gate');
+  }
+  const broker = new RemoteBroker(options.clock ?? systemClock, audit, {
+    stepUpGate: options.stepUpGate,
+    canMutate: options.canMutate,
+    durableAudit: options.durableAudit,
+    auditTimeoutMs: options.auditTimeoutMs,
+    termInBatchMs: options.termInBatchMs,
+    v1ExpiresAtMs: options.v1ExpiresAtMs,
+    controlState: options.controlState,
+    onAuditUnavailable: options.onAuditUnavailable,
+    isGenerationConfirmed: options.isGenerationConfirmed,
+    clockQualified: options.clockQualified,
+    authorityValid: options.authorityValid,
+    authorityExpiresAtMs: options.authorityExpiresAtMs,
+    barrierComplete: options.barrierComplete,
+    brokerIdentity: options.brokerIdentity,
+    pinnedKeyFingerprint: options.pinnedKeyFingerprint,
+    revokeStepUpAuthorizations: options.revokeStepUpAuthorizations,
+  });
   siteLogin.mount(root, remoteMounts.siteLogin);
   browser.install(browserPath, async (request, socket, previousConnectionId) => {
     if (broker.isAccepting() && request.method === 'GET' && new URL(request.url).pathname === browserPath &&
@@ -77,5 +127,32 @@ export function createRemoteServer<Router>(options: Options<Router>) {
   });
   trunk.install({ onAdmitted: (attachment, socket, mayOperate) => broker.connectTrunk(attachment, socket, mayOperate) },
     remoteMounts.trunk);
-  return { isAccepting: () => broker.isAccepting(), logout: (id: string) => broker.logout(id), drain: () => broker.drain() };
+  return {
+    isAccepting: () => broker.isAccepting(),
+    /** §4.3.2: the 1 s deadline sweep, driven by the composition root. */
+    sweep: () => broker.sweep(),
+    isAuditHealthy: () => broker.isAuditHealthy(),
+    resetAuditHealthy: () => broker.resetAuditHealthy(),
+    releaseAllLeases: () => broker.releaseAllLeases(),
+    /** r4 §4.3.8/§4.3.9 M8: fence every grant, ceremony, ticket and checking reservation. */
+    invalidateAuthorizations: (reason: string) => broker.invalidateAuthorizations(reason),
+    killAll: () => broker.killAll(),
+    logout: (id: string) => broker.logout(id),
+    drain: () => broker.drain(),
+    /** §4.3.4 / SAT-19: `h2a remote off <sid>` — close subscriptions, revoke the lease. */
+    revokeShare: (sid: string) => broker.revokeShare(sid),
+    /** §4.3.9: re-read durable state and republish `conn.state`; closes the trunk on a latch. */
+    refreshConnState: () => broker.refreshConnState(),
+    closeTrunk: () => broker.closeTrunk(),
+    /** §2.4 phase 1/3 r4: the recovery challenge reservation exchange lives on the broker. */
+    reserveRecoveryChallenge: (id: string): RecoveryChallenge | undefined => broker.reserveRecoveryChallenge(id),
+    releaseRecoveryChallenge: (id: string): void => broker.releaseRecoveryChallenge(id),
+    completeRecoveryChallenge: (id: string, outcome: 'consumed' | 'cancelled'): void =>
+      broker.completeRecoveryChallenge(id, outcome),
+    isRecoveryChallengeContended: (id: string): boolean => broker.isRecoveryChallengeContended(id),
+    authorizationFence: (): number => broker.authorizationFence(),
+    isConnectionLive: (connectionId: string, siteSessionId: string): boolean =>
+      broker.isConnectionLive(connectionId, siteSessionId),
+    redeemStartTicket: (ticket: unknown): RedeemResult => broker.redeemStartTicket(ticket),
+  };
 }

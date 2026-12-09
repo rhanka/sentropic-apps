@@ -108,8 +108,43 @@ drop function if exists audit.reconcile_unmatched_intents(bigint);
 -- unique (op_id, phase) index rejects a race with a live writer. `ON CONFLICT DO
 -- NOTHING` turns that race into zero rows instead of an error.
 --
+-- Exactly one uncertain outcome per orphan holds structurally, even with two
+-- passes running concurrently on two connections: passes serialize on the
+-- control row's row lock (the guard read below is FOR UPDATE, held until the
+-- pass's transaction commits), so the second pass re-reads the trail only
+-- after the first has committed; and even without that lock the unique
+-- (op_id, phase) index plus `ON CONFLICT DO NOTHING` make the second append of
+-- the same (op_id, 'outcome') a no-op, so the constraint itself is the
+-- exactly-once guarantee.
+--
 -- Only a `phase = 'intent'` row can be orphaned. A `phase = 'outcome'` row
 -- without an intent is the writer's problem, not this function's.
+--
+-- Bounded batches (MINOR-6). One unbounded INSERT over the whole orphan backlog
+-- has no ceiling: a large crash backlog can run past the 5 s statement timeout
+-- on every pass, so the function fails as a unit and reconciles nothing, silently
+-- (the caller answers 0). The pass therefore appends at most
+-- `v_batch_size` rows per statement, at most `v_max_batches` statements, and
+-- gives up cleanly once it has spent `v_budget` of wall clock. Each batch
+-- returns the rows it appended, so the loop always makes progress and never
+-- re-reads an intent it already answered; whatever is left is reconciled by the
+-- next pass. The caller gets the number of rows this pass appended, which may be
+-- lower than the backlog — that is the bound, not a partial failure.
+--
+-- Timeouts, stated precisely: `lock_timeout = '5s'` bounds only lock waits —
+-- today the FOR UPDATE wait on the control row — and is NOT a deadline for the
+-- pass or its transaction. The wall-clock `v_budget` below bounds the batch
+-- loop between statements. The `set statement_timeout = '5s'` on this function
+-- CANNOT bound the outer `select audit.reconcile_unmatched_intents(...)`
+-- statement: PostgreSQL fixes a statement's deadline when the statement
+-- starts, so a SET inside PL/pgSQL only affects later statements, never the
+-- already-running caller. The server-side bound on the outer statement is set
+-- by the caller itself: src/audit/reconciler.ts opens the pass's transaction
+-- and issues `set local statement_timeout = <ms>` BEFORE the reconciliation
+-- query, so a stalled pass is cancelled by the server with 57014. There is no
+-- whole-transaction deadline: a pass that cannot take the row lock within
+-- lock_timeout raises (55P03), and the server caller logs a fixed label,
+-- answers 0 and retries on its next 30 s tick.
 create or replace function audit.reconcile_unmatched_intents(p_current_generation bigint, p_boot_id text)
 returns integer
 language plpgsql
@@ -119,16 +154,63 @@ set lock_timeout = '5s'
 set statement_timeout = '5s'
 as $$
 declare
-  v_lock integer;
+  -- Rows appended per statement. Each batch is one INSERT, so the statement
+  -- timeout applies to a bounded row count instead of an unbounded backlog.
+  v_batch_size constant integer := 100;
+  -- Statements per pass: 20 * 100 = 2000 rows, leaving margin for the guard and
+  -- the index work inside the 5 s statement timeout.
+  v_max_batches constant integer := 20;
+  -- Wall-clock budget for the whole pass, below the statement timeout so a slow
+  -- batch stops the loop instead of being cancelled by PostgreSQL. The first
+  -- batch always runs, so a pass never ends without doing its share.
+  v_budget constant interval := interval '4 seconds';
+  v_started timestamptz;
   v_fenced_through bigint;
-  v_count integer;
+  v_count integer := 0;
+  v_batch integer;
+  v_batches integer := 0;
 begin
+  v_started := clock_timestamp();
   -- Reconciliation barrier guard (MONDAY r4 §4.3.5/§4.3.9; stepup §R4 item 18):
   -- run_state = 'running' AND broker_generation = p_current_generation AND
   -- boot_id = p_boot_id AND fenced_through_generation >= p_current_generation - 1.
-  -- The singleton control row is read and locked FOR UPDATE for the duration of
-  -- this bounded transaction, so the watermark cannot move under the pass.
-  select 1 into v_lock
+  --
+  -- §4.3.5 (normative): the singleton control row is read FOR UPDATE. Every
+  -- row-locking clause (FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY
+  -- SHARE) requires the UPDATE privilege on at least one column of each table
+  -- so selected, so the least-privilege grant gives this function's owner UPDATE
+  -- on exactly one dedicated, semantically inert column of the control row
+  -- (`reconcile_lock`, step-up-schema.sql) plus SELECT on the table; with
+  -- table-level SELECT only, the locking clause would fail here with 42501.
+  -- The function never writes any column — the lock itself modifies nothing.
+  --
+  -- The row lock is taken at this read and held until the pass's transaction
+  -- commits. It therefore serializes passes: the second pass waits here,
+  -- bounded by lock_timeout, until the first pass has committed, and then
+  -- re-reads a control row and a trail that already include the first pass's
+  -- appends. It also blocks a concurrent generation claim — the claim UPDATEs
+  -- this very row — until the pass commits, so a later generation cannot claim
+  -- ownership while an earlier generation's pass can still append outcomes.
+  -- Under READ COMMITTED the guard additionally re-evaluates against the newest
+  -- committed row version once a concurrent claim commits, so a superseded
+  -- caller is rejected instead of appending.
+  --
+  -- Guard and watermark are read in ONE statement, so under READ COMMITTED (the
+  -- cluster default; nothing here changes the isolation level) that statement's
+  -- snapshot ties them to the same committed row version: the pass cannot
+  -- validate its caller against one version of the control row and fence
+  -- against another. The watermark is then cached in v_fenced_through and the
+  -- control row is never read again in this pass, so no concurrent commit can
+  -- move the watermark under the pass — all batches of the pass fence against
+  -- exactly one committed watermark value. That value is a durable fence by
+  -- construction: the only production writer of fenced_through_generation is the
+  -- barrier-completed broker's greatest() advance to its own generation minus
+  -- one (src/server/broker-generation.ts, brokerAdvanceWatermarkSql, issued only
+  -- after the 7 s predecessor barrier and only while its generation, boot id
+  -- and run_state still match), so any value the pass reads was durably fenced
+  -- before the pass's read statement began; a later advance only extends
+  -- coverage for later passes and is invisible to the cached read.
+  select fenced_through_generation into v_fenced_through
   from remote.v1_control_state
   where singleton_id = true
     and run_state = 'running'
@@ -140,46 +222,62 @@ begin
     raise exception 'reconciliation caller rejected: generation or boot identity mismatch';
   end if;
 
-  select fenced_through_generation into v_fenced_through
-  from remote.v1_control_state
-  where singleton_id = true;
+  -- One bounded batch per iteration. The predicate is re-evaluated every time,
+  -- so the rows the previous batch appended drop out of the candidate set and
+  -- the loop converges.
+  loop
+    exit when v_batches >= v_max_batches;
+    exit when v_batches > 0
+      and clock_timestamp() - v_started > v_budget;
 
-  with orphans as (
-    select intents.op_id, intents.broker_generation, intents.boot_id, intents.event
-    from audit.events intents
-    where intents.phase = 'intent'
-      and intents.op_id is not null
-      and intents.broker_generation is not null
-      and intents.broker_generation < p_current_generation
-      and intents.broker_generation <= v_fenced_through
-      and not exists (
-        select 1 from audit.events outcomes
-        where outcomes.op_id = intents.op_id
-          and outcomes.phase = 'outcome'
-      )
-  ),
-  inserted as (
-    insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
-    select
-      'operation-outcome',
-      1,
-      jsonb_build_object(
-        'opId', orphans.op_id,
-        'operation', orphans.event,
-        'outcome', 'uncertain',
-        'reason', 'reconciled-no-outcome',
-        'brokerGeneration', orphans.broker_generation,
-        'bootId', orphans.boot_id
-      ),
-      orphans.op_id,
-      'outcome',
-      orphans.broker_generation,
-      orphans.boot_id
-    from orphans
-    on conflict (op_id, phase) where op_id is not null do nothing
-    returning 1
-  )
-  select count(*)::integer into v_count from inserted;
+    with orphans as (
+      select intents.op_id, intents.broker_generation, intents.boot_id, intents.event
+      from audit.events intents
+      where intents.phase = 'intent'
+        and intents.op_id is not null
+        and intents.broker_generation is not null
+        and intents.broker_generation < p_current_generation
+        and intents.broker_generation <= v_fenced_through
+        and not exists (
+          select 1 from audit.events outcomes
+          where outcomes.op_id = intents.op_id
+            and outcomes.phase = 'outcome'
+        )
+      limit v_batch_size
+    ),
+    inserted as (
+      insert into audit.events (event, count, payload, op_id, phase, broker_generation, boot_id)
+      select
+        'operation-outcome',
+        1,
+        jsonb_build_object(
+          'opId', orphans.op_id,
+          'operation', orphans.event,
+          'outcome', 'uncertain',
+          'reason', 'reconciled-no-outcome',
+          -- MINOR-3 (§4.3.8): generations are canonical decimal strings, never
+          -- JSON numbers, in durable audit metadata.
+          'brokerGeneration', orphans.broker_generation::text,
+          'bootId', orphans.boot_id
+        ),
+        orphans.op_id,
+        'outcome',
+        orphans.broker_generation,
+        orphans.boot_id
+      from orphans
+      on conflict (op_id, phase) where op_id is not null do nothing
+      returning 1
+    )
+    select count(*)::integer into v_batch from inserted;
+
+    v_count := v_count + v_batch;
+    v_batches := v_batches + 1;
+    -- A batch that appended nothing means this 100-candidate slice was
+    -- answered by concurrent writers (`ON CONFLICT DO NOTHING`); more
+    -- backlog may remain, so this defers the rest to the next pass rather
+    -- than claiming the backlog is exhausted.
+    exit when v_batch = 0;
+  end loop;
   return v_count;
 end
 $$;
@@ -193,25 +291,39 @@ alter function audit.reconcile_unmatched_intents(bigint, text) owner to audit_ow
 revoke all on function audit.reconcile_unmatched_intents(bigint, text) from public;
 revoke execute on function audit.reconcile_unmatched_intents(bigint, text) from public;
 
--- The SECURITY DEFINER body reads the control row as its owner; the grants
--- are mirrored here (audit_owner is created above) for the apply order where
--- the remote schema already exists. step-up-schema.sql holds the mirrored
--- grants. Membership in remote_owner is forbidden on purpose: with default
--- inheritance it would carry effective UPDATE, DELETE and TRUNCATE on the
--- control-state tables while staying invisible to the direct-grant guards, so
--- the reconciler gets exactly the three object grants its body needs — USAGE
--- on the schema (name resolution), SELECT (caller guard and watermark) and
--- UPDATE (the FOR UPDATE row lock) — and nothing else.
+-- The SECURITY DEFINER body reads the control row as its owner and locks it
+-- FOR UPDATE (see the function body); it needs schema USAGE on `remote`
+-- (PostgreSQL checks the schema before the table) plus SELECT on the control
+-- row and UPDATE on exactly one inert lock column of it (`reconcile_lock`),
+-- and nothing else — never a table-level UPDATE. Membership in remote_owner is
+-- forbidden on purpose: with default inheritance it would carry effective
+-- UPDATE, DELETE and TRUNCATE on the control-state tables while staying
+-- invisible to the direct-grant guards, so the reconciler gets exactly the
+-- object grants its body needs and nothing else. The grant is mirrored here
+-- (audit_owner is created above) for the apply order where the remote schema
+-- already exists. step-up-schema.sql holds the mirrored grant.
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'remote_owner')
      and exists (select 1 from pg_roles where rolname = 'audit_owner')
+     and to_regnamespace('remote') is not null
      and to_regclass('remote.v1_control_state') is not null then
     if pg_has_role('audit_owner', 'remote_owner', 'member') then
       raise exception 'audit_owner must not be a member of remote_owner: use the explicit control-row grants';
     end if;
     grant usage on schema remote to audit_owner;
-    grant select, update on remote.v1_control_state to audit_owner;
+    -- Clean table ACL on replay, then exactly the read plus the one lock
+    -- column. The column-scoped UPDATE is what lets the reconciler's FOR UPDATE
+    -- succeed without a table-level UPDATE grant.
+    revoke all on remote.v1_control_state from audit_owner;
+    grant select on remote.v1_control_state to audit_owner;
+    if exists (
+      select 1 from information_schema.columns
+      where table_schema = 'remote' and table_name = 'v1_control_state'
+        and column_name = 'reconcile_lock'
+    ) then
+      grant update (reconcile_lock) on remote.v1_control_state to audit_owner;
+    end if;
   end if;
 end
 $$;
@@ -427,15 +539,18 @@ begin
 
   -- The obsolete one-argument overload must be gone, including any remaining
   -- grants: only the two-argument (generation, boot) signature may exist.
-  -- Identity is tested by argument type list via regprocedure, never by the
-  -- display text, which includes the parameter names and can never match a
-  -- bare type list.
+  -- Identity is tested both by the argument type list and by regprocedure,
+  -- never by the display text, which includes the parameter names and can
+  -- never match a bare type list.
   if exists (
     select 1 from pg_proc procedures
     join pg_namespace namespaces on namespaces.oid = procedures.pronamespace
     where namespaces.nspname = 'audit'
       and procedures.proname = 'reconcile_unmatched_intents'
-      and procedures.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint)')
+      and (
+        pg_get_function_identity_arguments(procedures.oid) = 'bigint'
+        or procedures.oid = to_regprocedure('audit.reconcile_unmatched_intents(bigint)')
+      )
   ) then
     raise exception 'the one-argument reconcile_unmatched_intents(bigint) overload still exists';
   end if;

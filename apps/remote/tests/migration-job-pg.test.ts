@@ -327,14 +327,17 @@ test('the Job probes hold end to end on real connections as each runtime role', 
 
   // No effective ownership for the audit owner: membership in the state owner
   // would carry UPDATE/DELETE/TRUNCATE through inheritance while staying
-  // invisible to the direct-grant guards. The reconciler needs exactly
-  // SELECT + UPDATE on the control row (the lock) and nothing else anywhere.
+  // invisible to the direct-grant guards. The reconciler needs exactly SELECT
+  // on the control row plus UPDATE on the one inert lock column
+  // `reconcile_lock` (the FOR UPDATE row lock needs UPDATE on a column) and
+  // nothing else anywhere: a table-level UPDATE is a leak.
   const violations = await inspect(async (client) => {
     const { rows } = await client.query<{ name: string; holds: boolean }>(
       `select * from (values
          ('member', pg_has_role('${auditOwner}', '${remoteOwner}', 'member')),
          ('select', not has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'SELECT')),
-         ('update', not has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'UPDATE')),
+         ('update-table', has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'UPDATE')),
+         ('update-lock', not has_column_privilege('${auditOwner}', 'remote.v1_control_state', 'reconcile_lock', 'UPDATE')),
          ('insert', has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'INSERT')),
          ('delete', has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'DELETE')),
          ('truncate', has_table_privilege('${auditOwner}', 'remote.v1_control_state', 'TRUNCATE')),
@@ -346,7 +349,19 @@ test('the Job probes hold end to end on real connections as each runtime role', 
        where holds`);
     return rows.map((row) => row.name);
   });
-  assert.deepEqual(violations, [], 'the audit owner holds only SELECT + UPDATE on the control row');
+  assert.deepEqual(violations, [], 'the audit owner holds only SELECT on the control row plus the column UPDATE on reconcile_lock');
+
+  // r5 M10: the column list is read from information_schema at run time —
+  // never hard-coded — and NO UPDATE may exist on any other column.
+  const columnUpdates = await inspect(async (client) => {
+    const { rows } = await client.query<{ n: string }>(
+      `select count(*)::text as n from information_schema.columns c
+       where c.table_schema = 'remote' and c.table_name = 'v1_control_state'
+         and c.column_name <> 'reconcile_lock'
+         and has_column_privilege('${auditOwner}', 'remote.v1_control_state', c.column_name, 'UPDATE')`);
+    return Number(rows[0].n);
+  });
+  assert.equal(columnUpdates, 0, 'the audit owner holds NO UPDATE on any column outside reconcile_lock');
 
   // The state owner still owns both state tables: the matrix above is only
   // meaningful if ownership itself did not move.

@@ -1,33 +1,81 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import pg from 'pg';
 import { AuditPgSink, auditReadinessProbeSql } from '../src/audit/pg-sink.ts';
 import type { BrokerReceipt } from '../src/audit/broker.ts';
+import {
+  createWitnessDatabase,
+  dropWitnessDatabase,
+  password,
+  skip,
+  uniqueRole,
+  type WitnessDatabase,
+} from './fixtures/pg-database.ts';
 
 /**
  * Live witness for the append-only audit trail. `make test-remote-db` starts a
- * pinned PostgreSQL 17 container and exports DATABASE_URL for the superuser;
- * the test then applies both reviewed SQL files in the migration Job's order
- * (step-up / control-state first, then the extended audit schema) as that
- * owner-applying role and creates the two login roles the DDL expects.
+ * pinned PostgreSQL 17 container and exports REMOTE_DB_SERVER_URL for the
+ * superuser; the test then creates a private database and applies both
+ * reviewed SQL files in the migration Job's order (step-up / control-state
+ * first, then the extended audit schema) as the owner-applying role.
+ *
+ * The cluster roles the DDL expects (`remote_app`, `remote_audit_writer`) are
+ * created under a per-database suffix here, so this file never shares a role
+ * with the other live-DB files: each file runs on its own database with its
+ * own role names.
  */
+const schemaUrl = new URL('../deploy/sql/audit-schema.sql', import.meta.url);
+const schema = readFileSync(schemaUrl, 'utf8');
+// r4: the two-argument reconciler reads remote.v1_control_state (barrier guard
+// and fencing watermark), so the witness database also applies the remote
+// schema and seeds a claimed control row.
+const stepUpSchemaUrl = new URL('../deploy/sql/step-up-schema.sql', import.meta.url);
+const stepUpSchema = readFileSync(stepUpSchemaUrl, 'utf8');
 
-const superuserUrl = process.env.DATABASE_URL;
-const skip = superuserUrl ? false : 'needs DATABASE_URL (run make test-remote-db)';
-const sqlDir = new URL('../deploy/sql/', import.meta.url);
-const stepUpSchema = readFileSync(new URL('step-up-schema.sql', sqlDir), 'utf8');
-const schema = readFileSync(new URL('audit-schema.sql', sqlDir), 'utf8');
-const password = 'audit-witness';
+/** Application role suffix: the DDL must leave it with no privilege. */
+const appSuffix = 'app';
+/** Audit writer suffix: INSERT on `audit.events` and nothing else. */
+const writerSuffix = 'audit_w'
 
-const writerUrl = () => withRole('remote_audit_writer');
-const appUrl = () => withRole('remote_app');
+let witness: WitnessDatabase;
+let app: string;
+let writer: string;
+/** The reviewed DDL with the cluster role names of this file. */
+let ddl: string;
+let stepUpDdl: string;
 
-function withRole(role: string): string {
-  const url = new URL(superuserUrl!);
-  url.username = role;
-  url.password = password;
-  return url.href;
+const writerUrl = (): string => witness.urlFor(writer);
+const appUrl = (): string => witness.urlFor(app);
+
+/**
+ * `deploy/sql/audit-schema.sql` with the production role names substituted for
+ * this file's, and its comments dropped: prose may name a production role, the
+ * statements may not. `audit_owner` stays literal: it is created by the DDL
+ * itself and is the role the guard compares against.
+ *
+ * `remote_app` is also bound here: the DDL grants that role EXECUTE on the
+ * restricted reconciliation function, so the statements name it as well.
+ */
+function bindRoles(source: string): string {
+  // Whole-token substitution, the same shape the SQL uses: an unquoted DDL
+  // target, a quoted literal, an array element or a raised message. Both roles
+  // are substituted in the statements and in the strings the guard raises.
+  const bound = source
+    .replaceAll('remote_audit_writer', writer)
+    .replaceAll('remote_app', app);
+  // Each production name must survive only as part of its bound identifier, so
+  // whole identifiers are compared rather than substrings.
+  const statements = bound
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('--'))
+    .join('\n');
+  const production = new Set(['remote_app', 'remote_audit_writer']);
+  for (const identifier of statements.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []) {
+    assert.ok(!production.has(identifier),
+      `the DDL still names ${identifier} after binding this file's roles`);
+  }
+  return bound;
 }
 
 function expectDenied(error: unknown, capability: string): true {
@@ -39,17 +87,40 @@ function expectDenied(error: unknown, capability: string): true {
   return true;
 }
 
-async function applySchema(role = superuserUrl!): Promise<void> {
+async function applySchema(role = witness.adminUrl): Promise<void> {
   const client = new pg.Client({ connectionString: role });
   await client.connect();
   try {
     // The Job's order: the step-up / control-state migration first, then the
     // audit schema whose reconciler reads remote.v1_control_state.
-    await client.query(stepUpSchema);
-    await client.query(schema);
+    await client.query(stepUpDdl);
+    await client.query(ddl);
+    // Seed a claimed control row so the reconciler's barrier guard passes for
+    // generation 1 / boot-x with the watermark covering generation 0.
+    await client.query(
+      `update remote.v1_control_state
+       set broker_generation = 1, boot_id = 'boot-x', run_state = 'running',
+           fenced_through_generation = 0, state_generation = state_generation + 1
+       where singleton_id = true`,
+    );
   } finally {
     await client.end();
   }
+}
+
+/**
+ * Drops a probe role. Its grants are dependencies of the role, so they go
+ * first: `drop owned by` sees no object beyond this database, which is the
+ * whole point of the private database.
+ */
+async function dropRole(role: string): Promise<void> {
+  await witness.dropRole(role);
+}
+
+async function createProbeRole(base: string): Promise<string> {
+  const role = uniqueRole(witness, base);
+  await witness.ensureOwnerRole(role);
+  return role;
 }
 
 /**
@@ -58,41 +129,27 @@ async function applySchema(role = superuserUrl!): Promise<void> {
  * it; only the application role is absent.
  */
 async function ensureDatabase(options: { withoutAppRole?: boolean } = {}): Promise<void> {
-  const admin = new pg.Client({ connectionString: superuserUrl });
-  await admin.connect();
-  try {
+  await witness.inspect(async (admin) => {
     if (options.withoutAppRole) {
-      // Dropping the schemas first drops the grants that depend on the roles.
+      // Dropping the schema first drops the grants that depend on the roles.
       await admin.query('drop schema if exists audit cascade');
       await admin.query('drop schema if exists remote cascade');
-      await admin.query('drop role if exists remote_app');
-      await admin.query(`do $$ begin
-        if not exists (select 1 from pg_roles where rolname = 'remote_audit_writer') then
-          create role remote_audit_writer login password '${password}'; end if;
-      end $$;`);
+      await dropRole(app);
+      await witness.ensureLoginRole(writer);
       return;
     }
-    for (const role of ['remote_audit_writer', 'remote_app']) {
-      // The DDL creates the NOLOGIN owners; the login roles belong to the test.
-      await admin.query(`do $$ begin if not exists (select 1 from pg_roles where rolname = '${role}') then
-        create role ${role} login password '${password}'; end if; end $$;`);
-    }
+    // The DDL creates the NOLOGIN owner; the login roles belong to the test.
+    await witness.ensureLoginRole(writer);
+    await witness.ensureLoginRole(app);
     await admin.query('drop schema if exists audit cascade');
-    await admin.query('drop schema if exists remote cascade');
-  } finally {
-    await admin.end();
-  }
+      await admin.query('drop schema if exists remote cascade');
+  });
   await applySchema();
 }
 
+/** Runs `run` with a superuser client on this file's database, closed after. */
 async function inspect<T>(run: (client: pg.Client) => Promise<T>): Promise<T> {
-  const client = new pg.Client({ connectionString: superuserUrl });
-  await client.connect();
-  try {
-    return await run(client);
-  } finally {
-    await client.end();
-  }
+  return witness.inspect(run);
 }
 
 async function rowCount(): Promise<number> {
@@ -107,23 +164,19 @@ async function rowCount(): Promise<number> {
  * belong to that role, so it can hand out a privilege the guard must reject.
  */
 async function grantAsOwner(statement: string): Promise<void> {
-  const client = new pg.Client({ connectionString: superuserUrl });
-  await client.connect();
-  try {
+  await inspect(async (client) => {
     await client.query('set role audit_owner');
     await client.query(statement);
     await client.query('reset role');
-  } finally {
-    await client.end();
-  }
+  });
 }
 
 /** Applies the DDL again and returns the guard's error message, if it raised. */
 async function replayGuard(): Promise<string | undefined> {
-  const client = new pg.Client({ connectionString: superuserUrl });
+  const client = new pg.Client({ connectionString: witness.adminUrl });
   await client.connect();
   try {
-    await client.query(schema);
+    await client.query(ddl);
     return undefined;
   } catch (error) {
     return (error as Error).message;
@@ -132,6 +185,20 @@ async function replayGuard(): Promise<string | undefined> {
   }
 }
 
+before(async () => {
+  if (skip) return;
+  witness = await createWitnessDatabase('remote_audit');
+  app = witness.role(appSuffix);
+  writer = witness.role(writerSuffix);
+  ddl = bindRoles(schema);
+  stepUpDdl = bindRoles(stepUpSchema);
+});
+
+after(async () => {
+  if (skip) return;
+  await dropWitnessDatabase(witness);
+});
+
 test('the schema file declares the owner, revokes PUBLIC and grants the writer insert only', () => {
   assert.match(schema, /create role audit_owner nologin/);
   assert.match(schema, /create schema if not exists audit authorization audit_owner/);
@@ -139,10 +206,6 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   assert.match(schema, /revoke all on audit\.events from public/i);
   assert.match(schema, /grant usage on schema audit to remote_audit_writer/i);
   assert.match(schema, /grant insert on audit\.events to remote_audit_writer/i);
-  assert.match(schema, /revoke all on audit\.events from remote_app/i);
-  // An identity insert needs no sequence privilege, so the writer gets none.
-  assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+sequence[^;]*remote_audit_writer/i);
-  assert.doesNotMatch(schema, /grant\s+(?:select|update|delete|truncate|all)\s+on\s+audit\.events\s+to/i);
   // r4 extended schema: write-ahead intent/outcome pairs and the corrected
   // two-argument reconciler; the reason lives in the payload, not a column.
   assert.match(schema, /add column if not exists op_id text/);
@@ -157,25 +220,57 @@ test('the schema file declares the owner, revokes PUBLIC and grants the writer i
   assert.match(schema, /broker_generation = p_current_generation/);
   assert.match(schema, /boot_id = p_boot_id/);
   assert.match(schema, /fenced_through_generation >= p_current_generation - 1/);
-  // remote_app holds schema USAGE plus EXECUTE on the reconciler only: never a
-  // table privilege on the audit trail.
+  // The maintenance function loses PUBLIC EXECUTE.
+  assert.match(schema, /revoke execute on function audit\.reconcile_unmatched_intents\(bigint, text\) from public/i);
+  // The application role reaches the audit trail only through the restricted
+  // reconciliation function: schema USAGE (PostgreSQL resolves the routine's
+  // schema before it checks EXECUTE) plus EXECUTE, never a table privilege.
   assert.match(schema, /grant usage on schema audit to remote_app/i);
-  assert.match(schema, /grant execute on function audit\.reconcile_unmatched_intents\(bigint, text\) to remote_app/i);
+  assert.match(schema,
+    /grant execute on function audit\.reconcile_unmatched_intents\(bigint, text\) to remote_app/i);
+  // Its only reach on the table itself is removed explicitly: no row grant, no
+  // sequence grant (checked by the guard below).
+  assert.match(schema, /revoke all on audit\.events from remote_app/i);
+  // An identity insert needs no sequence privilege, so the writer gets none.
+  assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+sequence[^;]*remote_audit_writer/i);
+  assert.doesNotMatch(schema, /grant\s+(?:select|update|delete|truncate|all)\s+on\s+audit\.events\s+to/i);
+  // remote_app specifically holds no table or sequence grant on the audit trail at all,
+  // INSERT included.
   assert.doesNotMatch(schema, /grant\s+(?:select|update|delete|truncate|insert|all)\s+on\s+audit\.events\s+to\s+remote_app/i);
   assert.doesNotMatch(schema, /grant\s+\w+\s+on\s+sequence[^;]*remote_app/i);
-  // Both maintenance functions lose PUBLIC EXECUTE.
-  assert.match(schema, /revoke execute on function audit\.reconcile_unmatched_intents\(bigint, text\) from public/i);
-  // The SECURITY DEFINER reconciler reads and locks the control row through
-  // explicit USAGE + SELECT + UPDATE, never through membership in
-  // remote_owner: membership would carry effective DELETE and TRUNCATE
-  // through inheritance while staying invisible to the direct-grant guards.
-  assert.match(schema, /grant usage on schema remote to audit_owner/i);
-  assert.match(schema, /grant select, update on remote\.v1_control_state to audit_owner/i);
-  assert.doesNotMatch(schema, /grant\s+remote_owner\s+to\s+audit_owner/i);
-  // The sequence REVOKE lives inside the remote_app guard, so the DDL applies
-  // before that role exists.
+  // The only thing remote_app may be granted on the audit table or its schema is
+  // USAGE (needed to resolve the function) — no SELECT, INSERT, UPDATE, DELETE or
+  // TRUNCATE, and nothing at all on the table.
+  assert.doesNotMatch(schema,
+    /grant\s+(?!usage\s+on\s+schema\s+audit\b)\w+\s+on\s+(?:schema\s+)?audit(?:\.[a-z_]+)?\s+to\s+remote_app/i);
+  // Every statement that names a login role is guarded, so the DDL applies on a
+  // cluster where that role does not exist yet. The grants to the writer are
+  // inside its guard; nothing may reference remote_app unguarded.
   assert.match(schema,
     /if exists \(select 1 from pg_roles where rolname = 'remote_app'\) then[^$]*revoke all on all sequences in schema audit from remote_app;/i);
+  // The SECURITY DEFINER reconciler reads and locks the control row through
+  // explicit USAGE + SELECT + UPDATE on exactly the one inert lock column —
+  // never through membership in remote_owner (membership would carry effective
+  // DELETE and TRUNCATE through inheritance while staying invisible to the
+  // direct-grant guards) and never through a table-level UPDATE, which the
+  // step-up guard rejects as a leak. The column-scoped UPDATE on
+  // `reconcile_lock` is what carries the FOR UPDATE row lock.
+  assert.match(schema, /grant usage on schema remote to audit_owner/i);
+  assert.match(schema, /grant select on remote\.v1_control_state to audit_owner/i);
+  assert.match(schema, /grant update \(reconcile_lock\) on remote\.v1_control_state to audit_owner/i);
+  assert.doesNotMatch(schema, /grant select, update on remote\.v1_control_state to audit_owner/i);
+  assert.doesNotMatch(schema, /grant\s+remote_owner\s+to\s+audit_owner/i);
+  assert.match(schema, /pg_has_role\('audit_owner', 'remote_owner', 'member'\)/);
+  // The same grants are mirrored in the step-up file for the opposite apply
+  // order, which owns the lock column, its CHECK and the fail-closed guard.
+  assert.match(stepUpSchema, /reconcile_lock smallint not null default 0/);
+  assert.match(stepUpSchema, /check \(reconcile_lock = 0\)/);
+  assert.match(stepUpSchema, /grant update \(reconcile_lock\) on remote\.v1_control_state to audit_owner/i);
+  assert.match(stepUpSchema, /audit_owner lacks UPDATE on remote\.v1_control_state\.reconcile_lock/);
+  assert.match(schema,
+    /if not exists \(select 1 from pg_roles where rolname = 'remote_audit_writer'\) then[\s\S]*?create role remote_audit_writer login[\s\S]*?end if;\s*end\s*\$\$;/i);
+  assert.match(schema,
+    /if exists \(select 1 from pg_roles where rolname = 'remote_audit_writer'\) then\s*grant usage on schema audit to remote_audit_writer;\s*grant insert on audit\.events to remote_audit_writer;/i);
   // The guard checks the writer's privileges, the sequence grants and CREATE.
   assert.match(schema, /remote_audit_writer[\s\S]*privilege_type <> all \(writer_privileges\)/i);
   assert.match(schema, /is_grantable = 'YES'/i);
@@ -216,8 +311,9 @@ test('the DDL applies before remote_app exists', { skip }, async () => {
   await ensureDatabase({ withoutAppRole: true });
   const roles = await inspect(async (client) => {
     const { rows } = await client.query<{ remote_app: boolean; audit_owner: boolean }>(
-      `select exists (select 1 from pg_roles where rolname = 'remote_app') as remote_app,
+      `select exists (select 1 from pg_roles where rolname = $1) as remote_app,
               exists (select 1 from pg_roles where rolname = 'audit_owner') as audit_owner`,
+      [app],
     );
     return rows[0];
   });
@@ -229,7 +325,8 @@ test('the DDL applies before remote_app exists', { skip }, async () => {
     const { rows } = await client.query<{ granted: boolean }>(
       `select exists (select 1 from information_schema.role_table_grants
         where table_schema = 'audit' and table_name = 'events'
-          and grantee = 'remote_audit_writer' and privilege_type = 'INSERT') as granted`,
+          and grantee = $1 and privilege_type = 'INSERT') as granted`,
+      [writer],
     );
     return rows[0].granted;
   });
@@ -240,16 +337,17 @@ test('the DDL applies before remote_app exists', { skip }, async () => {
 
 test('the guard rejects a writer privilege beyond INSERT', { skip }, async () => {
   for (const statement of [
-    'grant select on audit.events to remote_audit_writer',
-    'grant update on audit.events to remote_audit_writer',
-    'grant delete on audit.events to remote_audit_writer',
-    'grant truncate on audit.events to remote_audit_writer',
-    'grant select on audit.events to remote_audit_writer with grant option',
+    `grant select on audit.events to ${writer}`,
+    `grant update on audit.events to ${writer}`,
+    `grant delete on audit.events to ${writer}`,
+    `grant truncate on audit.events to ${writer}`,
+    `grant select on audit.events to ${writer} with grant option`,
   ]) {
     await ensureDatabase();
     assert.equal(await replayGuard(), undefined, 'the clean DDL must pass the guard');
     await grantAsOwner(statement);
-    assert.match(String(await replayGuard()), /unexpected privilege .* for remote_audit_writer/u, statement);
+    assert.match(String(await replayGuard()),
+      new RegExp(`unexpected privilege .* for ${writer}`), statement);
   }
   await ensureDatabase();
 });
@@ -261,8 +359,8 @@ test('the guard rejects a column grant on audit.events', { skip }, async () => {
       create role audit_probe nologin; end if; end $$;`);
   });
   for (const statement of [
-    'grant select (payload) on audit.events to remote_audit_writer',
-    'grant update (event) on audit.events to remote_audit_writer',
+    `grant select (payload) on audit.events to ${writer}`,
+    `grant update (event) on audit.events to ${writer}`,
     'grant select (payload) on audit.events to audit_probe',
   ]) {
     await ensureDatabase();
@@ -272,8 +370,8 @@ test('the guard rejects a column grant on audit.events', { skip }, async () => {
       /unexpected column privilege .* on audit\.events/u, statement);
   }
   await grantAsOwner('revoke all (payload) on audit.events from audit_probe');
-  await grantAsOwner('revoke all (payload) on audit.events from remote_audit_writer');
-  await grantAsOwner('revoke all (event) on audit.events from remote_audit_writer');
+  await grantAsOwner(`revoke all (payload) on audit.events from ${writer}`);
+  await grantAsOwner(`revoke all (event) on audit.events from ${writer}`);
   await inspect(async (client) => client.query('drop role if exists audit_probe'));
   await ensureDatabase();
 });
@@ -286,7 +384,7 @@ test('the guard rejects a schema USAGE grant option', { skip }, async () => {
   });
   for (const statement of [
     'grant usage on schema audit to audit_probe with grant option',
-    'grant usage on schema audit to remote_audit_writer with grant option',
+    `grant usage on schema audit to ${writer} with grant option`,
   ]) {
     await ensureDatabase();
     assert.equal(await replayGuard(), undefined, 'the clean DDL must pass the guard');
@@ -301,10 +399,7 @@ test('the guard rejects a schema USAGE grant option', { skip }, async () => {
 
 test('the guard rejects a sequence grant and a schema CREATE', { skip }, async () => {
   await ensureDatabase();
-  await inspect(async (client) => {
-    await client.query(`do $$ begin if not exists (select 1 from pg_roles where rolname = 'audit_probe') then
-      create role audit_probe nologin; end if; end $$;`);
-  });
+  const probe = await createProbeRole('probe');
   const sequence = async () => {
     const { rows } = await inspect(async (client) => client.query<{ seq: string }>(
       `select quote_ident(n.nspname) || '.' || quote_ident(c.relname) as seq
@@ -313,46 +408,43 @@ test('the guard rejects a sequence grant and a schema CREATE', { skip }, async (
     assert.equal(rows.length, 1, 'the audit schema holds exactly one sequence');
     return rows[0].seq;
   };
-  for (const grant of ['grant usage on sequence %s to audit_probe', 'grant select on sequence %s to audit_probe']) {
+  for (const grant of [`grant usage on sequence %s to ${probe}`, `grant select on sequence %s to ${probe}`]) {
     await ensureDatabase();
     await grantAsOwner(grant.replace('%s', await sequence()));
     assert.match(String(await replayGuard()),
-      /unexpected sequence privilege on schema audit for audit_probe/u, grant);
+      new RegExp(`unexpected sequence privilege on schema audit for ${probe}`), grant);
   }
 
   await ensureDatabase();
-  await grantAsOwner('grant create on schema audit to audit_probe');
-  assert.match(String(await replayGuard()), /unexpected schema CREATE on audit for audit_probe/u);
+  await grantAsOwner(`grant create on schema audit to ${probe}`);
+  assert.match(String(await replayGuard()), new RegExp(`unexpected schema CREATE on audit for ${probe}`));
   // A schema CREATE grant must be revoked before the role can be dropped.
-  await grantAsOwner('revoke create on schema audit from audit_probe');
-  await inspect(async (client) => client.query('drop role if exists audit_probe'));
+  await grantAsOwner(`revoke create on schema audit from ${probe}`);
+  await dropRole(probe);
 
   // Only the schema owner holds CREATE, never the writer. (A PUBLIC grant cannot
   // be witnessed by a replay: the DDL revokes PUBLIC before the guard runs.)
   await ensureDatabase();
-  await grantAsOwner('grant create on schema audit to remote_audit_writer');
-  assert.match(String(await replayGuard()), /unexpected schema CREATE on audit for remote_audit_writer/u);
-  await grantAsOwner('revoke create on schema audit from remote_audit_writer');
+  await grantAsOwner(`grant create on schema audit to ${writer}`);
+  assert.match(String(await replayGuard()), new RegExp(`unexpected schema CREATE on audit for ${writer}`));
+  await grantAsOwner(`revoke create on schema audit from ${writer}`);
   await ensureDatabase();
 });
 
 test('the guard allowlists a platform backup role without granting one now', { skip }, async () => {
   await ensureDatabase();
-  await inspect(async (client) => {
-    await client.query(`do $$ begin if not exists (select 1 from pg_roles where rolname = 'audit_backup_probe') then
-      create role audit_backup_probe nologin; end if; end $$;`);
-  });
-  await grantAsOwner('grant select on audit.events to audit_backup_probe');
+  const backup = await createProbeRole('backup');
+  await grantAsOwner(`grant select on audit.events to ${backup}`);
   // With the allowlist empty the platform role is a back door.
-  assert.match(String(await replayGuard()), /unexpected privilege on audit\.events for audit_backup_probe/u);
+  assert.match(String(await replayGuard()), new RegExp(`unexpected privilege on audit\\.events for ${backup}`));
 
   // The hook is the declared array: a listed role passes the guard, including
   // the schema USAGE a pg_dump backup needs. Both grants are still on the role.
-  const allowlisted = schema.replace("platform_roles text[] := '{}'",
-    "platform_roles text[] := array['audit_backup_probe']");
-  assert.notEqual(allowlisted, schema, 'the allowlist declaration moved');
-  await grantAsOwner('grant usage on schema audit to audit_backup_probe');
-  const guard = new pg.Client({ connectionString: superuserUrl });
+  const allowlisted = ddl.replace("platform_roles text[] := '{}'",
+    `platform_roles text[] := array['${backup}']`);
+  assert.notEqual(allowlisted, ddl, 'the allowlist declaration moved');
+  await grantAsOwner(`grant usage on schema audit to ${backup}`);
+  const guard = new pg.Client({ connectionString: witness.adminUrl });
   await guard.connect();
   try {
     await guard.query(allowlisted);
@@ -360,8 +452,8 @@ test('the guard allowlists a platform backup role without granting one now', { s
     await guard.end();
   }
   // The grants are dependencies of the role: drop the schema, then the role.
-  await inspect(async (client) => client.query('drop schema if exists audit cascade'));
-  await inspect(async (client) => client.query('drop role if exists audit_backup_probe'));
+  await inspect(async (client) => { await client.query('drop schema if exists audit cascade'); await client.query('drop schema if exists remote cascade'); });
+  await dropRole(backup);
   await ensureDatabase();
 });
 
@@ -387,19 +479,23 @@ test('the writer appends through the sink and cannot read, rewrite or erase', { 
     { event: 'control-granted', count: 2, payload: { event: 'control-granted', count: 2 } },
   ]);
 
-  const writer = new pg.Client({ connectionString: writerUrl() });
-  await writer.connect();
+  const connection = new pg.Client({ connectionString: writerUrl() });
+  await connection.connect();
   try {
-    await assert.rejects(writer.query('update audit.events set event = $1', ['tampered']),
+    await assert.rejects(connection.query('update audit.events set event = $1', ['tampered']),
       (error) => expectDenied(error, 'writer UPDATE'));
-    await assert.rejects(writer.query('delete from audit.events'),
+    await assert.rejects(connection.query('delete from audit.events'),
       (error) => expectDenied(error, 'writer DELETE'));
-    await assert.rejects(writer.query('truncate audit.events'),
+    await assert.rejects(connection.query('truncate audit.events'),
       (error) => expectDenied(error, 'writer TRUNCATE'));
-    await assert.rejects(writer.query('select id, event from audit.events'),
+    await assert.rejects(connection.query('select id, event from audit.events'),
       (error) => expectDenied(error, 'writer SELECT'));
+    // The restricted reconciliation function also inserts as audit_owner, so the
+    // writer must not hold EXECUTE on it: that would be an indirect append.
+    await assert.rejects(connection.query("select audit.reconcile_unmatched_intents(1::bigint, 'boot-x')"),
+      (error) => expectDenied(error, 'writer EXECUTE reconcile_unmatched_intents'));
   } finally {
-    await writer.end();
+    await connection.end();
   }
   // The append-only guarantee: the tampering attempts changed nothing.
   assert.equal(await rowCount(), 2);
@@ -414,12 +510,16 @@ test('the application role holds no table privilege on the audit trail and only 
   } finally {
     await sink.close();
   }
-  const app = new pg.Client({ connectionString: appUrl() });
-  await app.connect();
+  const application = new pg.Client({ connectionString: appUrl() });
+  await application.connect();
   try {
-    // The r4 schema grants remote_app schema USAGE (PostgreSQL resolves a
-    // function's schema before EXECUTE) but no table privilege, so every
-    // audit.events statement is refused at the table.
+    // The application role holds no TABLE privilege on audit.events: it reaches
+    // the audit trail through EXECUTE on audit.reconcile_unmatched_intents, and
+    // PostgreSQL resolves that routine's schema before it checks EXECUTE, so the
+    // role does hold USAGE on schema audit. That USAGE buys no table privilege,
+    // so the witness proves twice that every direct statement fails on the table:
+    // once as deployed, and once with the USAGE grant removed, to show the denial
+    // does not depend on it.
     for (const [capability, statement] of [
       ['remote_app INSERT', "insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)"],
       ['remote_app SELECT', 'select event from audit.events'],
@@ -427,23 +527,63 @@ test('the application role holds no table privilege on the audit trail and only 
       ['remote_app DELETE', 'delete from audit.events'],
       ['remote_app TRUNCATE', 'truncate audit.events'],
     ] as const) {
-      await assert.rejects(app.query(statement), (error) => {
+      await assert.rejects(application.query(statement), (error) => {
         expectDenied(error, capability);
+        // The INSERT may report the sequence or the table: both are denials.
         assert.match((error as Error).message, /permission denied for (?:table|sequence) events/);
         return true;
       });
     }
-    // EXECUTE on the reconciler is granted, but the r4 item 18 barrier guard
-    // refuses the call on the seeded row: a guard refusal, not a denial.
-    await assert.rejects(app.query("select audit.reconcile_unmatched_intents(0, 'audit-witness-probe')"), (error: unknown) => {
-      const failure = error as { code?: string; message?: string };
-      assert.ok(failure instanceof Error);
-      assert.notEqual(failure.code, '42501', 'the EXECUTE grant exists; the barrier guard refuses the call');
-      assert.match(failure.message ?? '', /reconciliation caller rejected/u);
-      return true;
+
+    await inspect(async (client) => {
+      await client.query(`revoke usage on schema audit from ${app}`);
     });
+    try {
+      for (const [capability, statement] of [
+        ['remote_app INSERT without schema usage', "insert into audit.events (event, count, payload) values ('forged', 1, '{}'::jsonb)"],
+        ['remote_app SELECT without schema usage', 'select event from audit.events'],
+        ['remote_app UPDATE without schema usage', "update audit.events set event = 'forged'"],
+        ['remote_app DELETE without schema usage', 'delete from audit.events'],
+        ['remote_app TRUNCATE without schema usage', 'truncate audit.events'],
+      ] as const) {
+        await assert.rejects(application.query(statement), (error) => {
+          expectDenied(error, capability);
+          assert.match((error as Error).message, /permission denied for schema audit/);
+          return true;
+        });
+      }
+      // The restricted function is unreachable without schema USAGE: EXECUTE
+      // alone is not enough, which is why the DDL grants the USAGE explicitly.
+      await assert.rejects(
+        application.query("select audit.reconcile_unmatched_intents(1::bigint, 'boot-x')"),
+        (error) => expectDenied(error, 'remote_app reconcile without schema usage'),
+      );
+    } finally {
+      await inspect(async (client) => {
+        await client.query(`grant usage on schema audit to ${app}`);
+      });
+    }
+    // The barrier guard refuses a caller whose generation or boot identity does
+    // not match the claimed control row: a guard refusal, not a privilege
+    // denial — the EXECUTE grant exists.
+    await assert.rejects(
+      application.query("select audit.reconcile_unmatched_intents(0::bigint, 'audit-witness-probe')"),
+      (error: unknown) => {
+        const failure = error as { code?: string; message?: string };
+        assert.ok(failure instanceof Error);
+        assert.notEqual(failure.code, '42501', 'the EXECUTE grant exists; the barrier guard refuses the call');
+        assert.match(failure.message ?? '', /reconciliation caller rejected/u);
+        return true;
+      },
+    );
+    // The restricted function is the one path the role holds, on the DDL's own grant.
+    assert.equal(
+      (await application.query<{ result: number }>("select audit.reconcile_unmatched_intents(1::bigint, 'boot-x') as result")).rows[0].result,
+      0,
+      'reconciliation runs for remote_app with no orphan intent',
+    );
   } finally {
-    await app.end();
+    await application.end();
   }
   assert.equal(await rowCount(), 1);
 });
@@ -519,7 +659,7 @@ test('the sink reports readiness from its probe and caches it for ten seconds', 
   assert.equal(probes(), 4);
 
   const unreachable = new AuditPgSink<BrokerReceipt>({
-    connectionString: 'postgres://remote_audit_writer:' + password + '@127.0.0.1:1/audit',
+    connectionString: 'postgres://' + writer + ':' + password + '@127.0.0.1:1/audit',
     now: () => now,
   });
   try {
@@ -595,8 +735,8 @@ test('the pool error listener logs a fixed label and a stalled query rejects', {
     await pool.query('select 1');
     const terminated = await inspect(async (client) => client.query(
       `select pg_terminate_backend(pid) from pg_stat_activity
-       where usename = 'remote_audit_writer' and backend_type = 'client backend'
-         and state <> 'active' and pid <> pg_backend_pid()`));
+       where usename = $1 and backend_type = 'client backend'
+         and state <> 'active' and pid <> pg_backend_pid()`, [writer]));
     assert.equal(terminated.rowCount, 1, 'the sink must hold exactly one idle backend to terminate');
     for (let attempt = 0; attempt < 40 && messages.length === 0; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 50));

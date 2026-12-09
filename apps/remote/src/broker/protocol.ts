@@ -1,4 +1,5 @@
 import type { CatalogueRecord } from '../catalogue/read-model.ts';
+import type { StepUpRefusalReason } from '../ports/remote.ts';
 
 // The upgrade adapters authenticate and decode their own wire records before dispatch.
 // write accepts one whole frame, in order, into a bounded transport or returns false.
@@ -28,6 +29,7 @@ export interface BrowserSession {
   readonly meshId: string;
   readonly tenantId: string;
   readonly userId: string;
+  readonly loginJti?: string;
 }
 
 interface ChannelAddress {
@@ -37,6 +39,13 @@ interface ChannelAddress {
 interface TerminalAddress extends ChannelAddress {
   generation: number;
   incarnation: string;
+  /**
+   * r4 §4.3.4: the fresh opaque share revision of the current opt-in, captured
+   * by the broker from the live catalogue row at authorization time and carried
+   * on every forwarded session operation. On browser-originated records this
+   * field is never trusted — the broker always forwards its captured value.
+   */
+  shareRevision?: string;
 }
 
 export interface Credit {
@@ -109,14 +118,143 @@ interface InputSynced extends ChannelAddress {
   evicted: boolean;
 }
 export type Control = TerminalAddress & { t: 'term.ctl' } & (
-  { action: 'acquire' } | { action: 'release'; epoch: number }
+  | {
+      action: 'acquire';
+      acquireChallengeId?: string;
+      /** Forwarded per-lease deadline in server time (MONDAY.md §4.3.2). */
+      leaseExpiresAtMs?: number;
+    }
+  | { action: 'release'; epoch: number }
 );
+export interface Resize extends ChannelAddress {
+  t: 'term.resize';
+  cols: number;
+  rows: number;
+  /** r4 §4.3.4: forwarded resizes carry the captured native identity and share revision. */
+  generation?: number;
+  incarnation?: string;
+  shareRevision?: string;
+}
+export interface Stop extends TerminalAddress {
+  t: 'term.stop';
+  /** §4.3.7: `term.stop` also needs the explicit confirmation. */
+  confirm?: 'terminate-cli';
+}
 export type Loss = 'taken-back' | 'lost-link' | 'idle-released' | 'released';
+/**
+ * §4.3.2 wire-only loss: the per-lease deadline fired. Deliberately NOT part of
+ * `Loss`: `src/ui` (owned by the UI lane, M-STP-2) keys its copy map by `Loss`,
+ * so the broker emits this value through `leaseExpiredLoss` below and the UI
+ * lane adds its own copy. The wire string is exactly `lease-expired`.
+ */
+export const leaseExpiredLoss = 'lease-expired' as unknown as Loss;
+export type LossOrLeaseExpired = Loss | 'lease-expired';
+export type ControlRefusalReason =
+  | StepUpRefusalReason
+  | 'v1-timebox-expired'
+  | 'timebox-expired'
+  | 'audit-unavailable'
+  | 'killed'
+  | 'node-quarantined'
+  | 'recovery-required'
+  | 'refused-state-changed'
+  | 'recovery-unavailable'
+  | 'refused-held'
+  | 'lease-too-short'
+  | 'stale-incarnation'
+  | 'excluded'
+  | 'broker-generation-unconfirmed';
+
+/**
+ * MONDAY.md r4 §2.4 step 0 — connection state hint. Zero trust: the UI only uses
+ * it to decide whether to open the popup; the server decides.
+ *
+ * `latches` is the complete effective independent latch set, in the order shown;
+ * `control` is a compatibility summary using priority `killed`, `quarantined`,
+ * `recovery-required`, `active`. `stateGeneration` is a canonical decimal string
+ * or `null` — never a JSON number or a native `bigint`. `mode` is `restricted`
+ * whenever the broker cannot safely serve the data plane, including during
+ * predecessor fencing even when no durable latch is set (`brokerFencePending`).
+ * `recoveryAvailable` is a UI hint only; every request is independently
+ * authorized.
+ */
+export type ConnLatch = 'killed' | 'quarantined' | 'recovery-required';
+export interface ConnState {
+  t: 'conn.state';
+  /** Connection level, like `hello` and `kill`: the envelope always carries `ch`. */
+  ch: 0;
+  mode: 'full' | 'restricted';
+  controlGrant: boolean;
+  grantExpiresAtMs?: number;
+  control: 'active' | 'killed' | 'quarantined' | 'recovery-required';
+  latches: readonly ConnLatch[];
+  persisted: boolean;
+  stateGeneration: string | null;
+  brokerFencePending: boolean;
+  recoveryAvailable: boolean;
+}
+
+/**
+ * §2.4 phase 1: the recovery challenge travels over the live socket only.
+ *
+ * The wire envelope always carries `ch` (`LinkSequence` rejects a record
+ * without it), and a recovery request names no terminal — it is bound to the
+ * connection, not to a channel — so it travels on the connection-level `ch: 0`
+ * that already carries `hello` and `kill`.
+ */
+export type RecoveryOpWire = 'reactivate' | 'resume-after-unclean' | 'unquarantine';
+export interface RecoverRequest {
+  t: 'ctl.recover';
+  ch: 0;
+  op: RecoveryOpWire;
+}
+export interface RecoverState {
+  t: 'ctl.recover.state';
+  ch: 0;
+  op: RecoveryOpWire;
+  state: 'step-up-required' | 'refused';
+  recoveryChallengeId?: string;
+  startTicket?: string;
+  /** r4: decimal string, never a JSON number. */
+  stateGeneration?: string;
+  ticketExpiresAtMs?: number;
+  expiresAtMs?: number;
+  reason?: ControlRefusalReason;
+}
 export type ControlState = TerminalAddress & { t: 'term.ctl.state' } & (
   { state: 'granted'; epoch: number } |
   { state: Loss; epoch: number } |
-  { state: 'refused-recent-human' | 'refused-held' | 'refused-step-up-required'; epoch?: never }
+  { state: 'refused-recent-human' | 'refused-held'; reason?: ControlRefusalReason; epoch?: never } |
+  {
+    state: 'refused-step-up-required';
+    reason?: ControlRefusalReason;
+    acquireChallengeId?: string;
+    /** r3 §2.4: the single-use ticket that starts the ceremony; never a targetId. */
+    startTicket?: string;
+    ticketExpiresAtMs?: number;
+    expiresAtMs?: number;
+    epoch?: never;
+  }
 );
+
+/**
+ * r4 M2 wire-only pending state, exactly like `leaseExpiredLoss`: the pending
+ * response is `{ t: 'term.ctl.state', state: 'step-up-pending', ... }` on the
+ * wire; `src/ui` (owned by the UI lane, M-STP-2) keys its copy map by
+ * `ControlState['state']`, so the broker emits this value through the
+ * `stepUpPending` helper below and the UI lane adds its own string.
+ */
+export const stepUpPendingState = 'step-up-pending' as unknown as ControlState['state'];
+export interface StepUpPendingFrame {
+  t: 'term.ctl.state';
+  ch: number;
+  sid: string;
+  generation: number;
+  incarnation: string;
+  state: ControlState['state'];
+  acquireChallengeId: string;
+  expiresAtMs: number;
+}
 interface Close extends ChannelAddress {
   t: 'term.close';
 }
@@ -125,6 +263,16 @@ interface Exit extends ChannelAddress {
   code?: number;
   signal?: string;
 }
+/**
+ * §4.3.4: the workstation emits `term.closed { reason: 'opt-out' }` when
+ * `h2a remote off <sid>` removes the opt-in — the broker closes the browser
+ * subscriptions and revokes the lease at once, never after the next poll.
+ */
+export interface Closed extends ChannelAddress {
+  t: 'term.closed';
+  sid: string;
+  reason?: 'opt-out';
+}
 interface Gap {
   t: 'term.gap';
   ch: number;
@@ -132,10 +280,52 @@ interface Gap {
   toSeq: number;
 }
 
-export type BrowserRecord = (Open & { nodeId: string }) | Resume | Input | Control | Close | Credit;
-export type BrowserMessage = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit |
-  { t: 'err'; ch: number; code: 'not-available' | 'protocol-error' | 'capacity'; retryable: boolean };
+export type BrowserErrorCode =
+  | 'not-available'
+  | 'protocol-error'
+  | 'capacity'
+  | 'audit-unavailable'
+  | 'timebox-expired'
+  | 'step-up-required'
+  | 'not-controller'
+  | 'killed'
+  | 'node-quarantined'
+  | 'recovery-required'
+  | 'excluded'
+  | 'stale-incarnation'
+  | 'broker-generation-unconfirmed';
+
+export type BrowserRecord =
+  | (Open & { nodeId: string })
+  | Resume
+  | Input
+  | Control
+  | Resize
+  | Stop
+  | Close
+  | Credit
+  | RecoverRequest;
+export type BrowserMessage =
+  | CatalogueRecord
+  | ConnState
+  | RecoverState
+  | Opened
+  | Output
+  | InputAck
+  | InputSynced
+  | ControlState
+  | Gap
+  | Exit
+  | { t: 'err'; ch: number; code: BrowserErrorCode; retryable: boolean };
 export type BrowserFrame = BrowserMessage & { v: 1; s: number };
-export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit;
-export type TrunkFrame = Open | Input | InputSync | Control | Close | Credit |
-  { t: 'watch.start' | 'watch.stop'; ch: 1 };
+export type TrunkRecord = CatalogueRecord | Opened | Output | InputAck | InputSynced | ControlState | Gap | Exit | Closed;
+export type TrunkFrame =
+  | Open
+  | Input
+  | InputSync
+  | Control
+  | Resize
+  | Stop
+  | Close
+  | Credit
+  | { t: 'watch.start' | 'watch.stop'; ch: 1 };

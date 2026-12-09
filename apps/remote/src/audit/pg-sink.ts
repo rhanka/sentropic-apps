@@ -1,9 +1,21 @@
 import pg from 'pg';
 import type { AuditSinkPort } from '../ports/remote.ts';
+import { canonicalGeneration } from './broker.ts';
 
-/** The audit table. Only `audit_owner` may own it; the writer role may only insert. */
+/**
+ * The audit table. Only `audit_owner` may own it; the writer role may only insert.
+ *
+ * The four trailing columns carry the r3 write-ahead identity (MONDAY.md
+ * §4.3.5): `op_id` / `phase` correlate an intent with its outcome, and
+ * `broker_generation` / `boot_id` say which broker emitted the row so
+ * `audit.reconcile_unmatched_intents()` can find an intent left without an
+ * outcome. They are nullable, so a receipt without them inserts NULLs and the
+ * row keeps exactly the pre-r3 shape.
+ */
 export const auditInsertSql =
-  'insert into audit.events (event, count, payload) values ($1, $2, $3)';
+  'insert into audit.events ' +
+  '(event, count, payload, op_id, phase, broker_generation, boot_id) ' +
+  'values ($1, $2, $3, $4, $5, $6, $7)';
 
 /**
  * Readiness must prove append capability, not connectivity: `select 1` stays
@@ -91,11 +103,22 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
     return ready;
   }
 
+  /** Clears cached readiness immediately when a write-ahead audit append times out. */
+  invalidateReadiness(): void {
+    this.#readiness = undefined;
+  }
+
   async append(receipt: Receipt): Promise<void> {
     // One parameterized INSERT per receipt. No interpolation, no RETURNING.
     try {
       await this.#pool.query(auditInsertSql, [
-        receipt.event, receipt.count, JSON.stringify(this.#serialize(receipt)),
+        receipt.event,
+        receipt.count,
+        JSON.stringify(this.#serialize(receipt)),
+        this.#optionalText(receipt, 'opId'),
+        this.#optionalPhase(receipt, 'phase'),
+        this.#optionalGeneration(receipt, 'brokerGeneration'),
+        this.#optionalText(receipt, 'bootId'),
       ]);
       this.#failed = false;
     } catch {
@@ -121,5 +144,32 @@ export class AuditPgSink<Receipt extends EventRow> implements AuditSinkPort<Rece
     } catch {
       return false;
     }
+  }
+
+  /**
+   * A write-ahead column is nullable: a receipt that does not carry the field
+   * inserts `NULL` rather than a fabricated value, so a pre-r3 receipt and a
+   * non-broker sink keep their exact shape. Only the four reviewed column types
+   * are read, and a value of another type is dropped instead of coerced.
+   */
+  #optionalText(receipt: Receipt, field: 'opId' | 'bootId'): string | null {
+    const value = (receipt as unknown as Record<string, unknown>)[field];
+    return typeof value === 'string' && value.length > 0 ? value : null;
+  }
+
+  #optionalPhase(receipt: Receipt, field: 'phase'): 'intent' | 'outcome' | null {
+    const value = (receipt as unknown as Record<string, unknown>)[field];
+    return value === 'intent' || value === 'outcome' ? value : null;
+  }
+
+  /**
+   * `broker_generation` is a `bigint` column, so the bound parameter is a number
+   * and PostgreSQL reads the column as a number. The receipt carries the
+   * canonical decimal string of §4.3.8 (the payload shape); the column keeps its
+   * own type. A value that is not a canonical generation inserts NULL.
+   */
+  #optionalGeneration(receipt: Receipt, field: 'brokerGeneration'): number | null {
+    const value = canonicalGeneration((receipt as unknown as Record<string, unknown>)[field]);
+    return value === undefined ? null : Number(value);
   }
 }

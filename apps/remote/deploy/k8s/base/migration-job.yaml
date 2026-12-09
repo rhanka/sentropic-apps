@@ -183,11 +183,20 @@ spec:
               # carry effective UPDATE/DELETE/TRUNCATE through inheritance
               # while staying invisible to direct-grant guards, so the grant
               # is forbidden and the effective privilege is probed instead:
-              # SELECT + UPDATE on the control row (the lock needs UPDATE),
+              # SELECT on the control row plus UPDATE on exactly the one inert
+              # lock column `reconcile_lock` (the FOR UPDATE row lock needs
+              # UPDATE on a column); a table-level UPDATE is a leak, and
               # nothing else anywhere on either state table.
               owner_matrix="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
-                "select count(*) from (values ('member', pg_has_role('audit_owner', 'remote_owner', 'member')), ('select', not has_table_privilege('audit_owner', 'remote.v1_control_state', 'SELECT')), ('update', not has_table_privilege('audit_owner', 'remote.v1_control_state', 'UPDATE')), ('insert', has_table_privilege('audit_owner', 'remote.v1_control_state', 'INSERT')), ('delete', has_table_privilege('audit_owner', 'remote.v1_control_state', 'DELETE')), ('truncate', has_table_privilege('audit_owner', 'remote.v1_control_state', 'TRUNCATE')), ('jti-select', has_table_privilege('audit_owner', 'remote.step_up_jti', 'SELECT')), ('jti-insert', has_table_privilege('audit_owner', 'remote.step_up_jti', 'INSERT')), ('jti-update', has_table_privilege('audit_owner', 'remote.step_up_jti', 'UPDATE')), ('jti-delete', has_table_privilege('audit_owner', 'remote.step_up_jti', 'DELETE')), ('jti-truncate', has_table_privilege('audit_owner', 'remote.step_up_jti', 'TRUNCATE'))) violations(name, holds) where holds")"
+                "select count(*) from (values ('member', pg_has_role('audit_owner', 'remote_owner', 'member')), ('select', not has_table_privilege('audit_owner', 'remote.v1_control_state', 'SELECT')), ('update-table', has_table_privilege('audit_owner', 'remote.v1_control_state', 'UPDATE')), ('update-lock', not has_column_privilege('audit_owner', 'remote.v1_control_state', 'reconcile_lock', 'UPDATE')), ('insert', has_table_privilege('audit_owner', 'remote.v1_control_state', 'INSERT')), ('delete', has_table_privilege('audit_owner', 'remote.v1_control_state', 'DELETE')), ('truncate', has_table_privilege('audit_owner', 'remote.v1_control_state', 'TRUNCATE')), ('jti-select', has_table_privilege('audit_owner', 'remote.step_up_jti', 'SELECT')), ('jti-insert', has_table_privilege('audit_owner', 'remote.step_up_jti', 'INSERT')), ('jti-update', has_table_privilege('audit_owner', 'remote.step_up_jti', 'UPDATE')), ('jti-delete', has_table_privilege('audit_owner', 'remote.step_up_jti', 'DELETE')), ('jti-truncate', has_table_privilege('audit_owner', 'remote.step_up_jti', 'TRUNCATE'))) violations(name, holds) where holds")"
               [ "$$owner_matrix" = "0" ] || { printf 'audit_owner holds an unexpected effective privilege on the control-state tables\n' >&2; exit 1; }
+
+              # r5 M10: the column list is read from information_schema at run
+              # time — never hard-coded — and the role must hold NO UPDATE on
+              # any other column of the control row.
+              column_updates="$$(psql "$$migration_url" -v ON_ERROR_STOP=1 -tA -c \
+                "select count(*) from information_schema.columns c where c.table_schema = 'remote' and c.table_name = 'v1_control_state' and c.column_name <> 'reconcile_lock' and has_column_privilege('audit_owner', 'remote.v1_control_state', c.column_name, 'UPDATE')")"
+              [ "$$column_updates" = "0" ] || { printf 'audit_owner holds an UPDATE on a control-state column outside reconcile_lock\n' >&2; exit 1; }
 
               # The state owner still owns both state tables: the matrix above
               # is only meaningful if ownership itself did not move.

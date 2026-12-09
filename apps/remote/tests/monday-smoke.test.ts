@@ -157,7 +157,8 @@ test('should fence control past the timebox and drop every link on the kill swit
   // The simulated workstation sends the signed snapshot the pinned key covers.
   for (const record of [
     { v: 1, ch: 1, s: 1, catSeq: 1, t: 'cat.snapshot.part', nodeId: node.nodeId, snapId: 'snapshot', part: 0,
-      rows: [{ sid: terminal.sid, operable: true, workStatus: 'working' }] },
+      rows: [{ sid: terminal.sid, operable: true, workStatus: 'working',
+        generation: terminal.generation, incarnation: terminal.incarnation }] },
     { v: 1, ch: 1, s: 2, catSeq: 2, t: 'cat.snapshot.end', nodeId: node.nodeId, snapId: 'snapshot', partCount: 1,
       totalRows: 1, truncatedRows: 0 },
   ]) {
