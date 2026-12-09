@@ -234,6 +234,27 @@ test('W-LST-1 listings through the mount confine to the URL page', { skip: !proc
   const refused = await call(`${mount}/threads/${threadId}/comments?limit=1&cursor=comments-chain-v1:${'0'.repeat(64)}`, { headers });
   assert.equal(refused.status, 400, refused.body);
   assert.equal((JSON.parse(refused.body) as { code: string }).code, 'invalid-request');
+  // 0.30 lists a thread's comments chronologically (thread-order.js orders by the
+  // genesis registeredAt ASC, commentId ASC) and the mount exposes no comment edit
+  // (creations and lifecycle only), so interleaved inserts are the ordering proof:
+  // ids 5, 8, 7 are created in that order, so id order differs from creation order;
+  // registeredAt is the server's ms clock, so 2 ms between inserts keeps the
+  // creation times distinct. Two pages prove the cursor preserves the order.
+  const beat = () => new Promise((resolve) => setTimeout(resolve, 2));
+  await beat(); await seed(resource, threadId, id(8), releaseId, 'created-second');
+  await beat(); await seed(resource, threadId, id(7), releaseId, 'created-third');
+  const chrono1 = await call(`${mount}/threads/${threadId}/comments?limit=2`, { headers });
+  assert.equal(chrono1.status, 200, chrono1.body);
+  const order1 = JSON.parse(chrono1.body) as { records: Array<{ body: { text: string } }>; states: Array<{ createdAt: number }>; nextCursor: string | null };
+  assert.deepEqual(order1.records.map((r) => r.body.text), ['own-comment', 'created-second']);
+  assert.ok(order1.states.length === 2 && order1.states[0].createdAt <= order1.states[1].createdAt);
+  assert.ok(order1.nextCursor);
+  const chrono2 = await call(`${mount}/threads/${threadId}/comments?limit=2&cursor=${encodeURIComponent(order1.nextCursor)}`, { headers });
+  assert.equal(chrono2.status, 200, chrono2.body);
+  const order2 = JSON.parse(chrono2.body) as { records: Array<{ body: { text: string } }>; states: Array<{ createdAt: number }>; nextCursor: string | null };
+  assert.deepEqual(order2.records.map((r) => r.body.text), ['created-third']);
+  assert.equal(order2.nextCursor, null);
+  assert.ok(order2.states[0].createdAt >= order1.states[1].createdAt);
   const siblingComments = await call(`${mount}/threads/${siblingThreadId}/comments`, { headers });
   assert.equal(siblingComments.status, 403, siblingComments.body);
   assert.ok(!siblingComments.body.includes('sibling-secret-body'));
@@ -332,34 +353,52 @@ test('W-030 400s outside the single restart attempt propagate immediately, the H
   assert.deepEqual(exhausted, ['by-resource:', 'by-thread:', `by-thread:${chainCursor(2)}`, 'by-thread:', `by-thread:${chainCursor(2)}`]);
 });
 
-test('W-030 reader prefers the 0.30 listing states and follows their createdAt order', async () => {
-  const g = globalThis as unknown as { localStorage?: unknown; fetch?: unknown };
+test('W-030 reader prefers the 0.30 states and keeps the server listing order', async (t) => {
+  const g = globalThis as { localStorage?: unknown; fetch?: unknown };
+  const hadLocalStorage = 'localStorage' in g;
+  const savedFetch = g.fetch;
+  const savedLocalStorage = g.localStorage;
   g.localStorage ??= { getItem: () => null, setItem: () => {} };
   const { resource, annotation, thread, comment } = w030();
-  const registered = (principal: string) => ({ provenance: { registration: { principal, registeredAt: 999 } } });
-  const older = comment(4, registered('principal-b'));
-  const newer = comment(5, registered('principal-a'));
+  // The 0.30 listing order (chronological, oldest first) conflicts with comment id
+  // order and with registration order, across two pages: page 1 holds id(6) (state
+  // createdAt 100, registered 999), page 2 id(4) (state createdAt 200, registered
+  // 111). A reader that re-sorts by id or registeredAt fails the assertions.
+  const registered = (principal: string, registeredAt: number) => ({ provenance: { registration: { principal, registeredAt } } });
+  const listingPages = [
+    { records: [comment(6, registered('principal-z', 999))], states: [{ author: 'author-old', createdAt: 100, editedAt: null }], nextCursor: chainCursor(2) },
+    { records: [comment(4, registered('principal-a', 111))], states: [{ author: 'author-new', createdAt: 200, editedAt: null }], nextCursor: null },
+  ];
+  let seq = 0;
   let withStates = true;
   g.fetch = async (input: unknown) => {
     const url = String(input);
     const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
     if (url.includes('/threads/by-resource')) return json({ records: [annotation, thread], nextCursor: null });
-    if (url.includes('/comments?')) return json(withStates
-      ? { records: [older, newer], states: [{ author: 'author-b', createdAt: 100, editedAt: null }, { author: 'author-a', createdAt: 200, editedAt: 300 }], nextCursor: null }
-      : { records: [older, newer], nextCursor: null });
+    if (url.includes('/comments?')) {
+      const current = listingPages[seq++];
+      return json(withStates ? current : { records: current.records, nextCursor: current.nextCursor });
+    }
     if (url.includes('/lifecycle')) return json({ records: [], nextCursor: null });
     if (url.includes('/labels')) return json({});
     return json({ code: 'not_found' }, 404);
   };
+  t.after(() => {
+    g.fetch = savedFetch;
+    if (hadLocalStorage) g.localStorage = savedLocalStorage; else delete g.localStorage;
+  });
   const mod = await import('../shell/svelte/src/reader-comments.ts');
   const context: Parameters<typeof mod.openReaderComments>[2] = {
     scope, resource, principal: 'viewer', canComment: false, releaseId: id(9), bodyCodec: BODY_CODEC, attribution: ATTRIBUTION, lifecycle: true,
   };
   const rows = await mod.openReaderComments(page.id, id(9), context).list();
-  assert.deepEqual(rows.map((row) => row.createdAt), [new Date(100).toISOString(), new Date(200).toISOString()]);
-  assert.deepEqual(rows.map((row) => row.author.id), ['author-b', 'author-a']);
+  assert.deepEqual(rows.map((row) => [row.createdAt, row.author.id]),
+    [[new Date(100).toISOString(), 'author-old'], [new Date(200).toISOString(), 'author-new']]);
+  // Pre-0.30 servers send no states: the same listing order falls back to each
+  // record's registration metadata, still without re-sorting.
   withStates = false;
+  seq = 0;
   const legacy = await mod.openReaderComments(page.id, id(9), context).list();
   assert.deepEqual(legacy.map((row) => [row.createdAt, row.author.id]),
-    [[new Date(999).toISOString(), 'principal-b'], [new Date(999).toISOString(), 'principal-a']]);
+    [[new Date(999).toISOString(), 'principal-z'], [new Date(111).toISOString(), 'principal-a']]);
 });

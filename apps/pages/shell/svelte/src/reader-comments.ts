@@ -140,6 +140,11 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
     // paged by the assembler itself. Comment head metadata (author, first
     // registration time) is captured from the same LST2 records; a malformed
     // head never breaks the listing, it is skipped (PR #53 MINOR 6).
+    // Metadata is tied to the accepted pagination attempt: a listing the
+    // assembler restarts from page 1 (pre-0.30 cursor refusal) drops the
+    // entries its discarded attempt collected, so a record that fails the
+    // provenance checks in the accepted attempt keeps no stale metadata.
+    const attempts = new Map<string, Map<string, CommentMeta>>();
     const read: ListingReader = async (entry, cursor) => {
       const params = new URLSearchParams({ limit: '100' });
       if (cursor) params.set('cursor', cursor);
@@ -147,6 +152,11 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
         ? `/threads/by-resource?namespace=${encodeURIComponent(resource.namespace)}&kind=${encodeURIComponent(resource.kind)}&id=${encodeURIComponent(resource.id)}&${params}`
         : `/threads/${encodeURIComponent(entry.threadId)}/comments?${params}`;
       const page = await expectOk<ListingPage>(await request(tail));
+      // Every page-1 read opens an attempt for its listing; a re-read of page 1
+      // is a restart, which drops the discarded attempt's entries.
+      const attemptKey = entry.kind === 'by-thread' ? entry.threadId : '';
+      if (cursor === null) attempts.set(attemptKey, new Map());
+      const metas = attempts.get(attemptKey)!;
       for (const [i, record] of page.records.entries()) {
         if (!record || record.kind !== 'comment-revision') continue;
         const registration = record.provenance?.registration;
@@ -156,7 +166,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
         if (typeof registeredAt !== 'number' || !Number.isFinite(registeredAt)) continue;
         // 0.30 aligns one state per record: prefer its author/createdAt when sent.
         const state = page.states?.[i];
-        commentMeta.set(record.commentId, {
+        metas.set(record.commentId, {
           principal, registeredAt,
           author: typeof state?.author === 'string' && state.author.length > 0 ? state.author : undefined,
           createdAt: typeof state?.createdAt === 'number' && Number.isFinite(state.createdAt) ? state.createdAt : undefined,
@@ -165,6 +175,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
       return page;
     };
     const assembled = await fetchThreads(read, { scope: context.scope, pageId, releaseId: context.releaseId });
+    for (const metas of attempts.values()) for (const [commentId, meta] of metas) commentMeta.set(commentId, meta);
     threads = new Map(assembled.map((thread) => [thread.threadId, thread]));
     // Reconstruct lifecycle state from the server, in the same bounded batches
     // of 8 concurrent reads the assembler uses (PR #53 B1).
