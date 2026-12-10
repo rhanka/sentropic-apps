@@ -71,13 +71,21 @@ becomes the owner of every table and index it creates in `cluster_mesh`.
 
 The runtime role must own the database, or hold all of:
 
-- `CREATE` on the database (for `CREATE SCHEMA cluster_mesh` /
-  `cluster_mesh_outbox` and `CREATE SCHEMA IF NOT EXISTS pages_app`);
-- `CREATE` and `USAGE` on schema `pages_app` (for `pages_app.migration_receipts`
-  and, if absent, `pages_app.schema_migrations`);
-- `SELECT, INSERT` on `pages_app.schema_migrations` and
-  `pages_app.migration_receipts`;
-- `CREATE` and `USAGE` on schema `cluster_mesh`.
+- `CREATE` on the database (for `CREATE SCHEMA IF NOT EXISTS pages_app` at
+  `apps/pages/server/v1/migrations/0001_ledger.sql:2`, and for
+  `cluster_mesh` / `cluster_mesh_outbox` at
+  `apps/pages/server/v1/migrations/0003_comments_layout.sql:3-4`);
+- `CREATE` and `USAGE` on schema `pages_app` (for `pages_app.schema_migrations`
+  at `apps/pages/server/v1/migrations/0001_ledger.sql:3` and, if absent,
+  `pages_app.migration_receipts` at
+  `apps/pages/server/v1/migrations/0002_receipts.sql:2`);
+- `SELECT` and `INSERT`, each granted and checked separately, on
+  `pages_app.schema_migrations` and `pages_app.migration_receipts`
+  (`apps/pages/server/v1/migrations/runner.ts:28`,
+  `apps/pages/server/v1/migrations/host-history.ts:15,22`);
+- `CREATE` and `USAGE` on schemas `cluster_mesh` and `cluster_mesh_outbox`
+  (`apps/pages/server/v1/migrations/0003_comments_layout.sql:3-4`, layout at
+  `apps/pages/server/comments/migrate.ts:9-13`).
 
 Preprod: Pages connects to database `pages_rehearsal` on the shared
 StatefulSet `postgres` through `Secret/pages-pg-rehearsal`. Whether the
@@ -88,13 +96,32 @@ the `DATABASE_URL` role:
 ```sql
 SELECT nspname, pg_get_userbyid(nspowner) AS owner FROM pg_namespace
  WHERE nspname IN ('pages_app','cluster_mesh','cluster_mesh_outbox');
-SELECT has_database_privilege(current_user, current_database(), 'CREATE'),
-       has_schema_privilege(current_user, 'pages_app', 'CREATE'),
-       has_table_privilege(current_user, 'pages_app.schema_migrations', 'SELECT,INSERT');
+SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS database_create,
+       has_schema_privilege(current_user, 'pages_app', 'CREATE') AS pages_app_create,
+       has_schema_privilege(current_user, 'pages_app', 'USAGE') AS pages_app_usage,
+       has_schema_privilege(current_user, 'cluster_mesh', 'CREATE') AS cluster_mesh_create,
+       has_schema_privilege(current_user, 'cluster_mesh', 'USAGE') AS cluster_mesh_usage,
+       has_schema_privilege(current_user, 'cluster_mesh_outbox', 'CREATE') AS cluster_mesh_outbox_create,
+       has_schema_privilege(current_user, 'cluster_mesh_outbox', 'USAGE') AS cluster_mesh_outbox_usage;
+SELECT has_table_privilege(current_user, 'pages_app.schema_migrations', 'SELECT') AS schema_migrations_select,
+       has_table_privilege(current_user, 'pages_app.schema_migrations', 'INSERT') AS schema_migrations_insert,
+       has_table_privilege(current_user, 'pages_app.migration_receipts', 'SELECT') AS migration_receipts_select,
+       has_table_privilege(current_user, 'pages_app.migration_receipts', 'INSERT') AS migration_receipts_insert;
+SELECT schemaname, tablename, tableowner FROM pg_tables
+ WHERE schemaname IN ('cluster_mesh','cluster_mesh_outbox')
+   AND tableowner <> current_user;
 ```
 
-All three privilege checks must return true, or the role must own the database
-and the `pages_app` schema. Without `CREATE` the first open fails with `42501`,
+Every database and schema check must return true, or the role must own the
+database and the `pages_app` schema. One `has_*_privilege` call per privilege:
+a combined multi-privilege string in one call is true when either privilege
+is granted, so it proves neither one on its own. Each `pages_app`
+table check must return true when that table exists; when a table is absent,
+the schema `CREATE` check above is the one the heal relies on to create it.
+The `pg_tables` query must return no rows: a table already present in
+`cluster_mesh` or `cluster_mesh_outbox` must be owned by the runtime role,
+because the heal owns the tables it creates there. Without `CREATE` the
+first open fails with `42501`,
 rolls back atomically (no partial state) and every comments route answers 503
 `comments_unavailable` with the SQLSTATE as the logged and response `cause`;
 non-comments traffic is unaffected.
