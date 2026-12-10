@@ -1,12 +1,13 @@
 import { parse, type DefaultTreeAdapterTypes } from 'parse5';
 import { assetMime } from '../core/src/ports/profile.ts';
 import type { PageMetadata, ReleaseReaderPort } from './ports.ts';
+import { headPrefixEnd } from './head-prefix.ts';
 
 const imageTypes = new Set(['image/png', 'image/svg+xml', 'image/x-icon', 'image/vnd.microsoft.icon']);
 
 function iconLinks(html: string): string[] {
   const links: string[] = [];
-  const pending: DefaultTreeAdapterTypes.Node[] = [parse(html)];
+  const pending: DefaultTreeAdapterTypes.Node[] = [parse(html.slice(0, headPrefixEnd(html)))];
   while (pending.length) {
     const node = pending.pop()!;
     if ('tagName' in node && node.tagName === 'link' && node.namespaceURI === 'http://www.w3.org/1999/xhtml') {

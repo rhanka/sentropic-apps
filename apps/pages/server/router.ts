@@ -16,6 +16,7 @@ import {
 } from './ports.ts';
 import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
 import { publishedIcon } from './favicon.ts';
+import { headPrefixEnd } from './head-prefix.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 import type { McpAuth } from '@sentropic/mcp-auth';
@@ -201,13 +202,13 @@ function releaseMime(segments: string[]) {
   return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
 }
 
-function injectReaderAgent(bytes: Buffer) {
+export function injectReaderAgent(bytes: Buffer) {
   const prefix = bytes.subarray(0, 3).toString('hex');
   const utf16 = prefix.startsWith('fffe') ? 'utf-16le' : prefix.startsWith('feff') ? 'utf-16be' : undefined;
   const bom = utf16 ? 2 : prefix === 'efbbbf' ? 3 : 0;
   // Preserve the original bytes. For ASCII-compatible encodings, Latin-1 gives parser offsets in bytes.
   const html = utf16 ? new TextDecoder(utf16).decode(bytes) : bytes.toString('latin1', bom);
-  const { childNodes } = parse(html, { sourceCodeLocationInfo: true });
+  const { childNodes } = parse(html.slice(0, headPrefixEnd(html)), { sourceCodeLocationInfo: true });
   const root = childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'html');
   const head = root?.childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'head');
   const doctype = childNodes.find(defaultTreeAdapter.isDocumentTypeNode);
