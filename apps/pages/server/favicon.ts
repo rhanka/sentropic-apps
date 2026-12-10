@@ -1,14 +1,17 @@
-import { parse, type DefaultTreeAdapterTypes } from 'parse5';
+import type { DefaultTreeAdapterTypes } from 'parse5';
 import { assetMime } from '../core/src/ports/profile.ts';
 import type { PageMetadata, ReleaseReaderPort } from './ports.ts';
+import { parseHeadPrefix } from './head-prefix.ts';
 
 const imageTypes = new Set(['image/png', 'image/svg+xml', 'image/x-icon', 'image/vnd.microsoft.icon']);
 
 function iconLinks(html: string): string[] {
   const links: string[] = [];
-  const pending: DefaultTreeAdapterTypes.Node[] = [parse(html)];
+  const pending: DefaultTreeAdapterTypes.Node[] = [parseHeadPrefix(html)];
   while (pending.length) {
     const node = pending.pop()!;
+    // Head-only discovery on the proven prefix: body-declared icons are out.
+    if ('tagName' in node && node.tagName === 'body') continue;
     if ('tagName' in node && node.tagName === 'link' && node.namespaceURI === 'http://www.w3.org/1999/xhtml') {
       const rel = node.attrs.find(({ name }) => name === 'rel')?.value;
       const href = node.attrs.find(({ name }) => name === 'href')?.value.trim();
