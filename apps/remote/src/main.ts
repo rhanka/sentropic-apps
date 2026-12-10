@@ -446,6 +446,8 @@ export function createMondayRemoteRuntime(
   deps: MondayRuntimeDeps = {},
 ): MondayRemoteRuntime {
   const clock = deps.clock ?? systemClock;
+  const embedded = deps.listen?.public === false;
+  if (embedded && deps.listen?.healthHost !== undefined && !['127.0.0.1', 'localhost', '::1'].includes(deps.listen.healthHost)) throw new Error('embedded health must bind loopback');
   const readCredential = deps.readCredential ?? ((file: string) => readFileSync(file, 'utf8'));
   const log = deps.log ?? ((message: string) => { process.stderr.write(message + '\n'); });
 
@@ -591,8 +593,7 @@ export function createMondayRemoteRuntime(
         server.releaseAllLeases();
         trunk.closeTrunk('superseded');
         listeners.closeBrowsers(1001);
-        // M0 H-2 gate: also refuse new admission, not only close sockets.
-        listeners.stopAccepting();
+        if (embedded) listeners.stopAccepting(); // embedded only: standalone admission unchanged
         deps.onSuperseded?.();
       },
       onGenerationLost: () => {
@@ -824,20 +825,20 @@ export function createMondayRemoteRuntime(
   let handler!: RemoteHandler;
   let runtimeRef!: MondayRemoteRuntime;
   const listeners = createRemoteListeners({
-    app: { fetch: (request: Request) => handler.fetch(request) },
+    app,
     audit,
     origin: config.base.publicOrigin,
     cookieName: config.cookieName,
     trunk,
     health: (request) => health.probe(request),
     host: deps.host,
-    healthHost: deps.listen?.healthHost,
+    healthHost: embedded ? (deps.listen?.healthHost ?? '127.0.0.1') : deps.listen?.healthHost,
   });
   handler = createRemoteHandler({
     fetch: (request) => app.fetch(request),
     handleUpgrade: (request, socket, head) => listeners.handleUpgrade(request, socket, head),
     health: (request) => health.probe(request), start: () => runtimeRef.start(), stop: () => runtimeRef.stop(),
-    isSuperseded: () => superseded, isStopping: () => stopping,
+    isSuperseded: () => superseded || brokerGeneration.state().superseded, isStopping: () => stopping,
   });
 
   // Mount popup step-up HTML and 2FA-gated recovery routes before auth wildcard fallback.
@@ -984,7 +985,7 @@ export function createMondayRemoteRuntime(
       }, 1_000);
       sweepTimer.unref();
       const boundHealthPort = await listeners.listenHealth(config.healthPort);
-      const boundPublicPort = deps.listen?.public === false ? 0 : await listeners.listenPublic(config.publicPort);
+      const boundPublicPort = embedded ? 0 : await listeners.listenPublic(config.publicPort);
       return { publicPort: boundPublicPort, healthPort: boundHealthPort };
     },
     stop() {
