@@ -4,7 +4,7 @@ import type { IncomingMessage } from 'node:http';
 import { maskEmailHint, type KeyMutex } from '@sentropic/artifacts/server/ports';
 import { projectArtifactHttpOutcome } from '@sentropic/artifacts/http';
 import { validateFileBytes } from '@sentropic/artifacts/server/mime';
-import { defaultTreeAdapter, parse } from 'parse5';
+import { defaultTreeAdapter } from 'parse5';
 import type { PageAccessChange } from '../core/src/ports/pages.ts';
 import { assetMime, bundleError, maxReleaseBytes } from '../core/src/ports/profile.ts';
 import { pageIdPattern, type createShell } from '../shell/svelte/host.ts';
@@ -16,7 +16,7 @@ import {
 } from './ports.ts';
 import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
 import { publishedIcon } from './favicon.ts';
-import { headPrefixEnd } from './head-prefix.ts';
+import { parseHeadPrefix } from './head-prefix.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 import type { McpAuth } from '@sentropic/mcp-auth';
@@ -208,7 +208,7 @@ export function injectReaderAgent(bytes: Buffer) {
   const bom = utf16 ? 2 : prefix === 'efbbbf' ? 3 : 0;
   // Preserve the original bytes. For ASCII-compatible encodings, Latin-1 gives parser offsets in bytes.
   const html = utf16 ? new TextDecoder(utf16).decode(bytes) : bytes.toString('latin1', bom);
-  const { childNodes } = parse(html.slice(0, headPrefixEnd(html)), { sourceCodeLocationInfo: true });
+  const { childNodes } = parseHeadPrefix(html);
   const root = childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'html');
   const head = root?.childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'head');
   const doctype = childNodes.find(defaultTreeAdapter.isDocumentTypeNode);

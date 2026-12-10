@@ -37,6 +37,12 @@ const corpus = [
   '<html lang="en"><p>x', '<head><title>t</title></head ><p>x', '<head><textarea></head></textarea></head><p>x', '</head><p>x', '<body><p>x',
   '<head><?pi </head> ?><title>t</title></head><p>x', '<head><![CDATA[</head>]]><title>t</title></head><p>x', '<head><head><title>t</title></head><p>x',
   '<body class="</head>"><p>x', '<head><script>a</script></head data-x=">"><p>x',
+  '<head><script>a</script><script>b</script><style>c</style><script>d</script></head><p>x', '<head><style>a</style><style>b</style><title>t</title></head><p>x',
+  '<head>&#32;<title>t</title></head><p>x', '<head>&#x20;<meta charset=utf-8></head><p>x', '<head><script><!--<script></script><p>x</p>--></script></head><p>y',
+  '<head><script><!--<script></script></script></head><p>y', '<head><script>var s="<!--<script>";</script></head><p>y', '<head><meta content=a"b><title>t</title></head><p>x',
+  "<head data-x=a'b><title>t</title></head><p>x", '<head><meta content=a"></head>"><title>t</title></head><p>x', '<head><template><svg><foreignObject><p>x</p></foreignObject></svg></template></head><p>y',
+  '<head><template><math><annotation-xml encoding="text/html"><p></head></p></annotation-xml></math></template></head><p>y', '<head><template><svg><script>a</head></script></svg></template></head><p>y',
+  '<head><!--' + 'x'.repeat(70_000) + '--></head><p>y', '<head><title>t</title><body><p>x</p>' + 'z'.repeat(70_000),
 ];
 const encoded = (s: string, e: 'utf-8' | 'utf-16le' | 'utf-16be') => {
   const body = Buffer.from(s, e === 'utf-8' ? 'utf8' : 'utf16le'); if (e === 'utf-16be') body.swap16();
@@ -65,4 +71,27 @@ test('publishedIcon finds the head icon without parsing the large body', async (
   const big = Buffer.from(`<head><link rel="icon" href="/favicon.svg"></head><body>${'<p>x</p>'.repeat(512 * 1024)}</body>`); const svg = Buffer.from('<svg/>');
   const icon = await publishedIcon({ getFile: async (_id, _rel, path) => path === 'index.html' ? { contentType: 'text/html', bytes: big } : path === 'favicon.svg' ? { contentType: 'image/svg+xml', bytes: svg } : null }, { id: 'x', releaseId: 'y' }, 'https://example.test');
   assert.deepEqual(icon, { type: 'image/svg+xml', bytes: svg });
+});
+
+test('consecutive scripts and styles in head terminate and match the full parse', { timeout: 10_000 }, () => {
+  const source = `<head>${'<script>a</script><style>b</style>'.repeat(4096)}</head><p>x</p>`;
+  assert.deepEqual(injectReaderAgent(Buffer.from(source, 'latin1')), injectOld(Buffer.from(source, 'latin1')));
+});
+
+test('no head close beyond the 1 MiB cap uses the defined prefix fallback', { timeout: 30_000 }, () => {
+  const source = `<head><!--${'x'.repeat(2 * 1024 * 1024)}--></head><p>y</p>`;
+  const out = injectReaderAgent(Buffer.from(source, 'latin1'));
+  assert.equal(out.indexOf(Buffer.from(tag)), '<head>'.length);
+  assert.equal(out.length, Buffer.byteLength(source, 'latin1') + tag.length);
+});
+
+test('publishedIcon precedence is the last resolvable head icon; body-only icons are not discovered', async () => {
+  const svgA = Buffer.from('<svg>a</svg>'), svgB = Buffer.from('<svg>b</svg>');
+  const reader = (html: string, icons: Record<string, Buffer>) => ({ getFile: async (_id: string, _rel: string, path: string) => path === 'index.html' ? { contentType: 'text/html', bytes: Buffer.from(html) } : icons[path] ? { contentType: 'image/svg+xml', bytes: icons[path] } : null });
+  const twoIcons = '<head><link rel="icon" href="/a.svg"><link rel="icon" href="/b.svg"></head><p>x</p>';
+  const page = { id: 'x', releaseId: 'y' }, origin = 'https://example.test';
+  assert.deepEqual(await publishedIcon(reader(twoIcons, { 'a.svg': svgA, 'b.svg': svgB }), page, origin), { type: 'image/svg+xml', bytes: svgB });
+  assert.deepEqual(await publishedIcon(reader(twoIcons, { 'a.svg': svgA }), page, origin), { type: 'image/svg+xml', bytes: svgA });
+  const bodyOnly = `<head><title>t</title></head><body><link rel="icon" href="/a.svg">${'<p>x</p>'.repeat(1024)}</body>`;
+  assert.equal(await publishedIcon(reader(bodyOnly, { 'a.svg': svgA }), page, origin), undefined);
 });
