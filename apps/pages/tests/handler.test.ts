@@ -21,3 +21,43 @@ test('lifecycle close runs each adapter step exactly once', async () => {
   await lifecycle.close();
   assert.deepEqual(calls, ['comments', 'sessions', 'artifacts']);
 });
+test('lifecycle concurrent close calls share a single shutdown', async () => {
+  const calls: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const lifecycle = createPagesLifecycle([
+    async () => { calls.push('first'); await gate; calls.push('first-done'); },
+    async () => { calls.push('second'); }]);
+  const pending = [lifecycle.close(), lifecycle.close(), lifecycle.close()];
+  assert.equal(pending[1], pending[0]);
+  assert.equal(pending[2], pending[0]);
+  release();
+  await Promise.all(pending);
+  assert.deepEqual(calls, ['first', 'second', 'first-done']);
+});
+test('lifecycle a synchronous throw still runs every step and rejects once', async () => {
+  const boom = new Error('sync boom');
+  const calls: string[] = [];
+  const lifecycle = createPagesLifecycle([
+    () => { calls.push('first'); throw boom; },
+    () => { calls.push('second'); },
+    async () => { calls.push('third'); }]);
+  await assert.rejects(lifecycle.close(), (error: unknown) => error === boom);
+  assert.deepEqual(calls, ['first', 'second', 'third']);
+  await assert.rejects(lifecycle.close(), (error: unknown) => error === boom);
+  assert.deepEqual(calls, ['first', 'second', 'third']);
+});
+test('lifecycle an asynchronous rejection propagates to close callers', async () => {
+  const boom = new Error('async boom');
+  const lifecycle = createPagesLifecycle([async () => { throw boom; }, async () => undefined]);
+  await assert.rejects(lifecycle.close(), (error: unknown) => error === boom);
+});
+test('lifecycle several failures reject with an AggregateError', async () => {
+  const first = new Error('first failure');
+  const second = new Error('second failure');
+  const lifecycle = createPagesLifecycle([
+    () => { throw first; }, async () => { throw second; }, async () => undefined]);
+  await assert.rejects(lifecycle.close(), (error: unknown) =>
+    error instanceof AggregateError && error.errors.length === 2 &&
+    error.errors[0] === first && error.errors[1] === second);
+});

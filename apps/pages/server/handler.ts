@@ -20,10 +20,27 @@ export function parsePagesConfig(env: Record<string, string | undefined>): Pages
 }
 export type PagesHandler = (req: IncomingMessage, res: ServerResponse) => void;
 export interface PagesLifecycle { close(): Promise<void> }
-// Runs each adapter shutdown once; later close() calls share the promise.
+// Runs each adapter shutdown exactly once; concurrent and later close() calls
+// share one cached promise. A synchronous throw becomes that step's rejection,
+// so every step is attempted. One failure rejects with its original error;
+// several failures reject with an AggregateError holding every reason.
 export function createPagesLifecycle(steps: readonly (() => Promise<void> | void)[]): PagesLifecycle {
   let closing: Promise<void> | undefined;
   return Object.freeze({
-    close: () => closing ??= Promise.allSettled(steps.map((step) => step())).then(() => undefined),
+    close: () => {
+      if (closing) return closing;
+      let settle!: { resolve: () => void; reject: (reason: unknown) => void };
+      closing = new Promise<void>((resolve, reject) => { settle = { resolve, reject }; });
+      void (async () => {
+        const results = await Promise.allSettled(steps.map((step) => {
+          try { return step(); } catch (error) { return Promise.reject(error); }
+        }));
+        const failures = results.flatMap((r) => r.status === 'rejected' ? [r.reason] : []);
+        if (failures.length === 1) settle.reject(failures[0]);
+        else if (failures.length > 1) settle.reject(new AggregateError(failures, 'Pages lifecycle shutdown failed'));
+        else settle.resolve();
+      })();
+      return closing;
+    },
   });
 }
