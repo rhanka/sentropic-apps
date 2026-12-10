@@ -3,16 +3,13 @@
 PostgreSQL for the canonical comments module on the Pages v0 server (CP-ACCEL, hazard H1).
 Preprod only. In prod, Pages is `pages-static`, with no database environment variable.
 
-Measured state on 09/12 (read-only `kubectl` read of the `deploy/pages`
-environment and its Secret reference, in `sentropic-preprod`):
-`deploy/pages` reads `DATABASE_URL` and `PAGES_SESSION_DATABASE_URL` from
-Secret `pages-pg-rehearsal`. That Secret points to
-`postgres.sentropic-preprod.svc:5432`, database `pages_rehearsal`: the shared
-StatefulSet `postgres`, which the sentropic bootstrap Job manages.
-Owner of the shared instance: unknown in this repo. Credential names and
-rotation for the shared instance: unknown in this repo.
-`Secret/pages-pg-rehearsal` does not appear in the repo manifests under
-`apps/pages/deploy` (checked 09/12); the live reference is not reproduced there.
+Measured state on 09/12 (read-only `kubectl` read of `deploy/pages` and its Secret
+reference, in `sentropic-preprod`): `deploy/pages` reads `DATABASE_URL` and
+`PAGES_SESSION_DATABASE_URL` from Secret `pages-pg-rehearsal`, which points to
+`postgres.sentropic-preprod.svc:5432`, database `pages_rehearsal`: the shared StatefulSet
+`postgres`, managed by the sentropic bootstrap Job. Owner, credential names and rotation
+for the shared instance: unknown in this repo. `Secret/pages-pg-rehearsal` does not appear
+in the repo manifests under `apps/pages/deploy` (checked 09/12); the live reference is not reproduced there.
 
 ## Objects (namespace `sentropic-preprod`)
 
@@ -48,17 +45,13 @@ unchanged by this document):
 
 ## Credentials
 
-The previous documentation named the per-Pages secrets
-`pages-postgres-auth` and `pages-db`, and the `.env` names
-`PAGES_PREPROD_DB_USER`, `PAGES_PREPROD_DB_PASSWORD`, `PAGES_PREPROD_DB_NAME`
-and `PAGES_PREPROD_DB_ROTATED_AT`. Their association with the surviving
-StatefulSet `pages-postgres` is unverified. Pages preprod instead reads
-`pages-pg-rehearsal` (measured 09/12), pointing at `pages_rehearsal` on the
-shared instance.
-
-Credential values, the exact role name inside `pages-pg-rehearsal`, and the
-rotation procedure and responsibility for the shared instance are unknown
-in this repo. Never print or log credential values.
+The previous documentation named the per-Pages secrets `pages-postgres-auth` and `pages-db`, and the
+`.env` names `PAGES_PREPROD_DB_USER`, `PAGES_PREPROD_DB_PASSWORD`, `PAGES_PREPROD_DB_NAME` and
+`PAGES_PREPROD_DB_ROTATED_AT`. Their association with the surviving StatefulSet `pages-postgres` is
+unverified. Pages preprod instead reads `pages-pg-rehearsal` (measured 09/12), pointing at
+`pages_rehearsal` on the shared instance. Credential values, the exact role name inside
+`pages-pg-rehearsal`, and the rotation procedure and responsibility for the shared instance are
+unknown in this repo. Never print or log credential values.
 
 Recovery procedure: unknown.
 
@@ -69,7 +62,7 @@ re-executes the ledger bootstrap, journals `pages_app` `0002_receipts.sql` and
 `0003_comments_layout.sql`, then applies the cluster-mesh comment assets and
 becomes the owner of every table and index it creates in `cluster_mesh`.
 
-The runtime role must own the database, or hold all of:
+The runtime role must hold all of:
 
 - `CREATE` on the database (for `CREATE SCHEMA IF NOT EXISTS pages_app` at
   `apps/pages/server/v1/migrations/0001_ledger.sql:2`, and for
@@ -96,33 +89,39 @@ the `DATABASE_URL` role:
 ```sql
 SELECT nspname, pg_get_userbyid(nspowner) AS owner FROM pg_namespace
  WHERE nspname IN ('pages_app','cluster_mesh','cluster_mesh_outbox');
-SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS database_create,
-       has_schema_privilege(current_user, 'pages_app', 'CREATE') AS pages_app_create,
-       has_schema_privilege(current_user, 'pages_app', 'USAGE') AS pages_app_usage,
-       has_schema_privilege(current_user, 'cluster_mesh', 'CREATE') AS cluster_mesh_create,
-       has_schema_privilege(current_user, 'cluster_mesh', 'USAGE') AS cluster_mesh_usage,
-       has_schema_privilege(current_user, 'cluster_mesh_outbox', 'CREATE') AS cluster_mesh_outbox_create,
-       has_schema_privilege(current_user, 'cluster_mesh_outbox', 'USAGE') AS cluster_mesh_outbox_usage;
-SELECT has_table_privilege(current_user, 'pages_app.schema_migrations', 'SELECT') AS schema_migrations_select,
-       has_table_privilege(current_user, 'pages_app.schema_migrations', 'INSERT') AS schema_migrations_insert,
-       has_table_privilege(current_user, 'pages_app.migration_receipts', 'SELECT') AS migration_receipts_select,
-       has_table_privilege(current_user, 'pages_app.migration_receipts', 'INSERT') AS migration_receipts_insert;
+SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS database_create;
+SELECT v.nspname AS schema,
+  CASE WHEN n.oid IS NULL THEN 'ABSENT'
+       WHEN has_schema_privilege(current_user, n.oid, 'CREATE') THEN 'ok' ELSE 'denied' END AS create_check,
+  CASE WHEN n.oid IS NULL THEN 'ABSENT'
+       WHEN has_schema_privilege(current_user, n.oid, 'USAGE') THEN 'ok' ELSE 'denied' END AS usage_check
+ FROM (VALUES ('pages_app'), ('cluster_mesh'), ('cluster_mesh_outbox')) AS v(nspname)
+ LEFT JOIN pg_namespace n ON n.nspname = v.nspname ORDER BY 1;
+SELECT e.relname AS table,
+  CASE WHEN c.oid IS NULL THEN 'ABSENT'
+       WHEN has_table_privilege(current_user, c.oid, 'SELECT') THEN 'ok' ELSE 'denied' END AS select_check,
+  CASE WHEN c.oid IS NULL THEN 'ABSENT'
+       WHEN has_table_privilege(current_user, c.oid, 'INSERT') THEN 'ok' ELSE 'denied' END AS insert_check
+ FROM (VALUES ('schema_migrations'), ('migration_receipts')) AS e(relname)
+ LEFT JOIN pg_namespace n ON n.nspname = 'pages_app'
+ LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = e.relname ORDER BY 1;
 SELECT schemaname, tablename, tableowner FROM pg_tables
  WHERE schemaname IN ('cluster_mesh','cluster_mesh_outbox')
    AND tableowner <> current_user;
 ```
 
-Every database and schema check must return true, or the role must own the
-database and the `pages_app` schema. One `has_*_privilege` call per privilege:
-a combined multi-privilege string in one call is true when either privilege
-is granted, so it proves neither one on its own. Each `pages_app`
-table check must return true when that table exists; when a table is absent,
-the schema `CREATE` check above is the one the heal relies on to create it.
-The `pg_tables` query must return no rows: a table already present in
-`cluster_mesh` or `cluster_mesh_outbox` must be owned by the runtime role,
-because the heal owns the tables it creates there. Without `CREATE` the
-first open fails with `42501`,
-rolls back atomically (no partial state) and every comments route answers 503
+Every applicable check must return `true` or `ok`: no ownership alternative.
+One `has_*_privilege` call per privilege, because a combined string is true
+when either privilege is granted. `ABSENT` (objects are resolved through
+`pg_namespace` and `pg_class`, so absent objects cannot raise an error)
+passes only for a schema or `pages_app` table the heal creates with
+`CREATE ... IF NOT EXISTS`, and only when the creating privilege is `ok`
+(database `CREATE` for schemas, `pages_app` `CREATE` for tables);
+`denied` never passes. The `pg_tables` query must return no rows: a table
+already present in `cluster_mesh` or `cluster_mesh_outbox` must be owned by
+the runtime role, because the heal owns the tables it creates there.
+Without `CREATE` the first open fails with `42501`, rolls back atomically
+(no partial state) and every comments route answers 503
 `comments_unavailable` with the SQLSTATE as the logged and response `cause`;
 non-comments traffic is unaffected.
 
