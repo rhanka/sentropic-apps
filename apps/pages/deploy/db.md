@@ -69,7 +69,7 @@ The runtime role must hold all of:
   `cluster_mesh` / `cluster_mesh_outbox` at
   `apps/pages/server/v1/migrations/0003_comments_layout.sql:3-4`);
 - `CREATE` and `USAGE` on schema `pages_app` (for `pages_app.schema_migrations`
-  at `apps/pages/server/v1/migrations/0001_ledger.sql:3` and, if absent,
+  at `apps/pages/server/v1/migrations/0001_ledger.sql:3` and
   `pages_app.migration_receipts` at
   `apps/pages/server/v1/migrations/0002_receipts.sql:2`);
 - `SELECT` and `INSERT`, each granted and checked separately, on
@@ -110,16 +110,15 @@ SELECT schemaname, tablename, tableowner FROM pg_tables
    AND tableowner <> current_user;
 ```
 
-Every applicable check must return `true` or `ok`: no ownership alternative.
-One `has_*_privilege` call per privilege, because a combined string is true
-when either privilege is granted. `ABSENT` (objects are resolved through
-`pg_namespace` and `pg_class`, so absent objects cannot raise an error)
-passes only for a schema or `pages_app` table the heal creates with
-`CREATE ... IF NOT EXISTS`, and only when the creating privilege is `ok`
-(database `CREATE` for schemas, `pages_app` `CREATE` for tables);
-`denied` never passes. The `pg_tables` query must return no rows: a table
-already present in `cluster_mesh` or `cluster_mesh_outbox` must be owned by
-the runtime role, because the heal owns the tables it creates there.
+This verification applies only to a database where the Pages migrations
+have already run. Verifying an unhealed database is out of scope. Every
+expected object must exist and every check must return `true` or `ok`:
+no ownership alternative. One call per privilege, because a combined
+string passes when either privilege is granted. OID resolution through
+`pg_namespace` and `pg_class` reports absence as `ABSENT` (no error);
+`ABSENT` and `denied` never pass: run the Pages migrations, then re-verify.
+The `pg_tables` query must return no rows, so every table in
+`cluster_mesh` and `cluster_mesh_outbox` is owned by the runtime role.
 Without `CREATE` the first open fails with `42501`, rolls back atomically
 (no partial state) and every comments route answers 503
 `comments_unavailable` with the SQLSTATE as the logged and response `cause`;
