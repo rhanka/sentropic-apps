@@ -22,11 +22,8 @@ function readMessage(value: unknown): ReaderMessage | undefined {
   }
 }
 
-// The shell adapter answers an HTTP refusal of activateReader (403/404) with
-// an Error bearing a numeric `status`; any other rejection means the fetch
-// never completed, which is the only transient outcome.
-const answeredRefusal = (cause: unknown): boolean =>
-  cause instanceof Error && typeof (cause as Error & { status?: unknown }).status === 'number';
+const answeredRefusal = (cause: unknown): boolean => // definitive: 4xx except 408/429; anything else transient
+  cause instanceof Error && ((status: unknown) => typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429)((cause as Error & { status?: unknown }).status);
 
 export function controlReaderBridge(
   bridge: () => HTMLIFrameElement | undefined,

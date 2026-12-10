@@ -43,6 +43,7 @@ export const rawCsp = (site: string) => `sandbox allow-scripts allow-same-origin
 const bridge = `const parentOrigin = document.querySelector('meta[name="pages-parent-origin"]').content;
 let nonce;
 let used = false;
+const refusalCode = (status) => status >= 400 && status < 500 && status !== 408 && status !== 429 ? 'activation_failed' : 'transient';
 window.addEventListener('message', async ({ source, origin, data }) => {
   if (source !== window.parent || origin !== parentOrigin || used || !nonce ||
       data?.type !== 'reader-ticket' || Object.keys(data).length !== 3 ||
@@ -54,26 +55,19 @@ window.addEventListener('message', async ({ source, origin, data }) => {
       headers: { 'X-Artifact-Activation': '1', 'Content-Type': 'application/json' },
       body: JSON.stringify({ flowId: data.flowId, ticketId: data.ticketId }),
     });
-    // The endpoint answered: a refusal (403/404) is definitive, never a retry trigger.
-    window.parent.postMessage(response.ok
-      ? { type: 'reader-active' }
-      : { type: 'reader-failed', code: 'activation_failed' }, parentOrigin);
+    window.parent.postMessage(response.ok ? { type: 'reader-active' } : { type: 'reader-failed', code: refusalCode(response.status) }, parentOrigin);
   } catch {
-    // The fetch never completed (e.g. the network changed mid-request): transient.
     window.parent.postMessage({ type: 'reader-failed', code: 'transient' }, parentOrigin);
   }
 });
 const response = await fetch('/_reader/nonce').catch(() => null);
 if (response && response.ok) {
-  const result = await response.json();
-  if (typeof result.nonce === 'string' && /^[A-Za-z0-9_-]{43}$/.test(result.nonce)) {
+  const result = await response.json().catch(() => null);
+  if (typeof result?.nonce === 'string' && /^[A-Za-z0-9_-]{43}$/.test(result.nonce)) {
     nonce = result.nonce;
     window.parent.postMessage({ type: 'reader-nonce', nonce }, parentOrigin);
-  }
-} else {
-  // A nonce fetch that never completed is transient; an answered refusal is not.
-  window.parent.postMessage({ type: 'reader-failed', code: response ? 'activation_failed' : 'transient' }, parentOrigin);
-}
+  } else window.parent.postMessage({ type: 'reader-failed', code: 'transient' }, parentOrigin);
+} else window.parent.postMessage({ type: 'reader-failed', code: response ? refusalCode(response.status) : 'transient' }, parentOrigin);
 `;
 
 const errorResponse = (status: number, code: string) => Response.json({ code }, { status });

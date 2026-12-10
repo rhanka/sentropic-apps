@@ -116,8 +116,7 @@
   const agentPresence = createReaderAgentPresence((missing) => {
     agentMissing = missing;
     if (missing) retryTransient(true);
-    // A handshake, even a late one, retires a pending retry: never tear down a working frame.
-    else { clearTimeout(retryTimer); retryPending = false; }
+    else if (!pendingBridgeRetry) { clearTimeout(retryTimer); retryPending = false; }
   });
   // Dismissed banner stays dismissed for this page view: only a new gate
   // (openRelease) clears it, never a re-arm within the same view.
@@ -135,6 +134,7 @@
       disposed = true;
       stopReview?.();
       agentPresence.reset();
+      clearTimeout(retryTimer); clearTimeout(bridgeWatchdog); handleMessage?.dispose();
       clearTimeout(renewal);
       window.removeEventListener('message', onMessage);
     };
@@ -162,89 +162,82 @@
         resetReview();
         reading = false;
         gate = undefined;
+        handleMessage?.dispose();
         handleMessage = undefined;
       }
       error = pageError(cause, 'Impossible de renouveler l’accès à la page.');
     }
     if (!disposed && gate && !gate.consentRequired) {
+      if (transientRetries < RETRY_DELAYS_MS.length) connectBridge(gate);
       handshake += 1;
       renew();
     }
   }
 
-  // Bounded recovery for transient load failures: the nonce → activation →
-  // frame-load flow re-runs at most twice (about 1 s, then 3 s) on a fresh
-  // bridge (fresh nonce, fresh controller); a definitive refusal locks the view.
+  // Bounded transient recovery: at most two retries (~1 s, then 3 s) on a fresh bridge; a definitive refusal locks the view.
   const RETRY_DELAYS_MS = [1_000, 3_000];
   let transientRetries = 0;
   let retryPending = $state(false);
-  // Sticky frame-reload debt: owed until an agent handshake confirms a healthy frame.
-  let pendingFrameReload = false;
+  let pendingFrameReload = false; let pendingBridgeRetry = false; // sticky debts, owed until handshake / bridge activation
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let viewId = '';
 
   function retryTransient(reloadFrame: boolean) {
     if (disposed || !gate || transientRetries >= RETRY_DELAYS_MS.length) return false;
-    if (reloadFrame) pendingFrameReload = true;
-    // Concurrent transient signals share one backoff window, never two slots.
-    if (retryPending) return true;
+    if (reloadFrame) pendingFrameReload = true; else pendingBridgeRetry = true;
+    if (retryPending) return true; // concurrent transient signals share one backoff window
     const access = gate;
     const delay = RETRY_DELAYS_MS[transientRetries];
     transientRetries += 1;
     retryPending = true;
     clearTimeout(retryTimer);
     retryTimer = setTimeout(() => {
-      if (disposed) return;
-      retryPending = false;
-      // A fresh bridge means a fresh nonce and a fresh controller, so a stale nonce cannot 403-loop.
-      connectBridge(access);
+      if (disposed || gate !== access) return;
+      retryPending = false; pendingBridgeRetry = false;
+      connectBridge(access); // fresh bridge: fresh nonce and controller, so a stale nonce cannot 403-loop
       handshake += 1;
       if (pendingFrameReload) { frameKey += 1; agentPresence.arm(); }
     }, delay);
     return true;
   }
 
-  // A bridge document that never loads posts nothing: bounded handshake wait.
-  let bridgeWatchdog: ReturnType<typeof setTimeout> | undefined;
+  let bridgeWatchdog: ReturnType<typeof setTimeout> | undefined; // a bridge document that never loads posts nothing
 
   function connectBridge(access: ReaderGate) {
     handleMessage?.dispose();
+    const onFailed = (transient: boolean) => { // shared by controller failures and the watchdog
+      if (transient && retryTransient(false)) return;
+      if (!transient) { // definitive: dispose, clear every timer, never renew again; a live frame stays mounted
+        transientRetries = RETRY_DELAYS_MS.length;
+        handleMessage?.dispose();
+        clearTimeout(renewal); clearTimeout(retryTimer); clearTimeout(bridgeWatchdog);
+        retryPending = false; pendingFrameReload = false; pendingBridgeRetry = false;
+        agentPresence.reset();
+      }
+      error = reading ? 'Impossible de renouveler l’accès à la page.' : readerError;
+      if (transient) renew();
+    };
     handleMessage = controlReaderBridge(
       () => bridge,
       { artifactId: access.artifactId ?? viewId, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: access.channel ?? 'stable' },
       pages,
       () => {
-        reading = true;
+        reading = true; pendingBridgeRetry = false;
         error = '';
-        // The bridge handshaked on its own: a pending bridge-only retry is obsolete.
-        if (!pendingFrameReload) { clearTimeout(retryTimer); retryPending = false; }
+        if (!pendingFrameReload) { clearTimeout(retryTimer); retryPending = false; } // bridge-only retry is obsolete
         clearTimeout(bridgeWatchdog);
         renew();
       },
-      (transient) => {
-        if (transient && retryTransient(false)) return;
-        if (!transient) {
-          // A definitive refusal locks the gate: no retry and no presence wait after it.
-          transientRetries = RETRY_DELAYS_MS.length;
-          clearTimeout(retryTimer); clearTimeout(bridgeWatchdog);
-          retryPending = false;
-          pendingFrameReload = false;
-          agentPresence.reset();
-        }
-        if (!artifactId) reading = false;
-        error = reading ? 'Impossible de renouveler l’accès à la page.' : readerError;
-        renew();
-      },
+      onFailed,
     );
     clearTimeout(bridgeWatchdog);
-    if (!access.consentRequired) bridgeWatchdog = setTimeout(() => { if (!disposed) retryTransient(false); }, 8_000);
+    if (!access.consentRequired) bridgeWatchdog = setTimeout(() => { if (!disposed && gate?.releaseId === access.releaseId && gate?.targetOrigin === access.targetOrigin) onFailed(true); }, 8_000);
   }
 
   function openRelease(id: string, access: ReaderGate) {
     resetReview();
     agentBannerDismissed = false;
-    // A new gate view resets the retry budget; a retry keeps what is left.
-    if (access !== gate) { transientRetries = 0; retryPending = false; pendingFrameReload = false; clearTimeout(retryTimer); clearTimeout(bridgeWatchdog); }
+    if (access !== gate) { transientRetries = 0; retryPending = false; pendingFrameReload = false; pendingBridgeRetry = false; clearTimeout(retryTimer); clearTimeout(bridgeWatchdog); } // new gate view resets the budget
     viewId = id;
     connectBridge(access);
     gate = access;
@@ -530,7 +523,7 @@
     {/key}
     {#if reading}
       {@const { targetOrigin } = gate}
-      {#if agentMissing && gate?.commentsEnabled && !agentBannerDismissed && !retryPending}
+      {#if agentMissing && gate?.commentsEnabled && !agentBannerDismissed}
         <!-- Neutral copy: from the cross-origin parent a failed frame load and a CSP-blocked agent are indistinguishable. -->
         <div class="reader-agent-missing"><Notification title="Les commentaires ne sont pas disponibles sur cette page." dismissible dismissLabel="Fermer" onDismiss={dismissAgentBanner}>
           {#snippet actions()}
