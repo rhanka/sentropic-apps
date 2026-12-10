@@ -9,10 +9,18 @@ const stepUpSchema = deploy('sql/step-up-schema.sql');
 const migrationJob = deploy('k8s/base/migration-job.yaml');
 const request = deploy('requests/sentropic-remote.md');
 
-test('role fixture names are unique identifiers', () => {
+test('role fixture keys are unique and map exactly to role names', () => {
   assert.equal(new Set(REMOTE_ROLE_NAMES).size, REMOTE_ROLES.length);
+  assert.equal(new Set(REMOTE_ROLES.map((role) => role.key)).size, REMOTE_ROLES.length);
   for (const name of REMOTE_ROLE_NAMES) assert.match(name, /^[a-z_][a-z0-9_]*$/);
-  assert.equal(remoteRoleName('auditWriter'), 'remote_audit_writer');
+  assert.deepEqual(Object.fromEntries(REMOTE_ROLES.map((role) => [role.key, role.name])), {
+    owner: 'remote_owner',
+    auditOwner: 'audit_owner',
+    migration: 'remote_migration',
+    app: 'remote_app',
+    auditWriter: 'remote_audit_writer',
+  });
+  for (const role of REMOTE_ROLES) assert.equal(remoteRoleName(role.key), role.name);
   assert.throws(() => remoteRoleName('bogus'));
 });
 
