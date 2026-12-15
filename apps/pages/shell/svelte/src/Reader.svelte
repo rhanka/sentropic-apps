@@ -9,6 +9,7 @@
   import { controlReaderBridge } from './reader-bridge.ts';
   import { CommentsRequestError, fetchCommentsContext, openReaderComments, type ReaderComments } from './reader-comments.ts';
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
+  import { publishedFrameUrl } from './reader-location.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
   let { gate = $bindable(), accountReady, onLegacyAccount, panelOpen = $bindable(false), openThreadCount = $bindable<number | null | 'unavailable'>(null) }: {
@@ -123,13 +124,20 @@
   // gate, so the notice branch is the one taken).
   const agentBannerShown = $derived(reading && agentMissing && gate?.commentsEnabled && !agentBannerDismissed);
   let frameKey = $state(0);
+  // Shell fragment, read at mount and followed on every hashchange: the
+  // published frame replays it verbatim, so `/p/<id>#section` deep links keep
+  // their anchor. A fragment update is a same-document navigation in the
+  // frame, never a remount (the frame is not keyed on it).
+  let shellHash = $state(location.hash);
   let disposed = false;
   const sandbox = 'allow-scripts allow-same-origin';
   const readerError = artifactId ? 'Impossible d’ouvrir la page.' : 'The reader could not open this page.';
 
   onMount(() => {
     const onMessage = (event: MessageEvent) => { void handleMessage?.(event); };
+    const onHashChange = () => { shellHash = location.hash; };
     window.addEventListener('message', onMessage);
+    window.addEventListener('hashchange', onHashChange);
     void load();
     return () => {
       disposed = true;
@@ -137,6 +145,7 @@
       agentPresence.reset();
       clearTimeout(renewal);
       window.removeEventListener('message', onMessage);
+      window.removeEventListener('hashchange', onHashChange);
     };
   });
 
@@ -483,7 +492,7 @@
       {/if}
       {#snippet frame()}
         {#key frameKey}
-          <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={targetOrigin + '/index.html'} {sandbox} allow="clipboard-write" onload={reviewLoaded}></iframe>
+          <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={publishedFrameUrl(targetOrigin, shellHash)} {sandbox} allow="clipboard-write" referrerpolicy="no-referrer" onload={reviewLoaded}></iframe>
         {/key}
       {/snippet}
       {#if gate.commentsEnabled}
