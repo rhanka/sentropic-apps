@@ -13,7 +13,8 @@ export const MAX_HASH_BYTES = 2048;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
-const MESSAGE_KEYS = 'artifactId,hash,type';
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const FIELDS: ReadonlySet<string> = new Set(['type', 'artifactId', 'hash']);
 
 type IncomingMessage = { source: unknown; origin: string; data: unknown };
 
@@ -32,23 +33,43 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
+// A field reaches a request only as an own, enumerable data property:
+// inherited keys, symbols, non-enumerable props and getters are all dropped.
+function ownField(data: object, name: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(data, name);
+  if (descriptor === undefined || descriptor.enumerable !== true) return;
+  return 'value' in descriptor ? descriptor.value : undefined;
+}
+
+function readFields(data: unknown): { type: unknown; artifactId: unknown; hash: unknown } | undefined {
+  if (!isPlainObject(data)) return;
+  const keys = Reflect.ownKeys(data);
+  if (keys.length !== FIELDS.size) return;
+  for (const key of keys) if (typeof key !== 'string' || !FIELDS.has(key)) return;
+  return { type: ownField(data, 'type'), artifactId: ownField(data, 'artifactId'), hash: ownField(data, 'hash') };
+}
+
 function readHash(value: unknown): string | undefined {
   if (typeof value !== 'string') return;
   if (value !== '' && !value.startsWith('#')) return;
+  if (value.length > MAX_HASH_BYTES) return; // every code unit encodes to >= 1 UTF-8 byte
+  if (LONE_SURROGATE.test(value)) return;
   if (new TextEncoder().encode(value).length > MAX_HASH_BYTES) return;
   return CONTROL.test(value) ? undefined : value;
 }
 
 export function readNavigationRequest(event: IncomingMessage, binding: NavigationBinding): NavigationRequest | null {
-  if (!boundToFrame(event, binding)) return null;
-  const data = event.data;
-  if (!isPlainObject(data)) return null;
-  if (Object.keys(data).sort().join() !== MESSAGE_KEYS) return null;
-  if (data.type !== NAVIGATE_TYPE) return null;
-  const artifactId = data.artifactId;
-  if (typeof artifactId !== 'string' || !UUID.test(artifactId)) return null;
-  const hash = readHash(data.hash);
-  return hash === undefined ? null : { artifactId, hash };
+  try {
+    if (!boundToFrame(event, binding)) return null;
+    const fields = readFields(event.data);
+    if (fields === undefined || fields.type !== NAVIGATE_TYPE) return null;
+    const artifactId = fields.artifactId;
+    if (typeof artifactId !== 'string' || !UUID.test(artifactId)) return null;
+    const hash = readHash(fields.hash);
+    return hash === undefined ? null : { artifactId, hash };
+  } catch {
+    return null; // hostile data: throwing getters, revoked proxies, trapping reflection
+  }
 }
 
 export function destinationPath(request: NavigationRequest): string {

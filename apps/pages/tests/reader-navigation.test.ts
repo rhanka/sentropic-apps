@@ -1,27 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import {
-  MAX_HASH_BYTES,
-  NAVIGATE_TYPE,
-  destinationPath,
-  readNavigationRequest,
-} from '../shell/svelte/src/reader-navigation.ts';
+import { MAX_HASH_BYTES, NAVIGATE_TYPE, destinationPath, readNavigationRequest } from '../shell/svelte/src/reader-navigation.ts';
 
 const FRAME = { contentWindow: 'frame' };
 const ORIGIN = 'https://r-7.o.example';
 const ARTIFACT = '3f0a1b2c-4d5e-4f60-8a9b-0c1d2e3f4a5b';
 const message = (hash: unknown) => ({ type: NAVIGATE_TYPE, artifactId: ARTIFACT, hash });
+type Over = { source?: unknown; origin?: string; frame?: unknown; targetOrigin?: string | null; reading?: boolean };
 
-type Overrides = { source?: unknown; origin?: string; frame?: unknown; targetOrigin?: string | null; reading?: boolean };
-
-function read(data: unknown, over: Overrides = {}) {
+function read(data: unknown, over: Over = {}) {
   return readNavigationRequest(
     { source: 'source' in over ? over.source : FRAME, origin: over.origin ?? ORIGIN, data },
-    {
-      frame: 'frame' in over ? over.frame : FRAME,
-      targetOrigin: 'targetOrigin' in over ? over.targetOrigin : ORIGIN,
-      reading: over.reading ?? true,
-    },
+    { frame: 'frame' in over ? over.frame : FRAME, targetOrigin: 'targetOrigin' in over ? over.targetOrigin : ORIGIN, reading: over.reading ?? true },
   );
 }
 
@@ -31,56 +21,51 @@ test('valid-navigation-request', () => {
   assert.deepEqual(request, { artifactId: ARTIFACT, hash: '' });
   assert.notEqual(request, empty);
   assert.deepEqual(Object.keys(request!), ['artifactId', 'hash']);
-  assert.deepEqual(read(message('#section')), { artifactId: ARTIFACT, hash: '#section' });
-  assert.deepEqual(read(message('#')), { artifactId: ARTIFACT, hash: '#' });
+  assert.equal(destinationPath({ artifactId: ARTIFACT, hash: '' }), `/p/${ARTIFACT}`);
   const boundary = `#${'é'.repeat(1023)}a`;
   assert.equal(new TextEncoder().encode(boundary).length, MAX_HASH_BYTES);
-  assert.deepEqual(read(message(boundary)), { artifactId: ARTIFACT, hash: boundary });
+  for (const hash of ['#section', '#', boundary, `#${'a'.repeat(2047)}`, '#\uD83D\uDE00']) {
+    assert.deepEqual(read(message(hash)), { artifactId: ARTIFACT, hash }, hash);
+    assert.equal(destinationPath({ artifactId: ARTIFACT, hash }), `/p/${ARTIFACT}${hash}`);
+  }
   assert.deepEqual(read(Object.assign(Object.create(null), message('#x'))), { artifactId: ARTIFACT, hash: '#x' });
-  assert.equal(destinationPath({ artifactId: ARTIFACT, hash: '' }), `/p/${ARTIFACT}`);
-  assert.equal(destinationPath({ artifactId: ARTIFACT, hash: '#section' }), `/p/${ARTIFACT}#section`);
-  assert.equal(destinationPath({ artifactId: ARTIFACT, hash: '#' }), `/p/${ARTIFACT}#`);
 });
 
 test('wrong-source-origin-rejected', () => {
-  assert.equal(read(message('#x'), { source: {} }), null);
-  assert.equal(read(message('#x'), { source: null }), null);
-  assert.equal(read(message('#x'), { frame: null }), null);
-  assert.equal(read(message('#x'), { frame: undefined }), null);
-  assert.equal(read(message('#x'), { frame: { ...FRAME } }), null);
-  for (const origin of [
-    'http://r-7.o.example', 'https://r-7.o.example:8443', 'https://r-7.o.example/',
-    'https://R-7.O.EXAMPLE', 'https://r-7.o.example.evil', 'https://r-7.o.exampl', '',
-  ]) {
-    assert.equal(read(message('#x'), { origin }), null);
-  }
-  assert.equal(read(message('#x'), { reading: false }), null);
-  assert.equal(read(message('#x'), { targetOrigin: '' }), null);
-  assert.equal(read(message('#x'), { targetOrigin: null }), null);
+  const unbound: Over[] = [{ source: {} }, { source: null }, { frame: null }, { frame: undefined }, { frame: { ...FRAME } }, { reading: false }, { targetOrigin: '' }, { targetOrigin: null }];
+  for (const over of unbound) assert.equal(read(message('#x'), over), null);
+  const foreign = ['http://r-7.o.example', 'https://r-7.o.example:8443', 'https://r-7.o.example/', 'https://R-7.O.EXAMPLE', 'https://r-7.o.example.evil', 'https://r-7.o.exampl', ''];
+  for (const origin of foreign) assert.equal(read(message('#x'), { origin }), null, origin);
 });
 
 test('extra-fields-and-invalid-target-rejected', () => {
-  assert.equal(read({ ...message('#x'), extra: 'x' }), null);
-  assert.equal(read({ type: NAVIGATE_TYPE, artifactId: ARTIFACT }), null);
-  assert.equal(read({ ...message('#x'), type: 'pages.navigate.v2' }), null);
-  assert.equal(read({ ...message('#x'), type: undefined }), null);
-  assert.equal(read([message('#x')]), null);
-  assert.equal(read(null), null);
-  class Instance { type = NAVIGATE_TYPE; artifactId = ARTIFACT; hash = '#x'; }
-  assert.equal(read(new Instance()), null);
-  for (const artifactId of [ARTIFACT.toUpperCase(), `{${ARTIFACT}}`, ARTIFACT.slice(0, 8), `${ARTIFACT}0`]) {
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  const hostile: Record<string, unknown> = {
+    'extra key': { ...message('#x'), extra: 'x' },
+    'symbol key': { ...message('#x'), [Symbol('extra')]: 'x' },
+    'non-enumerable extra': Object.defineProperty({ ...message('#x') }, 'extra', { value: 'x' }),
+    'accessor field': Object.defineProperty({ type: NAVIGATE_TYPE, artifactId: ARTIFACT }, 'hash', { get: () => '#x', enumerable: true }),
+    'throwing getter': { type: NAVIGATE_TYPE, hash: '#x', get artifactId(): string { throw new Error('artifactId'); } },
+    'inherited field': Object.assign(Object.create({ hash: '#x' }), { type: NAVIGATE_TYPE, artifactId: ARTIFACT }),
+    'missing own field': Object.assign(Object.create(null), { type: NAVIGATE_TYPE, artifactId: ARTIFACT }),
+    'wrong type': { ...message('#x'), type: 'pages.navigate.v2' },
+    'undefined type': { ...message('#x'), type: undefined },
+    array: [message('#x')],
+    null: null,
+    instance: new (class { type = NAVIGATE_TYPE; artifactId = ARTIFACT; hash = '#x'; })(),
+    revoked: revoked.proxy,
+    'ownKeys trap': new Proxy(message('#x'), { ownKeys: () => { throw new Error('ownKeys'); } }),
+    'getPrototypeOf trap': new Proxy(message('#x'), { getPrototypeOf: () => { throw new Error('proto'); } }),
+    'descriptor trap': new Proxy(message('#x'), { getOwnPropertyDescriptor: () => { throw new Error('descriptor'); } }),
+  };
+  for (const [label, data] of Object.entries(hostile)) assert.equal(read(data), null, label);
+  for (const artifactId of [ARTIFACT.toUpperCase(), `{${ARTIFACT}}`, ARTIFACT.slice(0, 8), `${ARTIFACT}0`, 42]) {
     assert.equal(read({ ...message('#x'), artifactId }), null);
   }
-  assert.equal(read({ ...message('#x'), artifactId: 42 }), null);
-  assert.equal(read({ ...message('#x'), hash: 42 }), null);
-  for (const hash of ['x', '/#x', ' #x']) {
-    assert.equal(read(message(hash)), null);
-  }
-  const tooLong = `#${'é'.repeat(1024)}`;
-  assert.equal(tooLong.length, 1025);
-  assert.equal(new TextEncoder().encode(tooLong).length, MAX_HASH_BYTES + 1);
-  assert.equal(read(message(tooLong)), null);
-  for (const hash of ['#a\u0000b', '#a\u001f', '#a\u007f', '#a\u009f', '#a\nb']) {
-    assert.equal(read(message(hash)), null);
+  const long = `#${'é'.repeat(1024)}`;
+  assert.equal(new TextEncoder().encode(long).length, MAX_HASH_BYTES + 1);
+  for (const hash of ['x', '/#x', ' #x', 42, long, `#${'a'.repeat(2048)}`, '#a\u0000b', '#a\u001f', '#a\u007f', '#a\u009f', '#a\nb', '#\uD800', '#a\uDC00b']) {
+    assert.equal(read(message(hash)), null, String(hash));
   }
 });
