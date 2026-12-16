@@ -7,7 +7,6 @@ import { browserOptions } from './fixtures/static-page/browser.ts';
 import { rawBase, site } from './fixtures/v0/server-http.ts';
 
 // The published frame is mounted with the shell fragment, then followed in place.
-
 const id = 'b0000000-0000-4000-8000-000000000001';
 const raw = `https://${id}.${rawBase}`;
 const bare = `${raw}/index.html`;
@@ -23,8 +22,7 @@ async function openReader(t: TestContext, hash: string, gate: (visit: number) =>
   const shell = createShell(site, rawBase, 'v0');
   const beats = { gate: 0, frames: 0, bridges: 0 };
   await page.route('**/*', async (route) => {
-    const request = route.request();
-    const { origin, pathname } = new URL(request.url());
+    const { origin, pathname } = new URL(route.request().url());
     if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
     if (pathname === '/reader-gate') return route.fulfill({ json: gate(++beats.gate) });
     if (pathname === '/reader-consents/grant') return route.fulfill({ status: 204 });
@@ -34,7 +32,7 @@ async function openReader(t: TestContext, hash: string, gate: (visit: number) =>
       beats.bridges += 1;
       return route.fulfill({ contentType: 'text/html', body: `<script>
       parent.postMessage({type:'reader-nonce',nonce:'${'A'.repeat(43)}'}, '${site}');
-      onmessage = () => parent.postMessage({type:'reader-active'}, '${site}');</script>` });
+      onmessage = () => { document.documentElement.dataset.ack = 'true'; parent.postMessage({type:'reader-active'}, '${site}'); };</script>` });
     }
     if (origin === raw && pathname === '/index.html') {
       beats.frames += 1;
@@ -51,10 +49,7 @@ async function openReader(t: TestContext, hash: string, gate: (visit: number) =>
 const frame = (page: Page) => page.locator('iframe.published-page');
 
 // Wait for the fragment the frame source should carry, then return it whole.
-async function publishedSrc(page: Page, suffix: string) {
-  await page.locator(`iframe.published-page[src$="${suffix}"]`).waitFor();
-  return frame(page).getAttribute('src');
-}
+const publishedSrc = (page: Page, suffix: string) => page.locator(`iframe.published-page[src$="${suffix}"]`).getAttribute('src');
 
 // The frame's own URL: it follows a fragment change in place, its src frozen at mount.
 async function publishedUrl(page: Page, hash: string) {
@@ -78,22 +73,24 @@ test('initial-anchor-after-consent', { timeout: 60_000 }, async (t) => {
 
 test('hashchange-and-clear', { timeout: 60_000 }, async (t) => {
   const { page, beats } = await openReader(t, '#x', () => gateOf());
-  assert.equal(await publishedSrc(page, '/index.html#x'), `${bare}#x`);
+  // The mount carries the fragment and commits there before the walk starts.
+  assert.deepEqual([await publishedSrc(page, '/index.html#x'), await publishedUrl(page, '#x')], [`${bare}#x`, `${bare}#x`]);
   await page.evaluate(() => { location.hash = '#y'; });
   // The frame follows in place: its src attribute keeps its mount-time value.
   assert.equal(await publishedUrl(page, '#y'), `${bare}#y`);
   assert.equal(await frame(page).getAttribute('src'), `${bare}#x`);
-  const loads = beats.frames;
-  // Back must move the SHELL entry: one owned by the frame would swallow the
-  // traversal and leave the shell on #y, out of step with the frame.
+  // Back and Forward take the SHELL entry: one the frame owned would swallow it.
   await page.evaluate(() => { history.back(); });
   assert.equal(await publishedUrl(page, '#x'), `${bare}#x`);
   assert.equal(await page.evaluate(() => location.hash), '#x');
+  await page.evaluate(() => { history.forward(); });
+  assert.equal(await publishedUrl(page, '#y'), `${bare}#y`);
+  assert.equal(await page.evaluate(() => location.hash), '#y');
   // A cleared fragment leaves an empty one: dropping it would reload the page.
   await page.evaluate(() => { location.hash = ''; });
   assert.equal(await publishedUrl(page, '#'), `${bare}#`);
-  // Both moves stayed in-document: neither loaded the entry again.
-  assert.equal(beats.frames, loads);
+  // One load for the whole walk, #y included: no transition loaded the entry again.
+  assert.equal(beats.frames, 1);
 });
 
 test('reload-keeps-anchor', { timeout: 90_000 }, async (t) => {
@@ -106,10 +103,8 @@ test('reload-keeps-anchor', { timeout: 90_000 }, async (t) => {
   await page.evaluate(() => { location.hash = '#z'; });
   assert.equal(await publishedUrl(page, '#z'), `${bare}#z`);
   assert.equal(await frame(page).getAttribute('src'), `${bare}#x`);
-  const reload = page.getByRole('button', { name: 'Recharger' });
-  await reload.waitFor();
   const loads = beats.frames;
-  await Promise.all([page.waitForResponse(`${raw}/index.html`), reload.click()]);
+  await Promise.all([page.waitForResponse(`${raw}/index.html`), page.getByRole('button', { name: 'Recharger' }).click()]);
   assert.equal(await publishedSrc(page, '/index.html#z'), `${bare}#z`);
   assert.equal(beats.frames, loads + 1);
 });
@@ -117,6 +112,7 @@ test('reload-keeps-anchor', { timeout: 90_000 }, async (t) => {
 test('renewal-does-not-remount', { timeout: 60_000 }, async (t) => {
   const { page, beats } = await openReader(t, '#x', () => gateOf(), true);
   const src = await publishedSrc(page, '/index.html#x');
+  assert.equal(await publishedUrl(page, '#x'), `${bare}#x`);
   // Mark the published frame node: a remount would lose the mark.
   await page.evaluate(() => { (document.querySelector('iframe.published-page') as unknown as Record<string, unknown>).marked = true; });
   // The 40 s renewal re-reads the gate for the same release: it rebuilds the
@@ -124,7 +120,10 @@ test('renewal-does-not-remount', { timeout: 60_000 }, async (t) => {
   const renewed = page.waitForResponse((response) => new URL(response.url()).pathname === '/reader-gate');
   const bridge = page.waitForResponse((response) => response.url() === `${raw}/_reader/bridge`);
   await Promise.all([renewed, bridge, page.clock.fastForward(40_000)]);
-  assert.equal(beats.bridges, 2);
+  // The bridge load precedes the ack: wait for the renewed bridge to write it.
+  await page.frameLocator(`iframe[src="${raw}/_reader/bridge"]`).locator('html[data-ack="true"]').waitFor({ state: 'attached' });
   assert.equal(await frame(page).evaluate((element) => (element as unknown as Record<string, unknown>).marked), true);
   assert.equal(await frame(page).getAttribute('src'), src);
+  // Exactly one published load and one renewal: the frame never remounted.
+  assert.deepEqual(beats, { gate: 2, frames: 1, bridges: 2 });
 });
