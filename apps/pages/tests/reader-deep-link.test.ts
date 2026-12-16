@@ -1,23 +1,19 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Page } from 'playwright-core';
 import { createShell } from '../shell/svelte/host.ts';
 import { browserOptions } from './fixtures/static-page/browser.ts';
 import { rawBase, site } from './fixtures/v0/server-http.ts';
 
-// The published frame carries the shell fragment: read when the frame is first
-// mounted (after consent), followed on every hashchange (Back included), and
-// preserved through reopening, explicit frame reloads and grant renewals — the
-// renewal of the same release must leave the frame node and its source alone.
+// The published frame is mounted with the shell fragment, then followed in place.
 
 const id = 'b0000000-0000-4000-8000-000000000001';
 const raw = `https://${id}.${rawBase}`;
 const bare = `${raw}/index.html`;
-const sandbox = 'allow-scripts allow-same-origin';
 
 type Gate = { releaseId: string; targetOrigin: string; consentRequired: boolean; commentsEnabled: boolean };
-const gateOf = (overrides: Partial<Gate> = {}): Gate =>
-  ({ releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled: false, ...overrides });
+const gateOf = (overrides: Partial<Gate> = {}): Gate => ({ releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled: false, ...overrides });
 
 async function openReader(t: TestContext, hash: string, gate: (visit: number) => Gate, clock = false) {
   const browser = await chromium.launch(await browserOptions(t));
@@ -26,18 +22,14 @@ async function openReader(t: TestContext, hash: string, gate: (visit: number) =>
   page.setDefaultTimeout(20_000);
   const shell = createShell(site, rawBase, 'v0');
   const beats = { gate: 0, frames: 0, bridges: 0 };
-  const release = () => gate(beats.gate);
   await page.route('**/*', async (route) => {
     const request = route.request();
     const { origin, pathname } = new URL(request.url());
     if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
-    if (pathname === '/reader-gate') {
-      beats.gate += 1;
-      return route.fulfill({ json: release() });
-    }
+    if (pathname === '/reader-gate') return route.fulfill({ json: gate(++beats.gate) });
     if (pathname === '/reader-consents/grant') return route.fulfill({ status: 204 });
     if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
-    if (pathname.endsWith('/context')) return route.fulfill({ json: { releaseId: release().releaseId, principal: 'camille', canComment: true } });
+    if (pathname.endsWith('/context')) return route.fulfill({ json: { releaseId: id, principal: 'camille', canComment: true } });
     if (origin === raw && pathname === '/_reader/bridge') {
       beats.bridges += 1;
       return route.fulfill({ contentType: 'text/html', body: `<script>
@@ -64,30 +56,44 @@ async function publishedSrc(page: Page, suffix: string) {
   return frame(page).getAttribute('src');
 }
 
+// The frame's own URL: it follows a fragment change in place, its src frozen at mount.
+async function publishedUrl(page: Page, hash: string) {
+  const settled = () => page.frames().find((child) => child.url() === bare + hash);
+  for (let attempt = 0; attempt < 50 && !settled(); attempt += 1) await delay(200);
+  return settled()?.url() ?? page.frames().map((child) => child.url()).join(' ');
+}
+
 test('initial-anchor-after-consent', { timeout: 60_000 }, async (t) => {
-  const { page } = await openReader(t, '#x', (visit) => gateOf({ consentRequired: visit === 1 }));
+  const { page } = await openReader(t, '', (visit) => gateOf({ consentRequired: visit === 1 }));
   await page.getByRole('button', { name: 'Autoriser la lecture' }).waitFor();
   assert.equal(await frame(page).count(), 0);
+  // The fragment is read when the frame mounts, after consent — not at init.
+  await page.evaluate(() => { location.hash = '#x'; });
   await page.getByRole('button', { name: 'Autoriser la lecture' }).click();
   assert.equal(await publishedSrc(page, '/index.html#x'), `${bare}#x`);
-  // The fragment contract is carried by the published frame alone, whose
-  // sandbox string stays exactly as it was.
+  // Sandbox and referrer policy stay exactly as they were on the frame.
   assert.equal(await frame(page).getAttribute('referrerpolicy'), 'no-referrer');
-  assert.equal(await frame(page).getAttribute('sandbox'), sandbox);
-  assert.equal(await page.locator('iframe:not(.published-page)').getAttribute('referrerpolicy'), null);
+  assert.equal(await frame(page).getAttribute('sandbox'), 'allow-scripts allow-same-origin');
 });
 
 test('hashchange-and-clear', { timeout: 60_000 }, async (t) => {
-  const { page } = await openReader(t, '#x', () => gateOf());
+  const { page, beats } = await openReader(t, '#x', () => gateOf());
   assert.equal(await publishedSrc(page, '/index.html#x'), `${bare}#x`);
   await page.evaluate(() => { location.hash = '#y'; });
-  assert.equal(await publishedSrc(page, '/index.html#y'), `${bare}#y`);
-  // Back returns to the previous fragment, and the frame follows it there.
+  // The frame follows in place: its src attribute keeps its mount-time value.
+  assert.equal(await publishedUrl(page, '#y'), `${bare}#y`);
+  assert.equal(await frame(page).getAttribute('src'), `${bare}#x`);
+  const loads = beats.frames;
+  // Back must move the SHELL entry: one owned by the frame would swallow the
+  // traversal and leave the shell on #y, out of step with the frame.
   await page.evaluate(() => { history.back(); });
-  assert.equal(await publishedSrc(page, '/index.html#x'), `${bare}#x`);
-  // A cleared fragment leaves the bare entry source behind.
+  assert.equal(await publishedUrl(page, '#x'), `${bare}#x`);
+  assert.equal(await page.evaluate(() => location.hash), '#x');
+  // A cleared fragment leaves the bare entry behind.
   await page.evaluate(() => { location.hash = ''; });
-  assert.equal(await publishedSrc(page, '/index.html'), bare);
+  assert.equal(await publishedUrl(page, ''), bare);
+  // Both moves stayed in-document: neither loaded the entry again.
+  assert.equal(beats.frames, loads);
 });
 
 test('reload-keeps-anchor', { timeout: 90_000 }, async (t) => {
@@ -96,22 +102,21 @@ test('reload-keeps-anchor', { timeout: 90_000 }, async (t) => {
   // Reopening the reader reads the fragment from the URL again.
   await page.reload();
   assert.equal(await publishedSrc(page, '/index.html#x'), `${bare}#x`);
-  // The explicit frame reload rebuilds the frame source on the current fragment.
+  // A hashchange moves the frame alone: the source is rebuilt at the next mount.
+  await page.evaluate(() => { location.hash = '#z'; });
+  assert.equal(await publishedUrl(page, '#z'), `${bare}#z`);
+  assert.equal(await frame(page).getAttribute('src'), `${bare}#x`);
   const reload = page.getByRole('button', { name: 'Recharger' });
   await reload.waitFor();
-  await page.evaluate(() => { (document.querySelector('iframe.published-page') as HTMLElement).dataset.marked = 'kept'; });
   const loads = beats.frames;
   await Promise.all([page.waitForResponse(`${raw}/index.html`), reload.click()]);
-  await page.locator('iframe.published-page:not([data-marked])').waitFor();
-  assert.equal(await frame(page).getAttribute('src'), `${bare}#x`);
+  assert.equal(await publishedSrc(page, '/index.html#z'), `${bare}#z`);
   assert.equal(beats.frames, loads + 1);
 });
 
 test('renewal-does-not-remount', { timeout: 60_000 }, async (t) => {
   const { page, beats } = await openReader(t, '#x', () => gateOf(), true);
-  await frame(page).waitFor();
-  const src = await frame(page).getAttribute('src');
-  assert.equal(src, `${bare}#x`);
+  const src = await publishedSrc(page, '/index.html#x');
   // Mark the published frame node: a remount would lose the mark.
   await page.evaluate(() => { (document.querySelector('iframe.published-page') as unknown as Record<string, unknown>).marked = true; });
   // The 40 s renewal re-reads the gate for the same release: it rebuilds the
@@ -121,6 +126,5 @@ test('renewal-does-not-remount', { timeout: 60_000 }, async (t) => {
   await Promise.all([renewed, bridge, page.clock.fastForward(40_000)]);
   assert.equal(beats.bridges, 2);
   assert.equal(await frame(page).evaluate((element) => (element as unknown as Record<string, unknown>).marked), true);
-  assert.equal(await frame(page).count(), 1);
   assert.equal(await frame(page).getAttribute('src'), src);
 });

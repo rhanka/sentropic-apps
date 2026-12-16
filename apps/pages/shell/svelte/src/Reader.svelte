@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import { Alert, Button, CommentComposer, CommentLayer, formatAnchorLabel, Notification, type CommentLayerComposerContext, type CommentLayerCreatePayload, type CommentLayerFrameSource, type ReviewMode } from '@sentropic/design-system-svelte';
   import type { AnchorPayload, ReviewComment } from '@sentropic/design-system-review-core';
@@ -124,20 +124,15 @@
   // gate, so the notice branch is the one taken).
   const agentBannerShown = $derived(reading && agentMissing && gate?.commentsEnabled && !agentBannerDismissed);
   let frameKey = $state(0);
-  // Shell fragment, read at mount and followed on every hashchange: the
-  // published frame replays it verbatim, so `/p/<id>#section` deep links keep
-  // their anchor. A fragment update is a same-document navigation in the
-  // frame, never a remount (the frame is not keyed on it).
-  let shellHash = $state(location.hash);
+  let publishedFrame = $state<HTMLIFrameElement>();
   let disposed = false;
   const sandbox = 'allow-scripts allow-same-origin';
   const readerError = artifactId ? 'Impossible d’ouvrir la page.' : 'The reader could not open this page.';
 
   onMount(() => {
     const onMessage = (event: MessageEvent) => { void handleMessage?.(event); };
-    const onHashChange = () => { shellHash = location.hash; };
     window.addEventListener('message', onMessage);
-    window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('hashchange', followHash);
     void load();
     return () => {
       disposed = true;
@@ -145,9 +140,17 @@
       agentPresence.reset();
       clearTimeout(renewal);
       window.removeEventListener('message', onMessage);
-      window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('hashchange', followHash);
     };
   });
+
+  // Follows the shell fragment in the mounted frame: Location.replace is a
+  // same-document navigation (fragment only) that adds no joint history entry,
+  // so Back, Forward and a clear move the shell entry, not one the frame owns.
+  function followHash() {
+    const target = publishedFrame?.contentWindow;
+    if (target && gate) target.location.replace(publishedFrameUrl(gate.targetOrigin, location.hash));
+  }
 
   function renew() {
     if (!artifactId || disposed) return;
@@ -491,8 +494,10 @@
         </Notification></div>
       {/if}
       {#snippet frame()}
+        <!-- One source per mount, untracked: the fragment is read at creation
+          and never rewritten — a rewrite pushes a joint history entry. -->
         {#key frameKey}
-          <iframe class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={publishedFrameUrl(targetOrigin, shellHash)} {sandbox} allow="clipboard-write" referrerpolicy="no-referrer" onload={reviewLoaded}></iframe>
+          <iframe bind:this={publishedFrame} class="published-page" title={artifactId ? 'Page publiée' : 'Published page'} src={untrack(() => publishedFrameUrl(targetOrigin, location.hash))} {sandbox} allow="clipboard-write" referrerpolicy="no-referrer" onload={reviewLoaded}></iframe>
         {/key}
       {/snippet}
       {#if gate.commentsEnabled}
