@@ -12,7 +12,7 @@ test('fragment-preserved', () => {
 });
 
 test('encoded-fragment-verbatim', () => {
-  for (const hash of ['#caf%C3%A9', '#a#b', '#section?tab=definitions', '#%20x']) {
+  for (const hash of ['#caf%C3%A9', '#café', '#%2f', '#%ZZ', '#a#b', '#section?tab=definitions', '#%20x']) {
     assert.equal(publishedFrameUrl(ORIGIN, hash), `${BARE}${hash}`);
   }
 });
