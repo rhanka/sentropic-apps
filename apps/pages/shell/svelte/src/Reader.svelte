@@ -138,9 +138,17 @@
   const agentBannerShown = $derived(reading && agentMissing && gate?.commentsEnabled && !agentBannerDismissed);
   let frameKey = $state(0);
   let publishedFrame = $state<HTMLIFrameElement>();
+  // Bound host of the confirmation's safe choice (« Annuler », see the focus
+  // effect below): the design-system Button exposes no element reference.
+  let cancelHost = $state<HTMLSpanElement>();
   // Raw state: the snapshot holds the published frame's Window, which must
   // never be proxied.
   let pendingNavigation = $state.raw<PendingNavigation | null>(null);
+  // Load bookkeeping for the mounted published frame (see reviewLoaded). The
+  // counter belongs to one frame ELEMENT: a frameKey bump and the release
+  // replacement remount both publish a new element, so identity resets it.
+  let loadedFrame: HTMLIFrameElement | undefined;
+  let frameLoads = 0;
   let disposed = false;
   const sandbox = 'allow-scripts allow-same-origin';
   const readerError = artifactId ? 'Impossible d’ouvrir la page.' : 'The reader could not open this page.';
@@ -206,7 +214,16 @@
     if (frame !== pending.frame || gate.targetOrigin !== pending.targetOrigin || gate.releaseId !== pending.releaseId) return;
     // Destination authorization and consent run on the destination page; the
     // shell only opens the configured site, in this same tab, with no query.
-    location.assign(new URL(destinationPath(pending.request), location.origin).href);
+    location.assign(destinationHref(pending.request));
+  }
+
+  // The URL parser trims trailing spaces from its input, so a fragment authored
+  // as `#target ` would reach the destination shorn of that space and miss the
+  // element it names. Only those trailing ASCII spaces are percent-encoded;
+  // every other character of the accepted fragment reaches it verbatim.
+  function destinationHref(request: NavigationRequest): string {
+    const hash = request.hash.replace(/ +$/, (spaces) => '%20'.repeat(spaces.length));
+    return new URL(destinationPath({ artifactId: request.artifactId, hash }), location.origin).href;
   }
 
   function cancelNavigation() {
@@ -219,11 +236,11 @@
 
   // A pending confirmation owns the keyboard the moment it appears: focus moves
   // to the safe choice (« Annuler »), never to the button that leaves the page,
-  // so a stray Enter cannot navigate. The actions render « Ouvrir » then
-  // « Annuler ».
+  // so a stray Enter cannot navigate. The reference is the confirmation's own
+  // bound host, never a document-wide button order.
   $effect(() => {
     if (!pendingNavigation) return;
-    document.querySelectorAll<HTMLButtonElement>('.reader-navigation button')[1]?.focus();
+    cancelHost?.querySelector<HTMLButtonElement>('button')?.focus();
   });
 
   // A pending confirmation belongs to one binding: replacing the frame,
@@ -434,9 +451,18 @@
   }
 
   async function reviewLoaded(event: Event) {
-    // A (re)loaded frame is a new requester: a confirmation read from the
-    // previous document never survives it.
-    pendingNavigation = null;
+    const frame = event.currentTarget as HTMLIFrameElement;
+    // The first load of a mounted frame is its initial document: a request that
+    // document posted before its own load finished still holds (a slow resource
+    // only delays that load). Any LATER load of the same element means the frame
+    // document was replaced, so the request read from the previous one is stale.
+    if (frame !== loadedFrame) {
+      loadedFrame = frame;
+      frameLoads = 0;
+    }
+    const initialDocument = frameLoads === 0;
+    frameLoads += 1;
+    if (!initialDocument) pendingNavigation = null;
     resetReview();
     const access = gate;
     const id = access?.artifactId ?? artifactId;
@@ -592,7 +618,9 @@
         <div class="reader-navigation"><Notification title={artifactId ? $translate('Ouvrir la page ' + request.artifactId + ' ?', 'Open page ' + request.artifactId + '?') : 'Open page ' + request.artifactId + '?'}>
           {#snippet actions()}
             <Button onclick={confirmNavigation}>{artifactId ? $translate('Ouvrir', 'Open') : 'Open'}</Button>
-            <Button variant="secondary" onclick={cancelNavigation}>{artifactId ? $translate('Annuler', 'Cancel') : 'Cancel'}</Button>
+            <span class="reader-navigation-cancel" bind:this={cancelHost}>
+              <Button variant="secondary" onclick={cancelNavigation}>{artifactId ? $translate('Annuler', 'Cancel') : 'Cancel'}</Button>
+            </span>
           {/snippet}
         </Notification></div>
       {/if}
