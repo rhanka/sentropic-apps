@@ -89,9 +89,9 @@ test('hashchange-and-clear', { timeout: 60_000 }, async (t) => {
   await page.evaluate(() => { history.back(); });
   assert.equal(await publishedUrl(page, '#x'), `${bare}#x`);
   assert.equal(await page.evaluate(() => location.hash), '#x');
-  // A cleared fragment leaves the bare entry behind.
+  // A cleared fragment leaves an empty one: dropping it would reload the page.
   await page.evaluate(() => { location.hash = ''; });
-  assert.equal(await publishedUrl(page, ''), bare);
+  assert.equal(await publishedUrl(page, '#'), `${bare}#`);
   // Both moves stayed in-document: neither loaded the entry again.
   assert.equal(beats.frames, loads);
 });

@@ -149,7 +149,8 @@
   // so Back, Forward and a clear move the shell entry, not one the frame owns.
   function followHash() {
     const target = publishedFrame?.contentWindow;
-    if (target && gate) target.location.replace(publishedFrameUrl(gate.targetOrigin, location.hash));
+    // A cleared fragment replaces with a bare `#`: dropping it outright reloads the page.
+    if (target && gate) target.location.replace(publishedFrameUrl(gate.targetOrigin, location.hash) + (location.hash.length > 1 ? '' : '#'));
   }
 
   function renew() {
