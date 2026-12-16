@@ -113,6 +113,13 @@
   let stopReview: (() => void) | undefined;
   let bridge = $state<HTMLIFrameElement>();
   let reading = $state(false);
+  // Shell-side state a browser test can observe, no behaviour change: `idle`
+  // until the shell processes a bridge activation, then `reading-<n>` where n
+  // counts those activations, a renewal's included. The bridge writes its own
+  // ack before it posts `reader-active`, so only this attribute proves the
+  // SHELL finished the activation a renewal asked for.
+  let activations = $state(0);
+  const readerState = $derived(reading ? `reading-${activations}` : 'idle');
   let account = $state<Awaited<typeof accountReady>>(null);
   let handshake = $state(0);
   let saving = $state(false);
@@ -143,7 +150,15 @@
       offerNavigation(event);
       void handleMessage?.(event);
     };
+    // Escape cancels a pending confirmation from anywhere in the shell: the
+    // reader must be able to dismiss the destination it did not ask for.
+    const onKeydown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !pendingNavigation) return;
+      event.preventDefault();
+      cancelNavigation();
+    };
     window.addEventListener('message', onMessage);
+    window.addEventListener('keydown', onKeydown);
     window.addEventListener('hashchange', followHash);
     void load();
     return () => {
@@ -153,6 +168,7 @@
       agentPresence.reset();
       clearTimeout(renewal);
       window.removeEventListener('message', onMessage);
+      window.removeEventListener('keydown', onKeydown);
       window.removeEventListener('hashchange', followHash);
     };
   });
@@ -194,8 +210,21 @@
   }
 
   function cancelNavigation() {
+    if (!pendingNavigation) return;
     pendingNavigation = null;
+    // The confirmation took the keyboard; cancelling hands it back to the page
+    // the reader was reading, so the next Tab continues from there.
+    publishedFrame?.focus();
   }
+
+  // A pending confirmation owns the keyboard the moment it appears: focus moves
+  // to the safe choice (« Annuler »), never to the button that leaves the page,
+  // so a stray Enter cannot navigate. The actions render « Ouvrir » then
+  // « Annuler ».
+  $effect(() => {
+    if (!pendingNavigation) return;
+    document.querySelectorAll<HTMLButtonElement>('.reader-navigation button')[1]?.focus();
+  });
 
   // A pending confirmation belongs to one binding: replacing the frame,
   // replacing the release, or losing active reading invalidates it instead of
@@ -251,6 +280,7 @@
       () => {
         reading = true;
         error = '';
+        activations += 1;
         renew();
       },
       () => {
@@ -529,7 +559,7 @@
   {/if}
 </svelte:head>
 
-<main class="reader" class:agent-missing={agentBannerShown} class:navigation-pending={pendingNavigation !== null} lang={artifactId ? undefined : 'en'}>
+<main class="reader" class:agent-missing={agentBannerShown} class:navigation-pending={pendingNavigation !== null} lang={artifactId ? undefined : 'en'} data-reader-state={readerState}>
   {#if error}<Alert class="reader-error" tone="error" title={error} />{/if}
   {#if gate?.consentRequired}
     <section class="reader-consent" aria-labelledby="reader-heading">

@@ -58,6 +58,12 @@ async function publishedUrl(page: Page, hash: string) {
   return settled()?.url() ?? page.frames().map((child) => child.url()).join(' ');
 }
 
+// The SHELL's own report of a finished bridge activation. The bridge sets its
+// ack before it posts `reader-active`, so a bridge-side wait can return while the
+// shell has not handled the activation yet; this attribute only advances once it
+// has.
+const shellState = (page: Page, state: string) => page.locator(`main.reader[data-reader-state="${state}"]`).waitFor();
+
 test('initial-anchor-after-consent', { timeout: 60_000 }, async (t) => {
   const { page } = await openReader(t, '', (visit) => gateOf({ consentRequired: visit === 1 }));
   await page.getByRole('button', { name: 'Autoriser la lecture' }).waitFor();
@@ -113,15 +119,18 @@ test('renewal-does-not-remount', { timeout: 60_000 }, async (t) => {
   const { page, beats } = await openReader(t, '#x', () => gateOf(), true);
   const src = await publishedSrc(page, '/index.html#x');
   assert.equal(await publishedUrl(page, '#x'), `${bare}#x`);
+  // Baseline: the shell finished the first activation before anything moves.
+  await shellState(page, 'reading-1');
   // Mark the published frame node: a remount would lose the mark.
   await page.evaluate(() => { (document.querySelector('iframe.published-page') as unknown as Record<string, unknown>).marked = true; });
   // The 40 s renewal re-reads the gate for the same release: it rebuilds the
   // bridge (and its nonce) but must never touch the published frame.
   const renewed = page.waitForResponse((response) => new URL(response.url()).pathname === '/reader-gate');
-  const bridge = page.waitForResponse((response) => response.url() === `${raw}/_reader/bridge`);
-  await Promise.all([renewed, bridge, page.clock.fastForward(40_000)]);
-  // The bridge load precedes the ack: wait for the renewed bridge to write it.
-  await page.frameLocator(`iframe[src="${raw}/_reader/bridge"]`).locator('html[data-ack="true"]').waitFor({ state: 'attached' });
+  await Promise.all([renewed, page.clock.fastForward(40_000)]);
+  // Wait for the SHELL to have processed the renewed activation ('reading-2')
+  // before judging the frame: the bridge's own ack lands first, and an
+  // assertion run then could read a frame the renewal has not finished with.
+  await shellState(page, 'reading-2');
   assert.equal(await frame(page).evaluate((element) => (element as unknown as Record<string, unknown>).marked), true);
   assert.equal(await frame(page).getAttribute('src'), src);
   // Exactly one published load and one renewal: the frame never remounted.

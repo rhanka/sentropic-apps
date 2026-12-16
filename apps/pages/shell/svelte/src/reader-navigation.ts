@@ -35,10 +35,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 // A field reaches a request only as an own, enumerable data property:
 // inherited keys, symbols, non-enumerable props and getters are all dropped.
+// `'value' in descriptor` would walk the descriptor's prototype chain, so an
+// accessor installed on Object.prototype would read as data; the field is taken
+// from an own `value` and an own `get`/`set` never supplies one.
 function ownField(data: object, name: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(data, name);
   if (descriptor === undefined || descriptor.enumerable !== true) return;
-  return 'value' in descriptor ? descriptor.value : undefined;
+  if (!Object.hasOwn(descriptor, 'value') || Object.hasOwn(descriptor, 'get') || Object.hasOwn(descriptor, 'set')) return;
+  return descriptor.value;
 }
 
 function readFields(data: unknown): { type: unknown; artifactId: unknown; hash: unknown } | undefined {

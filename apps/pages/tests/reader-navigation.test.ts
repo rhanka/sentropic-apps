@@ -38,6 +38,25 @@ test('wrong-source-origin-rejected', () => {
   for (const origin of foreign) assert.equal(read(message('#x'), { origin }), null, origin);
 });
 
+test('inherited-value-never-supplies-a-field', () => {
+  // A field is read from an own data property. `'value' in descriptor` would
+  // accept an inherited one, so an enumerable `value` on Object.prototype must
+  // not turn a getter-only field into data.
+  const prototype = Object.prototype as unknown as Record<string, unknown>;
+  const previous = Object.getOwnPropertyDescriptor(prototype, 'value');
+  prototype.value = '#x';
+  try {
+    assert.equal(read({ type: NAVIGATE_TYPE, artifactId: ARTIFACT, get hash() { return '#x'; } }), null, 'own getter supplied the hash');
+    // The guard stays narrow: an own data field still reads while the prototype
+    // carries `value`.
+    assert.deepEqual(read(message('#x')), { artifactId: ARTIFACT, hash: '#x' });
+  } finally {
+    delete prototype.value;
+    if (previous) Object.defineProperty(prototype, 'value', previous);
+  }
+  assert.deepEqual(read(message('#x')), { artifactId: ARTIFACT, hash: '#x' });
+});
+
 test('extra-fields-and-invalid-target-rejected', () => {
   const revoked = Proxy.revocable({}, {});
   revoked.revoke();

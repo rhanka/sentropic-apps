@@ -25,15 +25,15 @@ const aHtml = `<h1>Bundle A</h1>
 <button id="to-b" onclick="post({type:'pages.navigate.v1', artifactId:'${B}', hash:'#target'})">Vers B</button>
 <button id="to-c" onclick="post({type:'pages.navigate.v1', artifactId:'${C}', hash:''})">Vers C</button>
 <button id="extra" onclick="post({type:'pages.navigate.v1', artifactId:'${B}', hash:'#target', extra:'1'})">Champ en trop</button>
-<button id="wrong-origin" onclick="postTo({type:'pages.navigate.v1', artifactId:'${B}', hash:'#target'}, 'https://wrong.example.test')">Mauvaise origine</button>
 <button id="top-nav" onclick="try { top.location = '/p/${B}'; } catch {}">Navigation haute</button>
 <button id="popup" onclick="document.body.dataset.opened = String(window.open('about:blank') === null)">Ouvrir popup</button>
 <script>
 function post(data) { parent.postMessage(data, '${site}'); }
-function postTo(data, origin) { parent.postMessage(data, origin); }
 </script>`;
 
-const bHtml = `<h1>Bundle B</h1><p id="target">Ancre cible</p>`;
+// The anchor sits below a 3000 px spacer: finding it in the frame viewport after
+// arrival proves the frame honoured the fragment, not just that the markup exists.
+const bHtml = `<h1>Bundle B</h1><div style="height:3000px"></div><p id="target">Ancre cible</p>`;
 const cHtml = `<h1>Bundle C</h1>`;
 
 const bridgeHtml = `<script>
@@ -112,6 +112,11 @@ async function frameUrl(page: Page, expected: string): Promise<string> {
   return settled()?.url() ?? page.frames().map((child) => child.url()).join(' ');
 }
 
+// The SHELL's own report of a finished bridge activation (Reader.svelte): the
+// bridge acknowledges before it posts `reader-active`, so this attribute is the
+// only shell-side proof that a renewal's reactivation completed.
+const shellState = (page: Page, state: string) => page.locator(`main.reader[data-reader-state="${state}"]`).waitFor();
+
 test('confirmed-cross-bundle-navigation', { timeout: 90_000 }, async (t) => {
   const { page } = await openBundles(t, { [A]: { html: aHtml }, [B]: { html: bHtml } });
   await bundle(page, 'Bundle A').waitFor();
@@ -126,16 +131,44 @@ test('confirmed-cross-bundle-navigation', { timeout: 90_000 }, async (t) => {
   assert.equal(await page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Bundle A' }).count(), 0);
   // The destination frame carries the requested anchor in the frame itself.
   assert.equal(await frameUrl(page, originOf(B) + '/index.html#target'), originOf(B) + '/index.html#target');
-  await page.frameLocator('iframe.published-page').locator('#target').waitFor();
+  const target = page.frameLocator('iframe.published-page').locator('#target');
+  await target.waitFor();
+  // The anchor starts below the fold, so its place in the frame viewport is what
+  // proves the fragment was followed: the frame scrolled to it. The anchor exists
+  // before that scroll settles, so poll it the way the frame URL above is read.
+  const anchorBox = () => target.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return { top: rect.top, height: rect.height, viewport: window.innerHeight, scrollY: window.scrollY };
+  });
+  const inViewport = (box: { top: number; viewport: number }) => box.top >= 0 && box.top < box.viewport;
+  let anchor = await anchorBox();
+  for (let attempt = 0; attempt < 50 && !inViewport(anchor); attempt += 1) {
+    await delay(100);
+    anchor = await anchorBox();
+  }
+  assert.ok(inViewport(anchor), `#target is outside the frame viewport: ${JSON.stringify(anchor)}`);
+  assert.ok(anchor.scrollY > 0, `the frame did not scroll to #target: ${JSON.stringify(anchor)}`);
 });
 
 test('cancel-stays-put', { timeout: 90_000 }, async (t) => {
   const { page } = await openBundles(t, { [A]: { html: aHtml }, [B]: { html: bHtml } });
   await bundle(page, 'Bundle A').waitFor();
   const source = await frame(page).getAttribute('src');
-  await page.frameLocator('iframe.published-page').getByRole('button', { name: 'Vers B' }).click();
+  const controls = page.frameLocator('iframe.published-page');
+  const cancel = page.getByRole('button', { name: 'Annuler', exact: true });
+  await controls.getByRole('button', { name: 'Vers B' }).click();
   await confirmation(page).waitFor();
-  await page.getByRole('button', { name: 'Annuler', exact: true }).click();
+  // The confirmation takes the keyboard: focus is on the safe choice, never on
+  // the button that leaves the page.
+  assert.equal(await cancel.evaluate((element) => element === document.activeElement), true, 'focus did not land on Annuler');
+  // Escape cancels it, and focus goes back to the page the reader was reading.
+  await page.keyboard.press('Escape');
+  await confirmation(page).waitFor({ state: 'detached' });
+  assert.equal(await frame(page).evaluate((element) => element === document.activeElement), true, 'focus did not return to the published frame');
+  // The explicit button cancels the same way.
+  await controls.getByRole('button', { name: 'Vers B' }).click();
+  await confirmation(page).waitFor();
+  await cancel.click();
   await confirmation(page).waitFor({ state: 'detached' });
   // The reader is unchanged: same document, same frame, same source.
   assert.equal(page.url(), destination(A));
@@ -174,9 +207,18 @@ test('pending-request-cannot-replace-target', { timeout: 90_000 }, async (t) => 
   assert.ok(text.includes(B), `confirmation lost ${B}: ${text}`);
   assert.ok(!text.includes(C), `confirmation was retargeted to ${C}: ${text}`);
   assert.equal(page.url(), destination(A));
+  // Displayed text alone could hide a retarget: accept and check where the tab
+  // actually lands — B with its anchor, never the later C.
+  await page.getByRole('button', { name: 'Ouvrir', exact: true }).click();
+  await page.waitForURL(destination(B, '#target'));
+  await bundle(page, 'Bundle B').waitFor();
+  assert.deepEqual(page.frames().filter((child) => child.url().startsWith(originOf(C))), [], 'the tab opened the replaced target');
 });
 
 test('stale-confirmation-rejected', { timeout: 90_000 }, async (t) => {
+  // The explicit frame reload replaces the very frame that asked: the request was
+  // bound to that window, so the confirmation leaves with it and the destination
+  // is never left armed for a frame that is gone.
   const { page } = await openBundles(t, {
     [A]: { html: aHtml, gate: () => ({ commentsEnabled: true }) },
     [B]: { html: bHtml },
@@ -184,11 +226,9 @@ test('stale-confirmation-rejected', { timeout: 90_000 }, async (t) => {
   await bundle(page, 'Bundle A').waitFor();
   await page.frameLocator('iframe.published-page').getByRole('button', { name: 'Vers B' }).click();
   await confirmation(page).waitFor();
-  const accept = page.getByRole('button', { name: 'Ouvrir', exact: true });
-  const box = await accept.boundingBox();
-  assert.ok(box);
-  // The explicit frame reload replaces the frame that asked. The notice arms on
-  // the frame's own load event, so advance the clock until it shows instead of
+  assert.ok((await confirmationText(page)).includes(B), 'confirmation does not name the destination');
+  // The reload control only arms with the agent-missing notice, whose wait runs
+  // on the frame's own load event: advance the clock until it shows instead of
   // assuming the load already fired when the heading appeared.
   const reload = page.getByRole('button', { name: 'Recharger' });
   for (let step = 0; step < 40 && !(await reload.isVisible()); step += 1) {
@@ -197,9 +237,45 @@ test('stale-confirmation-rejected', { timeout: 90_000 }, async (t) => {
   }
   await reload.click();
   await confirmation(page).waitFor({ state: 'detached' });
+  await delay(500);
   assert.equal(page.url(), destination(A));
-  // A late confirm where the button used to be does nothing at all.
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  assert.equal(await page.getByRole('button', { name: 'Ouvrir', exact: true }).count(), 0);
+});
+
+test('release-replacement-rejects-confirmation', { timeout: 90_000 }, async (t) => {
+  // A renewal can replace the release under a pending confirmation (DL2): the
+  // destination was armed against the release that is gone, so it is dropped and
+  // the tab never leaves A.
+  const replaced = 'b0000000-0000-4000-8000-000000000021';
+  let next: Partial<Gate> = {};
+  const { page } = await openBundles(t, { [A]: { html: aHtml, gate: () => next }, [B]: { html: bHtml } }, { clock: true });
+  await bundle(page, 'Bundle A').waitFor();
+  await page.frameLocator('iframe.published-page').getByRole('button', { name: 'Vers B' }).click();
+  await confirmation(page).waitFor();
+  next = { releaseId: replaced };
+  await page.clock.fastForward(40_000);
+  // The reader survives the replacement: its reactivation is the shell-side proof
+  // that the new binding is in place, and the confirmation did not survive it.
+  await shellState(page, 'reading-2');
+  await confirmation(page).waitFor({ state: 'detached' });
+  await delay(500);
+  assert.equal(page.url(), destination(A));
+  // The reader went on reading the same page on its new release.
+  await bundle(page, 'Bundle A').waitFor();
+});
+
+test('lost-reading-rejects-confirmation', { timeout: 90_000 }, async (t) => {
+  // Losing active reading — the release now needs consent again — invalidates the
+  // pending confirmation: no navigation, and nothing left to confirm.
+  let next: Partial<Gate> = {};
+  const { page } = await openBundles(t, { [A]: { html: aHtml, gate: () => next }, [B]: { html: bHtml } }, { clock: true });
+  await bundle(page, 'Bundle A').waitFor();
+  await page.frameLocator('iframe.published-page').getByRole('button', { name: 'Vers B' }).click();
+  await confirmation(page).waitFor();
+  next = { consentRequired: true };
+  await page.clock.fastForward(40_000);
+  await page.getByRole('button', { name: 'Autoriser la lecture' }).waitFor();
+  assert.equal(await confirmation(page).count(), 0);
   await delay(500);
   assert.equal(page.url(), destination(A));
 });
@@ -208,8 +284,18 @@ test('invalid-request-ignored', { timeout: 90_000 }, async (t) => {
   const { page } = await openBundles(t, { [A]: { html: aHtml }, [B]: { html: bHtml } });
   await bundle(page, 'Bundle A').waitFor();
   const controls = page.frameLocator('iframe.published-page');
-  // A request addressed to another origin never reaches the shell.
-  await controls.getByRole('button', { name: 'Mauvaise origine' }).click();
+  // A message that IS delivered to the shell, but from another frame of the gate
+  // origin (the bridge): the request is bound to the published frame's own
+  // window, so it is dropped. A wrong targetOrigin would never be delivered by
+  // the browser and would prove nothing about the shell.
+  const bridge = page.frameLocator(`iframe[src="${originOf(A)}/_reader/bridge"]`);
+  await bridge.locator('html').evaluate((element, { origin, artifactId }) => {
+    parent.postMessage({ type: 'pages.navigate.v1', artifactId, hash: '#target' }, origin);
+    // Control: the post really came from this frame, so the assertion below
+    // judges a message the shell did receive.
+    element.dataset.posted = 'true';
+  }, { origin: site, artifactId: B });
+  assert.equal(await bridge.locator('html[data-posted="true"]').count(), 1, 'the bridge did not post the request');
   await delay(500);
   assert.equal(await confirmation(page).count(), 0);
   // A request carrying a field outside the closed shape is dropped whole.
