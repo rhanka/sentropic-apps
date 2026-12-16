@@ -27,7 +27,7 @@ const aHtml = `<h1>Bundle A</h1>
 <button id="extra" onclick="post({type:'pages.navigate.v1', artifactId:'${B}', hash:'#target', extra:'1'})">Champ en trop</button>
 <button id="wrong-origin" onclick="postTo({type:'pages.navigate.v1', artifactId:'${B}', hash:'#target'}, 'https://wrong.example.test')">Mauvaise origine</button>
 <button id="top-nav" onclick="try { top.location = '/p/${B}'; } catch {}">Navigation haute</button>
-<button id="popup" onclick="document.body.dataset.opened = String(window.open('about:blank') === null)">Fenêtre surgissante</button>
+<button id="popup" onclick="document.body.dataset.opened = String(window.open('about:blank') === null)">Ouvrir popup</button>
 <script>
 function post(data) { parent.postMessage(data, '${site}'); }
 function postTo(data, origin) { parent.postMessage(data, origin); }
@@ -249,7 +249,7 @@ test('no-popup', { timeout: 90_000 }, async (t) => {
   const { page } = await openBundles(t, { [A]: { html: aHtml } });
   await bundle(page, 'Bundle A').waitFor();
   const opened = page.context().pages().length;
-  await page.frameLocator('iframe.published-page').getByRole('button', { name: 'Fenêtre surgissante' }).click();
+  await page.frameLocator('iframe.published-page').getByRole('button', { name: 'Ouvrir popup' }).click();
   await delay(500);
   assert.equal(page.context().pages().length, opened);
   // window.open is refused, not silently accepted and then ignored.
