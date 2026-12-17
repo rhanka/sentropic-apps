@@ -39,7 +39,7 @@ const unsupportedRequestMethods = new Set(['CONNECT', 'TRACE', 'TRACK']);
 const publicationJsonLimit = 4 * maxReleaseBytes + 1024 * 1024;
 
 export const permissionsPolicy = 'publickey-credentials-get=(), publickey-credentials-create=()';
-export const rawCsp = (site: string) => `sandbox allow-scripts allow-same-origin; default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors ${site}`;
+export const rawCsp = (site: string) => `sandbox allow-scripts allow-same-origin; default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; media-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors ${site}`;
 
 const bridge = `const parentOrigin = document.querySelector('meta[name="pages-parent-origin"]').content;
 let nonce;
@@ -248,6 +248,13 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
     throw new Error('Pages reader agent digest mismatch');
   }
   const document = (route: Route) => route.req.headersDistinct['sec-fetch-dest']?.includes('document');
+  // A service worker would outlive the reader grant and could replay cached bytes after
+  // expiry or revocation. Browsers mark its script fetches with Service-Worker: script
+  // (the only defined value) and, in secure contexts, Sec-Fetch-Dest: serviceworker.
+  // The artifact library only denies two file names; refuse any name, in both modes.
+  const serviceWorker = ({ req }: Route) => req.headersDistinct['service-worker'] !== undefined ||
+    (req.headersDistinct['sec-fetch-dest'] ?? []).some((value) =>
+      value.split(',').some((item) => item.trim().toLowerCase() === 'serviceworker'));
   const active = (id: string, grantId: string | null) => grantId === null || legacy?.access.hasReaderGrant(id, grantId);
 
   async function activate(route: Route, id: string, note: ReaderNote) {
@@ -321,6 +328,11 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
   }
 
   return async (route: Route, id: string) => {
+    if (serviceWorker(route)) {
+      // Artifact id only: no path, cookie or user identifier. Lists origins that try to register one.
+      options.log?.(JSON.stringify({ at: new Date().toISOString(), route: 'raw service worker', status: 404, mode: rawMode, pageId: id }));
+      return notFound();
+    }
     const segments = rawSegments(route.path);
     if (rawControls.has(segments[0])) return notFound();
     if (segments[0] === '_reader' && document(route)) return forbidden();
