@@ -331,7 +331,11 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
     if (serviceWorker(route)) {
       // Artifact id only: no path, cookie or user identifier. Lists origins that try to register one.
       options.log?.(JSON.stringify({ at: new Date().toISOString(), route: 'raw service worker', status: 404, mode: rawMode, pageId: id }));
-      return notFound();
+      // An installed worker survives a failed update; its update fetch bypasses the worker and lands
+      // here. Clearing this artifact origin's storage unregisters it (Chromium, checked empirically).
+      const refused = notFound();
+      refused.headers.set('Clear-Site-Data', '"storage"');
+      return refused;
     }
     const segments = rawSegments(route.path);
     if (rawControls.has(segments[0])) return notFound();

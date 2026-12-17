@@ -41,6 +41,7 @@ test('v1 raw origin refuses service worker script fetches for any file name', as
       const { route, calls, logs } = v1Router();
       const response = await route(request(path, headers), 'page');
       assert.equal(response.status, 404, `${path} ${JSON.stringify(headers)}`);
+      assert.equal(response.headers.get('clear-site-data'), '"storage"', 'an installed worker is unregistered');
       assert.deepEqual(calls, [], 'the artifact handler is never reached');
       assert.equal(logs.length, 1);
       const line = JSON.parse(logs[0]);
@@ -56,6 +57,7 @@ test('v1 raw origin still serves ordinary scripts and dedicated worker scripts',
     const { route, calls, logs } = v1Router();
     const response = await route(request('/app.js', { 'sec-fetch-dest': [dest] }), 'page');
     assert.equal(response.status, 200, dest);
+    assert.equal(response.headers.get('clear-site-data'), null);
     assert.deepEqual(calls, ['/app.js']);
     assert.deepEqual(logs, []);
   }
