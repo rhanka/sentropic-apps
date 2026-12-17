@@ -7,9 +7,9 @@ import { createRawRouter, rawCsp } from '../server/router.ts';
 const site = 'https://site.example.test';
 const origin = 'https://page.example.test';
 
-function request(path: string, headers: Record<string, string[]>) {
+function request(path: string, headers: Record<string, string[]>, method = 'GET') {
   const req = new IncomingMessage(new Socket());
-  req.method = 'GET';
+  req.method = method;
   req.headers = { cookie: '__Host-artifacts_grant=test-grant' };
   req.headersDistinct = headers;
   return { req, target: path, path, origin };
@@ -33,6 +33,7 @@ const serviceWorkerHeaders: Record<string, string[]>[] = [
   { 'service-worker': [' SCRIPT '], 'sec-fetch-dest': ['script'] },
   { 'sec-fetch-dest': ['serviceworker'] },
   { 'sec-fetch-dest': ['script, ServiceWorker'] },
+  { 'sec-fetch-dest': ['script', 'serviceworker'] },
 ];
 
 test('v1 raw origin refuses service worker script fetches for any file name', async () => {
@@ -61,6 +62,13 @@ test('v1 raw origin still serves ordinary scripts and dedicated worker scripts',
     assert.deepEqual(calls, ['/app.js']);
     assert.deepEqual(logs, []);
   }
+});
+
+test('v1 raw origin refuses HEAD service worker fetches too', async () => {
+  const { route, calls } = v1Router();
+  const response = await route(request('/app.js', { 'service-worker': ['script'] }, 'HEAD'), 'page');
+  assert.equal(response.status, 404);
+  assert.deepEqual(calls, []);
 });
 
 test('legacy raw origin refuses service worker script fetches before the grant check', async () => {
