@@ -101,7 +101,7 @@ export const sitePages = {
         page_limit: 'Votre compte a atteint le nombre maximal de pages. Supprimez une page pour en publier une autre.',
         rate_limited: 'Votre compte a atteint la limite d’envois par heure. Réessayez plus tard.',
         body_too_large: 'Le fichier dépasse la limite de 64 Mio.',
-        invalid_bundle: 'Fichier invalide. Le ZIP doit contenir un index.html à la racine. Chaque fichier est limité à 16 Mio.',
+        invalid_bundle: 'Fichier invalide. Le ZIP doit contenir un index.html à la racine. Chaque fichier est limité à 32 Mio.',
         pointer_conflict: 'La version courante a changé. Rouvrez la liste des versions.',
         conflict: 'La version courante a changé. Rouvrez la liste des versions.',
       }));

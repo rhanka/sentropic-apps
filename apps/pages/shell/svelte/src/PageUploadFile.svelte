@@ -28,8 +28,8 @@
   triggerLabel={$translate('Choisir un fichier', 'Choose a file')}
   dropzoneLabel={$translate('ou glissez-le ici', 'or drop it here')}
   removeLabel={(name) => $translate(`Retirer ${name}`, `Remove ${name}`)}
-  helperText={$translate('64 Mo maximum. Le ZIP doit contenir un index.html à la racine (120 fichiers au plus, 16 Mo par fichier).', '64 MB maximum. ZIPs need an index.html at the root (up to 120 files, 16 MB per file).')}
+  helperText={$translate('64 Mo maximum. Le ZIP doit contenir un index.html à la racine (120 fichiers au plus, 32 Mo par fichier).', '64 MB maximum. ZIPs need an index.html at the root (up to 120 files, 32 MB per file).')}
   errorText={error === 'too_large' ? $translate('Le fichier dépasse la limite de 64 Mo.', 'The file exceeds the 64 MB limit.')
-    : error === 'html_too_large' ? $translate('Un fichier HTML seul est limité à 16 Mo. Au-delà, envoyez un ZIP.', 'A single HTML file is limited to 16 MB. Use a ZIP above that.')
+    : error === 'html_too_large' ? $translate('Un fichier HTML seul est limité à 32 Mo. Au-delà, envoyez un ZIP.', 'A single HTML file is limited to 32 MB. Use a ZIP above that.')
     : error === 'invalid_type' ? $translate('Choisissez un fichier .html ou .zip.', 'Choose a .html or .zip file.') : undefined}
 />
