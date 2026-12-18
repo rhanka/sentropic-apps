@@ -36,7 +36,9 @@ const personal = 'personal';
 const jsonLimit = 64 * 1024;
 const unsupportedRequestMethods = new Set(['CONNECT', 'TRACE', 'TRACK']);
 // Inline byte arrays can take four JSON bytes per decoded byte, plus file metadata.
-const publicationJsonLimit = 4 * maxReleaseBytes + 1024 * 1024;
+// JSON publication (MCP and API) keeps its previous envelope: raising it with
+// the form limit would let one JSON body take several hundred MiB of heap.
+const publicationJsonLimit = 65 * 1024 * 1024;
 
 export const permissionsPolicy = 'publickey-credentials-get=(), publickey-credentials-create=()';
 export const rawCsp = (site: string) => `sandbox allow-scripts allow-same-origin; default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; media-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors ${site}`;

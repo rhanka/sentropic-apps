@@ -65,9 +65,9 @@ test('zip entries enforce the inclusive file count and unpacked byte caps', () =
 
   const atByteLimit = ['index.html', 'a.css', 'b.css', 'c.css'].map((path) => ({ path, size: maxFileBytes }));
   assert.equal(zipEntriesError(atByteLimit), '');
-  assert.match(zipEntriesError([...atByteLimit, { path: 'extra.js', size: 1 }]), /16 MiB/);
+  assert.match(zipEntriesError([...atByteLimit, { path: 'extra.js', size: 1 }]), /64 MiB/);
   for (const size of [maxFileBytes + 1, -1, 0.5, Infinity, NaN]) {
-    assert.match(zipEntriesError([{ ...index, size }]), /4 MiB/);
+    assert.match(zipEntriesError([{ ...index, size }]), /16 MiB/);
   }
   assert.match(zipEntriesError([index, { path: 'assets/', size: 1 }]), /Directory entries/);
 });

@@ -147,7 +147,7 @@ for (const [tier, expected] of Object.entries(tiers)) {
     });
     assert.deepEqual(container.resources, {
       requests: { cpu: tier === 'preprod' ? '10m' : '15m', memory: '64Mi' },
-      limits: { cpu: '200m', memory: '192Mi' },
+      limits: { cpu: '200m', memory: '512Mi' },
     });
     assert.deepEqual(container.ports, [{ name: 'http', containerPort: 8080 }]);
     assert.equal(container.volumeMounts, undefined);

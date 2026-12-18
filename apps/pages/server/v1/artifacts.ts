@@ -400,7 +400,7 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   function publishUploadedFiles(artifactId: string, key: string, files: ReleaseFile[], actor: ArtifactActor,
     expectedCurrentReleaseId: string | null, title?: string) {
     // The first-party form already has the bytes. Use the same package commit
-    // service without expanding a 16 MiB archive into JSON number arrays.
+    // service without expanding a 64 MiB archive into JSON number arrays.
     return dispatch('artifacts_publish_bundle_v2', { artifactId }, actor, async (ctx) => {
       const acl = await store.getArtifactAcl(artifactId);
       if (acl?.ownerId !== ctx.actorId || acl.storageScopeId !== storageScopeId) {
