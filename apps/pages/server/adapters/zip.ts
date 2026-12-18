@@ -1,5 +1,5 @@
 import { inflateRawSync } from 'node:zlib';
-import { assetMime, maxFileBytes, maxReleaseBytes, zipEntriesError, type ZipEntry } from '../../core/src/ports/profile.ts';
+import { assetMime, maxFileBytes, maxFiles, maxReleaseBytes, zipEntriesError, type ZipEntry } from '../../core/src/ports/profile.ts';
 import type { ReleaseFile, ZipReaderPort } from '../ports.ts';
 
 // Hardened ZIP unpack for release uploads. Every archive is reconciled
@@ -27,7 +27,7 @@ export const ZIP_LIMITS = {
   maxFileBytes,
   /** Whole-release unpacked cap. */
   maxReleaseBytes,
-  maxFiles: 120,
+  maxFiles,
 } as const;
 
 const EOCD_SIG = 0x06054b50;
