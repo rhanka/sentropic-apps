@@ -25,8 +25,9 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
     // Trusted reads are owner-only: no session, no consent, but the owner check lives here, not in the caller.
     if (trusted && selection.acl.ownerId !== principal) return;
     const consented = trusted || (await reader.evaluateGate(pageId, principal)).allowed;
-    let canComment = selection.acl.ownerId === principal;
-    if (!canComment && consented) {
+    // Trusted reads never write: no comment, revise or archive capability without a browser session.
+    let canComment = !trusted && selection.acl.ownerId === principal;
+    if (!trusted && !canComment && consented) {
       const role = await pool.query(
         "SELECT 1 FROM pages_app.access_roles WHERE artifact_id=$1 AND principal_id=$2 AND role='commenter'",
         [pageId, principal]);

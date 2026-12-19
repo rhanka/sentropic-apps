@@ -160,6 +160,7 @@ test('the trusted path admits the owner from a real IdP access token, which carr
   assert.equal(token('owner').emailVerified, false);
   assert.equal((await authority.openTrusted(token('owner'), artifactId))?.principal, owner);
   assert.equal(await authority.openTrusted(token('commenter'), artifactId), null);
+  assert.equal((await authority.openTrusted(token('owner'), artifactId))?.canComment, false, 'trusted reads never write');
   assert.equal(sessionChecks, 0);
   // The browser path still requires a verified email, even with a live session.
   const browser = { ...actor, sub: 'owner', admin: false, sessionId: 's1' };
