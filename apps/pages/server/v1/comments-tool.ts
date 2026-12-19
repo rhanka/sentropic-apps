@@ -21,7 +21,7 @@ export const commentsListTool = {
   name: COMMENTS_LIST_TOOL_NAME,
   description: 'List the comments readers posted on an artifact page you own, oldest activity first. ' +
     'since is an opaque cursor HINT: nextCursor resumes about two minutes before the last item, so items can repeat; dedupe by (commentId, editedAt). ' +
-    'The store has no monotonic sequence. truncated=true means a bound cut the result. ' +
+    'The store has no monotonic sequence. truncated=true means the 5000-row bound dropped the OLDEST activity. ' +
     'author fields are the stored account principal and attribution (self-declared human, via a Pages browser session); ' +
     'they are not proof that a human typed the comment.',
   inputSchema: {
@@ -53,7 +53,8 @@ const encode = (cursor: Cursor) => Buffer.from(JSON.stringify([1, cursor.t, curs
 function decode(value: string): Cursor | null {
   try {
     const [version, t, c] = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as [unknown, unknown, unknown];
-    return version === 1 && typeof t === 'number' && Number.isFinite(t) && typeof c === 'string' ? { t, c } : null;
+    return version === 1 && typeof t === 'number' && Number.isFinite(t) && Math.abs(t) <= 8.64e15 &&
+      typeof c === 'string' && c.length <= 128 ? { t, c } : null;
   } catch { return null; }
 }
 
@@ -77,13 +78,13 @@ export async function runCommentsList(rawArgs: unknown, actor: SiteActor, deps: 
   if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > COMMENTS_LIST_MAX_LIMIT) return invalid();
   let cursor: Cursor | null = null;
   if (since !== undefined) {
-    cursor = typeof since === 'string' ? decode(since) : null;
+    cursor = typeof since === 'string' && since.length <= 512 ? decode(since) : null;
     if (!cursor) return invalid();
   }
+  if (!deps.comments?.enabled) return { ok: false, body: { code: 'comments_unavailable' } };
   const target = await deps.get(artifactId);
   if (!target.ok) return { ok: false, body: projectArtifactHttpOutcome(target, true).body };
   if ((target.result.body as { permissions?: { write?: boolean } }).permissions?.write !== true) return notFound();
-  if (!deps.comments?.enabled) return { ok: false, body: { code: 'comments_unavailable' } };
   let read: ArtifactCommentsRead | null;
   try {
     read = await deps.comments.listArtifactComments(actor, artifactId);
@@ -103,7 +104,7 @@ export async function runCommentsList(rawArgs: unknown, actor: SiteActor, deps: 
   // An exhausted read resumes OVERLAP earlier so late-registered items are not lost.
   const resume = last && (fresh.length > limit
     ? { t: activity(last), c: last.commentId } : { t: activity(last) - COMMENTS_CURSOR_OVERLAP_MS, c: '' });
-  const iso = (ms: number) => new Date(ms).toISOString();
+  const iso = (ms: number) => { const date = new Date(ms); return Number.isNaN(date.getTime()) ? null : date.toISOString(); };
   return { ok: true, body: {
     items: page.map((row) => ({
       commentId: row.commentId, threadId: row.threadId, anchor: row.anchor, threadReleaseId: row.threadReleaseId,

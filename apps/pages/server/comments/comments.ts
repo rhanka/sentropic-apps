@@ -228,8 +228,10 @@ export function openPagesComments<Actor>(
             createdAt: known.registeredAt, editedAt: known.editedAt, archived: known.archived || archivedThreads.has(row.threadId), body: row.text });
         }
       }
-      rows.sort((a, b) => a.createdAt - b.createdAt || (a.commentId < b.commentId ? -1 : a.commentId > b.commentId ? 1 : 0));
-      return { rows: rows.slice(0, ARTIFACT_COMMENTS_MAX_ROWS), truncated: rows.length > ARTIFACT_COMMENTS_MAX_ROWS };
+      // Keep the MOST RECENT activity when bounded: a publisher polls for new answers, so the oldest rows go first.
+      const activity = (row: ArtifactCommentRow) => row.editedAt ?? row.createdAt;
+      rows.sort((a, b) => activity(a) - activity(b) || (a.commentId < b.commentId ? -1 : a.commentId > b.commentId ? 1 : 0));
+      return { rows: rows.slice(-ARTIFACT_COMMENTS_MAX_ROWS), truncated: rows.length > ARTIFACT_COMMENTS_MAX_ROWS };
     });
   }
 

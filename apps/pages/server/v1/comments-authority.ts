@@ -14,7 +14,9 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
   // trusted: MCP publisher read path (no browser session, no reader consent). Only the
   // artifact owner passes; select() still applies directory approval, ACL and release state.
   async function access(actor: SiteActor, pageId: string, releaseId?: string, trusted = false) {
-    if (!trusted && (!actor.emailVerified || !actor.sessionId || !await reader.sessions.active(actor.sessionId, actor))) return;
+    // emailVerified stays mandatory on both paths: MCP actors carry it from the token claim.
+    if (!actor.emailVerified) return;
+    if (!trusted && (!actor.sessionId || !await reader.sessions.active(actor.sessionId, actor))) return;
     const principal = principalOf(actor);
     const selection = await reader.select(releaseId ?? pageId, principal);
     if (selection?.artifactId !== pageId || (releaseId && selection.releaseId !== releaseId)) return;
