@@ -90,7 +90,7 @@ export function pagesBrowserUploadEnabled(value: string | undefined) {
   // Require the corrected renderer and the explicit switch. The pinned package
   // version is also present in the runtime image's package.json.
   const { dependencies } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
-  return dependencies['@sentropic/artifacts'] === '0.2.30';
+  return dependencies['@sentropic/artifacts'] === '0.2.34';
 }
 
 export function openPagesArtifacts(env: Record<string, string | undefined>, log: (message: string) => void = console.error) {
