@@ -340,9 +340,14 @@ test('G1 threadReleaseId equals the releaseId returned by the artifacts publish 
   const url = process.env.DATABASE_URL!;
   const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('pg');
   const admin = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
-  try { await admin.query('DROP DATABASE IF EXISTS pages_g1'); await admin.query('CREATE DATABASE pages_g1'); }
+  const dbName = `pages_g1_${process.pid}_${Date.now()}`;
+  try { await admin.query(`CREATE DATABASE ${dbName}`); }
   finally { await admin.end(); }
-  const databaseUrl = new URL('/pages_g1', url).href;
+  t.after(async () => {
+    const drop = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
+    try { await drop.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`); } finally { await drop.end(); }
+  });
+  const databaseUrl = new URL(`/${dbName}`, url).href;
   const db = new Pool({ connectionString: databaseUrl, max: 2 });
   let importEnv: Awaited<ReturnType<typeof importEmptyPreprod>>;
   try {
@@ -400,11 +405,13 @@ test('G1 threadReleaseId equals the releaseId returned by the artifacts publish 
   const headers = { ...sameOrigin(site), Cookie: owner, 'Content-Type': 'application/json' };
   const context = await call(`/api/comments/${artifactId}/context`, { headers });
   assert.equal(context.status, 200, context.body);
-  assert.equal((JSON.parse(context.body) as { releaseId: string }).releaseId, publishedReleaseId);
+  const contextReleaseId = (JSON.parse(context.body) as { releaseId: string }).releaseId;
+  assert.equal(contextReleaseId, publishedReleaseId);
 
   const principal = userKeyFor(idp.issuer, 'owner');
   const resource = { scope: { tenantId: 'pages-preprod', workspaceId: `personal:${principal}` }, namespace: 'artifacts', kind: 'artifact', id: artifactId };
-  await seedThread(post, resource, id(3), id(5), publishedReleaseId, 'on-second-release');
+  // The browser stamps renderVersion from the context payload (reader-comments.ts), so feed what /context returned.
+  await seedThread(post, resource, id(3), id(5), contextReleaseId, 'on-second-release');
 
   // Publisher read path, wired as app.ts wires it, over the same database.
   const reader = createPagesReader(host.readerHost, site, Buffer.from(env.READER_TICKET_HMAC_KEY, 'hex'));

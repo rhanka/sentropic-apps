@@ -176,3 +176,13 @@ test('the row bound keeps the newest activity and drops the oldest, truncated=tr
   assert.equal(bounded.rows.at(-1)!.commentId, row(2).commentId);
   assert.equal(boundArtifactComments(Array.from({ length: ARTIFACT_COMMENTS_MAX_ROWS }, (_, i) => row(i + 1))).truncated, false);
 });
+
+test('the row bound breaks activity ties by commentId at the cutoff', () => {
+  const at = row(1).createdAt;
+  const rows = Array.from({ length: ARTIFACT_COMMENTS_MAX_ROWS + 1 }, (_, i) => ({ ...row(i + 1), createdAt: at, editedAt: null }));
+  const sortedIds = rows.map((r) => r.commentId).sort();
+  const bounded = boundArtifactComments([...rows].reverse());
+  assert.equal(bounded.truncated, true);
+  assert.equal(bounded.rows[0].commentId, sortedIds[1], 'the smallest commentId is dropped on a full tie');
+  assert.equal(bounded.rows.at(-1)!.commentId, sortedIds.at(-1));
+});
