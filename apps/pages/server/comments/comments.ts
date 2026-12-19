@@ -83,8 +83,16 @@ export interface ArtifactCommentRow {
   archived: boolean; body: string;
 }
 export interface ArtifactCommentsRead { rows: ArtifactCommentRow[]; truncated: boolean }
-// Hard bound on the rows one read returns (oldest kept; truncated=true when it cuts); the listing is paged in memory.
+// Hard bound on the rows one read returns (newest activity kept, oldest dropped; truncated=true when it cuts); the listing is paged in memory.
 export const ARTIFACT_COMMENTS_MAX_ROWS = 5000;
+
+/** Sort by activity (editedAt ?? createdAt, then commentId) and keep the NEWEST max rows; the oldest are dropped. */
+export function boundArtifactComments(rows: ArtifactCommentRow[], max = ARTIFACT_COMMENTS_MAX_ROWS): ArtifactCommentsRead {
+  // Keep the MOST RECENT activity when bounded: a publisher polls for new answers, so the oldest rows go first.
+  const activity = (row: ArtifactCommentRow) => row.editedAt ?? row.createdAt;
+  rows.sort((a, b) => activity(a) - activity(b) || (a.commentId < b.commentId ? -1 : a.commentId > b.commentId ? 1 : 0));
+  return { rows: rows.slice(-max), truncated: rows.length > max };
+}
 
 export interface PagesComments<Actor> {
   readonly enabled: boolean;
@@ -182,7 +190,7 @@ export function openPagesComments<Actor>(
 
   // Publisher read path: the same listing routes and fetchThreads assembler the
   // browser uses, run under a trusted page context (owner only, enforced by the
-  // authority's openTrusted). Rows come out sorted by (createdAt, commentId).
+  // authority's openTrusted). Rows come out sorted by activity (editedAt ?? createdAt, then commentId).
   async function listArtifactComments(actor: Actor, pageId: string): Promise<ArtifactCommentsRead | null> {
     const page = await authority?.openTrusted?.(actor, pageId);
     if (!page || !authority) return null;
@@ -228,10 +236,7 @@ export function openPagesComments<Actor>(
             createdAt: known.registeredAt, editedAt: known.editedAt, archived: known.archived || archivedThreads.has(row.threadId), body: row.text });
         }
       }
-      // Keep the MOST RECENT activity when bounded: a publisher polls for new answers, so the oldest rows go first.
-      const activity = (row: ArtifactCommentRow) => row.editedAt ?? row.createdAt;
-      rows.sort((a, b) => activity(a) - activity(b) || (a.commentId < b.commentId ? -1 : a.commentId > b.commentId ? 1 : 0));
-      return { rows: rows.slice(-ARTIFACT_COMMENTS_MAX_ROWS), truncated: rows.length > ARTIFACT_COMMENTS_MAX_ROWS };
+      return boundArtifactComments(rows);
     });
   }
 
