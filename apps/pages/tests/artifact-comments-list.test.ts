@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { ArtifactOperationError, classifyArtifactFailure } from '@sentropic/artifacts/server/outcome-contract';
 import { compileArtifactsProfile, RADAR_ARTIFACTS_PROFILE } from '@sentropic/artifacts/mcp-core';
-import type { ArtifactCommentRow } from '../server/comments/comments.ts';
+import { ARTIFACT_COMMENTS_MAX_ROWS, boundArtifactComments, type ArtifactCommentRow } from '../server/comments/comments.ts';
 import { createPagesArtifactRoutes, type PagesArtifactHost } from '../server/v1/artifact-routes.ts';
 import { sameOrigin, site } from './fixtures/v0/server-http.ts';
 
@@ -139,4 +139,40 @@ test('the trusted comments context is owner-only inside the authority', async ()
   assert.equal(sessionChecks, 0);
   // The browser path is unchanged: no session, no page.
   assert.equal(await authority.open(who('owner'), artifactId), null);
+});
+
+test('the trusted path refuses an unverified-email actor before any session, select or ACL lookup', async () => {
+  const { createArtifactCommentsAuthority } = await import('../server/v1/comments-authority.ts');
+  const owner = userKeyFor('https://issuer.example', 'owner');
+  let selects = 0;
+  const reader = {
+    sessions: { active: async () => true },
+    select: async () => { selects += 1; return { artifactId, releaseId: randomUUID(), acl: { ownerId: owner, grants: [] } }; },
+    evaluateGate: async () => ({ allowed: false }),
+  };
+  const authority = createArtifactCommentsAuthority(
+    { pool: {}, storageScopeId: 'pages-preprod', directory: {} } as never, reader as never);
+  const unverified = { ...actor, sub: 'owner', admin: false, emailVerified: false };
+  assert.equal(await authority.openTrusted(unverified, artifactId), null);
+  assert.equal(selects, 0);
+  // Control: the same owner with a verified email is admitted.
+  assert.equal((await authority.openTrusted({ ...unverified, emailVerified: true }, artifactId))?.principal, owner);
+  assert.equal(selects, 1);
+});
+
+test('the row bound keeps the newest activity and drops the oldest, truncated=true', () => {
+  const total = ARTIFACT_COMMENTS_MAX_ROWS + 1;
+  // Shuffled input: row 1 is the oldest, but row 2 was edited last so it is the newest activity.
+  const rows = Array.from({ length: total }, (_, i) => row(i + 1));
+  rows[1] = row(2, { editedAt: row(total).createdAt + 60_000 });
+  rows.reverse();
+  const bounded = boundArtifactComments(rows);
+  assert.equal(bounded.truncated, true);
+  assert.equal(bounded.rows.length, ARTIFACT_COMMENTS_MAX_ROWS);
+  const ids = new Set(bounded.rows.map((r) => r.commentId));
+  assert.equal(ids.has(row(1).commentId), false, 'the oldest activity is dropped');
+  assert.equal(ids.has(row(2).commentId), true, 'an edited old row counts by editedAt and is kept');
+  assert.equal(ids.has(row(total).commentId), true, 'the newest created row is kept');
+  assert.equal(bounded.rows.at(-1)!.commentId, row(2).commentId);
+  assert.equal(boundArtifactComments(Array.from({ length: ARTIFACT_COMMENTS_MAX_ROWS }, (_, i) => row(i + 1))).truncated, false);
 });
