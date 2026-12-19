@@ -4,9 +4,9 @@
   import { Alert, Button, CommentComposer, CommentLayer, formatAnchorLabel, Notification, type CommentLayerComposerContext, type CommentLayerCreatePayload, type CommentLayerFrameSource, type ReviewMode } from '@sentropic/design-system-svelte';
   import type { AnchorPayload, ReviewComment } from '@sentropic/design-system-review-core';
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
-  import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, siteLogin } from './api.ts';
+  import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, requestStatus, siteLogin } from './api.ts';
   import { translate } from './locale.ts';
-  import { controlReaderBridge } from './reader-bridge.ts';
+  import { controlReaderBridge, type ReaderBridge } from './reader-bridge.ts';
   import { CommentsRequestError, fetchCommentsContext, openReaderComments, type ReaderComments } from './reader-comments.ts';
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { publishedFrameUrl } from './reader-location.ts';
@@ -124,8 +124,16 @@
   let handshake = $state(0);
   let saving = $state(false);
   let error = $state('');
-  let handleMessage: ((event: MessageEvent) => Promise<void>) | undefined;
+  let handleMessage: ReaderBridge | undefined;
   let renewal: ReturnType<typeof setTimeout> | undefined;
+  // Renewal bookkeeping. A mobile tab runs no timer while it sleeps, and its
+  // first request on wake often fails before the network is back: a failed
+  // renewal is retried with backoff instead of ending the reading, and a wake
+  // renews at once when the wall clock shows the grant is due.
+  let renewalFailures = 0;
+  let lastActive = 0;
+  let lastAttempt = 0;
+  let refreshing = false;
   let agentMissing = $state(false);
   const agentPresence = createReaderAgentPresence((missing) => { agentMissing = missing; });
   // Dismissed banner stays dismissed for this page view: only a new gate
@@ -168,6 +176,9 @@
     window.addEventListener('message', onMessage);
     window.addEventListener('keydown', onKeydown);
     window.addEventListener('hashchange', followHash);
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', wake);
+    window.addEventListener('pageshow', wake);
     void load();
     return () => {
       disposed = true;
@@ -175,9 +186,13 @@
       stopReview?.();
       agentPresence.reset();
       clearTimeout(renewal);
+      handleMessage?.stop();
       window.removeEventListener('message', onMessage);
       window.removeEventListener('keydown', onKeydown);
       window.removeEventListener('hashchange', followHash);
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('online', wake);
+      window.removeEventListener('pageshow', wake);
     };
   });
 
@@ -255,41 +270,96 @@
     pendingNavigation = null;
   });
 
-  function renew() {
+  // A fresh bridge asks for a new nonce after the 30 s cooldown and before the 55 s grant expires.
+  const renewAfter = 40_000;
+  // Backoff for a failed renewal. A retry that lands inside the activation
+  // cooldown is deferred by the bridge controller, never dropped.
+  const retryDelays = [2_000, 5_000, 10_000, 30_000];
+  // A renewal failure stays silent while the page is displayed, until it repeats.
+  const silentFailures = 2;
+  const renewError = 'Impossible de renouveler l’accès à la page.';
+
+  function schedule(delay: number) {
     if (!artifactId || disposed) return;
     clearTimeout(renewal);
-    // A fresh bridge asks for a new nonce after the 30 s cooldown and before the 55 s grant expires.
-    renewal = setTimeout(refresh, 40_000);
+    renewal = setTimeout(refresh, delay);
+  }
+
+  function renew() {
+    schedule(renewAfter);
+  }
+
+  // A failed renewal never ends the reading by itself: the page stays displayed
+  // and the renewal is retried (gate read, fresh bridge, activation).
+  function renewalFailed(message: string) {
+    renewalFailures += 1;
+    if (!reading || renewalFailures > silentFailures) error = message;
+    schedule(retryDelays[Math.min(renewalFailures, retryDelays.length) - 1]);
+  }
+
+  // Only an explicit refusal of the gate ends the reading: no session (401),
+  // access withdrawn or page gone (403, 404). A network failure, a server
+  // error or a lagging store is retried.
+  const refused = (cause: unknown) => [401, 403, 404].includes(requestStatus(cause) ?? 0);
+
+  // Timers do not run while a phone tab sleeps, and the timer clock can lag the
+  // wall clock the grant expires on. Waking up (visible again, back online,
+  // restored from the page cache) renews at once when a renewal is due.
+  function wake() {
+    if (document.visibilityState === 'hidden' || !artifactId || disposed || refreshing) return;
+    if (!gate || gate.consentRequired) return;
+    const due = reading && Date.now() - Math.max(lastActive, lastAttempt) >= renewAfter;
+    if (due || renewalFailures > 0) void refresh();
   }
 
   async function refresh() {
-    if (!artifactId || disposed) return;
+    if (!artifactId || disposed || refreshing) return;
+    refreshing = true;
+    clearTimeout(renewal);
+    lastAttempt = Date.now();
     try {
-      const access = await pages.readerGate();
+      let access: ReaderGate;
+      try {
+        access = await pages.readerGate();
+      } catch (cause) {
+        if (disposed) return;
+        if (!refused(cause)) {
+          renewalFailed(pageError(cause, renewError));
+          return;
+        }
+        if (gate?.channel) {
+          resetReview();
+          reading = false;
+          gate = undefined;
+          handleMessage?.stop();
+          handleMessage = undefined;
+        }
+        error = pageError(cause, renewError);
+        if (gate && !gate.consentRequired) {
+          handshake += 1;
+          renew();
+        }
+        return;
+      }
       if (disposed) return;
       if (access.releaseId !== gate?.releaseId || access.consentRequired !== gate?.consentRequired) {
         reading = false;
         error = '';
         openRelease(artifactId, access);
       }
-    } catch (cause) {
-      if (gate?.channel) {
-        resetReview();
-        reading = false;
-        gate = undefined;
-        handleMessage = undefined;
+      if (gate && !gate.consentRequired) {
+        handshake += 1;
+        renew();
       }
-      error = pageError(cause, 'Impossible de renouveler l’accès à la page.');
-    }
-    if (!disposed && gate && !gate.consentRequired) {
-      handshake += 1;
-      renew();
+    } finally {
+      refreshing = false;
     }
   }
 
   function openRelease(id: string, access: ReaderGate) {
     resetReview();
     agentBannerDismissed = false;
+    handleMessage?.stop();
     handleMessage = controlReaderBridge(
       () => bridge,
       { artifactId: access.artifactId ?? id, releaseId: access.releaseId, targetOrigin: access.targetOrigin, channel: access.channel ?? 'stable' },
@@ -297,13 +367,18 @@
       () => {
         reading = true;
         error = '';
+        renewalFailures = 0;
+        lastActive = Date.now();
         activations += 1;
         renew();
       },
       () => {
-        if (!artifactId) reading = false;
-        error = reading ? 'Impossible de renouveler l’accès à la page.' : readerError;
-        renew();
+        if (!artifactId) {
+          reading = false;
+          error = readerError;
+          return;
+        }
+        renewalFailed(reading ? renewError : readerError);
       },
     );
     gate = access;

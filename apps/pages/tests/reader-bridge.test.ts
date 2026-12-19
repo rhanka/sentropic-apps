@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { activationCooldown, controlReaderBridge } from '../shell/svelte/src/reader-bridge.ts';
+
+const scope = { artifactId: 'artifact', releaseId: 'release', targetOrigin: 'https://content.example.test', channel: 'stable' as const };
+// setImmediate is not mocked: it lets the activation's promise chain finish.
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const nonceOf = (letter: string) => ({ type: 'reader-nonce', nonce: letter.repeat(43) });
+
+function harness() {
+  const sent: unknown[][] = [];
+  const windowOf = (name: string) => ({ name, postMessage: (...args: unknown[]) => sent.push([name, ...args]) });
+  let frame: HTMLIFrameElement | undefined;
+  const activations: string[] = [];
+  let ready = 0;
+  const bridge = controlReaderBridge(() => frame, scope, {
+    activateReader: async (input) => {
+      activations.push(input.nonce);
+      return { flowId: input.nonce, ticketId: 'ticket', targetOrigin: scope.targetOrigin };
+    },
+  }, () => { ready += 1; }, () => assert.fail('unexpected reader failure'));
+  const mount = (name: string) => {
+    const source = windowOf(name);
+    frame = { contentWindow: source } as unknown as HTMLIFrameElement;
+    return (data: unknown) => bridge({ data, source, origin: scope.targetOrigin } as unknown as MessageEvent);
+  };
+  return { bridge, mount, sent, activations, ready: () => ready };
+}
+
+test('a fresh bridge inside the activation cooldown is activated when it ends, not dropped', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const { mount, sent, activations, ready } = harness();
+  const first = mount('first');
+  await first(nonceOf('a'));
+  await first({ type: 'reader-active' });
+  assert.deepEqual(activations, ['a'.repeat(43)]);
+  assert.equal(ready(), 1);
+
+  // The shell mounts a new bridge 10 s later (a retry after a failed renewal).
+  t.mock.timers.tick(10_000);
+  const second = mount('second');
+  await second(nonceOf('b'));
+  // The same frame repeating its nonce never adds an activation.
+  await second(nonceOf('c'));
+  assert.equal(activations.length, 1);
+  t.mock.timers.tick(activationCooldown - 10_000 - 1);
+  assert.equal(activations.length, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.deepEqual(activations, ['a'.repeat(43), 'b'.repeat(43)]);
+  assert.deepEqual(sent.at(-1), ['second', { type: 'reader-ticket', flowId: 'b'.repeat(43), ticketId: 'ticket' }, scope.targetOrigin]);
+  await second({ type: 'reader-active' });
+  assert.equal(ready(), 2);
+});
+
+test('a bridge that reloads itself inside the cooldown stays ignored', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const { mount, activations } = harness();
+  const frame = mount('frame');
+  await frame(nonceOf('a'));
+  await frame({ type: 'reader-active' });
+  // A navigation inside the same frame element keeps its WindowProxy: not a fresh bridge.
+  await frame(nonceOf('b'));
+  t.mock.timers.tick(activationCooldown * 2);
+  await settle();
+  assert.deepEqual(activations, ['a'.repeat(43)]);
+});
+
+test('a wall clock past the cooldown activates at once, and stop cancels a deferred activation', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const { bridge, mount, activations } = harness();
+  await mount('first')(nonceOf('a'));
+  // A sleeping phone: the timer clock stood still, the wall clock moved on.
+  t.mock.timers.setTime(1_000_000 + activationCooldown);
+  await mount('second')(nonceOf('b'));
+  assert.equal(activations.length, 2);
+  // Within the cooldown again, a fresh bridge is deferred; stop() cancels it.
+  await mount('third')(nonceOf('c'));
+  bridge.stop();
+  t.mock.timers.tick(activationCooldown);
+  await settle();
+  assert.equal(activations.length, 2);
+});
