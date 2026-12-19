@@ -343,10 +343,8 @@ test('G1 threadReleaseId equals the releaseId returned by the artifacts publish 
   const dbName = `pages_g1_${process.pid}_${Date.now()}`;
   try { await admin.query(`CREATE DATABASE ${dbName}`); }
   finally { await admin.end(); }
-  t.after(async () => {
-    const drop = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
-    try { await drop.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`); } finally { await drop.end(); }
-  });
+  // Unique per run, so concurrent runs never collide; left for the disposable CI database to discard
+  // (a teardown drop would race the pools this test still holds open).
   const databaseUrl = new URL(`/${dbName}`, url).href;
   const db = new Pool({ connectionString: databaseUrl, max: 2 });
   let importEnv: Awaited<ReturnType<typeof importEmptyPreprod>>;
