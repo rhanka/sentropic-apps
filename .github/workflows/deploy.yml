@@ -48,6 +48,10 @@ jobs:
             echo 'Supply a full lowercase sha256 image digest.' >&2
             exit 1
           fi
+          if [[ "$APP" == sentropic-legacy && "$TARGET_ENV" == prod ]]; then
+            echo 'Production dry runs for sentropic-legacy are blocked until deploy.yml supports separate digests for sentropic-api, sentropic-ui, artifact-content, and the identity-export CronJob (Phase 1 blocker).' >&2
+            exit 1
+          fi
           if [[ "$TARGET_ENV" == prod && ! "$PREPROD_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
             echo 'Production dry runs require a numeric preprod run ID.' >&2
             exit 1
@@ -131,6 +135,10 @@ jobs:
             ' "$preprod/receipt.json"
       - name: Render overlay and write dry-run receipt
         run: |
+          if [[ "$APP" == sentropic-legacy && "$TARGET_ENV" == prod ]]; then
+            echo 'Refusing to render sentropic-legacy prod overlay with a single digest input (would rewrite artifact-content and the identity-export CronJob off their pinned digests).' >&2
+            exit 1
+          fi
           overlay="apps/$APP/deploy/k8s/overlays/$TARGET_ENV"
           bundle="$RUNNER_TEMP/dry-run"
           mkdir -p "$bundle"

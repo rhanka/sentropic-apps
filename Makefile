@@ -85,6 +85,36 @@ down-volumes: check-env
 install-pages-comments: check-env
 	@$(RUN_NODE) sh -ec 'cd "apps/pages/server/comments" && npm ci'
 
+# Sentropic legacy manifest tests (mirror fidelity against pinned rhanka/sentropic ref).
+# Kept here so the repo linter sees RUN_NODE.
+.PHONY: test-sentropic-legacy-manifests
+test-sentropic-legacy-manifests: MOUNT_MODE := ,readonly
+test-sentropic-legacy-manifests: TEST_ENV = --env SENTROPIC_LEGACY_RENDERED_MANIFESTS="/repo/$$render_dir"
+test-sentropic-legacy-manifests: check-env
+	@set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
+	if [ ! -d "$(SENTROPIC_REPO)" ]; then \
+		echo "ERROR: SENTROPIC_REPO directory not found: $(SENTROPIC_REPO)" >&2; exit 1; \
+	fi; \
+	if [ -z "$(SENTROPIC_REF)" ] || ! git -C "$(SENTROPIC_REPO)" rev-parse --verify "$(SENTROPIC_REF)^{commit}" >/dev/null 2>&1; then \
+		echo "ERROR: SENTROPIC_REF ($(SENTROPIC_REF)) not found in $(SENTROPIC_REPO)" >&2; exit 1; \
+	fi; \
+	render_dir=$$(mktemp -d .tmp/sentropic-legacy-manifests.XXXXXX); trap 'rm -rf -- "$$render_dir"' EXIT; \
+	mkdir -p "$$render_dir/new" "$$render_dir/orig-src" "$$render_dir/orig"; \
+	for ov in $(SENTROPIC_LEGACY_OVERLAYS); do \
+		slug=$$(printf '%s' "$$ov" | tr '/' '-'); \
+		$(RUN_KUSTOMIZE) "apps/sentropic-legacy/deploy/k8s/overlays/$$ov" > "$$render_dir/new/$$slug.yaml"; \
+	done; \
+	git -C "$(SENTROPIC_REPO)" archive --format=tar "$(SENTROPIC_REF)" -- deploy/k8s | \
+		tar -xf - -C "$$render_dir/orig-src" --strip-components=2; \
+	for ov in $(SENTROPIC_LEGACY_OVERLAYS); do \
+		slug=$$(printf '%s' "$$ov" | tr '/' '-'); \
+		$(RUN_KUSTOMIZE) "$$render_dir/orig-src/overlays/$$ov" > "$$render_dir/orig/$$slug.yaml"; \
+	done; \
+	status=0; out=$$($(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --disable-warning=ExperimentalWarning --test -- apps/sentropic-legacy/tests/manifests.test.ts' 2>&1) || status=$$?; \
+	printf '%s\n' "$$out"; \
+	[ $$status -eq 0 ] && printf '%s\n' "$$out" | grep -q "^# pass $(SENTROPIC_LEGACY_EXPECTED_PASS)$$" && \
+	printf '%s\n' "$$out" | grep -q '^# skipped 0$$' && printf '%s\n' "$$out" | grep -q '^# fail 0$$'
+
 # Pages database tests (Step-1 A01). Kept here so the repo linter sees RUN_NODE.
 PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts apps/pages/tests/comments-driver.test.ts apps/pages/tests/comments-migrate.test.ts apps/pages/tests/comments-config.test.ts apps/pages/tests/artifacts-host.test.ts apps/pages/tests/artifact-sharing-reader.test.ts apps/pages/tests/artifact-routes.test.ts apps/pages/tests/comments-listings.test.ts apps/pages/tests/comments-lifecycle.test.ts apps/pages/tests/comments-deploy-migrations.test.ts apps/pages/tests/comments-ui.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.

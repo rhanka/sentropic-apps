@@ -197,15 +197,16 @@ for (const overlay of overlays) {
     }
   });
 
-  test(`${overlay.name} matches sentropic origin/main render modulo documented diffs`, {
-    skip: !renderDir
-      ? 'Run make test-sentropic-legacy-manifests to supply Kustomize output'
-      : !existsSync(join(renderDir, 'orig', `${overlay.slug}.yaml`))
-        ? 'Set SENTROPIC_REPO to compare against rhanka/sentropic origin/main'
-        : false,
+  test(`${overlay.name} matches pinned sentropic ref render modulo documented diffs`, {
+    skip: !renderDir && 'Run make test-sentropic-legacy-manifests to supply Kustomize output',
   }, () => {
     assert.ok(renderDir);
-    const origText = readFileSync(join(renderDir, 'orig', `${overlay.slug}.yaml`), 'utf8');
+    const origPath = join(renderDir, 'orig', `${overlay.slug}.yaml`);
+    assert.ok(
+      existsSync(origPath),
+      `missing ${origPath}; set SENTROPIC_REPO to compare against rhanka/sentropic at SENTROPIC_REF`,
+    );
+    const origText = readFileSync(origPath, 'utf8');
     const newText = readFileSync(join(renderDir, 'new', `${overlay.slug}.yaml`), 'utf8');
     const diffs = lineDiff(origText, newText);
     if (overlay.allowPostgresPinDiff) {
@@ -213,7 +214,7 @@ for (const overlay of overlays) {
       assert.equal(diffs[0].origLine, preprodPostgresFromBase);
       assert.equal(diffs[0].newLine, preprodPostgresPinned);
     } else {
-      assert.deepEqual(diffs, [], `${overlay.name} must match sentropic origin/main verbatim`);
+      assert.deepEqual(diffs, [], `${overlay.name} must match pinned sentropic ref verbatim`);
     }
   });
 }

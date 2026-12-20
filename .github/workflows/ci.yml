@@ -92,9 +92,31 @@ jobs:
           if [[ "$APP" == remote ]]; then
             make test-remote-db ENV=test-remote-db
           fi
+      - name: Read pinned sentropic ref
+        if: matrix.scope == 'sentropic-legacy'
+        id: sentropic-ref
+        run: |
+          ref=$(tr -d '[:space:]' < apps/sentropic-legacy/SENTROPIC_REF)
+          if [[ ! "$ref" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "apps/sentropic-legacy/SENTROPIC_REF must contain a full lowercase 40-char commit SHA, got: $ref" >&2
+            exit 1
+          fi
+          printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+      - name: Check out rhanka/sentropic at pinned ref
+        if: matrix.scope == 'sentropic-legacy'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rhanka/sentropic
+          ref: ${{ steps.sentropic-ref.outputs.ref }}
+          path: .tmp/sentropic
+          persist-credentials: false
       - name: Sentropic legacy manifest checks
         if: matrix.scope == 'sentropic-legacy'
-        run: make test-sentropic-legacy-manifests ENV=test-sentropic-legacy
+        env:
+          SENTROPIC_REPO: ${{ github.workspace }}/.tmp/sentropic
+        run: |
+          make lint-repo ENV=test-sentropic-legacy
+          make test-sentropic-legacy-manifests ENV=test-sentropic-legacy SENTROPIC_REPO="$SENTROPIC_REPO"
       - name: Pages database tests (pinned PostgreSQL 17)
         if: matrix.scope == 'pages'
         run: make test-pages-db ENV=test-pages-db
