@@ -43,13 +43,12 @@ $(PACKAGE_TARGETS): check-env
 	@$(RUN_NODE) sh -ec '\
 		cd "apps/$$1"; \
 		if [ ! -f package.json ]; then printf "%s: scaffold has no package yet\n" "$$1"; exit 0; fi; \
-		npm ci; if [ -f server/comments/package.json ]; then (cd server/comments && npm ci); fi; \
+		npm ci; \
 		npm run "$$2"' sh "$(APP)" "$(firstword $(subst -, ,$@))"
 
 $(TEST_TARGETS): check-env
 	@$(RUN_NODE) sh -ec '\
 		if [ -f "apps/$$1/package.json" ]; then (cd "apps/$$1" && npm ci); fi; \
-		if [ -f "apps/$$1/server/comments/package.json" ]; then (cd "apps/$$1/server/comments" && npm ci); fi; \
 		if [ -n "$$SCOPE" ]; then set -f; set -- $$SCOPE; set +f; \
 		else set -- $$2; \
 			if [ ! -f "$$1" ]; then printf "%s: scaffold has no matching tests yet\n" "$$1"; exit 0; fi; \
@@ -70,11 +69,6 @@ down-volumes: check-env
 	@if [ -f "$(REPO_ROOT)/compose.yaml" ]; then \
 		docker compose -f "$(REPO_ROOT)/compose.yaml" --project-name "sentropic-apps-$$ENV" down --volumes; \
 	else printf '%s\n' "No Compose volumes for $$ENV"; fi
-
-# Pages nested comments lock (LL20). Kept here so the repo linter sees RUN_NODE.
-.PHONY: install-pages-comments
-install-pages-comments: check-env
-	@$(RUN_NODE) sh -ec 'cd "apps/pages/server/comments" && npm ci'
 
 # Pages database tests (Step-1 A01). Kept here so the repo linter sees RUN_NODE.
 PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts apps/pages/tests/comments-driver.test.ts apps/pages/tests/comments-migrate.test.ts apps/pages/tests/comments-config.test.ts apps/pages/tests/artifacts-host.test.ts apps/pages/tests/artifact-sharing-reader.test.ts apps/pages/tests/artifact-routes.test.ts apps/pages/tests/comments-listings.test.ts apps/pages/tests/comments-lifecycle.test.ts apps/pages/tests/comments-deploy-migrations.test.ts apps/pages/tests/comments-ui.test.ts

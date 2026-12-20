@@ -27,9 +27,6 @@ test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 		done; \
 	done;
 
-.PHONY: install-pages-comments
-build-pages typecheck-pages test-pages: install-pages-comments
-
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env
 	@cd "$(REPO_ROOT)" && docker build -f apps/pages/Dockerfile -t pages-ci .
