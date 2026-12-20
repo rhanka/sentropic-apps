@@ -30,8 +30,8 @@ const dockerValueOptions = new Set([
   '-a', '-e', '-h', '-l', '-m', '-p', '-u', '-v', '-w',
   '--add-host', '--attach', '--cap-add', '--cap-drop', '--cidfile', '--cpus',
   '--device', '--dns', '--entrypoint', '--env', '--env-file', '--group-add',
-  '--hostname', '--label', '--label-file', '--memory', '--mount', '--name',
-  '--network', '--pid', '--platform', '--publish', '--pull', '--restart',
+  '--hostname', '--label', '--label-file', '--memory', '--memory-swap', '--mount', '--name',
+  '--network', '--pid', '--pids-limit', '--platform', '--publish', '--pull', '--restart',
   '--security-opt', '--tmpfs', '--user', '--volume', '--workdir',
 ]);
 

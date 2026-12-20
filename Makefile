@@ -8,12 +8,21 @@ TEST_SETUP =
 TEST_ENV =
 override NODE_SCRATCH := /var/cache/sentropic-node
 NODE_HOME := $(NODE_SCRATCH)
+# Fleet rule: every test container carries an explicit memory cap (the 20:36
+# workstation out-of-memory incident came from an uncapped test container).
+# --memory-swap equals --memory so the container cannot swap past its cap.
+TEST_NODE_MEMORY ?= 6g
+TEST_PG_MEMORY ?= 2g
+TEST_TOOL_MEMORY ?= 1g
+TEST_PIDS_LIMIT ?= 4096
 override RUN_NODE = $(TEST_SETUP) docker run --rm -i --env ENV --env SCOPE --env HOME=$(NODE_HOME) \
+	--memory $(TEST_NODE_MEMORY) --memory-swap $(TEST_NODE_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 	--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec $(TEST_ENV) \
 	--user "$$(id -u):$$(id -g)" \
 	--mount "type=bind,source=$(REPO_ROOT),target=/repo$(MOUNT_MODE)" \
 	--workdir /repo "$(NODE_IMAGE)"
 override RUN_KUSTOMIZE = docker run --rm --env ENV --user "$$(id -u):$$(id -g)" \
+	--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 	--mount "type=bind,source=$(REPO_ROOT),target=/repo,readonly" \
 	--workdir /repo "$(KUSTOMIZE_IMAGE)" build
 override RUN_LINTER_DEPS = npm install --prefix $(NODE_HOME)/repo-lint --ignore-scripts --no-audit --no-fund --loglevel=error yaml@2.8.2 >/dev/null
@@ -87,7 +96,9 @@ test-pages-db: check-env
 	@set -e; c="sentropic-apps-$(ENV)-pages-pg-1"; n="sentropic-apps-$(ENV)-pages-pg-net"; \
 	grep -q '$(PAGES_PG_IMAGE)' apps/pages/deploy/k8s/db/preprod/statefulset.yaml; \
 	docker rm -f "$$c" >/dev/null 2>&1 || true; docker network rm -f "$$n" >/dev/null 2>&1 || true; docker network create "$$n" >/dev/null; \
-	docker run -d --name "$$c" --network "$$n" --hostname pages-pg -e POSTGRES_USER=pages -e POSTGRES_PASSWORD=pages -e POSTGRES_DB=pages $(PAGES_PG_IMAGE) >/dev/null; \
+	docker run -d --name "$$c" --network "$$n" --hostname pages-pg -e POSTGRES_USER=pages -e POSTGRES_PASSWORD=pages -e POSTGRES_DB=pages \
+		--memory $(TEST_PG_MEMORY) --memory-swap $(TEST_PG_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
+		$(PAGES_PG_IMAGE) >/dev/null; \
 	trap 'docker rm -f "$$c" >/dev/null 2>&1; docker network rm -f "$$n" >/dev/null 2>&1' EXIT; \
 	ready=; for i in $$(seq 1 60); do \
 		[ "$$(docker exec -e PGPASSWORD=pages "$$c" psql -h 127.0.0.1 -U pages -d pages -v ON_ERROR_STOP=1 -tA -c 'SELECT 1;' 2>/dev/null)" = "1" ] && ready=1 && break; \
