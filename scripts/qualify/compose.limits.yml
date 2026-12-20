@@ -38,10 +38,6 @@ services:
     mem_limit: 512m
     memswap_limit: 512m
     pids_limit: 256
-  ci-provider-marker:
-    mem_limit: 256m
-    memswap_limit: 256m
-    pids_limit: 128
   ui:
     mem_limit: 2g
     memswap_limit: 2g

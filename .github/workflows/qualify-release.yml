@@ -122,12 +122,9 @@ jobs:
         with:
           repository: rhanka/sentropic
           ref: ${{ needs.resolve.outputs.sentropic_sha }}
-          token: ${{ secrets.SENTROPIC_READ_PAT }}
           path: .sentropic
+          fetch-depth: 1
           persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /.security/
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: qualify-resolved
@@ -182,21 +179,9 @@ jobs:
         with:
           repository: rhanka/sentropic
           ref: ${{ needs.resolve.outputs.sentropic_sha }}
-          token: ${{ secrets.SENTROPIC_READ_PAT }}
           path: .sentropic
+          fetch-depth: 1
           persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /Makefile
-            /docker-compose.yml
-            /docker-compose.test.yml
-            /docker-compose.ci-provider.yml
-            /docker-compose.ci.yml
-            /scripts/ci/
-            /scripts/security/
-            /.security/
-            /e2e/fixtures/
-            /tools/scw-tem-mock/
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: qualify-resolved
@@ -257,7 +242,7 @@ jobs:
 
           docker compose "${compose_files[@]}" -p "sentropic-$ENV" up --no-build -d --wait postgres maildev provider-fixture
           docker compose "${compose_files[@]}" -p "sentropic-$ENV" build scw-tem-mock
-          docker compose "${compose_files[@]}" -p "sentropic-$ENV" up --no-build -d --wait scw-tem-mock
+          docker compose "${compose_files[@]}" -p "sentropic-$ENV" up --no-build --pull never -d --wait scw-tem-mock
           node ../scripts/qualify/docker-ops.mjs assert-caps --project "sentropic-$ENV"
 
           # Legacy 70-pgbackup-cronjob.yaml writes plain gzipped SQL (s3://<bucket>/app/<YYYYMMDDTHHMMSSZ>.sql.gz).
@@ -265,7 +250,7 @@ jobs:
             | docker compose "${compose_files[@]}" -p "sentropic-$ENV" exec -T postgres psql -v ON_ERROR_STOP=1 -U app -d app
 
           # Boot api-sut from the exact scanned digest with no build fallback, then run restart + smoke checks.
-          docker compose "${compose_files[@]}" -p "sentropic-$ENV" up --no-build -d --wait api-sut
+          docker compose "${compose_files[@]}" -p "sentropic-$ENV" up --no-build --pull never -d --wait api-sut
           node ../scripts/qualify/docker-ops.mjs assert-caps --project "sentropic-$ENV"
 
           # Override CI_COMPOSE directly because sentropic passes explicit -f flags (which ignore COMPOSE_FILE).

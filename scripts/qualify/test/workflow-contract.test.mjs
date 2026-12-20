@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -129,129 +128,45 @@ test('compose.limits.yml sets mem_limit, equal memswap_limit, and pids_limit on 
   }
 });
 
-function parseSparseCheckoutPatterns(job) {
-  const step = (job.steps ?? []).find((s) => s.with?.repository === 'rhanka/sentropic');
-  assert.ok(step, 'job must checkout rhanka/sentropic via actions/checkout');
-  assert.equal(step.with?.['persist-credentials'], false, 'sentropic checkout must set persist-credentials: false');
-  assert.equal(step.with?.['sparse-checkout-cone-mode'], false, 'sentropic checkout must use --no-cone mode');
-  const raw = String(step.with?.['sparse-checkout'] ?? '');
-  return raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('#'));
-}
-
-function isCoveredBySparseCheckout(relPath, patterns) {
-  const normalized = relPath.replace(/^\.\//, '').replace(/^\/+/, '');
-  return patterns.some((pattern) => {
-    const clean = pattern.replace(/^\/+/, '');
-    if (clean.endsWith('/')) {
-      return normalized === clean.slice(0, -1) || normalized.startsWith(clean);
-    }
-    return normalized === clean;
-  });
-}
-
-function extractRestoreReferencedPaths(job) {
-  const refs = new Set();
-  for (const step of job.steps ?? []) {
-    if (typeof step.run !== 'string') continue;
-    const text = step.run;
-    for (const match of text.matchAll(/-f\s+(docker-compose[^\s"';)]*\.ya?ml)/g)) {
-      refs.add(match[1]);
-    }
-    if (/\bmake\b/.test(text)) {
-      refs.add('Makefile');
-    }
-    for (const match of text.matchAll(/\.sentropic\/([^\s"';)|]+)/g)) {
-      const p = match[1];
-      // Runtime backup dump directory is created inside the job, not checked out from git.
-      if (p === 'data/backup' || p.startsWith('data/backup/')) continue;
-      refs.add(p);
-    }
-  }
-  return [...refs].sort();
-}
-
-test('smoke-restore and scan-containers sparse checkouts cover every referenced path (verified against real sentropic origin/main when mounted)', () => {
+test('rhanka/sentropic checkouts are full, shallow, pinned, and tokenless', () => {
   const wf = parse(readFileSync(qualifyWorkflowPath, 'utf8'));
-  const restorePatterns = parseSparseCheckoutPatterns(wf.jobs['smoke-restore']);
-  const restoreRefs = extractRestoreReferencedPaths(wf.jobs['smoke-restore']);
-
-  assert.ok(restoreRefs.includes('Makefile'), 'expected Makefile in smoke-restore references');
-  assert.ok(restoreRefs.includes('docker-compose.yml'), 'expected docker-compose.yml in smoke-restore references');
-  assert.ok(restoreRefs.includes('docker-compose.ci.yml'), 'expected docker-compose.ci.yml in smoke-restore references');
-
-  for (const ref of restoreRefs) {
-    assert.equal(
-      isCoveredBySparseCheckout(ref, restorePatterns),
-      true,
-      `smoke-restore references "${ref}" which is missing from sparse-checkout patterns: ${JSON.stringify(restorePatterns)}`,
-    );
+  for (const jobName of ['scan-containers', 'smoke-restore']) {
+    const job = wf.jobs[jobName];
+    const step = (job?.steps ?? []).find((s) => s.with?.repository === 'rhanka/sentropic');
+    assert.ok(step, `${jobName}: must checkout rhanka/sentropic via actions/checkout`);
+    const match = ACTION_SHA.exec(step.uses ?? '');
+    assert.ok(match, `${jobName}: sentropic checkout must be pinned by SHA: ${step.uses}`);
+    assert.equal(/^(.)\1{39}$/i.test(match[1]), false, `${jobName}: placeholder SHA ${step.uses}`);
+    assert.equal('sparse-checkout' in step.with, false, `${jobName}: must use full checkout (no sparse-checkout)`);
+    assert.equal('sparse-checkout-cone-mode' in step.with, false, `${jobName}: must not set sparse-checkout-cone-mode`);
+    assert.equal(step.with['fetch-depth'], 1, `${jobName}: sentropic checkout must set fetch-depth: 1`);
+    assert.equal(step.with['persist-credentials'], false, `${jobName}: sentropic checkout must set persist-credentials: false`);
+    assert.equal(step.with.path, '.sentropic', `${jobName}: sentropic checkout must use path: .sentropic`);
+    assert.equal(step.with.ref, '${{ needs.resolve.outputs.sentropic_sha }}', `${jobName}: must checkout exact receipt sha`);
+    assert.equal('token' in step.with, false, `${jobName}: public rhanka/sentropic checkout must not pass a token`);
   }
+});
 
-  const scanPatterns = parseSparseCheckoutPatterns(wf.jobs['scan-containers']);
-  const scanScript = collectRunBlocks(wf.jobs['scan-containers']).join('\n');
-  const registerMatch = /\.sentropic\/([^\s"';)]+vulnerability-register\.yaml)/.exec(scanScript);
-  assert.ok(registerMatch, 'scan-containers must read vulnerability-register.yaml from .sentropic');
-  assert.equal(
-    isCoveredBySparseCheckout(registerMatch[1], scanPatterns),
-    true,
-    `scan-containers references "${registerMatch[1]}" which is missing from sparse-checkout`,
-  );
-
-  const sentropicDir = process.env.SENTROPIC_TREE_DIR || '/home/antoinefa/src/sentropic';
-  if (!existsSync(join(sentropicDir, '.git'))) {
-    return;
-  }
-
-  const treeFiles = new Set(
-    execFileSync('git', ['-C', sentropicDir, 'ls-tree', '-r', '--name-only', 'origin/main'], {
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-    })
-      .split(/\r?\n/)
-      .filter(Boolean),
-  );
-
-  assert.ok(treeFiles.has(registerMatch[1]), `missing in sentropic origin/main: ${registerMatch[1]}`);
-  for (const ref of restoreRefs) {
-    assert.ok(treeFiles.has(ref), `smoke-restore reference missing in sentropic origin/main: ${ref}`);
-  }
-
-  // Also parse the real compose files to verify every bind mount and build context for
-  // services actually started/run by smoke-restore is covered by sparse-checkout.
-  const restoreServices = new Set(['postgres', 'maildev', 'provider-fixture', 'scw-tem-mock', 'api', 'api-sut']);
-  const composePaths = restoreRefs.filter((ref) => /^docker-compose.*\.ya?ml$/.test(ref));
-  for (const composeRel of composePaths) {
-    const doc = parse(execFileSync('git', ['-C', sentropicDir, 'show', `origin/main:${composeRel}`], {
-      encoding: 'utf8',
-    }));
-    for (const [svcName, svc] of Object.entries(doc?.services ?? {})) {
-      if (!restoreServices.has(svcName)) continue;
-      if (svcName === 'scw-tem-mock' && typeof svc?.build === 'string') {
-        const ctx = svc.build.replace(/^\.\//, '').replace(/\/+$/, '');
-        assert.equal(
-          isCoveredBySparseCheckout(`${ctx}/Dockerfile`, restorePatterns),
-          true,
-          `${composeRel}:${svcName} build context "${ctx}" not covered by sparse-checkout`,
-        );
-        assert.ok(treeFiles.has(`${ctx}/Dockerfile`), `${ctx}/Dockerfile missing in sentropic origin/main`);
+test('every docker compose up/run/create invocation in qualify-release.yml uses --no-build and never builds app services', () => {
+  const wf = parse(readFileSync(qualifyWorkflowPath, 'utf8'));
+  let checkedCount = 0;
+  for (const script of collectRunBlocks(wf.jobs)) {
+    const joined = script.replace(/\\\r?\n/g, ' ');
+    for (const line of joined.split('\n')) {
+      if (!/\bdocker\s+compose\b/.test(line)) continue;
+      if (/\bdocker\s+compose\b[^|;&]*\s(?:up|run|create)\b/.test(line)) {
+        checkedCount += 1;
+        assert.match(line, /\s--no-build(?:\s|$)/, `docker compose invocation missing --no-build: ${line.trim()}`);
+        if (/\b(?:api-sut|scw-tem-mock)\b/.test(line)) {
+          assert.match(line, /\s--pull\s+never(?:\s|$)/, `docker compose up for pinned/prebuilt service missing --pull never: ${line.trim()}`);
+        }
       }
-      for (const vol of svc?.volumes ?? []) {
-        if (typeof vol !== 'string') continue;
-        const source = vol.split(':')[0];
-        if (!source.startsWith('./') || source.startsWith('./.tmp/')) continue;
-        const rel = source.slice(2);
-        assert.equal(
-          isCoveredBySparseCheckout(rel, restorePatterns),
-          true,
-          `${composeRel}:${svcName} bind-mount "${rel}" not covered by sparse-checkout`,
-        );
-        assert.ok(treeFiles.has(rel), `${composeRel}:${svcName} bind-mount "${rel}" missing in sentropic origin/main`);
+      if (/\bdocker\s+compose\b[^|;&]*\sbuild\b/.test(line)) {
+        assert.match(line, /\bbuild\s+scw-tem-mock(?:\s|$)/, `unexpected docker compose build target: ${line.trim()}`);
       }
     }
   }
+  assert.ok(checkedCount >= 3, `expected at least 3 docker compose up/run/create invocations, found ${checkedCount}`);
 });
 
 test('smoke-restore pins api, api-sut, and auth-idp to exact scanned digests with no build fallback', () => {
@@ -262,7 +177,7 @@ test('smoke-restore pins api, api-sut, and auth-idp to exact scanned digests wit
   assert.match(restoreScript, /export API_IMAGE_REF="\$api_pinned"/);
   assert.match(restoreScript, /export API_TOOL_IMAGE_REF="\$api_tool_pinned"/);
   assert.match(restoreScript, /--require-api-tool true/);
-  assert.match(restoreScript, /up --no-build -d --wait api-sut/);
+  assert.match(restoreScript, /up --no-build --pull never -d --wait api-sut/);
   assert.match(restoreScript, /assert-caps --project "sentropic-\$ENV"/);
   assert.doesNotMatch(restoreScript, /::notice::.*not resolved/);
   assert.match(restoreScript, /restoreChecksExecuted: true/);

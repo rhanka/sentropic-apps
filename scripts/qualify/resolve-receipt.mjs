@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import {
   SHA256_DIGEST,
   SHA40,
+  VERDICT_MEDIA_TYPE,
   computeDigestSetId,
   parseReceipt,
 } from './parse-receipt.mjs';
@@ -185,10 +186,48 @@ export async function resolveImageDigest(repository, tag, expectedSha, pat, fetc
   };
 }
 
+function isVerdictLayer(layer) {
+  if (!layer || typeof layer !== 'object') return false;
+  if (layer.mediaType === VERDICT_MEDIA_TYPE) return true;
+  const annotations = layer.annotations;
+  if (annotations && typeof annotations === 'object') {
+    if (annotations['org.sentropic.qualification.role'] === 'verdict') return true;
+    if (typeof annotations['org.sentropic.qualification.verdict'] === 'string') return true;
+  }
+  return false;
+}
+
+/**
+ * Select the verdict layer from an OCI manifest by mediaType or annotation.
+ * Fails closed when multiple layers match or when a non-legacy manifest cannot
+ * be mapped unambiguously to a single verdict layer.
+ */
+export function selectVerdictLayer(manifest) {
+  const layers = manifest?.layers;
+  if (!Array.isArray(layers) || layers.length === 0) {
+    return null;
+  }
+  const matches = layers.filter(isVerdictLayer);
+  if (matches.length > 1) {
+    throw new Error(
+      `Ambiguous verdict manifest: ${matches.length} layers match verdict mediaType/annotations`,
+    );
+  }
+  if (matches.length === 1) {
+    return matches[0];
+  }
+  if (layers.length === 1 && !layers[0]?.mediaType) {
+    return layers[0];
+  }
+  throw new Error(
+    `Ambiguous verdict manifest: cannot identify verdict layer among ${layers.length} layer(s) (expected mediaType ${VERDICT_MEDIA_TYPE} or verdict annotation)`,
+  );
+}
+
 /**
  * Inspect an existing qualification verdict manifest and return whether to skip.
  * Only verdict === "PASS" counts as already qualified; FAIL must allow re-run without force.
- * Throws if an existing manifest has a missing or unrecognized verdict payload.
+ * Throws if an existing manifest has an ambiguous layer list or invalid verdict payload.
  */
 export async function evaluateExistingVerdict(repository, digestSetId, pat, fetchImpl = fetch) {
   const latestRef = `qual-${digestSetId}-latest`;
@@ -204,8 +243,13 @@ export async function evaluateExistingVerdict(repository, digestSetId, pat, fetc
   }
 
   let verdictValue = null;
-  const layer = existing.body?.layers?.[0];
-  if (SHA256_DIGEST.test(layer?.digest ?? '')) {
+  const layer = selectVerdictLayer(existing.body);
+  if (layer) {
+    if (!SHA256_DIGEST.test(layer.digest ?? '')) {
+      throw new Error(
+        `Existing qualification tag ghcr.io/${repository}:${checkedRef} has invalid verdict layer digest: ${String(layer.digest)}`,
+      );
+    }
     const payload = await fetchBlobJson(repository, layer.digest, existing.token, fetchImpl);
     verdictValue = payload?.verdict ?? null;
   } else {

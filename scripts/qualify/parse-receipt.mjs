@@ -6,6 +6,7 @@ export const SHA40 = /^[a-f0-9]{40}$/;
 export const SHA256_DIGEST = /^sha256:[a-f0-9]{64}$/;
 export const RUN_ID = /^[1-9][0-9]*$/;
 export const IMAGE_KINDS = ['sentropic-api', 'sentropic-ui'];
+export const VERDICT_MEDIA_TYPE = 'application/vnd.sentropic.qualification.v1+json';
 
 /**
  * Validate a release-receipt.json produced by rhanka/sentropic scripts/ci/release-receipt.mjs.

@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { buildVerdict } from './parse-receipt.mjs';
+import { VERDICT_MEDIA_TYPE, buildVerdict } from './parse-receipt.mjs';
 
 const GHCR_HOST = 'https://ghcr.io';
 const QUALIFICATION_REPO = 'rhanka/sentropic-qualification';
-const VERDICT_MEDIA_TYPE = 'application/vnd.sentropic.qualification.v1+json';
 const EMPTY_CONFIG_MEDIA_TYPE = 'application/vnd.oci.empty.v1+json';
 const EMPTY_CONFIG_BYTES = Buffer.from('{}');
 
@@ -111,7 +110,10 @@ async function uploadBlob(repository, token, bytes, fetchImpl = fetch) {
  * Plan the OCI tags written for a qualification verdict.
  * - Attempt tag (`qual-<id>-r<runId>-a<attempt>`) is strictly immutable (never overwritten).
  * - Canonical tags (`qual-<id>`, `sha-<sha>`) are written once on PASS only (never overwritten).
- * - Latest pointers (`qual-<id>-latest`, `sha-<sha>-latest`) always track the newest attempt.
+ * - Latest pointers (`qual-<id>-latest`, `sha-<sha>-latest`) intentionally track the newest
+ *   attempt (including FAIL) so regressions or newly disclosed CVEs on re-runs trigger retry
+ *   instead of skipping silently on an older PASS. deploy.yml must gate ONLY on the immutable
+ *   canonical per-digest-set PASS tag (`qual-<id>`), never on `*-latest`.
  */
 export function planVerdictTags({ verdict, runId, runAttempt, attemptTag }) {
   let resolvedAttemptTag = attemptTag || '';

@@ -189,17 +189,21 @@ export function renderRestorePinsCompose({ apiPinned, apiToolPinned }) {
   validatePinnedRef(apiPinned);
   validatePinnedRef(apiToolPinned);
   return [
-    '# Generated from resolved.json; pins restore services to exact scanned @sha256 digests.',
+    '# Generated from resolved.json; pins restore services to exact scanned @sha256 digests',
+    '# and resets inherited build sections so Compose cannot fall back to building.',
     'services:',
     '  api:',
     `    image: ${apiToolPinned}`,
     '    pull_policy: never',
+    '    build: !reset null',
     '  api-sut:',
     `    image: ${apiPinned}`,
     '    pull_policy: never',
+    '    build: !reset null',
     '  auth-idp:',
     `    image: ${apiPinned}`,
     '    pull_policy: never',
+    '    build: !reset null',
     '',
   ].join('\n');
 }

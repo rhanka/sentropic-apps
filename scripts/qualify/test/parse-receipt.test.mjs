@@ -13,12 +13,14 @@ import {
   selectLatestBackup,
 } from '../fetch-latest-backup.mjs';
 import {
+  VERDICT_MEDIA_TYPE,
   buildVerdict,
   computeDigestSetId,
   parseReceipt,
 } from '../parse-receipt.mjs';
 import {
   evaluateExistingVerdict,
+  selectVerdictLayer,
   verifyProvenanceAnnotation,
 } from '../resolve-receipt.mjs';
 import {
@@ -308,9 +310,9 @@ test('docker-ops validates pinned GHCR refs and flags uncapped containers', () =
     apiPinned: `ghcr.io/rhanka/sentropic-api@${DIGEST_API}`,
     apiToolPinned: `ghcr.io/rhanka/sentropic-ci-toolbox@${DIGEST_TOOL}`,
   });
-  assert.match(pinsYaml, new RegExp(`api:\\n\\s+image: ghcr\\.io/rhanka/sentropic-ci-toolbox@${DIGEST_TOOL}\\n\\s+pull_policy: never`));
-  assert.match(pinsYaml, new RegExp(`api-sut:\\n\\s+image: ghcr\\.io/rhanka/sentropic-api@${DIGEST_API}\\n\\s+pull_policy: never`));
-  assert.match(pinsYaml, new RegExp(`auth-idp:\\n\\s+image: ghcr\\.io/rhanka/sentropic-api@${DIGEST_API}\\n\\s+pull_policy: never`));
+  assert.match(pinsYaml, new RegExp(`api:\\n\\s+image: ghcr\\.io/rhanka/sentropic-ci-toolbox@${DIGEST_TOOL}\\n\\s+pull_policy: never\\n\\s+build: !reset null`));
+  assert.match(pinsYaml, new RegExp(`api-sut:\\n\\s+image: ghcr\\.io/rhanka/sentropic-api@${DIGEST_API}\\n\\s+pull_policy: never\\n\\s+build: !reset null`));
+  assert.match(pinsYaml, new RegExp(`auth-idp:\\n\\s+image: ghcr\\.io/rhanka/sentropic-api@${DIGEST_API}\\n\\s+pull_policy: never\\n\\s+build: !reset null`));
   assert.throws(() => renderRestorePinsCompose({
     apiPinned: 'ghcr.io/rhanka/sentropic-api:latest',
     apiToolPinned: `ghcr.io/rhanka/sentropic-ci-toolbox@${DIGEST_TOOL}`,
@@ -530,6 +532,46 @@ test('planVerdictTags and pushVerdictOci enforce immutable attempt and canonical
   await pushVerdictOci({ verdict: failVerdict, actor: 'a', pat: 'p', runId: '13', runAttempt: '1', fetchImpl: makeFetch() });
   assert.equal(store.get(`qual-${digestSetId}`).annotations['org.sentropic.qualification.verdict'], 'PASS');
   assert.equal(store.get(`qual-${digestSetId}-latest`).annotations['org.sentropic.qualification.verdict'], 'FAIL');
+});
+
+test('selectVerdictLayer handles multi-layer manifests and fails closed when ambiguous', () => {
+  const evidenceLayer = {
+    mediaType: 'application/vnd.sentropic.evidence.v1+json',
+    digest: DIGEST_API,
+  };
+  const verdictByMedia = {
+    mediaType: VERDICT_MEDIA_TYPE,
+    digest: DIGEST_TOOL,
+  };
+  const verdictByAnnotation = {
+    mediaType: 'application/octet-stream',
+    digest: DIGEST_UI,
+    annotations: { 'org.sentropic.qualification.role': 'verdict' },
+  };
+
+  // Selects verdict layer by mediaType even when another layer appears first.
+  assert.deepEqual(selectVerdictLayer({ layers: [evidenceLayer, verdictByMedia] }), verdictByMedia);
+  // Selects verdict layer by annotation.
+  assert.deepEqual(selectVerdictLayer({ layers: [evidenceLayer, verdictByAnnotation] }), verdictByAnnotation);
+  // Single legacy layer without mediaType is accepted.
+  assert.deepEqual(selectVerdictLayer({ layers: [{ digest: DIGEST_TOOL }] }), { digest: DIGEST_TOOL });
+  // Empty layers returns null (allows manifest annotation fallback).
+  assert.equal(selectVerdictLayer({ layers: [] }), null);
+  // Ambiguous: multiple matching verdict layers.
+  assert.throws(
+    () => selectVerdictLayer({ layers: [verdictByMedia, verdictByAnnotation] }),
+    /Ambiguous verdict manifest/,
+  );
+  // Ambiguous: multiple layers and none match.
+  assert.throws(
+    () => selectVerdictLayer({ layers: [evidenceLayer, { mediaType: 'application/octet-stream', digest: DIGEST_UI }] }),
+    /Ambiguous verdict manifest/,
+  );
+  // Single layer with unexpected mediaType fails closed.
+  assert.throws(
+    () => selectVerdictLayer({ layers: [evidenceLayer] }),
+    /Ambiguous verdict manifest/,
+  );
 });
 
 test('selectLatestBackup reports unmatched s5cmd output sample for format diagnostics', () => {
