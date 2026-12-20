@@ -136,9 +136,23 @@ jobs:
             --register .sentropic/.security/vulnerability-register.yaml \
             --out .security/.trivyignore > .security/trivyignore-summary.json
           jq -r '{today, total, accepted, expired, skippedStatus, skippedNoId, skippedInvalidDate}' .security/trivyignore-summary.json
+      - name: Parse Trivy toolchain pin from sentropic checkout
+        id: trivy-toolchain
+        run: |
+          set -euo pipefail
+          # Enforce scanner pin parity with rhanka/sentropic .security/trivy-toolchain.json (fail closed).
+          # Gap: sentropic's Makefile/CI security-container-* jobs do not verify Cosign signatures yet,
+          # and trivy-toolchain.json records verifierAdmitted=false; see docs/runbooks/release-qualification-secrets.md.
+          node scripts/qualify/parse-trivy-toolchain.mjs \
+            --toolchain .sentropic/.security/trivy-toolchain.json \
+            --out .security/trivy-toolchain-resolved.json \
+            --github-output "$GITHUB_OUTPUT" > /dev/null
+          jq -r '{schema, profile, version, minimumVersion, repository, platform, manifestDigest, indexDigest, verifierAdmitted: .signature.verifierAdmitted}' .security/trivy-toolchain-resolved.json
       - name: Authenticate to GHCR and scan selected images sequentially
         env:
           SENTROPIC_READ_PAT: ${{ secrets.SENTROPIC_READ_PAT }}
+          TRIVY_SCANNER_IMAGE: ${{ steps.trivy-toolchain.outputs.scanner_image }}
+          TRIVY_SCANNER_PLATFORM: ${{ steps.trivy-toolchain.outputs.platform }}
         run: |
           set -euo pipefail
           DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
@@ -148,6 +162,8 @@ jobs:
           printf '%s' "$SENTROPIC_READ_PAT" | docker login ghcr.io --username x-access-token --password-stdin
           node scripts/qualify/docker-ops.mjs scan \
             --resolved resolved.json \
+            --scanner-image "$TRIVY_SCANNER_IMAGE" \
+            --scanner-platform "$TRIVY_SCANNER_PLATFORM" \
             --out-dir .security \
             --ignore-file .security/.trivyignore
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
