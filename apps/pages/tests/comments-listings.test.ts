@@ -168,7 +168,7 @@ async function seedThread(post: Post, target: Target, threadId: string, commentI
 
 test('W-LST-1 listings through the mount confine to the URL page', { skip: !process.env.DATABASE_URL }, async (t) => {
   const url = process.env.DATABASE_URL!;
-  const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('pg');
+  const { Pool } = createRequire(new URL('../package.json', import.meta.url).href)('pg') as typeof import('pg');
   const admin = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
   try { await admin.query('DROP DATABASE IF EXISTS pages_cp3a'); await admin.query('CREATE DATABASE pages_cp3a'); }
   finally { await admin.end(); }
@@ -340,7 +340,7 @@ test('W-030 a real HTTP 400 invalid-request through the reader client restarts t
 // the artifacts publish operation returns, so threadReleaseId on the publisher read path equals it.
 test('G1 threadReleaseId equals the releaseId returned by the artifacts publish operation', { skip: !process.env.DATABASE_URL }, async (t) => {
   const url = process.env.DATABASE_URL!;
-  const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('pg');
+  const { Pool } = createRequire(new URL('../package.json', import.meta.url).href)('pg') as typeof import('pg');
   const admin = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
   const dbName = `pages_g1_${process.pid}_${Date.now()}`;
   try { await admin.query(`CREATE DATABASE ${dbName}`); }
@@ -441,7 +441,7 @@ test('G1 threadReleaseId equals the releaseId returned by the artifacts publish 
 // release, an archived thread and cursor pagination. PAGES_RETURN_FLOW_FIXTURE_OUT=<path|1> records the calls.
 test('return flow: owner, non-owner, edited, stale and archived comments through artifacts_comments_list', { skip: !process.env.DATABASE_URL }, async (t) => {
   const url = process.env.DATABASE_URL!;
-  const { Pool } = createRequire(new URL('../server/comments/package.json', import.meta.url).href)('pg') as typeof import('pg');
+  const { Pool } = createRequire(new URL('../package.json', import.meta.url).href)('pg') as typeof import('pg');
   const admin = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
   const dbName = `pages_rf2_${process.pid}_${Date.now()}`;
   try { await admin.query(`CREATE DATABASE ${dbName}`); }

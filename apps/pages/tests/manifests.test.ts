@@ -87,6 +87,17 @@ function runtimeConfig(tier: string, { site, raw, issuer }: typeof tiers.prod, m
   };
 }
 
+// Live-only settings written into the manifests: comments are on in both tiers and
+// prod raises the per-user page quota.
+function liveSettings(tier: string): Record<string, string> {
+  return tier === 'prod' ? { PAGES_COMMENTS: 'on', PAGES_MAX_PAGES_PER_USER: '200' } : { PAGES_COMMENTS: 'on' };
+}
+
+// Prod cannot fit a surge pod in the tenant quota: one pod at a time, no overlap.
+const expectedStrategy = (tier: string) => tier === 'prod'
+  ? { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }
+  : { type: 'Recreate' };
+
 test('the environment example uses a valid live v0 mode and separate v1 storage settings', () => {
   const env = parseEnv(readFileSync(new URL('../deploy/v0.env.example', import.meta.url), 'utf8'));
   // PREVIOUS_SESSION_ENCRYPTION_KEY is optional: set only during a session key rotation.
@@ -130,7 +141,7 @@ for (const [tier, expected] of Object.entries(tiers)) {
     assert.deepEqual(deployment.spec.selector, { matchLabels: selector });
     assert.deepEqual(deployment.spec.template.metadata.labels, selector);
     assert.equal(deployment.spec.replicas, 1);
-    assert.deepEqual(deployment.spec.strategy, { type: 'Recreate' });
+    assert.deepEqual(deployment.spec.strategy, expectedStrategy(tier));
 
     const pod = deployment.spec.template.spec;
     assert.equal(pod.automountServiceAccountToken, false);
@@ -158,7 +169,8 @@ for (const [tier, expected] of Object.entries(tiers)) {
 
     const config = resource(docs, 'ConfigMap');
     const mode = (config.data as { PAGES_ARTIFACTS?: string }).PAGES_ARTIFACTS;
-    assert.deepEqual(config.data, runtimeConfig(tier, expected, pagesArtifactsMode(mode)));
+    assert.equal(mode, 'on');
+    assert.deepEqual(config.data, { ...runtimeConfig(tier, expected, pagesArtifactsMode(mode)), ...liveSettings(tier) });
     assert.deepEqual(container.env, [{
       name: 'PAGES_SESSION_DATABASE_URL',
       valueFrom: { secretKeyRef: { name: 'pages-db', key: 'DATABASE_URL', optional: true } },
@@ -174,10 +186,10 @@ for (const [tier, expected] of Object.entries(tiers)) {
   test(tier + ' renders every documented mode with one replica and no rollout overlap', { skip }, () => {
     for (const mode of ['legacy', 'off', 'readonly', 'on'] as const) {
       const docs = readRender(`${tier}-${mode}`);
-      assert.deepEqual(resource(docs, 'ConfigMap').data, runtimeConfig(tier, expected, mode));
+      assert.deepEqual(resource(docs, 'ConfigMap').data, { ...runtimeConfig(tier, expected, mode), ...liveSettings(tier) });
       const { replicas, strategy } = resource<Deployment>(docs, 'Deployment').spec;
       assert.equal(replicas, 1);
-      assert.deepEqual(strategy, { type: 'Recreate' });
+      assert.deepEqual(strategy, expectedStrategy(tier));
     }
   });
 
