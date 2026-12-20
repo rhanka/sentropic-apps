@@ -94,7 +94,7 @@ spec:
       serviceAccountName: sentropic-app
       containers:
         - name: api
-          image: ghcr.io/rhanka/sentropic-api:main
+          image: ghcr.io/rhanka/sentropic-api@sha256:8a0039e8198e98b1433003266ae389c6f0cf2360b05d1ac77c97f01144675c61
           imagePullPolicy: Always
           env:
             - name: JEV_API_KEY

@@ -98,7 +98,7 @@ spec:
             claimName: auth-idp-session-authority
       containers:
         - name: auth-idp
-          image: ghcr.io/rhanka/sentropic-api:main
+          image: ghcr.io/rhanka/sentropic-api@sha256:8a0039e8198e98b1433003266ae389c6f0cf2360b05d1ac77c97f01144675c61
           imagePullPolicy: Always
           # D4-a: the SAME api image, run as the IdP. cwd is /workspace so the
           # IdP resolves apps/auth-idp/web/build (its screens) relative to cwd.
