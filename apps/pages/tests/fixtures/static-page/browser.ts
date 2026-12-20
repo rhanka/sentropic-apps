@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { access, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { TestContext } from 'node:test';
@@ -13,6 +13,13 @@ import type { LaunchOptions } from 'playwright-core';
 
 const exec = promisify(execFile);
 const browserPackages = ['chromium-headless-shell=149.0.7827.53-r0', 'font-dejavu=2.37-r6'] as const;
+const rootFormatVersion = 1;
+const rootDirName = `root-v${rootFormatVersion}`;
+// Extractions normally finish in ~15-20 s (and DB tests time out at 240 s), so
+// a staging directory older than 30 min cannot belong to a live installer.
+// Sweeping by age reclaims orphans whose PID was later reused.
+const defaultMaxStagingAgeMs = 30 * 60 * 1000;
+const inFlightRoots = new Map<string, Promise<string>>();
 
 // Transient Alpine CDN failures (`TypeError: fetch failed`) flake the single
 // browser download that every Chromium test depends on. Retry the package
@@ -67,24 +74,38 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+async function isExpired(path: string, now: number, maxAgeMs: number): Promise<boolean> {
+  try {
+    const info = await stat(path);
+    return now - info.mtimeMs >= maxAgeMs;
+  } catch {
+    return false;
+  }
+}
+
 // Reclaim staging dirs left behind if a previous installer died (e.g. SIGKILL/OOM)
 // before its finally block ran. Because each dir carries its creator PID and a
 // unique mkdtemp suffix, removing a dir whose PID returns ESRCH never races with
-// a live installer (even after PID reuse, which allocates a new suffix).
-async function sweepDeadStagingDirs(cacheDir: string): Promise<void> {
+// a live installer (even after PID reuse, which allocates a new suffix). To avoid
+// pinning an orphaned dir indefinitely after PID reuse, also reclaim staging dirs
+// older than maxStagingAgeMs regardless of the PID check.
+async function sweepDeadStagingDirs(cacheDir: string, maxStagingAgeMs: number): Promise<void> {
   let entries;
   try {
     entries = await readdir(cacheDir, { withFileTypes: true });
   } catch {
     return;
   }
+  const now = Date.now();
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const match = /^staging-(\d+)-/.exec(entry.name);
     if (!match) continue;
     const pid = Number.parseInt(match[1], 10);
-    if (pid === process.pid || isProcessAlive(pid)) continue;
-    await rm(join(cacheDir, entry.name), { recursive: true, force: true }).catch(() => {});
+    if (pid === process.pid) continue;
+    const entryPath = join(cacheDir, entry.name);
+    if (isProcessAlive(pid) && !await isExpired(entryPath, now, maxStagingAgeMs)) continue;
+    await rm(entryPath, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -114,17 +135,18 @@ export interface EnsureBrowserRootOptions {
   signal?: AbortSignal;
 }
 
-// Lock-free publish: every caller that finds no ready root extracts into its own
-// PID-tagged staging directory under cacheDir, writes `.ready` inside the staged
-// root, and atomically publishes via rename(stagedRoot, root). Because a
-// published root is non-empty and never deleted, a racing loser's rename fails
-// with EEXIST/ENOTEMPTY; the loser discards only its own staging dir and uses the
-// existing published root.
-export async function ensureBrowserRootAt({ cacheDir, extract, signal }: EnsureBrowserRootOptions): Promise<string> {
-  const root = join(cacheDir, 'root');
+// Lock-free cross-process publish: every installer that finds no ready root
+// extracts into its own PID-tagged staging directory under cacheDir, writes
+// `.ready` inside the staged root, and atomically publishes via
+// rename(stagedRoot, root). Because a published root is versioned (root-v1),
+// non-empty, and never deleted, a racing loser's rename fails with
+// EEXIST/ENOTEMPTY; the loser discards only its own staging dir and uses the
+// existing published root (or fails explicitly if root has no `.ready`).
+export async function publishBrowserRootAt({ cacheDir, extract, signal }: EnsureBrowserRootOptions): Promise<string> {
+  const root = join(cacheDir, rootDirName);
   const readyFile = join(root, '.ready');
 
-  await sweepDeadStagingDirs(cacheDir);
+  await sweepDeadStagingDirs(cacheDir, defaultMaxStagingAgeMs);
   if (await isReady(readyFile)) return root;
   if (signal?.aborted) throw signal.reason ?? new Error('Browser setup aborted');
 
@@ -139,8 +161,13 @@ export async function ensureBrowserRootAt({ cacheDir, extract, signal }: EnsureB
       await rename(stagedRoot, root);
     } catch (cause) {
       const code = (cause as NodeJS.ErrnoException).code;
-      if ((code === 'EEXIST' || code === 'ENOTEMPTY') && await isReady(readyFile)) {
-        return root;
+      if (code === 'EEXIST' || code === 'ENOTEMPTY') {
+        if (await isReady(readyFile)) return root;
+        throw new Error(
+          `Browser cache root "${root}" already exists and is non-empty without "${readyFile}". ` +
+          `Remove "${root}" manually (or clear "${cacheDir}") and retry.`,
+          { cause },
+        );
       }
       throw cause;
     }
@@ -148,6 +175,25 @@ export async function ensureBrowserRootAt({ cacheDir, extract, signal }: EnsureB
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
+}
+
+// In-process single-flight around publishBrowserRootAt: all callers targeting
+// the same versioned root in one process await a single extraction, bounding
+// cold-start tmpfs duplication to the worker process count. The map entry is
+// cleared in finally so a failure never poisons later calls and settled callers
+// still sweep dead staging dirs on the fast path.
+export async function ensureBrowserRootAt(options: EnsureBrowserRootOptions): Promise<string> {
+  const rootKey = resolve(options.cacheDir, rootDirName);
+  if (options.signal?.aborted) throw options.signal.reason ?? new Error('Browser setup aborted');
+  const existing = inFlightRoots.get(rootKey);
+  if (existing) return existing;
+  const pending = publishBrowserRootAt(options).finally(() => {
+    if (inFlightRoots.get(rootKey) === pending) {
+      inFlightRoots.delete(rootKey);
+    }
+  });
+  inFlightRoots.set(rootKey, pending);
+  return pending;
 }
 
 async function ensureBrowserRoot(signal: AbortSignal | undefined): Promise<string> {

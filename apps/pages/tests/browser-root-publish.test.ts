@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ensureBrowserRootAt } from './fixtures/static-page/browser.ts';
+import { ensureBrowserRootAt, publishBrowserRootAt } from './fixtures/static-page/browser.ts';
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
@@ -25,6 +25,98 @@ async function getDeadPid(): Promise<number> {
   return pid;
 }
 
+async function withLiveChild(run: (pid: number) => Promise<void>): Promise<void> {
+  // End the child by closing stdin rather than sending SIGTERM: some restricted
+  // container profiles allow kill(pid, 0) probing while denying SIGTERM with EACCES.
+  const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { stdio: ['pipe', 'ignore', 'ignore'] });
+  assert.ok(child.pid && child.pid > 0, 'child process must report a pid');
+  try {
+    await run(child.pid);
+  } finally {
+    child.stdin.end();
+    await new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      child.once('error', () => resolve());
+    });
+  }
+}
+
+test('concurrent calls in one process trigger exactly one extraction', async (t) => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'pages-browser-singleflight-'));
+  t.after(() => rm(cacheDir, { recursive: true, force: true }));
+
+  let extractCalls = 0;
+  const entered = deferred();
+  const release = deferred();
+
+  const callers = Array.from({ length: 5 }, () =>
+    ensureBrowserRootAt({
+      cacheDir,
+      extract: async (_staging, stagedRoot) => {
+        extractCalls += 1;
+        entered.resolve();
+        await release.promise;
+        await writeFile(join(stagedRoot, 'owner'), 'single\n');
+      },
+    }),
+  );
+
+  await entered.promise;
+  release.resolve();
+  const roots = await Promise.all(callers);
+
+  assert.equal(extractCalls, 1);
+  assert.equal(new Set(roots).size, 1);
+  assert.equal(roots[0], join(cacheDir, 'root-v1'));
+  assert.equal(await readFile(join(roots[0], 'owner'), 'utf8'), 'single\n');
+  assert.equal(await readFile(join(roots[0], '.ready'), 'utf8'), 'ok\n');
+  assert.deepEqual(await readdir(cacheDir), ['root-v1']);
+});
+
+test('a failed extraction does not poison later calls', async (t) => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'pages-browser-retry-'));
+  t.after(() => rm(cacheDir, { recursive: true, force: true }));
+
+  let extractCalls = 0;
+  const entered = deferred();
+  const release = deferred();
+
+  const first = ensureBrowserRootAt({
+    cacheDir,
+    extract: async () => {
+      extractCalls += 1;
+      entered.resolve();
+      await release.promise;
+      throw new Error('transient extract failure');
+    },
+  });
+  const second = ensureBrowserRootAt({
+    cacheDir,
+    extract: async () => {
+      extractCalls += 1;
+    },
+  });
+
+  await entered.promise;
+  release.resolve();
+  await assert.rejects(first, /transient extract failure/);
+  await assert.rejects(second, /transient extract failure/);
+  assert.equal(extractCalls, 1);
+  assert.deepEqual(await readdir(cacheDir), []);
+
+  const recoveredRoot = await ensureBrowserRootAt({
+    cacheDir,
+    extract: async (_staging, stagedRoot) => {
+      extractCalls += 1;
+      await writeFile(join(stagedRoot, 'owner'), 'recovered\n');
+    },
+  });
+  assert.equal(extractCalls, 2);
+  assert.equal(recoveredRoot, join(cacheDir, 'root-v1'));
+  assert.equal(await readFile(join(recoveredRoot, 'owner'), 'utf8'), 'recovered\n');
+  assert.equal(await readFile(join(recoveredRoot, '.ready'), 'utf8'), 'ok\n');
+});
+
 test('two concurrent publishers share one root and never delete it', async (t) => {
   const cacheDir = await mkdtemp(join(tmpdir(), 'pages-browser-publish-'));
   t.after(() => rm(cacheDir, { recursive: true, force: true }));
@@ -34,7 +126,7 @@ test('two concurrent publishers share one root and never delete it', async (t) =
   const releaseFirst = deferred();
   const releaseSecond = deferred();
 
-  const first = ensureBrowserRootAt({
+  const first = publishBrowserRootAt({
     cacheDir,
     extract: async (_staging, stagedRoot) => {
       await writeFile(join(stagedRoot, 'owner'), 'first\n');
@@ -43,7 +135,7 @@ test('two concurrent publishers share one root and never delete it', async (t) =
     },
   });
 
-  const second = ensureBrowserRootAt({
+  const second = publishBrowserRootAt({
     cacheDir,
     extract: async (_staging, stagedRoot) => {
       await writeFile(join(stagedRoot, 'owner'), 'second\n');
@@ -70,7 +162,7 @@ test('two concurrent publishers share one root and never delete it', async (t) =
   assert.equal(afterStat.ino, winnerStat.ino, 'published root must never be deleted or replaced');
   assert.equal(await readFile(join(firstRoot, 'owner'), 'utf8'), 'first\n');
   assert.equal(await readFile(join(firstRoot, '.ready'), 'utf8'), 'ok\n');
-  assert.deepEqual(await readdir(cacheDir), ['root']);
+  assert.deepEqual(await readdir(cacheDir), ['root-v1']);
 
   // A subsequent caller hits the fast path without extracting again.
   let thirdExtractCalls = 0;
@@ -91,7 +183,7 @@ test('a failing publisher cleans up its own staging dir without affecting the wi
   const failEntered = deferred();
   const releaseFail = deferred();
 
-  const failing = ensureBrowserRootAt({
+  const failing = publishBrowserRootAt({
     cacheDir,
     extract: async (staging) => {
       await writeFile(join(staging, 'partial'), 'incomplete\n');
@@ -102,7 +194,7 @@ test('a failing publisher cleans up its own staging dir without affecting the wi
   });
 
   await failEntered.promise;
-  const winnerRoot = await ensureBrowserRootAt({
+  const winnerRoot = await publishBrowserRootAt({
     cacheDir,
     extract: async (_staging, stagedRoot) => {
       await writeFile(join(stagedRoot, 'owner'), 'winner\n');
@@ -116,7 +208,7 @@ test('a failing publisher cleans up its own staging dir without affecting the wi
   const afterStat = await stat(winnerRoot);
   assert.equal(afterStat.ino, winnerStat.ino);
   assert.equal(await readFile(join(winnerRoot, 'owner'), 'utf8'), 'winner\n');
-  assert.deepEqual(await readdir(cacheDir), ['root']);
+  assert.deepEqual(await readdir(cacheDir), ['root-v1']);
 });
 
 test('dead-PID staging dirs are swept on both cold start and fast path', async (t) => {
@@ -138,7 +230,7 @@ test('dead-PID staging dirs are swept on both cold start and fast path', async (
   });
 
   const afterCold = (await readdir(cacheDir)).sort();
-  assert.deepEqual(afterCold, ['root', `staging-${process.pid}-live01`]);
+  assert.deepEqual(afterCold, ['root-v1', `staging-${process.pid}-live01`]);
 
   // Fast path also sweeps a dead loser's staging dir.
   const deadPidFast = await getDeadPid();
@@ -156,5 +248,60 @@ test('dead-PID staging dirs are swept on both cold start and fast path', async (
   assert.equal(secondRoot, root);
   assert.equal(extractCalls, 0);
   const afterFast = (await readdir(cacheDir)).sort();
-  assert.deepEqual(afterFast, ['root', `staging-${process.pid}-live01`]);
+  assert.deepEqual(afterFast, ['root-v1', `staging-${process.pid}-live01`]);
+});
+
+test('expired staging dirs are swept even when their PID is alive', async (t) => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'pages-browser-age-'));
+  t.after(() => rm(cacheDir, { recursive: true, force: true }));
+
+  await withLiveChild(async (livePid) => {
+    assert.equal(process.kill(livePid, 0), true, 'child PID must be alive during sweep');
+    const expiredDir = join(cacheDir, `staging-${livePid}-old001`);
+    const freshDir = join(cacheDir, `staging-${livePid}-new001`);
+    await mkdir(expiredDir, { recursive: true });
+    await writeFile(join(expiredDir, 'leftover'), 'reused-pid\n');
+    const oldTime = new Date(Date.now() - 31 * 60 * 1000);
+    await utimes(expiredDir, oldTime, oldTime);
+
+    await mkdir(freshDir, { recursive: true });
+    await writeFile(join(freshDir, 'active'), 'in-progress\n');
+
+    await ensureBrowserRootAt({
+      cacheDir,
+      extract: async (_staging, stagedRoot) => {
+        await writeFile(join(stagedRoot, 'owner'), 'ok\n');
+      },
+    });
+
+    assert.deepEqual((await readdir(cacheDir)).sort(), ['root-v1', `staging-${livePid}-new001`]);
+  });
+});
+
+test('non-empty root without .ready fails explicitly without deleting it', async (t) => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'pages-browser-corrupt-'));
+  t.after(() => rm(cacheDir, { recursive: true, force: true }));
+
+  const root = join(cacheDir, 'root-v1');
+  await mkdir(root, { recursive: true });
+  await writeFile(join(root, 'foreign'), 'keep-me\n');
+
+  await assert.rejects(
+    ensureBrowserRootAt({
+      cacheDir,
+      extract: async (_staging, stagedRoot) => {
+        await writeFile(join(stagedRoot, 'owner'), 'new\n');
+      },
+    }),
+    (cause: unknown) => {
+      assert.ok(cause instanceof Error);
+      assert.ok(cause.message.includes(root), `error must name ${root}, got: ${cause.message}`);
+      assert.match(cause.message, /\.ready/);
+      assert.match(cause.message, /Remove/);
+      return true;
+    },
+  );
+
+  assert.equal(await readFile(join(root, 'foreign'), 'utf8'), 'keep-me\n');
+  assert.deepEqual(await readdir(cacheDir), ['root-v1']);
 });
