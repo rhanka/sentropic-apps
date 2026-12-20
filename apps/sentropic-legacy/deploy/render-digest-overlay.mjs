@@ -334,6 +334,13 @@ export function planPatches(digests, baselineText, keepDigest = 'keep', overlay 
         }
         continue; // workload absent from this overlay (e.g. export CronJob in preprod)
       }
+      // The other family's identity CronJob must be ABSENT from this overlay's
+      // render: its unexpected presence is drift, not an ignorable extra, and
+      // mapping or patching it would let a prod CronJob slip into preprod.
+      if (overlay && !workloadExpected(workload, overlay)) {
+        errors.push(`${workload.kind}/${workload.name} is unexpected in the ${overlay} render (it belongs to the other overlay family)`);
+        continue;
+      }
       // The container check runs for every rendered workload, including a
       // "keep" input: a kept workload whose target container was renamed or
       // moved must fail closed here, not only later in --verify.
@@ -575,6 +582,12 @@ export function workloadImageMap(renderedText, overlay = null) {
           return { error: `workload ${workload.kind}/${workload.name} missing from render` };
         }
         continue;
+      }
+      // The other family's identity CronJob must be absent from this overlay's
+      // render; its unexpected presence is drift and fails closed (see
+      // planPatches).
+      if (overlay && !workloadExpected(workload, overlay)) {
+        return { error: `workload ${workload.kind}/${workload.name} is unexpected in the ${overlay} render (it belongs to the other overlay family)` };
       }
       const found = findContainerImage(doc.text, workload.list, workload.container);
       if (!found) return { error: `workload ${workload.kind}/${workload.name} ${workload.container} not found in render` };

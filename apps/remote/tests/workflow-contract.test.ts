@@ -273,15 +273,32 @@ for (const [fixture, overlay, label] of [
   ['quoted-values.yaml', 'preprod', 'quoted name/image values'],
   ['trailing-space.yaml', 'preprod', 'a trailing-space image value'],
   ['drifted-family.yaml', 'preprod', 'a prod render checked as preprod (missing sync CronJob)'],
+  ['unexpected-family-preprod.yaml', 'preprod', 'a preprod render that unexpectedly carries the prod-only export CronJob'],
+  ['unexpected-family-prod.yaml', 'prod', 'a prod render that unexpectedly carries the preprod-only sync CronJob'],
+  ['extra-space-image.yaml', 'preprod', 'an image value with extra spaces after the colon'],
+  ['tab-after-colon.yaml', 'preprod', 'a name value separated from the colon by a tab'],
 ] as const) {
   test(`receipt-workloads.mjs fails closed on ${label}`, () => {
     assert.throws(() => receiptWorkloadMap(readFixture(fixture), overlay), undefined, fixture);
   });
 }
 
-test('receipt-workloads.mjs rejects an unknown overlay family and a malformed promoted digest', () => {
+test('receipt-workloads.mjs rejects an unknown overlay family, a malformed promoted digest, and an unknown digest key', () => {
   const valid = readFixture('preprod-valid.yaml');
+  const promoted = `sha256:${'a'.repeat(64)}`;
   assert.throws(() => receiptWorkloadMap(valid, 'preprod-a4'));
   assert.throws(() => receiptWorkloadMap(valid, 'preprod', { 'Deployment/ui/ui': 'sha256:XYZ' }));
   assert.throws(() => receiptWorkloadMap(valid, 'preprod', { 'Deployment/ui/ui': 'keep' }));
+  // A typoed or wrong-family key must fail closed instead of being silently
+  // ignored (which would return the un-overlaid committed pin).
+  assert.throws(() => receiptWorkloadMap(valid, 'preprod', { 'Deployment/u1/ui': promoted }), /not a known workload input/);
+  assert.throws(
+    () => receiptWorkloadMap(valid, 'preprod', { 'CronJob/sentropic-idp-identity-export/export-replica': promoted }),
+    /other overlay family/,
+  );
+  // The mirror image: the preprod-only sync CronJob promoted on prod.
+  assert.throws(
+    () => receiptWorkloadMap(readFixture('prod-valid.yaml'), 'prod', { 'CronJob/sentropic-idp-identity-sync/replica-sync': promoted }),
+    /other overlay family/,
+  );
 });

@@ -565,6 +565,26 @@ for (const overlayName of ['preprod', 'prod']) {
       overlayName === 'preprod' ? 'CronJob/sentropic-idp-identity-export/export-replica' : 'CronJob/sentropic-idp-identity-sync/replica-sync';
     assert.equal(workloads[otherFamily], undefined, `${overlayName}: the other family's CronJob must stay absent`);
     assert.ok(workloads[`CronJob/${identityName}/${identityContainer}`], `${overlayName}: own identity CronJob must be present`);
+
+    // 5. The other family's identity CronJob PRESENT in this family's render is
+    // drift and must fail closed in the renderer too, not be mapped (a prod
+    // CronJob must never slip into the preprod map, or vice versa).
+    const otherOverlayName = overlayName === 'preprod' ? 'prod' : 'preprod';
+    const otherRenderPath = join(renderDir ?? '', 'new', `${otherOverlayName}.yaml`);
+    if (existsSync(otherRenderPath)) {
+      const otherRender = readFileSync(otherRenderPath, 'utf8');
+      const otherIdentityName = overlayName === 'preprod' ? 'sentropic-idp-identity-export' : 'sentropic-idp-identity-sync';
+      const otherCronJobDoc = otherRender
+        .split(/(?<=^---\s*$)/m)
+        .find((chunk) => chunk.includes('kind: CronJob') && chunk.includes(`name: ${otherIdentityName}`));
+      assert.ok(otherCronJobDoc, `${overlayName}: the other family's CronJob document must exist in its own render`);
+      const drifted = `${baseline}---\n${otherCronJobDoc.replace(/^\n+/, '\n').replace(/\n+$/, '')}\n`;
+      const driftedMap = workloadImageMap(drifted, overlayName);
+      assert.ok(
+        driftedMap.error?.includes('unexpected'),
+        `${overlayName}: a render carrying the other family's CronJob must fail closed, got ${JSON.stringify(driftedMap)}`,
+      );
+    }
   });
 
   test(`${overlayName} receipt-workloads.mjs extracts the receipt map from the real render and fails closed on drift`, {
@@ -660,5 +680,52 @@ for (const overlayName of ['preprod', 'prod']) {
       .join('---\n');
     assert.notEqual(withoutIdentity, baseline, 'the identity CronJob must actually be removed');
     expectThrow('a render without its own identity CronJob', withoutIdentity);
+
+    // A promoted digest key that is not a known workload input must fail
+    // closed, never be silently ignored (a typoed or wrong-family key would
+    // otherwise return the un-overlaid committed pin).
+    assert.throws(
+      () => receiptWorkloadMap(baseline, overlayName, { 'Deployment/u1/ui': promoted }),
+      /not a known workload input/,
+      `${overlayName}: a typoed digest key must fail closed`,
+    );
+    const otherFamilyKey =
+      overlayName === 'preprod'
+        ? 'CronJob/sentropic-idp-identity-export/export-replica'
+        : 'CronJob/sentropic-idp-identity-sync/replica-sync';
+    assert.throws(
+      () => receiptWorkloadMap(baseline, overlayName, { [otherFamilyKey]: promoted }),
+      /other overlay family/,
+      `${overlayName}: a wrong-family digest key must fail closed`,
+    );
+
+    // Non-canonical spacing after the colon on a targeted line must fail
+    // closed: kustomize emits exactly one space, so extra spaces or a tab are
+    // rejected rather than normalised away.
+    const extraSpaceImage = baseline.replace(
+      /^(\s*- )image: (ghcr\.io\/rhanka\/sentropic-ui@sha256:[a-f0-9]{64})$/m,
+      '$1image:  $2',
+    );
+    assert.notEqual(extraSpaceImage, baseline, 'the image line must actually gain an extra space');
+    expectThrow('an image value with extra spaces after the colon', extraSpaceImage);
+    const tabName = baseline.replace(/^(        name: )ui$/m, '$1\tui');
+    assert.notEqual(tabName, baseline, 'the name line must actually gain a tab');
+    expectThrow('a name value separated from the colon by a tab', tabName);
+
+    // The other family's identity CronJob PRESENT in this family's render is
+    // an unexpected workload and must fail closed (a drifted render must not
+    // let a prod CronJob slip into preprod, or vice versa).
+    if (existsSync(otherBaselinePath)) {
+      const otherBaseline = readFileSync(otherBaselinePath, 'utf8');
+      const otherIdentityName = overlayName === 'preprod' ? 'sentropic-idp-identity-export' : 'sentropic-idp-identity-sync';
+      const otherCronJobDoc = otherBaseline
+        .split(/(?<=^---\s*$)/m)
+        .find((chunk) => chunk.includes('kind: CronJob') && chunk.includes(`name: ${otherIdentityName}`));
+      assert.ok(otherCronJobDoc, `${overlayName}: the other family's CronJob document must exist in its own render`);
+      expectThrow(
+        `a render unexpectedly carrying the other family's ${otherIdentityName} CronJob`,
+        `${baseline}---\n${otherCronJobDoc.replace(/^\n+/, '\n').replace(/\n+$/, '')}\n`,
+      );
+    }
   });
 }

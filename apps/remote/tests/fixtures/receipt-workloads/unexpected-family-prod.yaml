@@ -1,0 +1,980 @@
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: api
+    app.kubernetes.io/name: sentropic
+  name: api
+  namespace: sentropic
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: api
+      app.kubernetes.io/name: sentropic
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: api
+        app.kubernetes.io/name: sentropic
+    spec:
+      containers:
+      - env:
+        - name: JEV_API_KEY
+          valueFrom:
+            secretKeyRef:
+              key: JEV_API_KEY
+              name: sentropic-api
+              optional: true
+        - name: DECISION_EXECUTION_PROFILE
+          valueFrom:
+            secretKeyRef:
+              key: DECISION_EXECUTION_PROFILE
+              name: sentropic-api
+              optional: true
+        - name: REMOTE_ACTION_ROLE
+          value: product
+        - name: APP_ARTIFACT_HOST_ENABLED
+          value: "0"
+        - name: APP_ARTIFACT_CONTENT_ENABLED
+          value: "0"
+        - name: APP_ARTIFACT_READER_ENABLED
+          value: "0"
+        envFrom:
+        - configMapRef:
+            name: api
+        - secretRef:
+            name: sentropic-api
+        image: ghcr.io/rhanka/sentropic-api@sha256:d608d5a0b101b4fc2891d428e771635dd31d5871fdbeab2b22f625cdd23e50d5
+        imagePullPolicy: Always
+        livenessProbe:
+          httpGet:
+            path: /api/v1/health
+            port: http
+          initialDelaySeconds: 20
+          periodSeconds: 15
+        name: api
+        ports:
+        - containerPort: 8787
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /api/v1/health
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 500m
+            memory: 512Mi
+          requests:
+            cpu: 25m
+            memory: 256Mi
+        startupProbe:
+          failureThreshold: 60
+          httpGet:
+            path: /api/v1/health
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 5
+      enableServiceLinks: false
+      serviceAccountName: sentropic-app
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: artifact-content
+  namespace: sentropic
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: artifact-content
+      app.kubernetes.io/name: sentropic
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: artifact-content
+        app.kubernetes.io/name: sentropic
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - node
+        - apps/artifact-content/dist/index.js
+        env:
+        - name: APP_ARTIFACT_HOST_ENABLED
+          value: "0"
+        - name: APP_ARTIFACT_CONTENT_ENABLED
+          value: "0"
+        - name: APP_ARTIFACT_READER_ENABLED
+          value: "0"
+        envFrom:
+        - configMapRef:
+            name: artifact-content
+        - secretRef:
+            name: artifact-content-runtime
+            optional: true
+        image: ghcr.io/rhanka/sentropic-api@sha256:405a2759af42d54e1bf24d60032bb3ca9ff5d5375def353d9fbb5fd5da0de1ce
+        imagePullPolicy: Always
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 15
+        name: artifact-content
+        ports:
+        - containerPort: 8791
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 500m
+            memory: 256Mi
+          requests:
+            cpu: 50m
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        startupProbe:
+          failureThreshold: 12
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 5
+        volumeMounts:
+        - mountPath: /var/run/artifact-content
+          name: signing-key
+          readOnly: true
+        workingDir: /workspace
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: artifact-content
+      volumes:
+      - name: signing-key
+        secret:
+          defaultMode: 288
+          items:
+          - key: key
+            path: key
+          optional: true
+          secretName: artifact-content-signing
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: auth-idp
+    app.kubernetes.io/name: sentropic
+  name: auth-idp
+  namespace: sentropic
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: auth-idp
+      app.kubernetes.io/name: sentropic
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: auth-idp
+        app.kubernetes.io/name: sentropic
+    spec:
+      containers:
+      - command:
+        - node
+        - apps/auth-idp/dist/index.js
+        env:
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              key: JWT_SECRET
+              name: auth-idp-session-signing
+        - name: REMOTE_ACTION_ROLE
+          value: auth-idp
+        - name: REMOTE_ACTION_SESSION_STATE_DIR
+          value: /var/lib/sentropic-idp/sessions
+        envFrom:
+        - configMapRef:
+            name: auth-idp
+        - secretRef:
+            name: sentropic-api
+        image: ghcr.io/rhanka/sentropic-api@sha256:d608d5a0b101b4fc2891d428e771635dd31d5871fdbeab2b22f625cdd23e50d5
+        imagePullPolicy: Always
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 20
+          periodSeconds: 15
+        name: auth-idp
+        ports:
+        - containerPort: 8787
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 300m
+            memory: 320Mi
+          requests:
+            cpu: 20m
+            memory: 192Mi
+        startupProbe:
+          failureThreshold: 60
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 5
+        volumeMounts:
+        - mountPath: /var/lib/sentropic-idp/sessions
+          name: issuer-session-authority
+        workingDir: /workspace
+      serviceAccountName: sentropic-app
+      volumes:
+      - name: issuer-session-authority
+        persistentVolumeClaim:
+          claimName: auth-idp-session-authority
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: ui
+    app.kubernetes.io/name: sentropic
+  name: ui
+  namespace: sentropic
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: ui
+      app.kubernetes.io/name: sentropic
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: ui
+        app.kubernetes.io/name: sentropic
+    spec:
+      containers:
+      - image: ghcr.io/rhanka/sentropic-ui@sha256:18ad65c8b93c425b82647659dcf6d134c42a8e8112aa68fbbe0f115de87a749d
+        imagePullPolicy: Always
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 20
+          periodSeconds: 15
+        name: ui
+        ports:
+        - containerPort: 5173
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 100m
+            memory: 128Mi
+          requests:
+            cpu: 10m
+            memory: 64Mi
+      serviceAccountName: sentropic-app
+---
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sentropic-idp-identity-export
+  namespace: sentropic
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 600
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: idp-identity-export
+            app.kubernetes.io/name: sentropic
+        spec:
+          automountServiceAccountToken: false
+          containers:
+          - args:
+            - --log
+            - error
+            - --endpoint-url
+            - $(S3_ENDPOINT)
+            - cp
+            - /work/LATEST
+            - s3://$(S3_BUCKET)/idp-identity/LATEST
+            env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ACCESS_KEY
+                  name: sentropic-idp-relay-writer
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: S3_SECRET_KEY
+                  name: sentropic-idp-relay-writer
+            - name: AWS_REGION
+              valueFrom:
+                secretKeyRef:
+                  key: S3_REGION
+                  name: sentropic-idp-relay-writer
+            - name: S3_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ENDPOINT
+                  name: sentropic-idp-relay-writer
+            - name: S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  key: S3_BUCKET
+                  name: sentropic-idp-relay-writer
+            image: peakcom/s5cmd:v2.2.2@sha256:6e551552f7c6ffde461e3cfe6fab82cd3345b574bd256193194081fd9022da4a
+            name: upload-pointer
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+              readOnly: true
+          enableServiceLinks: false
+          initContainers:
+          - command:
+            - sh
+            - /sql/export-prod.sh
+            env:
+            - name: JOB_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['job-name']
+            - name: PGHOST
+              value: postgres
+            - name: PGDATABASE
+              value: app
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  key: PGUSER
+                  name: sentropic-idp-identity-reader
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: PGPASSWORD
+                  name: sentropic-idp-identity-reader
+            image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+            name: export-sql
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+            - mountPath: /sql
+              name: sql
+              readOnly: true
+            workingDir: /work
+          - command:
+            - node
+            - /workspace/api/dist/scripts/identity-replica-export.js
+            env:
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  key: PGUSER
+                  name: sentropic-idp-identity-reader
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: PGPASSWORD
+                  name: sentropic-idp-identity-reader
+            - name: DATABASE_URL
+              value: postgres://$(PGUSER):$(PGPASSWORD)@postgres:5432/app
+            - name: SOURCE_PLACEMENT
+              value: prod
+            - name: CM_IDENTITY_DELETION_BUDGETS_JSON
+              valueFrom:
+                secretKeyRef:
+                  key: CM_IDENTITY_DELETION_BUDGETS_JSON
+                  name: sentropic-identity-budgets
+            - name: SCW_TEM_SECRET_KEY
+              value: unused-by-identity-replica-runner
+            image: ghcr.io/rhanka/sentropic-api@sha256:d608d5a0b101b4fc2891d428e771635dd31d5871fdbeab2b22f625cdd23e50d5
+            name: export-replica
+            resources:
+              limits:
+                cpu: 500m
+                memory: 512Mi
+              requests:
+                cpu: 100m
+                memory: 128Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+            workingDir: /work
+          - command:
+            - sh
+            - /sql/build-upload-run.sh
+            env:
+            - name: S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  key: S3_BUCKET
+                  name: sentropic-idp-relay-writer
+            - name: JOB_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['job-name']
+            image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+            name: build-upload-run
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+            - mountPath: /sql
+              name: sql
+              readOnly: true
+          - args:
+            - --log
+            - error
+            - --endpoint-url
+            - $(S3_ENDPOINT)
+            - run
+            - /work/upload.s5cmd
+            env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ACCESS_KEY
+                  name: sentropic-idp-relay-writer
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: S3_SECRET_KEY
+                  name: sentropic-idp-relay-writer
+            - name: AWS_REGION
+              valueFrom:
+                secretKeyRef:
+                  key: S3_REGION
+                  name: sentropic-idp-relay-writer
+            - name: S3_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ENDPOINT
+                  name: sentropic-idp-relay-writer
+            image: peakcom/s5cmd:v2.2.2@sha256:6e551552f7c6ffde461e3cfe6fab82cd3345b574bd256193194081fd9022da4a
+            name: upload-run
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+              readOnly: true
+          restartPolicy: Never
+          securityContext:
+            fsGroup: 70
+            runAsGroup: 70
+            runAsNonRoot: true
+            runAsUser: 70
+            seccompProfile:
+              type: RuntimeDefault
+          serviceAccountName: sentropic-idp-export
+          volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 32Mi
+            name: work
+          - configMap:
+              name: sentropic-idp-identity-export-sql
+            name: sql
+      ttlSecondsAfterFinished: 3600
+  schedule: 0 4 * * *
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 2
+  suspend: true
+  timeZone: UTC
+---
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sentropic-idp-identity-sync
+  namespace: sentropic-preprod
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 900
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: idp-identity-sync
+            app.kubernetes.io/name: sentropic
+        spec:
+          automountServiceAccountToken: false
+          containers:
+          - command:
+            - sh
+            - /sql/import-preprod.sh
+            env:
+            - name: PGHOST
+              value: postgres
+            - name: PGDATABASE
+              value: app
+            - name: PGUSER
+              value: app
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: POSTGRES_PASSWORD
+                  name: sentropic-postgres
+            - name: DRY_RUN
+              value: "0"
+            - name: ALLOWED_CLIENTS
+              value: ""
+            - name: IMMO_MCP_WORKLOAD_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  key: IMMO_MCP_WORKLOAD_CLIENT_SECRET
+                  name: immo-mcp-workload
+                  optional: true
+            - name: MAX_SNAPSHOT_AGE_S
+              value: "3600"
+            image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+            name: import-preprod
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 64Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+            - mountPath: /sql
+              name: sql
+              readOnly: true
+            - mountPath: /registration
+              name: registration
+              readOnly: true
+            workingDir: /work/in
+          enableServiceLinks: false
+          initContainers:
+          - command:
+            - node
+            - /sql/registration-collector.mjs
+            env:
+            - name: REGISTRATION_DIR
+              value: /registration
+            image: node:24-bookworm-slim@sha256:0e0ff40c39bc087845bfb27465a0df4ea419520094bc35842ff83dd8cbe6f9b6
+            name: collect-registration
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /sql
+              name: sql
+              readOnly: true
+            - mountPath: /registration
+              name: registration
+            - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              name: api-token
+              readOnly: true
+          - args:
+            - |
+              mkdir -p /work/rb /work/in
+              pg_dump -Fc --no-owner --no-privileges -f /work/rb/pre-sync.dump 2>/work/dump.log || { echo 'pre-sync dump failed'; exit 1; }
+              printf 'cp /work/rb/pre-sync.dump s3://%s/pre-idp-sync/%s.dump\n' "$S3_BUCKET" "$JOB_NAME" > /work/rb/upload.s5cmd
+            command:
+            - sh
+            - -ec
+            env:
+            - name: PGHOST
+              value: postgres
+            - name: PGDATABASE
+              value: app
+            - name: PGUSER
+              value: app
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: POSTGRES_PASSWORD
+                  name: sentropic-postgres
+            - name: S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  key: S3_BUCKET
+                  name: sentropic-pgbackup
+            - name: JOB_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['job-name']
+            image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+            name: pre-sync-dump
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+          - args:
+            - --log
+            - error
+            - --endpoint-url
+            - $(S3_ENDPOINT)
+            - run
+            - /work/rb/upload.s5cmd
+            env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ACCESS_KEY
+                  name: sentropic-pgbackup
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: S3_SECRET_KEY
+                  name: sentropic-pgbackup
+            - name: AWS_REGION
+              valueFrom:
+                secretKeyRef:
+                  key: S3_REGION
+                  name: sentropic-pgbackup
+            - name: S3_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ENDPOINT
+                  name: sentropic-pgbackup
+            image: peakcom/s5cmd:v2.2.2@sha256:6e551552f7c6ffde461e3cfe6fab82cd3345b574bd256193194081fd9022da4a
+            name: pre-sync-upload
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+              readOnly: true
+          - args:
+            - --log
+            - error
+            - --endpoint-url
+            - $(S3_ENDPOINT)
+            - cp
+            - s3://$(S3_BUCKET)/idp-identity/LATEST
+            - /work/in/LATEST
+            env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ACCESS_KEY
+                  name: sentropic-idp-relay-reader
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: S3_SECRET_KEY
+                  name: sentropic-idp-relay-reader
+            - name: AWS_REGION
+              valueFrom:
+                secretKeyRef:
+                  key: S3_REGION
+                  name: sentropic-idp-relay-reader
+            - name: S3_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ENDPOINT
+                  name: sentropic-idp-relay-reader
+            - name: S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  key: S3_BUCKET
+                  name: sentropic-idp-relay-reader
+            image: peakcom/s5cmd:v2.2.2@sha256:6e551552f7c6ffde461e3cfe6fab82cd3345b574bd256193194081fd9022da4a
+            name: fetch-pointer
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+          - command:
+            - sh
+            - /sql/resolve-pointer.sh
+            env:
+            - name: S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  key: S3_BUCKET
+                  name: sentropic-idp-relay-reader
+            image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+            name: resolve-pointer
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+            - mountPath: /sql
+              name: sql
+              readOnly: true
+          - args:
+            - --log
+            - error
+            - --endpoint-url
+            - $(S3_ENDPOINT)
+            - run
+            - /work/fetch.s5cmd
+            env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ACCESS_KEY
+                  name: sentropic-idp-relay-reader
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: S3_SECRET_KEY
+                  name: sentropic-idp-relay-reader
+            - name: AWS_REGION
+              valueFrom:
+                secretKeyRef:
+                  key: S3_REGION
+                  name: sentropic-idp-relay-reader
+            - name: S3_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  key: S3_ENDPOINT
+                  name: sentropic-idp-relay-reader
+            image: peakcom/s5cmd:v2.2.2@sha256:6e551552f7c6ffde461e3cfe6fab82cd3345b574bd256193194081fd9022da4a
+            name: fetch-run
+            resources:
+              limits:
+                cpu: 200m
+                memory: 128Mi
+              requests:
+                cpu: 20m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+          - command:
+            - sh
+            - -c
+            - node /workspace/api/dist/scripts/identity-replica-sync.js --relay-dir=/work/in
+              > /work/cm-sync.log 2>&1; code=$?; cat /work/cm-sync.log; exit $code
+            env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: POSTGRES_PASSWORD
+                  name: sentropic-postgres
+            - name: DATABASE_URL
+              value: postgres://app:$(POSTGRES_PASSWORD)@postgres:5432/app
+            - name: DRY_RUN
+              value: "0"
+            - name: MAX_SNAPSHOT_AGE_S
+              value: "3600"
+            - name: CM_IDENTITY_DELETION_BUDGETS_JSON
+              valueFrom:
+                secretKeyRef:
+                  key: CM_IDENTITY_DELETION_BUDGETS_JSON
+                  name: sentropic-identity-budgets
+            - name: SCW_TEM_SECRET_KEY
+              value: unused-by-identity-replica-runner
+            image: ghcr.io/rhanka/sentropic-api@sha256:8a0039e8198e98b1433003266ae389c6f0cf2360b05d1ac77c97f01144675c61
+            name: replica-sync
+            resources:
+              limits:
+                cpu: 500m
+                memory: 512Mi
+              requests:
+                cpu: 100m
+                memory: 128Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - mountPath: /work
+              name: work
+            workingDir: /work/in
+          restartPolicy: Never
+          securityContext:
+            fsGroup: 70
+            runAsGroup: 70
+            runAsNonRoot: true
+            runAsUser: 70
+            seccompProfile:
+              type: RuntimeDefault
+          serviceAccountName: sentropic-idp-sync
+          volumes:
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 64Mi
+            name: work
+          - emptyDir:
+              medium: Memory
+              sizeLimit: 8Mi
+            name: registration
+          - configMap:
+              name: sentropic-idp-identity-sync-sql
+            name: sql
+          - name: api-token
+            projected:
+              sources:
+              - serviceAccountToken:
+                  expirationSeconds: 600
+                  path: token
+              - configMap:
+                  items:
+                  - key: ca.crt
+                    path: ca.crt
+                  name: kube-root-ca.crt
+      ttlSecondsAfterFinished: 86400
+  schedule: 40 4 * * *
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 3
+  suspend: true
+  timeZone: UTC

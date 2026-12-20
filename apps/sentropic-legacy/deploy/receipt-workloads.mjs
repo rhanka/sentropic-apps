@@ -27,9 +27,19 @@
 //   - the input is truncated or malformed (no final newline, a document
 //     separator inside a document, a document without exactly one apiVersion,
 //     kind, metadata block and metadata name, an unterminated list);
+//   - a promoted digest key in `digests` that is not a known workload input
+//     (a typoed or wrong-family key must fail closed instead of being silently
+//     ignored, which would return the un-overlaid committed pin);
 //   - a name or image value is quoted or carries trailing whitespace (such
 //     values are normalised away by lenient parsers and would compare unequal
-//     or match the wrong entry).
+//     or match the wrong entry);
+//   - a targeted line carries non-canonical spacing after the colon (kustomize
+//     always emits exactly one space after `key:`; anything else is rejected
+//     rather than normalised, so a hand-edited or drifted line cannot slip
+//     through a lenient reader);
+//   - the other family's identity CronJob is PRESENT in the render (a drifted
+//     preprod render that unexpectedly carries the prod-only export CronJob —
+//     or vice versa — is an unexpected workload, not an ignorable one).
 //
 // CLI (every input through environment variables, no command-line interpolation
 // in the caller's run block):
@@ -109,6 +119,18 @@ function strictScalar(raw, what) {
   return raw;
 }
 
+// The value of a `key: value` line, read with canonical spacing: kustomize
+// always emits exactly one space after the colon, so anything else (extra
+// spaces, a tab, no space at all) is rejected rather than normalised away.
+// `prefix` is the line up to and including the colon; the caller has already
+// matched the key, so the line must be exactly `prefix` + one space + value.
+function canonicalValue(line, prefix, what) {
+  if (!line.startsWith(`${prefix} `)) {
+    throw new Error(`${what} has non-canonical spacing after the colon (kustomize emits exactly one space): ${JSON.stringify(line)}`);
+  }
+  return strictScalar(line.slice(prefix.length + 1), what);
+}
+
 // Split a rendered manifest into documents and extract kind/metadata.name with
 // a strict reader: every document must carry exactly one column-0 apiVersion
 // and kind, one column-0 metadata block, and exactly one `  name:` key inside
@@ -128,10 +150,10 @@ export function parseDocuments(text) {
       throw new Error('render contains a document separator inside a document');
     }
     const apiVersions = lines.filter((line) => /^apiVersion:/.test(line));
-    const kinds = lines.filter((line) => /^kind: /.test(line));
+    const kinds = lines.filter((line) => /^kind:/.test(line));
     if (apiVersions.length !== 1) throw new Error(`document has ${apiVersions.length} apiVersion lines`);
     if (kinds.length !== 1) throw new Error(`document has ${kinds.length} kind lines`);
-    const kind = strictScalar(kinds[0].slice('kind:'.length).replace(/^ /, ''), 'kind');
+    const kind = canonicalValue(kinds[0], 'kind:', 'kind');
     const metadataIndex = lines.findIndex((line) => /^metadata:[ \t]*$/.test(line));
     if (metadataIndex < 0) throw new Error(`document ${kind} has no column-0 metadata block`);
     const names = [];
@@ -139,12 +161,12 @@ export function parseDocuments(text) {
       const line = lines[i];
       if (!line.trim()) continue;
       if (indentOf(line) === 0) break;
-      if (/^ {2}name: /.test(line)) names.push(line);
+      if (/^ {2}name:/.test(line)) names.push(line);
     }
     if (names.length !== 1) {
       throw new Error(`document ${kind} has ${names.length} metadata name keys (expected exactly 1)`);
     }
-    const name = strictScalar(names[0].slice('  name:'.length).replace(/^ /, ''), `metadata.name of ${kind}`);
+    const name = canonicalValue(names[0], '  name:', `metadata.name of ${kind}`);
     documents.push({ kind, name, lines });
   }
   if (documents.length === 0) throw new Error('render contains no YAML document');
@@ -170,16 +192,17 @@ function parseListEntries(lines, listIndex, list) {
       if (!line.startsWith(' '.repeat(listIndent) + '- ')) break;
       current = { name: null, image: null };
       entries.push(current);
-      // The dash line itself may carry the first key (`- name: x`); the raw
-      // value keeps any trailing whitespace so strictScalar can reject it.
-      const dashKey = /^([A-Za-z][A-Za-z0-9]*):[ \t]*(.*)$/.exec(line.slice(listIndent + 2));
-      if (dashKey) assignEntryKey(current, dashKey[1], dashKey[2], list);
+      // The dash line itself may carry the first key (`- name: x`).
+      const dashKey = /^([A-Za-z][A-Za-z0-9]*):/.exec(line.slice(listIndent + 2));
+      if (dashKey) {
+        assignEntryKey(current, dashKey[1], line.slice(listIndent + 2), dashKey[1].length + 1, list);
+      }
       continue;
     }
     if (!current) throw new Error(`${list} list has content before its first entry`);
     if (indent !== listIndent + 2) continue;
-    const key = /^([A-Za-z][A-Za-z0-9]*):[ \t]*(.*)$/.exec(line.slice(listIndent + 2));
-    if (key) assignEntryKey(current, key[1], key[2], list);
+    const key = /^([A-Za-z][A-Za-z0-9]*):/.exec(line.slice(listIndent + 2));
+    if (key) assignEntryKey(current, key[1], line.slice(listIndent + 2), key[1].length + 1, list);
   }
   if (entries.length === 0) throw new Error(`${list} list is empty`);
   for (const entry of entries) {
@@ -188,9 +211,13 @@ function parseListEntries(lines, listIndex, list) {
   return entries;
 }
 
-function assignEntryKey(entry, key, rawValue, list) {
+// Assign one `name:`/`image:` entry key. `keyLine` is the raw line fragment
+// holding the key (dash-line fragment or indented line fragment) and
+// `prefixLength` the length of `key:` inside it; the value must follow with
+// exactly one space (kustomize emits canonical spacing), never normalised.
+function assignEntryKey(entry, key, keyLine, prefixLength, list) {
   if (key !== 'name' && key !== 'image') return;
-  const value = strictScalar(rawValue, `${list} entry ${key}`);
+  const value = canonicalValue(keyLine, keyLine.slice(0, prefixLength), `${list} entry ${key}`);
   if (key === 'name') {
     if (entry.name !== null) throw new Error(`${list} entry has two name keys`);
     entry.name = value;
@@ -233,14 +260,26 @@ export function findContainerImage(doc, list, container) {
 // The workload -> image map of a rendered manifest for one overlay family.
 // Every workload the family must render must be present with its container;
 // only the other family's identity CronJob may be absent, by explicit
-// expectation. `digests` optionally maps workload keys to a full sha256 digest
-// that replaces the rendered pin's digest (the promoted inputs of the dispatch
-// being verified). Returns { workloads } or throws.
+// expectation — and its PRESENCE is an unexpected workload that fails closed
+// (a drifted preprod render carrying the prod-only export CronJob, or vice
+// versa, must never be mapped). `digests` optionally maps workload keys to a
+// full sha256 digest that replaces the rendered pin's digest (the promoted
+// inputs of the dispatch being verified); any key that is not a known
+// workload input is rejected. Returns { workloads } or throws.
 export function receiptWorkloadMap(renderedText, overlay, digests = {}) {
   if (!OVERLAY_FAMILIES.includes(overlay)) {
     throw new Error(`unknown overlay family: ${JSON.stringify(overlay)}`);
   }
   for (const [key, digest] of Object.entries(digests)) {
+    const target = TARGETS.find((entry) => workloadKey(entry) === key);
+    if (!target) {
+      throw new Error(`promoted digest key is not a known workload input: ${JSON.stringify(key)}`);
+    }
+    if (!workloadExpected(target, overlay)) {
+      throw new Error(
+        `promoted digest key ${JSON.stringify(key)} belongs to the other overlay family, not ${overlay}`,
+      );
+    }
     if (!DIGEST_PATTERN.test(digest)) {
       throw new Error(`promoted digest for ${key} is not a full lowercase sha256: ${JSON.stringify(digest)}`);
     }
@@ -255,6 +294,11 @@ export function receiptWorkloadMap(renderedText, overlay, digests = {}) {
         throw new Error(`workload ${target.kind}/${target.name} is missing from the ${overlay} render`);
       }
       continue; // the other family's identity CronJob: absent by explicit expectation
+    }
+    if (!workloadExpected(target, overlay)) {
+      throw new Error(
+        `workload ${target.kind}/${target.name} is unexpected in the ${overlay} render (it belongs to the other overlay family)`,
+      );
     }
     if (matches.length > 1) {
       throw new Error(`workload ${target.kind}/${target.name} matches ${matches.length} documents`);
