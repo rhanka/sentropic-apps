@@ -278,8 +278,9 @@
 
   // A fresh bridge asks for a new nonce after the 30 s cooldown and before the 55 s grant expires.
   const renewAfter = 40_000;
-  // Backoff for a failed renewal. A retry that lands inside the activation
-  // cooldown is deferred by the bridge controller, never dropped.
+  // Backoff for a failed renewal (gate error, bridge load error, missing nonce,
+  // or activation failure). A retry that lands inside the activation cooldown
+  // is deferred by the bridge controller, never dropped.
   const retryDelays = [2_000, 5_000, 10_000, 30_000];
   // A renewal failure stays silent while the page is displayed, until it repeats.
   const silentFailures = 2;
@@ -298,6 +299,7 @@
   // A failed renewal never ends the reading by itself: the page stays displayed
   // and the renewal is retried (gate read, fresh bridge, activation).
   function renewalFailed(message: string) {
+    handleMessage?.cancelNonce();
     renewalFailures += 1;
     if (!reading || renewalFailures > silentFailures) error = message;
     schedule(retryDelays[Math.min(renewalFailures, retryDelays.length) - 1]);
@@ -310,18 +312,21 @@
 
   // Timers do not run while a phone tab sleeps, and the timer clock can lag the
   // wall clock the grant expires on. Waking up (visible again, back online,
-  // restored from the page cache) renews at once when a renewal is due.
+  // restored from the page cache) renews at once when a renewal is due or the
+  // previous attempt did not complete (pending failure or no nonce yet).
   function wake() {
     if (document.visibilityState === 'hidden' || !artifactId || disposed || refreshing) return;
     if (!gate || gate.consentRequired) return;
     const due = reading && Date.now() - Math.max(lastActive, lastAttempt) >= renewAfter;
-    if (due || renewalFailures > 0) void refresh();
+    const incomplete = renewalFailures > 0 || handleMessage?.waitingForNonce() === true;
+    if (due || incomplete) void refresh();
   }
 
   async function refresh() {
     if (!artifactId || disposed || refreshing) return;
     refreshing = true;
     clearTimeout(renewal);
+    handleMessage?.cancelNonce();
     lastAttempt = Date.now();
     try {
       let access: ReaderGate;
@@ -352,6 +357,7 @@
       if (gate?.consentRequired) admit();
       else if (gate) {
         handshake += 1;
+        handleMessage?.expectNonce();
         renew();
       }
     } finally {
@@ -623,9 +629,13 @@
         id = current.artifactId;
       }
       const access = await pages.readerGate();
+      if (disposed) return;
       openRelease(id, access);
       if (access.consentRequired) admit();
-      else renew();
+      else {
+        handleMessage?.expectNonce();
+        renew();
+      }
     } catch (cause) {
       error = artifactId ? pageError(cause, readerError) : readerError;
     }
@@ -659,6 +669,7 @@
       await grantPageConsent(gate.releaseId);
       if (disposed) return;
       gate.consentRequired = false;
+      handleMessage?.expectNonce();
       renew();
     } catch (cause) {
       if (disposed) return;
@@ -673,6 +684,7 @@
           if (disposed) return;
           openRelease(artifactId, access);
           if (!access.consentRequired) {
+            handleMessage?.expectNonce();
             renew();
             return;
           }
@@ -717,7 +729,7 @@
     {/if}
   {:else if gate}
     {#key handshake}
-      <iframe bind:this={bridge} title={artifactId ? 'Connexion au lecteur' : 'Reader bridge'} src={gate.targetOrigin + '/_reader/bridge'} {sandbox} hidden></iframe>
+      <iframe bind:this={bridge} title={artifactId ? 'Connexion au lecteur' : 'Reader bridge'} src={gate.targetOrigin + '/_reader/bridge'} {sandbox} hidden onerror={(event) => { if (event.currentTarget === bridge) handleMessage?.failLoad(); }}></iframe>
     {/key}
     {#if reading}
       {@const { targetOrigin } = gate}

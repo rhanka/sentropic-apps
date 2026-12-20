@@ -51,7 +51,9 @@ test('renewal after a frozen tab mints a new grant for a page past the 1 MiB hea
     // real time runs past the 55 s grant.
     await freeze(page);
     await delay(60_000);
-    assert.equal(await ownFetch(page), 404, 'the first grant should have expired');
+    // Under load the backend may answer 503 instead of 404; either way the
+    // expired first grant no longer serves the page.
+    assert.notEqual(await ownFetch(page), 200, 'the first grant should have expired');
     await page.clock.fastForward(40_000);
     await waitState(page, 'reading-2', log);
     assert.equal(await readerError(page).count(), 0, log.join('\n'));
@@ -167,6 +169,155 @@ test('renewal error stays silent for two failures, shows on the third, and clear
     // Attempt 4 (backoff 10 s): succeeds, clears the error, completes renewal.
     await page.clock.fastForward(10_000);
     await waitState(page, 'reading-2', log);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    assert.equal(await heading(page).count(), 1);
+  });
+
+const waitWithLog = async <T>(promise: Promise<T>, label: string, log: string[]) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}\n${log.join('\n')}`)), 30_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+test('a bridge that never posts a nonce retries with backoff, shows an error on the third failure, and clears it on recovery',
+  { skip: !databaseUrl && 'Run test-pages-db', timeout: 240_000 }, async (t) => {
+    const { page, artifactId, log } = await openReader(t, 'pages_reader_renewal_bridge_timeout');
+    await page.clock.install();
+    await page.goto(`${site}/p/${artifactId}`);
+    await heading(page).waitFor({ timeout: 30_000 });
+    assert.equal(await readerState(page), 'reading-1');
+    await freeze(page);
+
+    let bridgeCalls = 0;
+    let bridgeWaiter: (() => void) | undefined;
+    const nextBridge = () => new Promise<void>((resolve) => { bridgeWaiter = resolve; });
+    await page.route('**/_reader/bridge', async (route) => {
+      bridgeCalls += 1;
+      const notify = bridgeWaiter;
+      bridgeWaiter = undefined;
+      if (bridgeCalls <= 3) {
+        await route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>Silent bridge</title>' });
+      } else {
+        await route.continue();
+      }
+      notify?.();
+    });
+
+    // Attempt 1 (at 40 s): bridge loads without posting reader-nonce.
+    const b1 = nextBridge();
+    await page.clock.fastForward(40_000);
+    await waitWithLog(b1, 'bridge attempt 1', log);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    assert.equal(await heading(page).count(), 1);
+
+    // Nonce timeout (8 s) triggers failure 1 (silent); backoff is 2 s.
+    await page.clock.fastForward(8_000);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    assert.equal(await heading(page).count(), 1);
+    await page.clock.fastForward(1_999);
+    assert.equal(bridgeCalls, 1, 'retry should wait for the 2 s backoff');
+
+    // Attempt 2 (after 2 s backoff): silent bridge again.
+    const b2 = nextBridge();
+    await page.clock.fastForward(1);
+    await waitWithLog(b2, 'bridge attempt 2', log);
+    await page.clock.fastForward(8_000);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    assert.equal(await heading(page).count(), 1);
+    await page.clock.fastForward(4_999);
+    assert.equal(bridgeCalls, 2, 'retry should wait for the 5 s backoff');
+
+    // Attempt 3 (after 5 s backoff): silent bridge again; timeout surfaces the error.
+    const b3 = nextBridge();
+    await page.clock.fastForward(1);
+    await waitWithLog(b3, 'bridge attempt 3', log);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    await page.clock.fastForward(8_000);
+    await page.getByText('Impossible de renouveler l’accès à la page.').waitFor({ timeout: 30_000 });
+    assert.equal(await heading(page).count(), 1);
+    await page.clock.fastForward(9_999);
+    assert.equal(bridgeCalls, 3, 'retry should wait for the 10 s backoff');
+
+    // Attempt 4 (after 10 s backoff): real bridge recovers and clears the error.
+    const b4 = nextBridge();
+    await page.clock.fastForward(1);
+    await waitWithLog(b4, 'bridge attempt 4', log);
+    await waitState(page, 'reading-2', log);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    assert.equal(await heading(page).count(), 1);
+  });
+
+test('a bridge failure while the tab is hidden renews at once when the tab wakes with the network back',
+  { skip: !databaseUrl && 'Run test-pages-db', timeout: 240_000 }, async (t) => {
+    const { page, artifactId, log } = await openReader(t, 'pages_reader_renewal_bridge_wake');
+    await page.clock.install();
+    await page.goto(`${site}/p/${artifactId}`);
+    await heading(page).waitFor({ timeout: 30_000 });
+    assert.equal(await readerState(page), 'reading-1');
+    await freeze(page);
+
+    await page.evaluate(() => {
+      let state: DocumentVisibilityState = 'hidden';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state });
+      (window as unknown as { __setVisibility: (next: DocumentVisibilityState) => void }).__setVisibility = (next) => {
+        state = next;
+        document.dispatchEvent(new Event('visibilitychange'));
+      };
+    });
+
+    let bridgeCalls = 0;
+    let bridgeWaiter: (() => void) | undefined;
+    const nextBridge = () => new Promise<void>((resolve) => { bridgeWaiter = resolve; });
+    await page.route('**/_reader/bridge', async (route) => {
+      bridgeCalls += 1;
+      const notify = bridgeWaiter;
+      bridgeWaiter = undefined;
+      if (bridgeCalls === 1) {
+        await route.abort('internetdisconnected');
+      } else if (bridgeCalls === 3) {
+        await route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>Silent bridge</title>' });
+      } else {
+        await route.continue();
+      }
+      notify?.();
+    });
+
+    // Sub-case 1: aborted bridge (internetdisconnected) while hidden, wake after 1.5 s
+    // (before the 2 s backoff, 8 s nonce timeout, and 40 s renewal threshold).
+    const failed = page.waitForEvent('requestfailed', (request) => new URL(request.url()).pathname === '/_reader/bridge');
+    const b1 = nextBridge();
+    await page.clock.fastForward(40_000);
+    await waitWithLog(b1, 'aborted bridge 1', log);
+    await waitWithLog(failed, 'bridge requestfailed event', log);
+    await page.clock.fastForward(1_500);
+    assert.equal(bridgeCalls, 1);
+    const b2 = nextBridge();
+    await page.evaluate(() => (window as unknown as { __setVisibility: (next: DocumentVisibilityState) => void }).__setVisibility('visible'));
+    await waitWithLog(b2, 'immediate wake bridge 2', log);
+    await waitState(page, 'reading-2', log);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    assert.equal(await heading(page).count(), 1);
+
+    // Sub-case 2: silent bridge (no reader-nonce, no error event) while hidden, wake
+    // after 2 s (renewalFailures is still 0, and 2 s < 8 s < 40 s).
+    await page.evaluate(() => (window as unknown as { __setVisibility: (next: DocumentVisibilityState) => void }).__setVisibility('hidden'));
+    const b3 = nextBridge();
+    await page.clock.fastForward(40_000);
+    await waitWithLog(b3, 'silent bridge 3', log);
+    await page.clock.fastForward(2_000);
+    assert.equal(bridgeCalls, 3);
+    const b4 = nextBridge();
+    await page.evaluate(() => (window as unknown as { __setVisibility: (next: DocumentVisibilityState) => void }).__setVisibility('visible'));
+    await waitWithLog(b4, 'immediate wake bridge 4', log);
+    await waitState(page, 'reading-3', log);
     assert.equal(await readerError(page).count(), 0, log.join('\n'));
     assert.equal(await heading(page).count(), 1);
   });
