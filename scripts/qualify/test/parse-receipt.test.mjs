@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { findUncappedContainers, validatePinnedRef } from '../docker-ops.mjs';
+import {
+  buildAssertCapsArgs,
+  buildTrivyDockerArgs,
+  findUncappedContainers,
+  renderRestorePinsCompose,
+  validatePinnedRef,
+} from '../docker-ops.mjs';
 import {
   parseBackupTimestamp,
   parseS5cmdListing,
@@ -11,7 +17,15 @@ import {
   computeDigestSetId,
   parseReceipt,
 } from '../parse-receipt.mjs';
-import { summarizeTrivyReport } from '../write-verdict.mjs';
+import {
+  evaluateExistingVerdict,
+  verifyProvenanceAnnotation,
+} from '../resolve-receipt.mjs';
+import {
+  planVerdictTags,
+  pushVerdictOci,
+  summarizeTrivyReport,
+} from '../write-verdict.mjs';
 
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
@@ -269,4 +283,258 @@ test('docker-ops validates pinned GHCR refs and flags uncapped containers', () =
     { Name: '/no-pids', HostConfig: { Memory: 1024, MemorySwap: 1024, PidsLimit: 0 } },
   ]);
   assert.deepEqual(uncapped.map((r) => r.name), ['/no-mem', '/swap-mismatch', '/no-pids']);
+
+  const trivyArgs = buildTrivyDockerArgs({
+    pinnedRef: `ghcr.io/rhanka/sentropic-api@${DIGEST_API}`,
+    ignoreFile: '/work/host/.trivyignore',
+    memory: '2g',
+    pidsLimit: '512',
+  });
+  assert.ok(trivyArgs.includes('--ignorefile'));
+  assert.ok(trivyArgs.includes('/work/.trivyignore'));
+  assert.ok(trivyArgs.includes('--memory'));
+  assert.ok(trivyArgs.includes('--memory-swap'));
+  assert.ok(trivyArgs.includes('--pids-limit'));
+
+  assert.deepEqual(buildAssertCapsArgs('sentropic-test-ci-restore'), [
+    'ps',
+    '-q',
+    '--filter',
+    'label=com.docker.compose.project=sentropic-test-ci-restore',
+  ]);
+  assert.throws(() => buildAssertCapsArgs('bad project name!'), /Invalid compose project/);
+
+  const pinsYaml = renderRestorePinsCompose({
+    apiPinned: `ghcr.io/rhanka/sentropic-api@${DIGEST_API}`,
+    apiToolPinned: `ghcr.io/rhanka/sentropic-ci-toolbox@${DIGEST_TOOL}`,
+  });
+  assert.match(pinsYaml, new RegExp(`api:\\n\\s+image: ghcr\\.io/rhanka/sentropic-ci-toolbox@${DIGEST_TOOL}\\n\\s+pull_policy: never`));
+  assert.match(pinsYaml, new RegExp(`api-sut:\\n\\s+image: ghcr\\.io/rhanka/sentropic-api@${DIGEST_API}\\n\\s+pull_policy: never`));
+  assert.match(pinsYaml, new RegExp(`auth-idp:\\n\\s+image: ghcr\\.io/rhanka/sentropic-api@${DIGEST_API}\\n\\s+pull_policy: never`));
+  assert.throws(() => renderRestorePinsCompose({
+    apiPinned: 'ghcr.io/rhanka/sentropic-api:latest',
+    apiToolPinned: `ghcr.io/rhanka/sentropic-ci-toolbox@${DIGEST_TOOL}`,
+  }));
+});
+
+test('verifyProvenanceAnnotation requires revision annotation to be present and equal', () => {
+  assert.doesNotThrow(() => verifyProvenanceAnnotation(
+    'rhanka/sentropic-api',
+    'abc',
+    { 'org.opencontainers.image.revision': SHA_A },
+    SHA_A,
+  ));
+  assert.throws(
+    () => verifyProvenanceAnnotation('rhanka/sentropic-api', 'abc', {}, SHA_A),
+    /Missing provenance revision annotation/,
+  );
+  assert.throws(
+    () => verifyProvenanceAnnotation(
+      'rhanka/sentropic-api',
+      'abc',
+      { 'org.opencontainers.image.revision': SHA_B },
+      SHA_A,
+    ),
+    /mismatch/,
+  );
+});
+
+test('evaluateExistingVerdict skips only PASS, allows retry on FAIL, and throws on corrupt verdict', async () => {
+  function mockRegistry(tags) {
+    return async (url) => {
+      const s = String(url);
+      if (s.includes('/token?')) {
+        return new Response(JSON.stringify({ token: 'tok' }), { status: 200 });
+      }
+      const manifestMatch = /\/manifests\/([^/?]+)$/.exec(s);
+      if (manifestMatch) {
+        const entry = tags[manifestMatch[1]];
+        if (!entry) return new Response('', { status: 404 });
+        return new Response(JSON.stringify(entry.manifest), {
+          status: 200,
+          headers: { 'docker-content-digest': DIGEST_API },
+        });
+      }
+      const blobMatch = /\/blobs\/(sha256:[a-f0-9]{64})$/.exec(s);
+      if (blobMatch) {
+        for (const entry of Object.values(tags)) {
+          if (entry.layerDigest === blobMatch[1]) {
+            return new Response(JSON.stringify(entry.payload), { status: 200 });
+          }
+        }
+        return new Response('', { status: 404 });
+      }
+      return new Response('', { status: 404 });
+    };
+  }
+
+  const passDigest = `sha256:${'a'.repeat(64)}`;
+  const failDigest = `sha256:${'b'.repeat(64)}`;
+  const digestSetId = 'd'.repeat(64);
+
+  const onPass = await evaluateExistingVerdict(
+    'rhanka/sentropic-qualification',
+    digestSetId,
+    'pat',
+    mockRegistry({
+      [`qual-${digestSetId}`]: {
+        layerDigest: passDigest,
+        payload: { verdict: 'PASS' },
+        manifest: { layers: [{ digest: passDigest }] },
+      },
+    }),
+  );
+  assert.equal(onPass.skip, true);
+  assert.equal(onPass.previousVerdict, 'PASS');
+
+  const onFail = await evaluateExistingVerdict(
+    'rhanka/sentropic-qualification',
+    digestSetId,
+    'pat',
+    mockRegistry({
+      [`qual-${digestSetId}`]: {
+        layerDigest: failDigest,
+        payload: { verdict: 'FAIL' },
+        manifest: { layers: [{ digest: failDigest }] },
+      },
+    }),
+  );
+  assert.equal(onFail.skip, false);
+  assert.equal(onFail.previousVerdict, 'FAIL');
+
+  // Latest pointer FAIL overrides canonical PASS for re-run decision.
+  const latestFail = await evaluateExistingVerdict(
+    'rhanka/sentropic-qualification',
+    digestSetId,
+    'pat',
+    mockRegistry({
+      [`qual-${digestSetId}-latest`]: {
+        layerDigest: failDigest,
+        payload: { verdict: 'FAIL' },
+        manifest: { layers: [{ digest: failDigest }] },
+      },
+      [`qual-${digestSetId}`]: {
+        layerDigest: passDigest,
+        payload: { verdict: 'PASS' },
+        manifest: { layers: [{ digest: passDigest }] },
+      },
+    }),
+  );
+  assert.equal(latestFail.skip, false);
+  assert.equal(latestFail.previousVerdict, 'FAIL');
+
+  await assert.rejects(
+    () => evaluateExistingVerdict(
+      'rhanka/sentropic-qualification',
+      digestSetId,
+      'pat',
+      mockRegistry({
+        [`qual-${digestSetId}`]: {
+          layerDigest: failDigest,
+          payload: { verdict: 'MAYBE' },
+          manifest: { layers: [{ digest: failDigest }] },
+        },
+      }),
+    ),
+    /invalid verdict/,
+  );
+});
+
+test('planVerdictTags and pushVerdictOci enforce immutable attempt and canonical tags', async () => {
+  const digestSetId = 'c'.repeat(64);
+  const failVerdict = {
+    schema: 1,
+    verdict: 'FAIL',
+    sentropicSha: SHA_A,
+    digestSetId,
+  };
+  const passVerdict = {
+    schema: 1,
+    verdict: 'PASS',
+    sentropicSha: SHA_A,
+    digestSetId,
+  };
+
+  assert.deepEqual(planVerdictTags({ verdict: failVerdict, runId: '10', runAttempt: '1' }), {
+    attemptTag: `qual-${digestSetId}-r10-a1`,
+    immutableCanonicalTags: [],
+    latestPointerTags: [`qual-${digestSetId}-latest`, `sha-${SHA_A}-latest`],
+  });
+  assert.deepEqual(planVerdictTags({ verdict: passVerdict, runId: '10', runAttempt: '2' }), {
+    attemptTag: `qual-${digestSetId}-r10-a2`,
+    immutableCanonicalTags: [`qual-${digestSetId}`, `sha-${SHA_A}`],
+    latestPointerTags: [`qual-${digestSetId}-latest`, `sha-${SHA_A}-latest`],
+  });
+
+  const store = new Map();
+  const makeFetch = () => async (url, init = {}) => {
+    const s = String(url);
+    const method = init.method || 'GET';
+    if (s.includes('/token?')) {
+      return new Response(JSON.stringify({ token: 'tok' }), { status: 200 });
+    }
+    if (s.includes('/blobs/uploads/') && method === 'POST') {
+      return new Response('', {
+        status: 202,
+        headers: { location: 'https://ghcr.io/v2/rhanka/sentropic-qualification/blobs/uploads/1' },
+      });
+    }
+    if (s.includes('/blobs/uploads/1') && method === 'PUT') {
+      return new Response('', { status: 201 });
+    }
+    if (s.includes('/blobs/sha256:') && method === 'HEAD') {
+      return new Response('', { status: 200 });
+    }
+    const manifestMatch = /\/manifests\/([^/?]+)$/.exec(s);
+    if (manifestMatch) {
+      const tag = manifestMatch[1];
+      if (method === 'HEAD') {
+        return new Response('', { status: store.has(tag) ? 200 : 404 });
+      }
+      if (method === 'PUT') {
+        store.set(tag, JSON.parse(Buffer.from(init.body).toString('utf8')));
+        return new Response('', { status: 201 });
+      }
+    }
+    return new Response('', { status: 404 });
+  };
+
+  // Run 1: FAIL creates attempt + latest pointers, NOT canonical tag.
+  const r1 = await pushVerdictOci({ verdict: failVerdict, actor: 'a', pat: 'p', runId: '10', runAttempt: '1', fetchImpl: makeFetch() });
+  assert.equal(r1.pushed.length, 3);
+  assert.equal(store.has(`qual-${digestSetId}`), false);
+  assert.equal(store.get(`qual-${digestSetId}-latest`).annotations['org.sentropic.qualification.verdict'], 'FAIL');
+
+  // Re-using the exact same attempt tag is refused.
+  await assert.rejects(
+    () => pushVerdictOci({ verdict: failVerdict, actor: 'a', pat: 'p', runId: '10', runAttempt: '1', fetchImpl: makeFetch() }),
+    /Refusing to overwrite immutable verdict tag/,
+  );
+
+  // Run 2: PASS creates attempt + canonical PASS + updates latest pointers.
+  const r2 = await pushVerdictOci({ verdict: passVerdict, actor: 'a', pat: 'p', runId: '11', runAttempt: '1', fetchImpl: makeFetch() });
+  assert.equal(r2.pushed.length, 5);
+  assert.equal(store.get(`qual-${digestSetId}`).annotations['org.sentropic.qualification.verdict'], 'PASS');
+
+  // Run 3: Another PASS preserves existing immutable canonical PASS tag.
+  const r3 = await pushVerdictOci({ verdict: passVerdict, actor: 'a', pat: 'p', runId: '12', runAttempt: '1', fetchImpl: makeFetch() });
+  assert.deepEqual(
+    r3.preserved.sort(),
+    [
+      `ghcr.io/rhanka/sentropic-qualification:qual-${digestSetId}`,
+      `ghcr.io/rhanka/sentropic-qualification:sha-${SHA_A}`,
+    ].sort(),
+  );
+
+  // Run 4: Later FAIL updates *-latest pointers while preserving canonical PASS tag.
+  await pushVerdictOci({ verdict: failVerdict, actor: 'a', pat: 'p', runId: '13', runAttempt: '1', fetchImpl: makeFetch() });
+  assert.equal(store.get(`qual-${digestSetId}`).annotations['org.sentropic.qualification.verdict'], 'PASS');
+  assert.equal(store.get(`qual-${digestSetId}-latest`).annotations['org.sentropic.qualification.verdict'], 'FAIL');
+});
+
+test('selectLatestBackup reports unmatched s5cmd output sample for format diagnostics', () => {
+  assert.throws(
+    () => selectLatestBackup([], { rawListing: 'KEY SIZE\nweird-format-line' }),
+    /unmatched s5cmd output sample: KEY SIZE \| weird-format-line/,
+  );
 });

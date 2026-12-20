@@ -58,9 +58,16 @@ export function parseS5cmdListing(output) {
  * Pick the newest valid backup object and enforce non-zero size and freshness SLA.
  */
 export function selectLatestBackup(entries, options = {}) {
-  const { nowMs = Date.now(), maxAgeHours = DEFAULT_MAX_AGE_HOURS } = options;
+  const { nowMs = Date.now(), maxAgeHours = DEFAULT_MAX_AGE_HOURS, rawListing = '' } = options;
   if (!Array.isArray(entries) || entries.length === 0) {
-    throw new Error('No matching backup objects found');
+    const sample = String(rawListing)
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(' | ');
+    const detail = sample ? ` (unmatched s5cmd output sample: ${sample})` : '';
+    throw new Error(`No matching backup objects found${detail}`);
   }
   if (!Number.isFinite(maxAgeHours) || maxAgeHours <= 0) {
     throw new Error(`Invalid maxAgeHours: ${String(maxAgeHours)}`);
@@ -152,7 +159,7 @@ function cli(argv) {
   const bucket = process.env.QUALIFY_BACKUP_S3_BUCKET;
   const prefix = normalizePrefix(process.env.QUALIFY_BACKUP_S3_PREFIX || 'app/');
   const listing = runS5cmd(['ls', `s3://${bucket}/${prefix}*`], process.env);
-  const selected = selectLatestBackup(parseS5cmdListing(listing), { maxAgeHours });
+  const selected = selectLatestBackup(parseS5cmdListing(listing), { maxAgeHours, rawListing: listing });
 
   if (outFile) {
     const absOut = resolve(outFile);

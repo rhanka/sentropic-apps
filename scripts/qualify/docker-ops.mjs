@@ -46,10 +46,40 @@ function pullImage(ref) {
   execFileSync('docker', ['pull', '--quiet', ref], { stdio: 'inherit' });
 }
 
+export function buildTrivyDockerArgs({ pinnedRef, ignoreFile, memory, pidsLimit }) {
+  validatePinnedRef(pinnedRef);
+  const dockerArgs = [
+    'run', '--rm',
+    '--memory', memory,
+    '--memory-swap', memory,
+    '--pids-limit', pidsLimit,
+    '-v', '/var/run/docker.sock:/var/run/docker.sock',
+  ];
+  if (ignoreFile) {
+    dockerArgs.push('-v', `${ignoreFile}:/work/.trivyignore:ro`);
+  }
+  dockerArgs.push(
+    TRIVY_IMAGE,
+    'image',
+    '--severity', 'HIGH,CRITICAL',
+    '--exit-code', '1',
+    '--format', 'json',
+    '--quiet',
+  );
+  if (ignoreFile) {
+    dockerArgs.push('--ignorefile', '/work/.trivyignore');
+  }
+  dockerArgs.push(pinnedRef);
+  return dockerArgs;
+}
+
 function scanImages(args) {
   const resolved = JSON.parse(readFileSync(args.resolved, 'utf8'));
   const outDir = resolve(args['out-dir'] || '.security');
   const ignoreFile = args['ignore-file'] ? resolve(args['ignore-file']) : null;
+  if (ignoreFile && !existsSync(ignoreFile)) {
+    throw new Error(`Trivy ignore file not found: ${ignoreFile}`);
+  }
   const memory = process.env.TEST_TOOL_MEMORY || '2g';
   const pidsLimit = process.env.TEST_PIDS_LIMIT || '512';
   mkdirSync(outDir, { recursive: true });
@@ -60,28 +90,12 @@ function scanImages(args) {
     if (!entry?.pinned) continue;
     pullImage(entry.pinned);
 
-    const dockerArgs = [
-      'run', '--rm',
-      '--memory', memory,
-      '--memory-swap', memory,
-      '--pids-limit', pidsLimit,
-      '-v', '/var/run/docker.sock:/var/run/docker.sock',
-    ];
-    if (ignoreFile && existsSync(ignoreFile)) {
-      dockerArgs.push('-v', `${ignoreFile}:/work/.trivyignore:ro`);
-    }
-    dockerArgs.push(
-      TRIVY_IMAGE,
-      'image',
-      '--severity', 'HIGH,CRITICAL',
-      '--exit-code', '1',
-      '--format', 'json',
-      '--quiet',
-    );
-    if (ignoreFile && existsSync(ignoreFile)) {
-      dockerArgs.push('--ignorefile', '/work/.trivyignore');
-    }
-    dockerArgs.push(entry.pinned);
+    const dockerArgs = buildTrivyDockerArgs({
+      pinnedRef: entry.pinned,
+      ignoreFile,
+      memory,
+      pidsLimit,
+    });
 
     let report = '';
     let exitCode = 0;
@@ -115,6 +129,10 @@ function pullAndTagRestore(args) {
   if (!resolved.images?.api?.pinned) {
     throw new Error('resolved.json is missing images.api.pinned');
   }
+  const requireApiTool = args['require-api-tool'] === 'true';
+  if (requireApiTool && !resolved.images?.apiTool?.pinned) {
+    throw new Error('resolved.json is missing images.apiTool.pinned (required for restore verification)');
+  }
   pullImage(resolved.images.api.pinned);
   if (args['api-tag']) {
     execFileSync('docker', ['tag', resolved.images.api.pinned, args['api-tag']], { stdio: 'inherit' });
@@ -141,8 +159,20 @@ export function findUncappedContainers(inspectRows) {
   return uncapped;
 }
 
-function assertCaps() {
-  const ids = execFileSync('docker', ['ps', '-q'], { encoding: 'utf8' })
+export function buildAssertCapsArgs(project) {
+  const args = ['ps', '-q'];
+  if (project) {
+    if (!/^[a-z0-9][a-z0-9_.-]*$/i.test(project)) {
+      throw new Error(`Invalid compose project name for assert-caps: ${project}`);
+    }
+    args.push('--filter', `label=com.docker.compose.project=${project}`);
+  }
+  return args;
+}
+
+function assertCaps(args) {
+  const project = args.project || '';
+  const ids = execFileSync('docker', buildAssertCapsArgs(project), { encoding: 'utf8' })
     .split(/\r?\n/)
     .filter(Boolean);
   if (ids.length === 0) return;
@@ -151,7 +181,43 @@ function assertCaps() {
   if (uncapped.length > 0) {
     throw new Error(`Running containers missing hard resource caps: ${JSON.stringify(uncapped)}`);
   }
-  process.stdout.write(`Verified hard memory, memory-swap, and pids-limit caps on ${ids.length} container(s)\n`);
+  const scope = project ? ` in project ${project}` : '';
+  process.stdout.write(`Verified hard memory, memory-swap, and pids-limit caps on ${ids.length} container(s)${scope}\n`);
+}
+
+export function renderRestorePinsCompose({ apiPinned, apiToolPinned }) {
+  validatePinnedRef(apiPinned);
+  validatePinnedRef(apiToolPinned);
+  return [
+    '# Generated from resolved.json; pins restore services to exact scanned @sha256 digests.',
+    'services:',
+    '  api:',
+    `    image: ${apiToolPinned}`,
+    '    pull_policy: never',
+    '  api-sut:',
+    `    image: ${apiPinned}`,
+    '    pull_policy: never',
+    '  auth-idp:',
+    `    image: ${apiPinned}`,
+    '    pull_policy: never',
+    '',
+  ].join('\n');
+}
+
+function writeRestorePins(args) {
+  if (!args.resolved || !args.out) {
+    throw new Error('Usage: docker-ops.mjs write-restore-pins --resolved <file> --out <file>');
+  }
+  const resolved = JSON.parse(readFileSync(args.resolved, 'utf8'));
+  const apiPinned = resolved.images?.api?.pinned;
+  const apiToolPinned = resolved.images?.apiTool?.pinned;
+  if (!apiPinned) {
+    throw new Error('resolved.json is missing images.api.pinned');
+  }
+  if (!apiToolPinned) {
+    throw new Error('resolved.json is missing images.apiTool.pinned (required for restore verification)');
+  }
+  writeFileSync(args.out, renderRestorePinsCompose({ apiPinned, apiToolPinned }));
 }
 
 function main(argv) {
@@ -161,13 +227,16 @@ function main(argv) {
     scanImages(args);
   } else if (command === 'pull-restore') {
     pullAndTagRestore(args);
+  } else if (command === 'write-restore-pins') {
+    writeRestorePins(args);
   } else if (command === 'assert-caps') {
-    assertCaps();
+    assertCaps(args);
   } else {
     process.stderr.write(
       'Usage: docker-ops.mjs scan --resolved <file> [--out-dir <dir>] [--ignore-file <file>]\n'
-      + '       docker-ops.mjs pull-restore --resolved <file> [--api-tag <ref>] [--api-tool-tag <ref>]\n'
-      + '       docker-ops.mjs assert-caps\n',
+      + '       docker-ops.mjs pull-restore --resolved <file> [--require-api-tool true] [--api-tag <ref>] [--api-tool-tag <ref>]\n'
+      + '       docker-ops.mjs write-restore-pins --resolved <file> --out <file>\n'
+      + '       docker-ops.mjs assert-caps [--project <compose-project>]\n',
     );
     process.exit(2);
   }

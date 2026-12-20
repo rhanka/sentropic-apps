@@ -57,10 +57,10 @@ function sha256Digest(buffer) {
   return `sha256:${createHash('sha256').update(buffer).digest('hex')}`;
 }
 
-async function getPushToken(repository, actor, pat) {
+async function getPushToken(repository, actor, pat, fetchImpl = fetch) {
   const scope = `repository:${repository}:pull,push`;
   const url = `${GHCR_HOST}/token?service=ghcr.io&scope=${encodeURIComponent(scope)}`;
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     headers: {
       Authorization: `Basic ${Buffer.from(`${actor}:${pat}`).toString('base64')}`,
     },
@@ -72,15 +72,15 @@ async function getPushToken(repository, actor, pat) {
   return body.token;
 }
 
-async function uploadBlob(repository, token, bytes) {
+async function uploadBlob(repository, token, bytes, fetchImpl = fetch) {
   const digest = sha256Digest(bytes);
-  const head = await fetch(`${GHCR_HOST}/v2/${repository}/blobs/${digest}`, {
+  const head = await fetchImpl(`${GHCR_HOST}/v2/${repository}/blobs/${digest}`, {
     method: 'HEAD',
     headers: { Authorization: `Bearer ${token}` },
   });
   if (head.status === 200) return { digest, size: bytes.length };
 
-  const init = await fetch(`${GHCR_HOST}/v2/${repository}/blobs/uploads/`, {
+  const init = await fetchImpl(`${GHCR_HOST}/v2/${repository}/blobs/uploads/`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -92,7 +92,7 @@ async function uploadBlob(repository, token, bytes) {
   const uploadUrl = new URL(location, GHCR_HOST);
   uploadUrl.searchParams.set('digest', digest);
 
-  const put = await fetch(uploadUrl, {
+  const put = await fetchImpl(uploadUrl, {
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -108,13 +108,65 @@ async function uploadBlob(repository, token, bytes) {
 }
 
 /**
- * Push qualification-verdict.json to GHCR as an immutable OCI artifact.
+ * Plan the OCI tags written for a qualification verdict.
+ * - Attempt tag (`qual-<id>-r<runId>-a<attempt>`) is strictly immutable (never overwritten).
+ * - Canonical tags (`qual-<id>`, `sha-<sha>`) are written once on PASS only (never overwritten).
+ * - Latest pointers (`qual-<id>-latest`, `sha-<sha>-latest`) always track the newest attempt.
  */
-async function pushVerdictOci({ verdict, actor, pat, repository = QUALIFICATION_REPO }) {
-  const token = await getPushToken(repository, actor, pat);
+export function planVerdictTags({ verdict, runId, runAttempt, attemptTag }) {
+  let resolvedAttemptTag = attemptTag || '';
+  if (!resolvedAttemptTag) {
+    if (!/^[1-9][0-9]*$/.test(String(runId ?? '')) || !/^[1-9][0-9]*$/.test(String(runAttempt ?? ''))) {
+      throw new Error(
+        `Valid numeric runId and runAttempt (or --attempt-tag) are required to build an immutable verdict tag (got runId=${String(runId)}, runAttempt=${String(runAttempt)})`,
+      );
+    }
+    resolvedAttemptTag = `qual-${verdict.digestSetId}-r${runId}-a${runAttempt}`;
+  } else if (!/^[a-zA-Z0-9_.-]+$/.test(resolvedAttemptTag)) {
+    throw new Error(`Invalid attemptTag: ${resolvedAttemptTag}`);
+  }
+
+  return {
+    attemptTag: resolvedAttemptTag,
+    immutableCanonicalTags: verdict.verdict === 'PASS'
+      ? [`qual-${verdict.digestSetId}`, `sha-${verdict.sentropicSha}`]
+      : [],
+    latestPointerTags: [`qual-${verdict.digestSetId}-latest`, `sha-${verdict.sentropicSha}-latest`],
+  };
+}
+
+async function manifestExists(repository, tag, token, fetchImpl = fetch) {
+  const res = await fetchImpl(`${GHCR_HOST}/v2/${repository}/manifests/${tag}`, {
+    method: 'HEAD',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.oci.image.manifest.v1+json',
+    },
+  });
+  if (res.status === 404) return false;
+  if (res.status === 200) return true;
+  throw new Error(`GHCR manifest HEAD failed for ${repository}:${tag}: HTTP ${res.status}`);
+}
+
+/**
+ * Push qualification-verdict.json to GHCR with immutable per-attempt and canonical
+ * PASS tags plus mutable *-latest pointers referencing the immutable attempt tag.
+ */
+export async function pushVerdictOci({
+  verdict,
+  actor,
+  pat,
+  repository = QUALIFICATION_REPO,
+  runId = process.env.GITHUB_RUN_ID,
+  runAttempt = process.env.GITHUB_RUN_ATTEMPT,
+  attemptTag,
+  fetchImpl = fetch,
+}) {
+  const plan = planVerdictTags({ verdict, runId, runAttempt, attemptTag });
+  const token = await getPushToken(repository, actor, pat, fetchImpl);
   const payload = Buffer.from(`${JSON.stringify(verdict, null, 2)}\n`);
-  const config = await uploadBlob(repository, token, EMPTY_CONFIG_BYTES);
-  const layer = await uploadBlob(repository, token, payload);
+  const config = await uploadBlob(repository, token, EMPTY_CONFIG_BYTES, fetchImpl);
+  const layer = await uploadBlob(repository, token, payload, fetchImpl);
 
   const manifest = {
     schemaVersion: 2,
@@ -137,13 +189,13 @@ async function pushVerdictOci({ verdict, actor, pat, repository = QUALIFICATION_
       'org.opencontainers.image.source': 'https://github.com/rhanka/sentropic-apps',
       'org.sentropic.qualification.verdict': verdict.verdict,
       'org.sentropic.qualification.digest-set-id': verdict.digestSetId,
+      'org.sentropic.qualification.attempt-tag': plan.attemptTag,
     },
   };
 
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
-  const tags = [`qual-${verdict.digestSetId}`, `sha-${verdict.sentropicSha}`];
-  for (const tag of tags) {
-    const res = await fetch(`${GHCR_HOST}/v2/${repository}/manifests/${tag}`, {
+  const putManifest = async (tag) => {
+    const res = await fetchImpl(`${GHCR_HOST}/v2/${repository}/manifests/${tag}`, {
       method: 'PUT',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -154,8 +206,37 @@ async function pushVerdictOci({ verdict, actor, pat, repository = QUALIFICATION_
     if (!res.ok) {
       throw new Error(`GHCR manifest PUT failed for ${repository}:${tag}: HTTP ${res.status}`);
     }
+  };
+
+  // 1. Immutable per-attempt tag: strictly refuse to overwrite.
+  if (await manifestExists(repository, plan.attemptTag, token, fetchImpl)) {
+    throw new Error(`Refusing to overwrite immutable verdict tag ${repository}:${plan.attemptTag}`);
   }
-  return tags.map((tag) => `ghcr.io/${repository}:${tag}`);
+  await putManifest(plan.attemptTag);
+  const pushed = [plan.attemptTag];
+  const preserved = [];
+
+  // 2. Canonical immutable PASS tags: write-once; never overwrite an existing tag.
+  for (const tag of plan.immutableCanonicalTags) {
+    if (await manifestExists(repository, tag, token, fetchImpl)) {
+      preserved.push(tag);
+      continue;
+    }
+    await putManifest(tag);
+    pushed.push(tag);
+  }
+
+  // 3. Mutable latest pointers: always reflect the newest attempt.
+  for (const tag of plan.latestPointerTags) {
+    await putManifest(tag);
+    pushed.push(tag);
+  }
+
+  return {
+    pushed: pushed.map((tag) => `ghcr.io/${repository}:${tag}`),
+    preserved: preserved.map((tag) => `ghcr.io/${repository}:${tag}`),
+    attemptTag: `ghcr.io/${repository}:${plan.attemptTag}`,
+  };
 }
 
 async function main(argv) {
@@ -198,6 +279,13 @@ async function main(argv) {
     restoreMeta = JSON.parse(readFileSync(args.restore, 'utf8'));
   }
 
+  const requireRestoreChecks = args['require-restore-checks'] === 'true';
+  const restoreChecksExecuted = restoreMeta.restoreChecksExecuted === true;
+  const restoreStatus = args['restore-status'] === 'PASS'
+    && (!requireRestoreChecks || restoreChecksExecuted)
+    ? 'PASS'
+    : 'FAIL';
+
   const verdict = buildVerdict({
     sentropicSha: resolved.source.sha,
     sentropicRunId: resolved.source.runId,
@@ -209,7 +297,7 @@ async function main(argv) {
       blockingFindings,
     },
     restore: {
-      status: args['restore-status'] === 'PASS' ? 'PASS' : 'FAIL',
+      status: restoreStatus,
       backupKey: restoreMeta.key ?? restoreMeta.backupKey ?? null,
       backupLastModified: restoreMeta.lastModifiedIso ?? restoreMeta.backupLastModified ?? null,
       backupFormat: restoreMeta.format ?? restoreMeta.backupFormat ?? null,
@@ -225,8 +313,18 @@ async function main(argv) {
     const actor = process.env.GITHUB_ACTOR || 'x-access-token';
     const pat = process.env.GHCR_TOKEN || '';
     if (!pat) throw new Error('GHCR_TOKEN is required when --push is set');
-    const pushed = await pushVerdictOci({ verdict, actor, pat });
-    process.stderr.write(`Pushed verdict tags: ${pushed.join(', ')}\n`);
+    const result = await pushVerdictOci({
+      verdict,
+      actor,
+      pat,
+      runId: args['run-id'] || process.env.GITHUB_RUN_ID,
+      runAttempt: args['run-attempt'] || process.env.GITHUB_RUN_ATTEMPT,
+      attemptTag: args['attempt-tag'],
+    });
+    process.stderr.write(`Pushed verdict tags: ${result.pushed.join(', ')}\n`);
+    if (result.preserved.length > 0) {
+      process.stderr.write(`Preserved existing immutable verdict tags: ${result.preserved.join(', ')}\n`);
+    }
   }
 
   if (verdict.verdict !== 'PASS') {

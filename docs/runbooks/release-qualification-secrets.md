@@ -21,7 +21,15 @@ Create these in `rhanka/sentropic-apps` (**Settings -> Secrets and variables -> 
 | `QUALIFY_BACKUP_S3_PREFIX` | Variable (optional) | Prefix inside the bucket. Defaults to `app/` to match `70-pgbackup-cronjob.yaml`. | Rarely changes. |
 | `QUALIFY_BACKUP_S3_REGION` | Variable (optional) | S3 region. Defaults to `fr-par`. | Rarely changes. |
 
-The built-in `GITHUB_TOKEN` (scoped to `packages: write` in the `verdict` job only) pushes `ghcr.io/rhanka/sentropic-qualification:qual-<digest_set_id>` and `:sha-<sentropic_sha>`.
+The built-in `GITHUB_TOKEN` (scoped to `packages: write` in the `verdict` job only) pushes:
+
+- Immutable per-attempt tag: `ghcr.io/rhanka/sentropic-qualification:qual-<digest_set_id>-r<run_id>-a<run_attempt>` (write-once; `write-verdict.mjs` refuses to overwrite an existing manifest).
+- Immutable canonical `PASS` tags (write-once, never overwritten, written only when `verdict === "PASS"`): `qual-<digest_set_id>` and `sha-<sentropic_sha>`.
+- Mutable latest-verdict pointer tags (updated on every run, annotated with `org.sentropic.qualification.attempt-tag`): `qual-<digest_set_id>-latest` and `sha-<sentropic_sha>-latest`.
+
+`resolve-receipt.mjs` checks `qual-<digest_set_id>-latest` (falling back to `qual-<digest_set_id>`) and skips only when the stored verdict payload is `PASS`. A `FAIL` verdict never counts as qualified and is automatically retried on the next scheduled run without `force=true`.
+
+On the `schedule` path (and on `workflow_dispatch`), a missing receipt (`no-receipt-found`) or missing `main` CI run (`no-main-run`) fails the `resolve` job explicitly (exit 1) and never writes a `PASS` verdict. Only a valid receipt that legitimately selected zero images (`no-images-selected`) skips cleanly without writing a verdict.
 
 ## Backup Source Layout (`70-pgbackup-cronjob.yaml`)
 
@@ -79,10 +87,15 @@ Attach this policy to the dedicated qualification IAM principal (replace `<bucke
 1. Keep `security-container-*` and `test-smoke-restore` active in `rhanka/sentropic` while `qualify-release.yml` runs in parallel.
 2. After **2 consecutive green runs** on **2 distinct real `rhanka/sentropic` `main` digest sets**, wire `deploy.yml` to enforce `ghcr.io/rhanka/sentropic-qualification:qual-<digest_set_id>` (`verdict === "PASS"` and exact image digest equality) and retire the duplicate jobs from `rhanka/sentropic`.
 
+## Security Tradeoffs & Accepted Risks
+
+- **Trivy Docker socket mount (`MINOR 2`):** `scripts/qualify/docker-ops.mjs` currently mounts `/var/run/docker.sock` into the pinned `aquasec/trivy` container to scan locally pulled digest-pinned images. This is standard CI practice but widens blast radius if a Trivy parser CVE were triggered by a malicious layer. Follow-up hardening: evaluate Trivy `--image-src remote` or a read-only Docker socket proxy once GHCR auth inside the remote scanner container is validated.
+- **Trivy vulnerability-register parity:** `scan-containers` sparse-checks `.security/vulnerability-register.yaml` at the exact receipt SHA and converts only `status: accepted|accepted_temporary` entries with valid unexpired `review_due >= today (UTC)` into `.security/.trivyignore` via `scripts/qualify/build-trivyignore.mjs` (strict YAML subset parser, zero external YAML library, fails closed on unknown structure). Expired entries are not ignored.
+- **`s5cmd ls` listing contract:** `fetch-latest-backup.mjs` parses the tabular `s5cmd ls` layout produced by `peakcom/s5cmd:v2.2.2`. If an unmatched non-empty listing occurs, it fails closed and includes a sample of the unmatched lines for diagnostics. A live MinIO + `s5cmd` fixture test is tracked as follow-up work.
+
 ## Open Questions
 
-1. **`sentropic-ci-toolbox` in `CHAIN_DELIVERY`:** `rhanka/sentropic`'s `scripts/ci/release-receipt.mjs` records `sentropic-api` and `sentropic-ui`, not `sentropic-ci-toolbox` (tagged `tool-<sha256>` in `sentropic`'s `Makefile`, with a sibling `-manifest` image). Today `qualify-release.yml` accepts an optional `api_tool_tag` dispatch input; before cutover, `sentropic` should publish/record the toolbox tag in `release-receipt.json` (and clarify whether `sentropic-e2e` stays excluded from release qualification).
-2. **Dump format mismatch (`.sql.gz` vs `.dump`):** `70-pgbackup-cronjob.yaml` writes gzipped plain SQL (`pg_dump | gzip -9`), while `sentropic`'s `restore-api-sut` runs `pg_restore` against `data/backup/prod-*.dump`. `qualify-release.yml` restores `.sql.gz` directly via `gzip -dc | psql` before invoking `verify-api-sut-restart` and `test-api-smoke-restore` (when `apiTool` is resolved). Decide whether to standardize `70-pgbackup-cronjob.yaml` on `-Fc` or keep `.sql.gz` + `psql`.
-3. **Trivy policy parity:** `sentropic`'s `test-%-security-container` target runs an unpinned `aquasec/trivy` without container caps and applies `.security/vulnerability-register.yaml` via shell parsers. `qualify-release.yml` runs pinned `aquasec/trivy@sha256:2e6c00d711ab4ae41d8a30c2c1fd3bd3b62704c177bb120f95012e939edfb3df` with hard `--memory`/`--memory-swap`/`--pids-limit` caps and fails on any `HIGH`/`CRITICAL` finding. Confirm whether accepted CVEs from `.security/vulnerability-register.yaml` should be mapped into a `.trivyignore` pass before cutover.
-4. **Backup encryption:** confirm whether `app/*.sql.gz` in the target bucket is encrypted at rest only (bucket SSE) or also client-side encrypted (requiring an extra read-only decryption secret).
-5. **Durable receipt transport:** `resolve-receipt.mjs` checks `ghcr.io/rhanka/sentropic-release-receipt:release-receipt-<sha>` first and falls back to the 7-day GitHub Actions artifact; confirm when `rhanka/sentropic` will start pushing that OCI tag.
+1. **`sentropic-ci-toolbox` in `CHAIN_DELIVERY`:** `rhanka/sentropic`'s `scripts/ci/release-receipt.mjs` records `sentropic-api` and `sentropic-ui`, not `sentropic-ci-toolbox` (tagged `tool-<sha256>` in `sentropic`'s `Makefile`, with a sibling `-manifest` image). Today `qualify-release.yml` accepts an optional `api_tool_tag` dispatch input and **fails closed** in `smoke-restore` (and `verdict`) whenever `images.apiTool.pinned` is unresolved — it never records `restore=PASS` on a notice. Before cutover, `sentropic` must publish/record the toolbox tag in `release-receipt.json` (and clarify whether `sentropic-e2e` stays excluded from release qualification).
+2. **Dump format mismatch (`.sql.gz` vs `.dump`):** `70-pgbackup-cronjob.yaml` writes gzipped plain SQL (`pg_dump | gzip -9`), while `sentropic`'s `restore-api-sut` runs `pg_restore` against `data/backup/prod-*.dump`. `qualify-release.yml` restores `.sql.gz` directly via `gzip -dc | psql` before booting `api-sut` from the exact scanned digest (`pull_policy: never`, `--no-build`) and invoking `verify-api-sut-restart` and `test-api-smoke-restore`. Decide whether to standardize `70-pgbackup-cronjob.yaml` on `-Fc` or keep `.sql.gz` + `psql`.
+3. **Backup encryption:** confirm whether `app/*.sql.gz` in the target bucket is encrypted at rest only (bucket SSE) or also client-side encrypted (requiring an extra read-only decryption secret).
+4. **Durable receipt transport:** `resolve-receipt.mjs` checks `ghcr.io/rhanka/sentropic-release-receipt:release-receipt-<sha>` first and falls back to the 7-day GitHub Actions artifact; confirm when `rhanka/sentropic` will start pushing that OCI tag.

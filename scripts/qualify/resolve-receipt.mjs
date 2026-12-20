@@ -36,13 +36,13 @@ function parseArgs(argv) {
   return args;
 }
 
-async function getGhcrToken(repository, pat) {
+async function getGhcrToken(repository, pat, fetchImpl = fetch) {
   const scope = `repository:${repository}:pull`;
   const url = `${GHCR_HOST}/token?service=ghcr.io&scope=${encodeURIComponent(scope)}`;
   const headers = pat
     ? { Authorization: `Basic ${Buffer.from(`x-access-token:${pat}`).toString('base64')}` }
     : {};
-  const res = await fetch(url, { headers });
+  const res = await fetchImpl(url, { headers });
   if (!res.ok) {
     throw new Error(`GHCR token request failed for ${repository}: HTTP ${res.status}`);
   }
@@ -50,10 +50,10 @@ async function getGhcrToken(repository, pat) {
   return body.token;
 }
 
-async function fetchManifest(repository, ref, pat) {
-  const token = await getGhcrToken(repository, pat);
+async function fetchManifest(repository, ref, pat, fetchImpl = fetch) {
+  const token = await getGhcrToken(repository, pat, fetchImpl);
   const url = `${GHCR_HOST}/v2/${repository}/manifests/${ref}`;
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: MANIFEST_ACCEPT,
@@ -68,9 +68,9 @@ async function fetchManifest(repository, ref, pat) {
   return { digest, body, token };
 }
 
-async function fetchBlobJson(repository, digest, token) {
+async function fetchBlobJson(repository, digest, token, fetchImpl = fetch) {
   const url = `${GHCR_HOST}/v2/${repository}/blobs/${digest}`;
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
@@ -153,8 +153,22 @@ async function fetchReceipt({ sha, runId, pat }) {
   return JSON.parse(text);
 }
 
-async function resolveImageDigest(repository, tag, expectedSha, pat) {
-  const manifest = await fetchManifest(repository, tag, pat);
+export function verifyProvenanceAnnotation(repository, tag, annotations, expectedSha) {
+  const rev = annotations?.['org.opencontainers.image.revision'];
+  if (!rev) {
+    throw new Error(
+      `Missing provenance revision annotation (org.opencontainers.image.revision) for ghcr.io/${repository}:${tag} (expected ${expectedSha})`,
+    );
+  }
+  if (rev !== expectedSha) {
+    throw new Error(
+      `Provenance revision mismatch for ghcr.io/${repository}:${tag}: annotation=${rev}, expected=${expectedSha}`,
+    );
+  }
+}
+
+export async function resolveImageDigest(repository, tag, expectedSha, pat, fetchImpl = fetch) {
+  const manifest = await fetchManifest(repository, tag, pat, fetchImpl);
   if (!manifest) {
     throw new Error(`Image manifest not found: ghcr.io/${repository}:${tag}`);
   }
@@ -162,19 +176,51 @@ async function resolveImageDigest(repository, tag, expectedSha, pat) {
     throw new Error(`Registry did not return a valid sha256 digest for ghcr.io/${repository}:${tag}`);
   }
 
-  const annotations = manifest.body?.annotations ?? {};
-  const rev = annotations['org.opencontainers.image.revision'];
-  if (rev && rev !== expectedSha) {
-    throw new Error(
-      `Provenance revision mismatch for ghcr.io/${repository}:${tag}: annotation=${rev}, expected=${expectedSha}`,
-    );
-  }
+  verifyProvenanceAnnotation(repository, tag, manifest.body?.annotations, expectedSha);
 
   return {
     ref: `ghcr.io/${repository}:${tag}`,
     digest: manifest.digest,
     pinned: `ghcr.io/${repository}@${manifest.digest}`,
   };
+}
+
+/**
+ * Inspect an existing qualification verdict manifest and return whether to skip.
+ * Only verdict === "PASS" counts as already qualified; FAIL must allow re-run without force.
+ * Throws if an existing manifest has a missing or unrecognized verdict payload.
+ */
+export async function evaluateExistingVerdict(repository, digestSetId, pat, fetchImpl = fetch) {
+  const latestRef = `qual-${digestSetId}-latest`;
+  const canonicalRef = `qual-${digestSetId}`;
+  let existing = await fetchManifest(repository, latestRef, pat, fetchImpl);
+  let checkedRef = latestRef;
+  if (!existing) {
+    existing = await fetchManifest(repository, canonicalRef, pat, fetchImpl);
+    checkedRef = canonicalRef;
+  }
+  if (!existing) {
+    return { skip: false, previousVerdict: null, checkedRef: null };
+  }
+
+  let verdictValue = null;
+  const layer = existing.body?.layers?.[0];
+  if (SHA256_DIGEST.test(layer?.digest ?? '')) {
+    const payload = await fetchBlobJson(repository, layer.digest, existing.token, fetchImpl);
+    verdictValue = payload?.verdict ?? null;
+  } else {
+    verdictValue = existing.body?.annotations?.['org.sentropic.qualification.verdict'] ?? null;
+  }
+
+  if (verdictValue === 'PASS') {
+    return { skip: true, previousVerdict: 'PASS', checkedRef };
+  }
+  if (verdictValue === 'FAIL') {
+    return { skip: false, previousVerdict: 'FAIL', checkedRef };
+  }
+  throw new Error(
+    `Existing qualification tag ghcr.io/${repository}:${checkedRef} has invalid verdict: ${String(verdictValue)}`,
+  );
 }
 
 async function main(argv) {
@@ -207,16 +253,16 @@ async function main(argv) {
     const data = await res.json();
     const latest = (data.workflow_runs ?? []).find((run) => run.path === '.github/workflows/ci.yml');
     if (!latest) {
-      process.stdout.write(`${JSON.stringify({ skip: true, reason: 'no-main-run' }, null, 2)}\n`);
-      return;
+      throw new Error('no-main-run: no completed ci.yml workflow run found on rhanka/sentropic main');
     }
     targetSha = latest.head_sha;
   }
 
   const rawReceipt = await fetchReceipt({ sha: targetSha, runId: requestedRunId, pat });
   if (!rawReceipt) {
-    process.stdout.write(`${JSON.stringify({ skip: true, reason: 'no-receipt-found' }, null, 2)}\n`);
-    return;
+    throw new Error(
+      `no-receipt-found: missing release receipt for sentropic commit ${targetSha || '(unknown)'} (run_id=${requestedRunId || 'none'})`,
+    );
   }
 
   const parsed = parseReceipt(rawReceipt, { expectedSha: requestedSha || undefined });
@@ -261,14 +307,16 @@ async function main(argv) {
     ui: resolvedImages.ui?.digest ?? null,
   });
 
+  let previousVerdict = null;
   if (!force) {
-    const existing = await fetchManifest(QUALIFICATION_REPO, `qual-${digestSetId}`, pat);
-    if (existing) {
+    const check = await evaluateExistingVerdict(QUALIFICATION_REPO, digestSetId, pat);
+    if (check.skip) {
       process.stdout.write(
-        `${JSON.stringify({ skip: true, reason: 'already-qualified', digestSetId, source: parsed.source }, null, 2)}\n`,
+        `${JSON.stringify({ skip: true, reason: 'already-qualified', digestSetId, verdictRef: check.checkedRef, source: parsed.source }, null, 2)}\n`,
       );
       return;
     }
+    previousVerdict = check.previousVerdict;
   }
 
   const result = {
@@ -276,6 +324,7 @@ async function main(argv) {
     qualify: true,
     qualifyApi: parsed.qualifyApi,
     qualifyUi: parsed.qualifyUi,
+    previousVerdict,
     source: parsed.source,
     qualification: parsed.qualification,
     digestSetId,

@@ -16,7 +16,7 @@ on:
         required: false
         type: string
       force:
-        description: Re-run qualification even if digest_set_id already carries a verdict tag
+        description: Re-run qualification even if digest_set_id already carries a PASS verdict tag
         required: false
         type: boolean
         default: false
@@ -79,6 +79,8 @@ jobs:
           if [[ "$INPUT_FORCE" == 'true' ]]; then
             args+=(--force true)
           fi
+          # Fails non-zero on missing receipt (no-receipt-found / no-main-run) so the
+          # schedule path never reports green without a verified release receipt.
           node scripts/qualify/resolve-receipt.mjs "${args[@]}" > resolve-stdout.json
           skip=$(jq -r '.skip' resolve-stdout.json)
           if [[ "$skip" == 'true' ]]; then
@@ -116,10 +118,27 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rhanka/sentropic
+          ref: ${{ needs.resolve.outputs.sentropic_sha }}
+          token: ${{ secrets.SENTROPIC_READ_PAT }}
+          path: .sentropic
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.security/
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: qualify-resolved
           path: .
+      - name: Build Trivy ignore list from vulnerability register at receipt sha
+        run: |
+          set -euo pipefail
+          node scripts/qualify/build-trivyignore.mjs \
+            --register .sentropic/.security/vulnerability-register.yaml \
+            --out .security/.trivyignore > .security/trivyignore-summary.json
+          jq -r '{today, total, accepted, expired, skippedStatus, skippedNoId, skippedInvalidDate}' .security/trivyignore-summary.json
       - name: Authenticate to GHCR and scan selected images sequentially
         env:
           SENTROPIC_READ_PAT: ${{ secrets.SENTROPIC_READ_PAT }}
@@ -130,7 +149,10 @@ jobs:
           export DOCKER_CONFIG
           trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
           printf '%s' "$SENTROPIC_READ_PAT" | docker login ghcr.io --username x-access-token --password-stdin
-          node scripts/qualify/docker-ops.mjs scan --resolved resolved.json --out-dir .security
+          node scripts/qualify/docker-ops.mjs scan \
+            --resolved resolved.json \
+            --out-dir .security \
+            --ignore-file .security/.trivyignore
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -156,24 +178,29 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rhanka/sentropic
+          ref: ${{ needs.resolve.outputs.sentropic_sha }}
+          token: ${{ secrets.SENTROPIC_READ_PAT }}
+          path: .sentropic
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Makefile
+            /docker-compose.yml
+            /docker-compose.test.yml
+            /docker-compose.ci-provider.yml
+            /docker-compose.ci.yml
+            /scripts/ci/
+            /scripts/security/
+            /.security/
+            /e2e/fixtures/
+            /tools/scw-tem-mock/
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: qualify-resolved
           path: .
-      - name: Sparse checkout rhanka/sentropic at receipt sha
-        env:
-          SENTROPIC_READ_PAT: ${{ secrets.SENTROPIC_READ_PAT }}
-          SENTROPIC_SHA: ${{ needs.resolve.outputs.sentropic_sha }}
-        run: |
-          set -euo pipefail
-          mkdir -p .sentropic
-          git -C .sentropic init
-          git -C .sentropic remote add origin https://github.com/rhanka/sentropic.git
-          git -C .sentropic sparse-checkout init --cone
-          git -C .sentropic sparse-checkout set scripts/ci scripts/security .security
-          git -C .sentropic -c http.extraHeader="Authorization: Basic $(printf 'x-access-token:%s' "$SENTROPIC_READ_PAT" | base64 -w0)" \
-            fetch --depth 1 origin "$SENTROPIC_SHA"
-          git -C .sentropic checkout --detach FETCH_HEAD
       - name: Fetch latest legacy app-db backup via capped s5cmd container
         env:
           QUALIFY_BACKUP_S3_ENDPOINT: ${{ vars.QUALIFY_BACKUP_S3_ENDPOINT || secrets.QUALIFY_BACKUP_S3_ENDPOINT }}
@@ -189,7 +216,7 @@ jobs:
             --max-age-hours "$QUALIFY_MAX_BACKUP_AGE_HOURS" \
             --out .sentropic/data/backup/prod-latest.sql.gz > restore-meta.json
           jq -r '{key, format, size, lastModifiedIso, ageHours}' restore-meta.json
-      - name: Pull api image by digest and boot capped restore SUT
+      - name: Pull api and toolbox images by digest and run capped restore verification
         env:
           SENTROPIC_READ_PAT: ${{ secrets.SENTROPIC_READ_PAT }}
         run: |
@@ -200,46 +227,79 @@ jobs:
           trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
           printf '%s' "$SENTROPIC_READ_PAT" | docker login ghcr.io --username x-access-token --password-stdin
 
-          api_pinned=$(jq -r '.images.api.pinned' resolved.json)
-          node scripts/qualify/docker-ops.mjs pull-restore --resolved resolved.json
+          api_pinned=$(jq -r '.images.api.pinned // empty' resolved.json)
+          api_tool_pinned=$(jq -r '.images.apiTool.pinned // empty' resolved.json)
+          if [[ -z "$api_pinned" ]]; then
+            echo '::error::images.api.pinned is missing from resolved.json; cannot run smoke-restore' >&2
+            exit 1
+          fi
+          if [[ -z "$api_tool_pinned" ]]; then
+            echo '::error::images.apiTool.pinned (sentropic-ci-toolbox) is not resolved; restore verification legs are mandatory and cannot PASS without it' >&2
+            exit 1
+          fi
+          node scripts/qualify/docker-ops.mjs pull-restore --resolved resolved.json --require-api-tool true
+          node scripts/qualify/docker-ops.mjs write-restore-pins --resolved resolved.json --out restore-pins.yml
 
           limits="$PWD/scripts/qualify/compose.limits.yml"
+          pins="$PWD/restore-pins.yml"
           cd .sentropic
+          export REGISTRY=ghcr.io/rhanka
           export API_IMAGE_REF="$api_pinned"
+          export API_TOOL_IMAGE_REF="$api_tool_pinned"
+          export API_TOOL_IMAGE_NAME=sentropic-ci-toolbox
+          export API_TOOL_VERSION=pinned
+          export API_TOOL_DEPS_VERSION=pinned
+          export API_VERSION=pinned
+          export UI_VERSION=pinned
+          export E2E_VERSION=pinned
           export ENV=test-ci-restore
-          compose_files=(-f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f "$limits")
+          compose_files=(-f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f "$limits" -f "$pins")
 
-          docker compose "${compose_files[@]}" -p "sentropic-$ENV" up -d --wait postgres
-          node ../scripts/qualify/docker-ops.mjs assert-caps
+          docker compose "${compose_files[@]}" -p "sentropic-$ENV" up --no-build -d --wait postgres maildev provider-fixture
+          docker compose "${compose_files[@]}" -p "sentropic-$ENV" build scw-tem-mock
+          docker compose "${compose_files[@]}" -p "sentropic-$ENV" up --no-build -d --wait scw-tem-mock
+          node ../scripts/qualify/docker-ops.mjs assert-caps --project "sentropic-$ENV"
 
           # Legacy 70-pgbackup-cronjob.yaml writes plain gzipped SQL (s3://<bucket>/app/<YYYYMMDDTHHMMSSZ>.sql.gz).
           gzip -dc data/backup/prod-latest.sql.gz \
             | docker compose "${compose_files[@]}" -p "sentropic-$ENV" exec -T postgres psql -v ON_ERROR_STOP=1 -U app -d app
 
-          # Reuse sentropic restore verification targets when api-tool image is available.
+          # Boot api-sut from the exact scanned digest with no build fallback, then run restart + smoke checks.
+          docker compose "${compose_files[@]}" -p "sentropic-$ENV" up --no-build -d --wait api-sut
+          node ../scripts/qualify/docker-ops.mjs assert-caps --project "sentropic-$ENV"
+
           # Override CI_COMPOSE directly because sentropic passes explicit -f flags (which ignore COMPOSE_FILE).
-          if jq -e '.images.apiTool.pinned != null' ../resolved.json >/dev/null; then
-            ci_compose="docker compose -f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f $limits -p sentropic-$ENV"
-            make verify-api-sut-restart test-api-smoke-restore CI_COMPOSE="$ci_compose" ENV=test-ci-restore
-            node ../scripts/qualify/docker-ops.mjs assert-caps
-          else
-            echo '::notice::sentropic-ci-toolbox image not resolved; checkpoint/restart/smoke targets require apiTool image (see docs/runbooks/release-qualification-secrets.md)'
-          fi
+          ci_compose="docker compose -f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f $limits -f $pins -p sentropic-$ENV"
+          make verify-api-sut-restart test-api-smoke-restore CI_COMPOSE="$ci_compose" ENV=test-ci-restore
+          node ../scripts/qualify/docker-ops.mjs assert-caps --project "sentropic-$ENV"
+
+          jq '. + {restoreChecksExecuted: true}' ../restore-meta.json > ../restore-meta.tmp.json
+          mv ../restore-meta.tmp.json ../restore-meta.json
       - name: Show restore SUT logs on failure
         if: failure()
         run: |
           if [[ -d .sentropic ]]; then
             limits="$PWD/scripts/qualify/compose.limits.yml"
-            ci_compose="docker compose -f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f $limits -p sentropic-test-ci-restore"
-            make -C .sentropic logs-api-ci CI_COMPOSE="$ci_compose" ENV=test-ci-restore || true
+            pins="$PWD/restore-pins.yml"
+            if [[ -f "$pins" ]]; then
+              export REGISTRY=ghcr.io/rhanka
+              export API_TOOL_VERSION=pinned API_TOOL_DEPS_VERSION=pinned API_VERSION=pinned UI_VERSION=pinned E2E_VERSION=pinned
+              ci_compose="docker compose -f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f $limits -f $pins -p sentropic-test-ci-restore"
+              make -C .sentropic logs-api-ci CI_COMPOSE="$ci_compose" ENV=test-ci-restore || true
+            fi
           fi
       - name: Tear down restore SUT and shred backup dump
         if: always()
         run: |
           if [[ -d .sentropic ]]; then
             limits="$PWD/scripts/qualify/compose.limits.yml"
-            ci_compose="docker compose -f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f $limits -p sentropic-test-ci-restore"
-            make -C .sentropic down-api-ci CI_COMPOSE="$ci_compose" ENV=test-ci-restore || true
+            pins="$PWD/restore-pins.yml"
+            if [[ -f "$pins" ]]; then
+              export REGISTRY=ghcr.io/rhanka
+              export API_TOOL_VERSION=pinned API_TOOL_DEPS_VERSION=pinned API_VERSION=pinned UI_VERSION=pinned E2E_VERSION=pinned
+              ci_compose="docker compose -f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f $limits -f $pins -p sentropic-test-ci-restore"
+              make -C .sentropic down-api-ci CI_COMPOSE="$ci_compose" ENV=test-ci-restore || true
+            fi
             if [[ -f .sentropic/data/backup/prod-latest.sql.gz ]]; then
               shred -u .sentropic/data/backup/prod-latest.sql.gz || rm -f .sentropic/data/backup/prod-latest.sql.gz
             fi
@@ -290,7 +350,13 @@ jobs:
             scan_status=PASS
           fi
           restore_status=FAIL
-          if [[ "$QUALIFY_API" != 'true' || "$RESTORE_RESULT" == 'success' ]]; then
+          require_restore_checks=false
+          if [[ "$QUALIFY_API" == 'true' ]]; then
+            require_restore_checks=true
+            if [[ "$RESTORE_RESULT" == 'success' ]]; then
+              restore_status=PASS
+            fi
+          else
             restore_status=PASS
           fi
           node scripts/qualify/write-verdict.mjs \
@@ -299,6 +365,9 @@ jobs:
             --scan-status "$scan_status" \
             --restore restore-meta.json \
             --restore-status "$restore_status" \
+            --require-restore-checks "$require_restore_checks" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --out qualification-verdict.json \
             --push true
           {

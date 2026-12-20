@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -125,5 +126,161 @@ test('compose.limits.yml sets mem_limit, equal memswap_limit, and pids_limit on 
     assert.ok(typeof config.mem_limit === 'string' && config.mem_limit.length > 0, `${name}: missing mem_limit`);
     assert.equal(config.memswap_limit, config.mem_limit, `${name}: memswap_limit must equal mem_limit`);
     assert.ok(Number.isInteger(config.pids_limit) && config.pids_limit > 0, `${name}: missing positive pids_limit`);
+  }
+});
+
+function parseSparseCheckoutPatterns(job) {
+  const step = (job.steps ?? []).find((s) => s.with?.repository === 'rhanka/sentropic');
+  assert.ok(step, 'job must checkout rhanka/sentropic via actions/checkout');
+  assert.equal(step.with?.['persist-credentials'], false, 'sentropic checkout must set persist-credentials: false');
+  assert.equal(step.with?.['sparse-checkout-cone-mode'], false, 'sentropic checkout must use --no-cone mode');
+  const raw = String(step.with?.['sparse-checkout'] ?? '');
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+}
+
+function isCoveredBySparseCheckout(relPath, patterns) {
+  const normalized = relPath.replace(/^\.\//, '').replace(/^\/+/, '');
+  return patterns.some((pattern) => {
+    const clean = pattern.replace(/^\/+/, '');
+    if (clean.endsWith('/')) {
+      return normalized === clean.slice(0, -1) || normalized.startsWith(clean);
+    }
+    return normalized === clean;
+  });
+}
+
+function extractRestoreReferencedPaths(job) {
+  const refs = new Set();
+  for (const step of job.steps ?? []) {
+    if (typeof step.run !== 'string') continue;
+    const text = step.run;
+    for (const match of text.matchAll(/-f\s+(docker-compose[^\s"';)]*\.ya?ml)/g)) {
+      refs.add(match[1]);
+    }
+    if (/\bmake\b/.test(text)) {
+      refs.add('Makefile');
+    }
+    for (const match of text.matchAll(/\.sentropic\/([^\s"';)|]+)/g)) {
+      const p = match[1];
+      // Runtime backup dump directory is created inside the job, not checked out from git.
+      if (p === 'data/backup' || p.startsWith('data/backup/')) continue;
+      refs.add(p);
+    }
+  }
+  return [...refs].sort();
+}
+
+test('smoke-restore and scan-containers sparse checkouts cover every referenced path (verified against real sentropic origin/main when mounted)', () => {
+  const wf = parse(readFileSync(qualifyWorkflowPath, 'utf8'));
+  const restorePatterns = parseSparseCheckoutPatterns(wf.jobs['smoke-restore']);
+  const restoreRefs = extractRestoreReferencedPaths(wf.jobs['smoke-restore']);
+
+  assert.ok(restoreRefs.includes('Makefile'), 'expected Makefile in smoke-restore references');
+  assert.ok(restoreRefs.includes('docker-compose.yml'), 'expected docker-compose.yml in smoke-restore references');
+  assert.ok(restoreRefs.includes('docker-compose.ci.yml'), 'expected docker-compose.ci.yml in smoke-restore references');
+
+  for (const ref of restoreRefs) {
+    assert.equal(
+      isCoveredBySparseCheckout(ref, restorePatterns),
+      true,
+      `smoke-restore references "${ref}" which is missing from sparse-checkout patterns: ${JSON.stringify(restorePatterns)}`,
+    );
+  }
+
+  const scanPatterns = parseSparseCheckoutPatterns(wf.jobs['scan-containers']);
+  const scanScript = collectRunBlocks(wf.jobs['scan-containers']).join('\n');
+  const registerMatch = /\.sentropic\/([^\s"';)]+vulnerability-register\.yaml)/.exec(scanScript);
+  assert.ok(registerMatch, 'scan-containers must read vulnerability-register.yaml from .sentropic');
+  assert.equal(
+    isCoveredBySparseCheckout(registerMatch[1], scanPatterns),
+    true,
+    `scan-containers references "${registerMatch[1]}" which is missing from sparse-checkout`,
+  );
+
+  const sentropicDir = process.env.SENTROPIC_TREE_DIR || '/home/antoinefa/src/sentropic';
+  if (!existsSync(join(sentropicDir, '.git'))) {
+    return;
+  }
+
+  const treeFiles = new Set(
+    execFileSync('git', ['-C', sentropicDir, 'ls-tree', '-r', '--name-only', 'origin/main'], {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    })
+      .split(/\r?\n/)
+      .filter(Boolean),
+  );
+
+  assert.ok(treeFiles.has(registerMatch[1]), `missing in sentropic origin/main: ${registerMatch[1]}`);
+  for (const ref of restoreRefs) {
+    assert.ok(treeFiles.has(ref), `smoke-restore reference missing in sentropic origin/main: ${ref}`);
+  }
+
+  // Also parse the real compose files to verify every bind mount and build context for
+  // services actually started/run by smoke-restore is covered by sparse-checkout.
+  const restoreServices = new Set(['postgres', 'maildev', 'provider-fixture', 'scw-tem-mock', 'api', 'api-sut']);
+  const composePaths = restoreRefs.filter((ref) => /^docker-compose.*\.ya?ml$/.test(ref));
+  for (const composeRel of composePaths) {
+    const doc = parse(execFileSync('git', ['-C', sentropicDir, 'show', `origin/main:${composeRel}`], {
+      encoding: 'utf8',
+    }));
+    for (const [svcName, svc] of Object.entries(doc?.services ?? {})) {
+      if (!restoreServices.has(svcName)) continue;
+      if (svcName === 'scw-tem-mock' && typeof svc?.build === 'string') {
+        const ctx = svc.build.replace(/^\.\//, '').replace(/\/+$/, '');
+        assert.equal(
+          isCoveredBySparseCheckout(`${ctx}/Dockerfile`, restorePatterns),
+          true,
+          `${composeRel}:${svcName} build context "${ctx}" not covered by sparse-checkout`,
+        );
+        assert.ok(treeFiles.has(`${ctx}/Dockerfile`), `${ctx}/Dockerfile missing in sentropic origin/main`);
+      }
+      for (const vol of svc?.volumes ?? []) {
+        if (typeof vol !== 'string') continue;
+        const source = vol.split(':')[0];
+        if (!source.startsWith('./') || source.startsWith('./.tmp/')) continue;
+        const rel = source.slice(2);
+        assert.equal(
+          isCoveredBySparseCheckout(rel, restorePatterns),
+          true,
+          `${composeRel}:${svcName} bind-mount "${rel}" not covered by sparse-checkout`,
+        );
+        assert.ok(treeFiles.has(rel), `${composeRel}:${svcName} bind-mount "${rel}" missing in sentropic origin/main`);
+      }
+    }
+  }
+});
+
+test('smoke-restore pins api, api-sut, and auth-idp to exact scanned digests with no build fallback', () => {
+  const wf = parse(readFileSync(qualifyWorkflowPath, 'utf8'));
+  const restoreScript = collectRunBlocks(wf.jobs['smoke-restore']).join('\n');
+  assert.match(restoreScript, /write-restore-pins --resolved resolved\.json --out restore-pins\.yml/);
+  assert.match(restoreScript, /pins="\$PWD\/restore-pins\.yml"/);
+  assert.match(restoreScript, /export API_IMAGE_REF="\$api_pinned"/);
+  assert.match(restoreScript, /export API_TOOL_IMAGE_REF="\$api_tool_pinned"/);
+  assert.match(restoreScript, /--require-api-tool true/);
+  assert.match(restoreScript, /up --no-build -d --wait api-sut/);
+  assert.match(restoreScript, /assert-caps --project "sentropic-\$ENV"/);
+  assert.doesNotMatch(restoreScript, /::notice::.*not resolved/);
+  assert.match(restoreScript, /restoreChecksExecuted: true/);
+
+  const verdictScript = collectRunBlocks(wf.jobs.verdict).join('\n');
+  assert.match(verdictScript, /--require-restore-checks "\$require_restore_checks"/);
+  assert.match(verdictScript, /--run-id "\$GITHUB_RUN_ID"/);
+  assert.match(verdictScript, /--run-attempt "\$GITHUB_RUN_ATTEMPT"/);
+
+  const scanScript = collectRunBlocks(wf.jobs['scan-containers']).join('\n');
+  assert.match(scanScript, /build-trivyignore\.mjs/);
+  assert.match(scanScript, /--ignore-file \.security\/\.trivyignore/);
+});
+
+test('qualify-release.yml never passes SENTROPIC_READ_PAT in git argv', () => {
+  const wf = parse(readFileSync(qualifyWorkflowPath, 'utf8'));
+  for (const script of collectRunBlocks(wf.jobs)) {
+    assert.doesNotMatch(script, /http\.extraHeader/i, 'must not embed credentials in git -c http.extraHeader');
+    assert.doesNotMatch(script, /git\b[^\n]*SENTROPIC_READ_PAT/, 'must not reference SENTROPIC_READ_PAT in a git command');
   }
 });
