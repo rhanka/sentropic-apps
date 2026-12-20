@@ -1,0 +1,317 @@
+name: Legacy release qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      sentropic_sha:
+        description: 40-hex commit SHA on rhanka/sentropic main
+        required: true
+        type: string
+      run_id:
+        description: Optional rhanka/sentropic Actions run ID for 7-day receipt artifact fallback
+        required: false
+        type: string
+      api_tool_tag:
+        description: Optional ghcr.io/rhanka/sentropic-ci-toolbox tag (tool-<sha256>)
+        required: false
+        type: string
+      force:
+        description: Re-run qualification even if digest_set_id already carries a verdict tag
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: qualify-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NODE_IMAGE: node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00
+  QUALIFY_MAX_BACKUP_AGE_HOURS: '36'
+  TEST_TOOL_MEMORY: 2g
+  TEST_NODE_MEMORY: 2g
+  TEST_PIDS_LIMIT: '512'
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      qualify: ${{ steps.resolve.outputs.qualify }}
+      qualify_api: ${{ steps.resolve.outputs.qualify_api }}
+      sentropic_sha: ${{ steps.resolve.outputs.sentropic_sha }}
+      digest_set_id: ${{ steps.resolve.outputs.digest_set_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Resolve release receipt and immutable GHCR digests
+        id: resolve
+        env:
+          SENTROPIC_READ_PAT: ${{ secrets.SENTROPIC_READ_PAT }}
+          INPUT_SHA: ${{ inputs.sentropic_sha }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_API_TOOL_TAG: ${{ inputs.api_tool_tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          args=(--out resolved.json)
+          if [[ -n "$INPUT_SHA" ]]; then
+            [[ "$INPUT_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo 'Invalid sentropic_sha.' >&2; exit 1; }
+            args+=(--sha "$INPUT_SHA")
+          fi
+          if [[ -n "$INPUT_RUN_ID" ]]; then
+            [[ "$INPUT_RUN_ID" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid run_id.' >&2; exit 1; }
+            args+=(--run-id "$INPUT_RUN_ID")
+          fi
+          if [[ -n "$INPUT_API_TOOL_TAG" ]]; then
+            args+=(--api-tool-tag "$INPUT_API_TOOL_TAG")
+          fi
+          if [[ "$INPUT_FORCE" == 'true' ]]; then
+            args+=(--force true)
+          fi
+          node scripts/qualify/resolve-receipt.mjs "${args[@]}" > resolve-stdout.json
+          skip=$(jq -r '.skip' resolve-stdout.json)
+          if [[ "$skip" == 'true' ]]; then
+            reason=$(jq -r '.reason' resolve-stdout.json)
+            echo "Skipping qualification: $reason"
+            {
+              echo 'qualify=false'
+              echo 'qualify_api=false'
+              echo 'sentropic_sha='
+              echo 'digest_set_id='
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo 'qualify=true'
+            echo "qualify_api=$(jq -r '.qualifyApi' resolved.json)"
+            echo "sentropic_sha=$(jq -r '.source.sha' resolved.json)"
+            echo "digest_set_id=$(jq -r '.digestSetId' resolved.json)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.resolve.outputs.qualify == 'true'
+        with:
+          name: qualify-resolved
+          path: resolved.json
+          if-no-files-found: error
+          retention-days: 7
+
+  scan-containers:
+    needs: resolve
+    if: needs.resolve.outputs.qualify == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: qualify-resolved
+          path: .
+      - name: Authenticate to GHCR and scan selected images sequentially
+        env:
+          SENTROPIC_READ_PAT: ${{ secrets.SENTROPIC_READ_PAT }}
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          mkdir -p "$DOCKER_CONFIG"
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$SENTROPIC_READ_PAT" | docker login ghcr.io --username x-access-token --password-stdin
+          node scripts/qualify/docker-ops.mjs scan --resolved resolved.json --out-dir .security
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: qualify-scan-results
+          include-hidden-files: true
+          path: .security/container-*.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  smoke-restore:
+    needs: resolve
+    if: needs.resolve.outputs.qualify_api == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      API_TEST_CI: '1'
+      API_TEST_SUT: '1'
+      API_PORT: '9491'
+      UI_PORT: '5691'
+      MAILDEV_UI_PORT: '1591'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: qualify-resolved
+          path: .
+      - name: Sparse checkout rhanka/sentropic at receipt sha
+        env:
+          SENTROPIC_READ_PAT: ${{ secrets.SENTROPIC_READ_PAT }}
+          SENTROPIC_SHA: ${{ needs.resolve.outputs.sentropic_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p .sentropic
+          git -C .sentropic init
+          git -C .sentropic remote add origin https://github.com/rhanka/sentropic.git
+          git -C .sentropic sparse-checkout init --cone
+          git -C .sentropic sparse-checkout set scripts/ci scripts/security .security
+          git -C .sentropic -c http.extraHeader="Authorization: Basic $(printf 'x-access-token:%s' "$SENTROPIC_READ_PAT" | base64 -w0)" \
+            fetch --depth 1 origin "$SENTROPIC_SHA"
+          git -C .sentropic checkout --detach FETCH_HEAD
+      - name: Fetch latest legacy app-db backup via capped s5cmd container
+        env:
+          QUALIFY_BACKUP_S3_ENDPOINT: ${{ vars.QUALIFY_BACKUP_S3_ENDPOINT || secrets.QUALIFY_BACKUP_S3_ENDPOINT }}
+          QUALIFY_BACKUP_S3_BUCKET: ${{ vars.QUALIFY_BACKUP_S3_BUCKET || secrets.QUALIFY_BACKUP_S3_BUCKET }}
+          QUALIFY_BACKUP_S3_PREFIX: ${{ vars.QUALIFY_BACKUP_S3_PREFIX || 'app/' }}
+          QUALIFY_BACKUP_S3_REGION: ${{ vars.QUALIFY_BACKUP_S3_REGION || 'fr-par' }}
+          QUALIFY_BACKUP_S3_ACCESS_KEY_ID: ${{ secrets.QUALIFY_BACKUP_S3_ACCESS_KEY_ID }}
+          QUALIFY_BACKUP_S3_SECRET_ACCESS_KEY: ${{ secrets.QUALIFY_BACKUP_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p .sentropic/data/backup
+          node scripts/qualify/fetch-latest-backup.mjs \
+            --max-age-hours "$QUALIFY_MAX_BACKUP_AGE_HOURS" \
+            --out .sentropic/data/backup/prod-latest.sql.gz > restore-meta.json
+          jq -r '{key, format, size, lastModifiedIso, ageHours}' restore-meta.json
+      - name: Pull api image by digest and boot capped restore SUT
+        env:
+          SENTROPIC_READ_PAT: ${{ secrets.SENTROPIC_READ_PAT }}
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          mkdir -p "$DOCKER_CONFIG"
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$SENTROPIC_READ_PAT" | docker login ghcr.io --username x-access-token --password-stdin
+
+          api_pinned=$(jq -r '.images.api.pinned' resolved.json)
+          node scripts/qualify/docker-ops.mjs pull-restore --resolved resolved.json
+
+          limits="$PWD/scripts/qualify/compose.limits.yml"
+          cd .sentropic
+          export API_IMAGE_REF="$api_pinned"
+          export ENV=test-ci-restore
+          compose_files=(-f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f "$limits")
+
+          docker compose "${compose_files[@]}" -p "sentropic-$ENV" up -d --wait postgres
+          node ../scripts/qualify/docker-ops.mjs assert-caps
+
+          # Legacy 70-pgbackup-cronjob.yaml writes plain gzipped SQL (s3://<bucket>/app/<YYYYMMDDTHHMMSSZ>.sql.gz).
+          gzip -dc data/backup/prod-latest.sql.gz \
+            | docker compose "${compose_files[@]}" -p "sentropic-$ENV" exec -T postgres psql -v ON_ERROR_STOP=1 -U app -d app
+
+          # Reuse sentropic restore verification targets when api-tool image is available.
+          # Override CI_COMPOSE directly because sentropic passes explicit -f flags (which ignore COMPOSE_FILE).
+          if jq -e '.images.apiTool.pinned != null' ../resolved.json >/dev/null; then
+            ci_compose="docker compose -f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f $limits -p sentropic-$ENV"
+            make verify-api-sut-restart test-api-smoke-restore CI_COMPOSE="$ci_compose" ENV=test-ci-restore
+            node ../scripts/qualify/docker-ops.mjs assert-caps
+          else
+            echo '::notice::sentropic-ci-toolbox image not resolved; checkpoint/restart/smoke targets require apiTool image (see docs/runbooks/release-qualification-secrets.md)'
+          fi
+      - name: Show restore SUT logs on failure
+        if: failure()
+        run: |
+          if [[ -d .sentropic ]]; then
+            limits="$PWD/scripts/qualify/compose.limits.yml"
+            ci_compose="docker compose -f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f $limits -p sentropic-test-ci-restore"
+            make -C .sentropic logs-api-ci CI_COMPOSE="$ci_compose" ENV=test-ci-restore || true
+          fi
+      - name: Tear down restore SUT and shred backup dump
+        if: always()
+        run: |
+          if [[ -d .sentropic ]]; then
+            limits="$PWD/scripts/qualify/compose.limits.yml"
+            ci_compose="docker compose -f docker-compose.yml -f docker-compose.test.yml -f docker-compose.ci-provider.yml -f docker-compose.ci.yml -f $limits -p sentropic-test-ci-restore"
+            make -C .sentropic down-api-ci CI_COMPOSE="$ci_compose" ENV=test-ci-restore || true
+            if [[ -f .sentropic/data/backup/prod-latest.sql.gz ]]; then
+              shred -u .sentropic/data/backup/prod-latest.sql.gz || rm -f .sentropic/data/backup/prod-latest.sql.gz
+            fi
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: qualify-restore-meta
+          path: restore-meta.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  verdict:
+    needs: [resolve, scan-containers, smoke-restore]
+    if: always() && needs.resolve.outputs.qualify == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: qualify-resolved
+          path: .
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: qualify-scan-results
+          path: .security
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: qualify-restore-meta
+          path: .
+      - name: Write qualification verdict and publish OCI tags
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          SCAN_RESULT: ${{ needs.scan-containers.result }}
+          RESTORE_RESULT: ${{ needs.smoke-restore.result }}
+          QUALIFY_API: ${{ needs.resolve.outputs.qualify_api }}
+        run: |
+          set -euo pipefail
+          scan_status=FAIL
+          if [[ "$SCAN_RESULT" == 'success' ]]; then
+            scan_status=PASS
+          fi
+          restore_status=FAIL
+          if [[ "$QUALIFY_API" != 'true' || "$RESTORE_RESULT" == 'success' ]]; then
+            restore_status=PASS
+          fi
+          node scripts/qualify/write-verdict.mjs \
+            --resolved resolved.json \
+            --scan-dir .security \
+            --scan-status "$scan_status" \
+            --restore restore-meta.json \
+            --restore-status "$restore_status" \
+            --out qualification-verdict.json \
+            --push true
+          {
+            echo "### Legacy release qualification: $(jq -r '.verdict' qualification-verdict.json)"
+            echo "- Sentropic SHA: \`$(jq -r '.sentropicSha' qualification-verdict.json)\`"
+            echo "- Digest set ID: \`$(jq -r '.digestSetId' qualification-verdict.json)\`"
+            echo "- Scan: \`$(jq -r '.scan.status' qualification-verdict.json)\`"
+            echo "- Restore: \`$(jq -r '.restore.status' qualification-verdict.json)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: qualification-verdict
+          path: qualification-verdict.json
+          if-no-files-found: error
+          retention-days: 90

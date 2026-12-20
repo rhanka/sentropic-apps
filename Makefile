@@ -32,7 +32,7 @@ TEST_FILES = apps/$(APP)/tests/$(TEST_PATTERN).test.*
 
 include $(REPO_ROOT)/apps/remote/Makefile $(REPO_ROOT)/apps/pages/Makefile $(REPO_ROOT)/apps/lms/Makefile
 
-.PHONY: build typecheck test lint lint-repo down-volumes check-env
+.PHONY: build typecheck test lint lint-repo lint-workflows test-qualify down-volumes check-env
 build: build-remote build-pages build-lms
 typecheck: typecheck-remote typecheck-pages typecheck-lms
 test: test-remote test-pages test-lms
@@ -46,6 +46,12 @@ lint-repo: MOUNT_MODE := ,readonly
 lint-repo: check-env
 	@message=$$(git -C "$(REPO_ROOT)" log -1 --format=%B) && \
 	printf '%s\n' "$$message" | $(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node tools/lint-repo.mjs'
+
+test-qualify: MOUNT_MODE := ,readonly
+test-qualify: check-env
+	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --test scripts/qualify/test/*.test.mjs'
+
+lint-workflows: test-qualify
 
 .PHONY: $(PACKAGE_TARGETS) $(TEST_TARGETS) $(MANIFEST_TARGETS)
 $(PACKAGE_TARGETS): check-env

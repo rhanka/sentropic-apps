@@ -1,0 +1,52 @@
+# Mandatory container resource caps injected into rhanka/sentropic Compose runs.
+# Matches sentropic-apps fleet policy: memswap_limit equals mem_limit so no
+# container can swap past its cap.
+services:
+  postgres:
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
+  api:
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
+  api-sut:
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
+  auth-idp:
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
+  maildev:
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 256
+  scw-tem-mock:
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 256
+  minio:
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 512
+  minio-init:
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 256
+  provider-fixture:
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 256
+  ci-provider-marker:
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 128
+  ui:
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
+  e2e:
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
