@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -11,6 +12,8 @@ import { promisify } from 'node:util';
 import type { LaunchOptions } from 'playwright-core';
 
 const exec = promisify(execFile);
+const browserPackages = ['chromium-headless-shell=149.0.7827.53-r0', 'font-dejavu=2.37-r6'] as const;
+const staleLockWithoutPidMs = 10_000;
 
 // Transient Alpine CDN failures (`TypeError: fetch failed`) flake the single
 // browser download that every Chromium test depends on. Retry the package
@@ -51,28 +54,106 @@ async function downloadPackage(url: string, directory: string, signal: AbortSign
   throw lastError instanceof Error ? lastError : new Error(`Browser package download failed for ${url}`);
 }
 
+async function isReady(path: string): Promise<boolean> {
+  return access(path).then(() => true, () => false);
+}
+
+async function isStaleLock(lockDir: string): Promise<boolean> {
+  try {
+    const pid = Number.parseInt((await readFile(join(lockDir, 'pid'), 'utf8')).trim(), 10);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (cause) {
+      return (cause as NodeJS.ErrnoException).code === 'ESRCH';
+    }
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    try {
+      return Date.now() - (await stat(lockDir)).mtimeMs > staleLockWithoutPidMs;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function installBrowserRoot(cacheDir: string, root: string, readyFile: string, signal: AbortSignal | undefined): Promise<void> {
+  const staging = await mkdtemp(join(cacheDir, 'staging-'));
+  try {
+    const packagesDir = join(staging, 'packages');
+    const stagedRoot = join(staging, 'root');
+    await mkdir(packagesDir);
+    await mkdir(stagedRoot);
+    const { stdout } = await exec('apk', [
+      '--no-cache', 'fetch', '--recursive', '--url', '--simulate',
+      ...browserPackages,
+    ], { cwd: packagesDir, signal });
+    const urls = stdout.trim().split('\n').filter((url) => !/\/(?:python3|pyc)-/.test(url));
+    const packages = [];
+    for (let start = 0; start < urls.length; start += 10) {
+      packages.push(...await Promise.all(urls.slice(start, start + 10).map((url) => downloadPackage(url, packagesDir, signal))));
+    }
+    await exec('apk', ['extract', '--no-chown', '--destination', stagedRoot, ...packages], { signal });
+    await rm(packagesDir, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+    await rename(stagedRoot, root);
+    await writeFile(readyFile, 'ok\n');
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+}
+
+async function ensureBrowserRoot(signal: AbortSignal | undefined): Promise<string> {
+  const cacheKey = createHash('sha256').update(browserPackages.join('\n')).digest('hex').slice(0, 12);
+  const uid = process.getuid?.() ?? 'user';
+  const cacheDir = join(tmpdir(), `pages-browser-${uid}-${cacheKey}`);
+  const root = join(cacheDir, 'root');
+  const readyFile = join(cacheDir, '.ready');
+  const lockDir = join(cacheDir, '.lock');
+
+  if (await isReady(readyFile)) return root;
+  await mkdir(cacheDir, { recursive: true });
+
+  while (true) {
+    if (signal?.aborted) throw signal.reason ?? new Error('Browser setup aborted');
+    if (await isReady(readyFile)) return root;
+    try {
+      await mkdir(lockDir);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
+      if (await isStaleLock(lockDir)) {
+        await rm(lockDir, { recursive: true, force: true });
+        continue;
+      }
+      await delay(200, undefined, { signal }).catch(() => {});
+      continue;
+    }
+    try {
+      await writeFile(join(lockDir, 'pid'), `${process.pid}\n`);
+      if (!await isReady(readyFile)) {
+        await installBrowserRoot(cacheDir, root, readyFile, signal);
+      }
+      return root;
+    } finally {
+      await rm(lockDir, { recursive: true, force: true });
+    }
+  }
+}
+
 export async function browserOptions(t: TestContext): Promise<LaunchOptions> {
   if (process.env.PAGES_TEST_CHROMIUM) return { executablePath: process.env.PAGES_TEST_CHROMIUM };
   if (process.platform !== 'linux' || !await access('/etc/alpine-release').then(() => true, () => false)) return {};
 
-  // The Wave 0 runner is an unprivileged Alpine container. Verify and unpack
-  // its native browser in a private test directory, without changing the image.
-  const directory = await mkdtemp(join(tmpdir(), 'pages-browser-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const root = join(directory, 'root');
-  await mkdir(root);
-  const { stdout } = await exec('apk', [
-    '--no-cache', 'fetch', '--recursive', '--url', '--simulate',
-    'chromium-headless-shell=149.0.7827.53-r0', 'font-dejavu=2.37-r6',
-  ], { cwd: directory, signal: t.signal });
-  const urls = stdout.trim().split('\n').filter((url) => !/\/(?:python3|pyc)-/.test(url));
-  const packages = [];
-  for (let start = 0; start < urls.length; start += 10) {
-    packages.push(...await Promise.all(urls.slice(start, start + 10).map((url) => downloadPackage(url, directory, t.signal))));
-  }
-  await exec('apk', ['extract', '--no-chown', '--destination', root, ...packages], { signal: t.signal });
-  const fonts = join(directory, 'fonts.conf');
-  await writeFile(fonts, `<?xml version="1.0"?><fontconfig><dir>${root}/usr/share/fonts</dir><cachedir>${directory}/font-cache</cachedir></fontconfig>`);
+  // The Wave 0 runner is an unprivileged Alpine container whose TMPDIR is a
+  // RAM-backed tmpfs under the container memory cap. Unpack the pinned browser
+  // once per container and share it read-only across calls and workers instead
+  // of keeping a separate ~880 MiB copy (plus .apk archives) per launch.
+  const root = await ensureBrowserRoot(t.signal);
+  const fontDir = await mkdtemp(join(tmpdir(), 'pages-font-cache-'));
+  t.after(() => rm(fontDir, { recursive: true, force: true }));
+  const fonts = join(fontDir, 'fonts.conf');
+  await writeFile(fonts, `<?xml version="1.0"?><fontconfig><dir>${root}/usr/share/fonts</dir><cachedir>${fontDir}/cache</cachedir></fontconfig>`);
   return {
     executablePath: join(root, 'usr/lib/chromium/chromium-headless-shell'),
     env: {
