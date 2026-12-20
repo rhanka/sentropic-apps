@@ -30,5 +30,5 @@ test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env
 	@cd "$(REPO_ROOT)" && docker build -f apps/pages/Dockerfile -t pages-ci .
-	@cd "$(REPO_ROOT)" && bash apps/pages/tests/fixtures/v0/smoke-image.sh pages-ci
+	@cd "$(REPO_ROOT)" && TEST_TOOL_MEMORY="$(TEST_TOOL_MEMORY)" TEST_NODE_MEMORY="$(TEST_NODE_MEMORY)" TEST_PIDS_LIMIT="$(TEST_PIDS_LIMIT)" bash apps/pages/tests/fixtures/v0/smoke-image.sh pages-ci
 endif

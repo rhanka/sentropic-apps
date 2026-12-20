@@ -3,4 +3,4 @@ jobs:
   render:
     runs-on: ubuntu-24.04
     steps:
-      - run: docker run --rm node:22 node --version
+      - run: docker run --rm --memory 1g --memory-swap 1g --pids-limit 512 node:22 node --version

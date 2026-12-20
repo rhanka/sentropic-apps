@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -103,6 +105,97 @@ for (const [fixture, expected] of [
     assert.deepEqual(violations(new URL(`${fixture}.yml`, fixtures), fixture.startsWith('missing-')), [expected]);
   });
 }
+
+function evaluateCiPathFilter(ciYamlPath: URL, changedPaths: string[]): Record<string, boolean> {
+  const workflow = parse(readFileSync(ciYamlPath, 'utf8'));
+  const step = workflow.jobs?.changes?.steps?.find((entry: { id?: string }) => entry.id === 'paths');
+  assert.ok(typeof step?.run === 'string', 'ci.yml must define changes.steps[id=paths].run');
+
+  const cases = [...step.run.matchAll(/case\s+"\$path"\s+in\s*([\s\S]*?)\s*esac/g)];
+  assert.ok(cases.length >= 2, 'ci.yml path filter must contain case blocks');
+
+  const flags: Record<string, boolean> = {
+    wave0: false,
+    remote: false,
+    pages: false,
+    lms: false,
+    sentropic_legacy: false,
+    pages_image: false,
+  };
+  const globToRegex = (glob: string) =>
+    new RegExp('^' + glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.') + '$');
+
+  for (const path of changedPaths) {
+    for (const block of cases) {
+      for (const arm of block[1].matchAll(/^\s*([^)\n]+)\)\s*([^;\n]+?)\s*;;/gm)) {
+        const patterns = arm[1].split('|').map((pattern: string) => globToRegex(pattern.trim()));
+        if (patterns.some((regex: RegExp) => regex.test(path))) {
+          for (const assignment of arm[2].matchAll(/(\w+)=(true|false)/g)) {
+            flags[assignment[1]] = assignment[2] === 'true';
+          }
+          break;
+        }
+      }
+    }
+  }
+  return flags;
+}
+
+test('ci.yml path filter triggers sentropic-legacy on root Makefile changes', () => {
+  const ci = new URL('ci.yml', workflows);
+  const makefileFlags = evaluateCiPathFilter(ci, ['Makefile']);
+  assert.equal(makefileFlags.wave0, true);
+  assert.equal(makefileFlags.sentropic_legacy, true);
+  assert.equal(makefileFlags.pages_image, true);
+
+  const legacyFlags = evaluateCiPathFilter(ci, ['apps/sentropic-legacy/SENTROPIC_REF']);
+  assert.equal(legacyFlags.sentropic_legacy, true);
+  assert.equal(legacyFlags.wave0, false);
+
+  const lmsFlags = evaluateCiPathFilter(ci, ['apps/lms/README.md']);
+  assert.equal(lmsFlags.lms, true);
+  assert.equal(lmsFlags.sentropic_legacy, false);
+});
+
+test('rejects an uncapped docker run in a workflow file with file:line', (context) => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-caps-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const image = 'node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00';
+  writeFileSync(join(root, 'workflow.yml'), [
+    'on: workflow_dispatch',
+    'jobs:',
+    '  render:',
+    '    runs-on: ubuntu-24.04',
+    '    steps:',
+    `      - run: docker run --rm ${image} node --version`,
+  ].join('\n'));
+  const linter = fileURLToPath(new URL('../../../tools/lint-repo.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [linter, root], { encoding: 'utf8', input: '' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr.trim(), /^workflow\.yml:6: .*\[container-limits\]$/);
+});
+
+test('enforces container caps on composite action.yml run steps', (context) => {
+  const root = mkdtempSync(join(tmpdir(), 'action-caps-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const image = 'node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00';
+  writeFileSync(join(root, 'action.yml'), [
+    'name: Example composite action',
+    'runs:',
+    '  using: composite',
+    '  steps:',
+    '    - shell: bash',
+    `      run: docker run --rm ${image} node --version`,
+    '    - shell: bash',
+    `      run: docker run --rm --memory 1g --memory-swap 1g --pids-limit 256 ${image} node --version`,
+  ].join('\n'));
+  const linter = fileURLToPath(new URL('../../../tools/lint-repo.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [linter, root], { encoding: 'utf8', input: '' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr.trim(), /^action\.yml:6: docker run must set --memory, --memory-swap, --pids-limit \[container-limits\]$/);
+});
 
 // --- deploy.yml per-workload digest contract (Phase 1, Open Point 3) ---
 //

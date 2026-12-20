@@ -48,6 +48,9 @@ jobs:
               case "$path" in
                 apps/pages/*|.github/workflows/ci.yml|Makefile|.dockerignore) pages_image=true ;;
               esac
+              case "$path" in
+                Makefile) sentropic_legacy=true ;;
+              esac
             done < "$paths"
           else
             # The previous revision can be absent on new branches or force pushes.

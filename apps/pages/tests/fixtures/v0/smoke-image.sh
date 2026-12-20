@@ -34,9 +34,11 @@ S3_READER_SECRET_KEY=fixture-reader
 EOF
 
 fixture=$(docker run --detach --pull never --read-only --network none --cap-drop ALL \
+  --memory "${TEST_TOOL_MEMORY:-1g}" --memory-swap "${TEST_TOOL_MEMORY:-1g}" --pids-limit "${TEST_PIDS_LIMIT:-512}" \
   --mount "type=bind,source=$PWD/apps/pages/tests/fixtures/v0,target=/app/tests/fixtures/v0,readonly" \
   --entrypoint node "$image" /app/tests/fixtures/v0/image-smoke.ts)
 app=$(docker run --detach --pull never --read-only --network "container:$fixture" \
+  --memory "${TEST_NODE_MEMORY:-2g}" --memory-swap "${TEST_NODE_MEMORY:-2g}" --pids-limit "${TEST_PIDS_LIMIT:-512}" \
   --cap-drop ALL --security-opt no-new-privileges --env-file "$fixture_env" "$image")
 
 [[ $(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$app") == true ]]
