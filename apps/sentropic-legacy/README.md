@@ -25,7 +25,7 @@ Until Phase 1 cutover completes, **`rhanka/sentropic` still owns builds, image p
 
 - Preprod overlays consume `sentropic` digests (`sentropic-api@sha256:8a0039e8...`, `sentropic-ui@sha256:bf1aa509...`).
 - Prod overlays consume `sentropic` digests (`sentropic-api@sha256:d608d5a0...`, `artifact-content` `sha256:405a2759...`, `sentropic-ui@sha256:18ad65c8...`, `postgres@sha256:266d3c25...`).
-- The `.github/workflows/deploy.yml` entry for `sentropic-legacy` is a **dry-run render + diff workflow** targeting `ghcr.io/rhanka/sentropic-api` as the primary candidate digest. It requires the GitHub Environment `sentropic-legacy-prod` with required reviewers for `prod` dispatches, and **fails closed for `prod`** until separate digest inputs exist (Phase 1 blocker; see Open Point 3).
+- The `.github/workflows/deploy.yml` entry for `sentropic-legacy` is a **dry-run render + diff workflow**. It requires the GitHub Environment `sentropic-legacy-prod` with required reviewers for `prod` dispatches. Since the per-workload digest inputs landed (Open Point 3, resolved), a dispatch promotes each workload independently: `api_digest` (Deployment/api + Deployment/auth-idp, which share the `ghcr.io/rhanka/sentropic-api` image), `ui_digest` (Deployment/ui), `artifact_content_digest` (Deployment/artifact-content) and `identity_export_digest` (the identity CronJob runner: `sentropic-idp-identity-export` in prod, `sentropic-idp-identity-sync` in preprod). Each input is a full `sha256:<64 lowercase hex>` digest or the literal `keep`, which keeps the overlay's committed pin; at least one input must differ from `keep`. The single `digest` input is **forbidden** for `sentropic-legacy` (it must be left at its `keep` default) because rewriting `ghcr.io/rhanka/sentropic-api` by image name would move api, auth-idp, artifact-content and the identity CronJob together while leaving sentropic-ui untouched.
 
 ## Adaptations From `sentropic@c97c93565e`
 
@@ -37,11 +37,13 @@ The first commit copies all 73 files verbatim. A second commit applies only poli
 
 ## Phase 1 Cutover Conditions
 
-1. Create GitHub Environment `sentropic-legacy-prod` with the owner as a required reviewer.
-2. Complete a preprod dry-run receipt via `deploy.yml` (`app: sentropic-legacy`, `env: preprod`).
-3. Run **one green preprod rollout from `sentropic-apps`** using `sentropic` digests (re-verifying the live preprod `StatefulSet/postgres` image digest still matches `sha256:f9cf3e1f...` first).
-4. **Phase 1 blocker — split `deploy.yml` digest inputs before any `prod` dry run or live apply automation:** `.github/workflows/deploy.yml` takes a single `digest` targeting `ghcr.io/rhanka/sentropic-api`, which would rewrite `artifact-content` (pinned to T3 digest `sha256:405a2759...`) and the `sentropic-idp-identity-export` CronJob in `prod`, while leaving `ui` untouched. `deploy.yml` fails closed on `app: sentropic-legacy` + `env: prod` until separate digest inputs exist for `sentropic-api`, `sentropic-ui`, `artifact-content`, and the identity-export CronJob (see Open Point 3).
+1. Create GitHub Environment `sentropic-legacy-prod` with the owner as a required reviewer (manual, repository settings).
+2. Complete a preprod dry-run receipt via `deploy.yml` (`app: sentropic-legacy`, `env: preprod`, `digest: keep`, at least one per-workload digest set).
+3. Run **one green preprod rollout from `sentropic-apps`** using `sentropic` digests (re-verifying the live preprod `StatefulSet/postgres` image digest still matches `sha256:f9cf3e1f...` first), with the owner's GO for that first rollout.
+4. ~~Phase 1 blocker — split `deploy.yml` digest inputs~~ **Resolved** (Open Point 3): `deploy.yml` now takes per-workload digest inputs for `sentropic-legacy` and renders through `apps/sentropic-legacy/deploy/render-digest-overlay.mjs`, which patches only the targeted workloads by kind/name/container and proves every other image ref stays byte-identical to the committed overlay render. The prod fail-closed guard is lifted for the per-workload path; the `sentropic-legacy-prod` Environment reviewer gate is unchanged.
 5. Once that rollout is green, `rhanka/sentropic` removes `deploy-preprod` (and follow-up `preprod-repin` / `deploy/k8s/` cleanup per handover).
+
+The remaining Phase 1 gates are the Environment creation (manual, condition 1) and the owner GO for the first preprod rollout (condition 3).
 
 ## Verification
 
@@ -50,9 +52,9 @@ DOCKER_CONTEXT=kiri make lint-repo ENV=test-legacy
 DOCKER_CONTEXT=kiri make test-sentropic-legacy-manifests ENV=test-legacy
 ```
 
-`SENTROPIC_REF` defaults to the commit recorded in [`SENTROPIC_REF`](./SENTROPIC_REF). `test-sentropic-legacy-manifests` extracts `<SENTROPIC_REF>:deploy/k8s` read-only from `SENTROPIC_REPO` (default `/home/antoinefa/src/sentropic`), renders all 5 overlays with the pinned Kustomize v5.7.1 image, and asserts render equality: the only intended diff from the pinned `rhanka/sentropic` commit is the single-line pin of `postgres:17-alpine` to the live preprod digest (`sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73`) in `preprod` and `preprod-a4`.
+`SENTROPIC_REF` defaults to the commit recorded in [`SENTROPIC_REF`](./SENTROPIC_REF). `test-sentropic-legacy-manifests` extracts `<SENTROPIC_REF>:deploy/k8s` read-only from `SENTROPIC_REPO` (default `/home/antoinefa/src/sentropic`), renders all 5 overlays with the pinned Kustomize v5.7.1 image, and asserts render equality: the only intended diff from the pinned `rhanka/sentropic` commit is the single-line pin of `postgres:17-alpine` to the live preprod digest (`sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73`) in `preprod` and `preprod-a4`. It also renders, for `preprod` and `prod`, one per-workload digest variant per input (via `render-digest-overlay.mjs`) and asserts the isolation property: changing one digest moves only the workloads that input owns and leaves every other image ref byte-identical to the committed overlay render.
 
-The target **fails (never skips)** if `SENTROPIC_REPO` is missing, if `SENTROPIC_REF` is absent from `SENTROPIC_REPO`, or if any equality test is skipped or missing (TAP witness enforces `# pass 10`, `# skipped 0`, `# fail 0`). In CI, the `sentropic-legacy` scope checks out `rhanka/sentropic` at `SENTROPIC_REF` into `.tmp/sentropic` (excluded from lint and git) and runs both `make lint-repo` and `make test-sentropic-legacy-manifests`.
+The target **fails (never skips)** if `SENTROPIC_REPO` is missing, if `SENTROPIC_REF` is absent from `SENTROPIC_REPO`, or if any equality test is skipped or missing (TAP witness enforces `# pass 22`, `# skipped 0`, `# fail 0`: 5 render checks + 5 equality checks against `rhanka/sentropic@SENTROPIC_REF` + 12 per-workload digest checks). In CI, the `sentropic-legacy` scope checks out `rhanka/sentropic` at `SENTROPIC_REF` into `.tmp/sentropic` (excluded from lint and git) and runs both `make lint-repo` and `make test-sentropic-legacy-manifests`.
 
 ### Updating the Mirror
 
@@ -60,7 +62,7 @@ To sync a newer `rhanka/sentropic` commit before Phase 1 cutover:
 
 1. Bump [`SENTROPIC_REF`](./SENTROPIC_REF) to the full 40-character lowercase commit SHA.
 2. Re-sync `deploy/k8s/` from that exact commit, re-applying only the documented adaptations above.
-3. Run `make lint-repo` and `make test-sentropic-legacy-manifests` against the updated checkout and verify `10 pass / 0 skipped`.
+3. Run `make lint-repo` and `make test-sentropic-legacy-manifests` against the updated checkout and verify `22 pass / 0 skipped`. Re-check the per-workload targeting table in `render-digest-overlay.mjs` (container names and list indices) against the new render: the script fails closed on a mismatch, and the isolation tests catch any drift.
 
 ## Open Points
 
@@ -68,7 +70,22 @@ To sync a newer `rhanka/sentropic` commit before Phase 1 cutover:
    - `overlays/preprod/patch-auth-idp-config.yaml`: `OAUTH_ACCESS_TOKEN_TTL_SEC: "3600"` is a non-secret numeric TTL read verbatim by `auth-idp`; `_TTL_SEC` was added to `secretMetadataSuffix` next to `_TTL` and `_TTL_SECONDS` (covered in `apps/remote/tests/pipeline.test.ts`).
    - `overlays/preprod/idp-identity-sync/cronjob.yaml` and `overlays/prod/idp-identity-sync/cronjob.yaml`: `SCW_TEM_SECRET_KEY: "unused-by-identity-replica-runner"` is an intentional inert placeholder required at module load by the shared API env schema in the least-privilege identity-sync runners (they do not mount `sentropic-api`). `tools/lint-repo.mjs` has an exact `(path, key, literal value)` exemption for those two files only, with a `TODO` to remove it once the upstream env check becomes lazy (negative cases covered in `apps/remote/tests/pipeline.test.ts`).
 2. **Preprod Postgres live digest check (resolved for current preprod):** Live preprod `postgres-0` runs `docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73` (multi-arch OCI index for `17.12-alpine3.24`), and `base/20-postgres.yaml` is now pinned to it so the first apply from `sentropic-apps` does not change the DB image. Re-confirm live state before cutover in case the cluster image moves.
-3. **Multi-image `deploy.yml` promotion (Phase 1 blocker — prod guard active):** Day 0 `deploy.yml` accepts one `digest` targeting `ghcr.io/rhanka/sentropic-api`. In `prod`, rewriting `ghcr.io/rhanka/sentropic-api` by image name moves `api`, `auth-idp`, `artifact-content` (which currently sits on a separate T3 digest `sha256:405a2759...`), **and** the `sentropic-idp-identity-export` CronJob off their live pins, while leaving `sentropic-ui` untouched. Both the `validate` and `render` jobs in `deploy.yml` therefore **fail closed** when `app == sentropic-legacy` and `env == prod` so no receipt can silently rewrite those pins. Separate digest inputs for `sentropic-api`, `sentropic-ui`, `artifact-content`, and the identity-export CronJob (or per-app splits in Phases 2–3) remain an explicit Phase 1 blocker before lifting the guard or adding any live apply automation.
+3. **Multi-image `deploy.yml` promotion (RESOLVED):** Day 0 `deploy.yml` accepted one `digest` targeting `ghcr.io/rhanka/sentropic-api`, which in `prod` would have moved `api`, `auth-idp`, `artifact-content` (pinned to the separate T3 digest `sha256:405a2759...`) **and** the `sentropic-idp-identity-export` CronJob off their live pins while leaving `sentropic-ui` untouched; both the `validate` and `render` jobs therefore failed closed for `app == sentropic-legacy` + `env == prod`.
+
+   The blocker is lifted by per-workload digest inputs, used only when `app == sentropic-legacy`:
+
+   | Input | Workloads | Image |
+   |---|---|---|
+   | `api_digest` | `Deployment/api` (container `api`) + `Deployment/auth-idp` (container `auth-idp`) | `ghcr.io/rhanka/sentropic-api` |
+   | `ui_digest` | `Deployment/ui` (container `ui`) | `ghcr.io/rhanka/sentropic-ui` |
+   | `artifact_content_digest` | `Deployment/artifact-content` (container `artifact-content`) | `ghcr.io/rhanka/sentropic-api` |
+   | `identity_export_digest` | `CronJob/sentropic-idp-identity-export` initContainer `export-replica` (prod) or `CronJob/sentropic-idp-identity-sync` initContainer `replica-sync` (preprod) | `ghcr.io/rhanka/sentropic-api` |
+
+   Each input is a full `sha256:<64 lowercase hex>` digest or the literal `keep` (keep the overlay's committed pin); `validate` requires strict sha256-or-`keep` on every input and at least one non-`keep`. The existing `digest` input is forbidden for `sentropic-legacy`: the agreed sentinel is the literal `keep`, and `validate` errors clearly on anything else. `remote` and `pages` are unchanged (single `digest`, per-workload inputs rejected).
+
+   Rendering runs through `apps/sentropic-legacy/deploy/render-digest-overlay.mjs`: it renders the committed overlay unchanged, then re-renders through a throwaway wrapper kustomization (under the gitignored `.tmp/`) that patches **only** the targeted workloads — strategic-merge patches keyed on container name for the Deployments, a JSON6902 `replace` by list index for the CronJob initContainer (a strategic-merge patch there would list-replace the whole initContainer list and drop the sibling postgres/s5cmd containers). The kustomize `images:` transformer is deliberately not used: it matches by image name and cannot target a single workload, since api, auth-idp, artifact-content and the CronJob share the `sentropic-api` image name. The script asserts the container list positions against the baseline render before patching by index, so a reordered list fails closed, and it proves isolation on every run: with `--assert-isolation`, any changed line that is not an image ref of a targeted workload aborts the render. `make test-sentropic-legacy-manifests` renders one variant per input for `preprod` and `prod` and asserts that every other image ref is byte-identical to the committed overlay render.
+
+   The receipt records `digests` (the four inputs) and `workloads` (each targetable workload container → its rendered `image@digest`), plus `sourceCommit` and `manifestSha256`; the prod receipt verification (jq) checks the app, environment, source commit, manifest sha, all four digest inputs and that every workload image is digest-pinned. The prod fail-closed guard is lifted only on this per-workload path; the `sentropic-legacy-prod` Environment reviewer gate is unchanged.
 4. **Shared infra & `idp-identity-sync` ownership:** Final split between `k8s` ops and `sentropic-apps` for Postgres 17, backups, `idp-sync-registrations`, and `idp-identity-sync.yml` / secret rotation workflows remains to be finalized.
 5. **Unreferenced base jobs (`36..39-*.yaml`) and `idp-sync-registrations/`:** Not listed in `base/kustomization.yaml` and not referenced by any overlay, so not copied on Day 0.
 6. **GitHub Environment `sentropic-legacy-prod`:** Must be created manually in repository settings with required reviewers before `prod` dry runs pass validation.

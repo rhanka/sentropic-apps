@@ -5,9 +5,17 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import {
+  checkIsolation,
+  planPatches,
+  validateDigestValue,
+  workloadImageMap,
+} from '../deploy/render-digest-overlay.mjs';
+
 const { parseAllDocuments } = createRequire(join(homedir(), 'repo-lint/package.json'))('yaml');
 const renderDir = process.env.SENTROPIC_LEGACY_RENDERED_MANIFESTS;
 const pinnedImage = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
+const fullDigest = /^sha256:[a-f0-9]{64}$/;
 
 const preprodPostgresFromBase = '        image: postgres:17-alpine';
 const preprodPostgresPinned =
@@ -216,5 +224,142 @@ for (const overlay of overlays) {
     } else {
       assert.deepEqual(diffs, [], `${overlay.name} must match pinned sentropic ref verbatim`);
     }
+  });
+}
+
+// --- Per-workload digest promotion (Phase 1, Open Point 3) ---
+//
+// The Makefile renders, for preprod and prod, one variant per digest input with
+// exactly that input changed and the others left at "keep", plus the workload ->
+// image map of the unchanged overlay. These tests prove the isolation property:
+// rendering with one digest changed moves ONLY the targeted workloads' image
+// refs; every other image ref in the output is byte-identical to the committed
+// overlay render.
+
+const testDigests = {
+  api: process.env.SENTROPIC_LEGACY_TEST_API_DIGEST,
+  ui: process.env.SENTROPIC_LEGACY_TEST_UI_DIGEST,
+  artifactContent: process.env.SENTROPIC_LEGACY_TEST_ARTIFACT_CONTENT_DIGEST,
+  identityExport: process.env.SENTROPIC_LEGACY_TEST_IDENTITY_EXPORT_DIGEST,
+} as const;
+
+// workload key (as recorded in the receipt) -> digest input that may move it.
+const workloadOwners: Record<string, keyof typeof testDigests> = {
+  'Deployment/api/api': 'api',
+  'Deployment/auth-idp/auth-idp': 'api',
+  'Deployment/ui/ui': 'ui',
+  'Deployment/artifact-content/artifact-content': 'artifactContent',
+  'CronJob/sentropic-idp-identity-export/export-replica': 'identityExport',
+  'CronJob/sentropic-idp-identity-sync/replica-sync': 'identityExport',
+};
+
+const digestVariants = [
+  { input: 'api', file: 'api', flag: 'api-digest' },
+  { input: 'ui', file: 'ui', flag: 'ui-digest' },
+  { input: 'artifactContent', file: 'artifact-content', flag: 'artifact-content-digest' },
+  { input: 'identityExport', file: 'identity-export', flag: 'identity-export-digest' },
+] as const;
+
+for (const overlayName of ['preprod', 'prod']) {
+  const baselinePath = join(renderDir ?? '', 'new', `${overlayName}.yaml`);
+  const workloadsPath = join(renderDir ?? '', 'digest', `${overlayName}-workloads.json`);
+  const available = Boolean(renderDir) && existsSync(baselinePath) && existsSync(workloadsPath);
+
+  test(`${overlayName} per-workload digests: input validation and sentinel handling`, {
+    skip: !renderDir && 'Run make test-sentropic-legacy-manifests to supply Kustomize output',
+  }, () => {
+    // Every digest input accepts a full lowercase sha256 or the literal "keep"
+    // (the agreed sentinel for "keep the overlay's current pin"), and rejects
+    // anything else. This is the same validation the deploy.yml validate job and
+    // the render script CLI apply.
+    for (const variant of digestVariants) {
+      assert.equal(validateDigestValue(variant.flag, 'keep'), null, `${variant.flag} must accept "keep"`);
+      const good = `sha256:${'a'.repeat(64)}`;
+      assert.equal(validateDigestValue(variant.flag, good), null, `${variant.flag} must accept a full sha256`);
+      for (const bad of [
+        '',
+        'sha256:',
+        'sha256:XYZ',
+        `sha256:${'A'.repeat(64)}`,
+        `sha256:${'a'.repeat(63)}`,
+        `sha256:${'a'.repeat(65)}`,
+        'keep ',
+        `sha256:${'g'.repeat(64)}`,
+        'latest',
+      ]) {
+        assert.ok(validateDigestValue(variant.flag, bad), `${variant.flag} must reject ${JSON.stringify(bad)}`);
+      }
+    }
+  });
+
+  for (const variant of digestVariants) {
+    test(`${overlayName} per-workload digest ${variant.input}: only the targeted workloads move`, {
+      skip: !available && 'Run make test-sentropic-legacy-manifests to supply the digest renders',
+    }, () => {
+      const baseline = readFileSync(baselinePath, 'utf8');
+      const rendered = readFileSync(join(renderDir, 'digest', `${overlayName}-${variant.file}.yaml`), 'utf8');
+      const baselineWorkloads = JSON.parse(readFileSync(workloadsPath, 'utf8')) as Record<string, string>;
+      const digest = testDigests[variant.input];
+      assert.ok(digest && fullDigest.test(digest), `test digest for ${variant.input} must be a full sha256`);
+
+      // 1. The changed workload set is exactly the one this input owns.
+      const { workloads: renderedWorkloads, error } = workloadImageMap(rendered);
+      assert.ifError(error);
+      assert.ok(renderedWorkloads);
+      const movedInputs = new Set<string>();
+      for (const [key, owner] of Object.entries(workloadOwners)) {
+        const before = baselineWorkloads[key];
+        const after = renderedWorkloads[key];
+        if (before === undefined && after === undefined) continue; // workload absent from this overlay
+        assert.ok(before !== undefined && after !== undefined, `${key} must exist in both renders`);
+        if (before !== after) movedInputs.add(owner);
+      }
+      assert.deepEqual(
+        [...movedInputs],
+        [variant.input],
+        `${overlayName}: changing ${variant.input} must move only the workloads it owns`,
+      );
+
+      // 2. Every moved workload now runs the candidate digest on the right image.
+      for (const [key, owner] of Object.entries(workloadOwners)) {
+        if (owner !== variant.input) continue;
+        const after = renderedWorkloads[key];
+        if (after === undefined) continue;
+        assert.ok(after.endsWith(`@${digest}`), `${overlayName}: ${key} must run @${digest}, got ${after}`);
+      }
+
+      // 3. Byte-level isolation: every other line of the output is identical to
+      // the committed overlay render (checked with the script's own proof helper).
+      const plan = planPatches({ [`${variant.flag}`]: digest }, baseline);
+      assert.deepEqual(plan.errors, [], `${overlayName}: targeting table must match the baseline render`);
+      const changedWorkloads = new Set(plan.applied.map((entry) => `${entry.kind}/${entry.name}`));
+      const isolation = checkIsolation(baseline, rendered, plan.applied, changedWorkloads, true);
+      assert.deepEqual(isolation.problems, [], `${overlayName}: isolation violations for ${variant.input}`);
+      assert.ok(isolation.ok);
+
+      // 4. Every untouched workload keeps its committed pin, byte for byte.
+      for (const [key, before] of Object.entries(baselineWorkloads)) {
+        const owner = workloadOwners[key];
+        if (owner === variant.input) continue;
+        assert.equal(renderedWorkloads[key], before, `${overlayName}: untouched workload ${key} must keep its pin`);
+      }
+    });
+  }
+
+  test(`${overlayName} per-workload digest receipt map records each workload image`, {
+    skip: !available && 'Run make test-sentropic-legacy-manifests to supply the digest renders',
+  }, () => {
+    const baselineWorkloads = JSON.parse(readFileSync(workloadsPath, 'utf8')) as Record<string, string>;
+    // The receipt map covers exactly the targetable workloads of this overlay and
+    // every value is a digest-pinned image ref.
+    const expectedKeys = Object.keys(workloadOwners).filter((key) => key in baselineWorkloads);
+    assert.ok(expectedKeys.length >= 4, `${overlayName}: expected at least 4 targetable workloads`);
+    for (const key of expectedKeys) {
+      assert.match(baselineWorkloads[key], pinnedImage, `${overlayName}: ${key} must be digest-pinned`);
+    }
+    // preprod has the sync CronJob, prod the export CronJob; each overlay records
+    // exactly one identity workload.
+    const identityKeys = expectedKeys.filter((key) => key.startsWith('CronJob/sentropic-idp-identity'));
+    assert.equal(identityKeys.length, 1, `${overlayName}: exactly one identity CronJob workload`);
   });
 }

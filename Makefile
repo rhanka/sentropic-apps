@@ -89,7 +89,11 @@ down-volumes: check-env
 # Kept here so the repo linter sees RUN_NODE.
 .PHONY: test-sentropic-legacy-manifests
 test-sentropic-legacy-manifests: MOUNT_MODE := ,readonly
-test-sentropic-legacy-manifests: TEST_ENV = --env SENTROPIC_LEGACY_RENDERED_MANIFESTS="/repo/$$render_dir"
+test-sentropic-legacy-manifests: TEST_ENV = --env SENTROPIC_LEGACY_RENDERED_MANIFESTS="/repo/$$render_dir" \
+	--env SENTROPIC_LEGACY_TEST_API_DIGEST="$(SENTROPIC_LEGACY_TEST_API_DIGEST)" \
+	--env SENTROPIC_LEGACY_TEST_UI_DIGEST="$(SENTROPIC_LEGACY_TEST_UI_DIGEST)" \
+	--env SENTROPIC_LEGACY_TEST_ARTIFACT_CONTENT_DIGEST="$(SENTROPIC_LEGACY_TEST_ARTIFACT_CONTENT_DIGEST)" \
+	--env SENTROPIC_LEGACY_TEST_IDENTITY_EXPORT_DIGEST="$(SENTROPIC_LEGACY_TEST_IDENTITY_EXPORT_DIGEST)"
 test-sentropic-legacy-manifests: check-env
 	@set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 	if [ ! -d "$(SENTROPIC_REPO)" ]; then \
@@ -99,7 +103,7 @@ test-sentropic-legacy-manifests: check-env
 		echo "ERROR: SENTROPIC_REF ($(SENTROPIC_REF)) not found in $(SENTROPIC_REPO)" >&2; exit 1; \
 	fi; \
 	render_dir=$$(mktemp -d .tmp/sentropic-legacy-manifests.XXXXXX); trap 'rm -rf -- "$$render_dir"' EXIT; \
-	mkdir -p "$$render_dir/new" "$$render_dir/orig-src" "$$render_dir/orig"; \
+	mkdir -p "$$render_dir/new" "$$render_dir/orig-src" "$$render_dir/orig" "$$render_dir/digest"; \
 	for ov in $(SENTROPIC_LEGACY_OVERLAYS); do \
 		slug=$$(printf '%s' "$$ov" | tr '/' '-'); \
 		$(RUN_KUSTOMIZE) "apps/sentropic-legacy/deploy/k8s/overlays/$$ov" > "$$render_dir/new/$$slug.yaml"; \
@@ -109,6 +113,33 @@ test-sentropic-legacy-manifests: check-env
 	for ov in $(SENTROPIC_LEGACY_OVERLAYS); do \
 		slug=$$(printf '%s' "$$ov" | tr '/' '-'); \
 		$(RUN_KUSTOMIZE) "$$render_dir/orig-src/overlays/$$ov" > "$$render_dir/orig/$$slug.yaml"; \
+	done; \
+	for ov in preprod prod; do \
+		for variant in api ui artifact-content identity-export; do \
+			case "$$variant" in \
+				api) flag="--api-digest $(SENTROPIC_LEGACY_TEST_API_DIGEST)" ;; \
+				ui) flag="--ui-digest $(SENTROPIC_LEGACY_TEST_UI_DIGEST)" ;; \
+				artifact-content) flag="--artifact-content-digest $(SENTROPIC_LEGACY_TEST_ARTIFACT_CONTENT_DIGEST)" ;; \
+				identity-export) flag="--identity-export-digest $(SENTROPIC_LEGACY_TEST_IDENTITY_EXPORT_DIGEST)" ;; \
+			esac; \
+			wrapper="$$render_dir/wrapper-$$ov-$$variant"; \
+			mkdir -p "$$wrapper"; \
+			$(RUN_NODE) node apps/sentropic-legacy/deploy/render-digest-overlay.mjs \
+				--repo-root /repo --overlay "$$ov" \
+				--baseline "/repo/$$render_dir/new/$$ov.yaml" $$flag \
+				--emit-wrapper "$$wrapper" > "$$wrapper/kustomization.yaml"; \
+			$(RUN_KUSTOMIZE) "$$wrapper" > "$$render_dir/digest/$$ov-$$variant.yaml"; \
+			$(RUN_NODE) node apps/sentropic-legacy/deploy/render-digest-overlay.mjs \
+				--repo-root /repo --overlay "$$ov" \
+				--baseline "/repo/$$render_dir/new/$$ov.yaml" \
+				--rendered "/repo/$$render_dir/digest/$$ov-$$variant.yaml" $$flag \
+				--verify --print-workloads > "$$render_dir/digest/$$ov-$$variant-workloads.json"; \
+		done; \
+		$(RUN_NODE) node apps/sentropic-legacy/deploy/render-digest-overlay.mjs \
+			--repo-root /repo --overlay "$$ov" \
+			--baseline "/repo/$$render_dir/new/$$ov.yaml" \
+			--rendered "/repo/$$render_dir/new/$$ov.yaml" \
+			--verify --print-workloads > "$$render_dir/digest/$$ov-workloads.json"; \
 	done; \
 	status=0; out=$$($(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --disable-warning=ExperimentalWarning --test -- apps/sentropic-legacy/tests/manifests.test.ts' 2>&1) || status=$$?; \
 	printf '%s\n' "$$out"; \

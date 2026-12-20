@@ -5,9 +5,14 @@ jobs:
     environment: pages-prod
     steps:
       - run: echo dry-run
+  sentropic-legacy-production:
+    runs-on: ubuntu-24.04
+    environment: sentropic-legacy-prod
+    steps:
+      - run: echo dry-run
   render:
-    needs: [pages-production]
-    if: needs.pages-production.result == 'success'
+    needs: [pages-production, sentropic-legacy-production]
+    if: needs.pages-production.result == 'success' && needs.sentropic-legacy-production.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - run: echo render
