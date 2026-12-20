@@ -13,7 +13,9 @@ configMapGenerator:
     literals:
       - PUBLIC_URL=https://pages.sent-tech.ca
       - PAGES_RAW_BASE=pages.sent-tech.ca
-      - PAGES_ARTIFACTS=legacy
+      - PAGES_ARTIFACTS=on
+      - PAGES_COMMENTS=on
+      - PAGES_MAX_PAGES_PER_USER=200
       - OIDC_ISSUER=https://auth.sent-tech.ca
       - OIDC_CLIENT_ID=pages
       - S3_PREFIX=prod
@@ -31,3 +33,10 @@ patches:
       - op: replace
         path: /spec/template/metadata/labels/app.kubernetes.io~1name
         value: pages-static
+      # Live strategy: the tenant quota cannot fit a surge pod, so replace in
+      # place (one pod at a time, no overlap).
+      - op: replace
+        path: /spec/strategy
+        value:
+          type: RollingUpdate
+          rollingUpdate: { maxSurge: 0, maxUnavailable: 1 }
