@@ -445,7 +445,7 @@ test('validateV1ExpiresAt rejects past, >14d, non-UTC, malformed, and rolled-ove
   }
 });
 
-// --- 5. Pre-M0 rollback ConfigMap generator tests (3 tests) ---
+// --- 5. Pre-M0 rollback ConfigMap generator tests (4 tests) ---
 
 test('renderPreM0Rollback strips all M0-only keys, sets fresh expiry, and targets 04ba8270', () => {
   const m0 = splitRelease(
@@ -517,4 +517,31 @@ test('renderPreM0Rollback rejects staged placeholders and honors explicit digest
     () => renderPreM0Rollback(tampered, { expiresAt: validExpiry, now: fixedNow }),
     /Unreplaced placeholder/,
   );
+});
+
+test('renderPreM0Rollback rejects TRUSTED_PROXY_CIDRS and arbitrary non-REMOTE keys in ConfigMap and Deployment env', () => {
+  for (const key of ['TRUSTED_PROXY_CIDRS', 'CUSTOM_NON_REMOTE_FLAG']) {
+    const m0WithCmKey = splitRelease(
+      makeActivationRender({ extraConfigEntries: { [key]: '10.0.0.0/8' } }),
+      testDigest,
+      { tier: 'preprod', now: fixedNow },
+    );
+    assert.throws(
+      () => renderPreM0Rollback(m0WithCmKey.rolloutYaml, { expiresAt: validExpiry, now: fixedNow }),
+      new RegExp(`ConfigMap contains unsupported pre-M0 key "${key}"`),
+      `ConfigMap key ${key} must fail closed`,
+    );
+
+    const m0Base = splitRelease(makeActivationRender(), testDigest, { tier: 'preprod', now: fixedNow });
+    const m0WithDeployEnv = m0Base.rolloutYaml.replace(
+      '            - name: REMOTE_AUDIT_BACKEND\n              value: postgres',
+      `            - name: REMOTE_AUDIT_BACKEND\n              value: postgres\n            - name: ${key}\n              value: "10.0.0.0/8"`,
+    );
+    assert.notEqual(m0WithDeployEnv, m0Base.rolloutYaml, 'Deployment env injection must apply');
+    assert.throws(
+      () => renderPreM0Rollback(m0WithDeployEnv, { expiresAt: validExpiry, now: fixedNow }),
+      new RegExp(`Deployment/remote env contains unsupported pre-M0 key "${key}"`),
+      `Deployment env key ${key} must fail closed`,
+    );
+  }
 });

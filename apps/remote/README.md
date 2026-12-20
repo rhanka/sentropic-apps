@@ -36,10 +36,10 @@ DOCKER_CONTEXT=kiri make lint-repo ENV=test-m0
 DOCKER_CONTEXT=kiri make test-remote-manifests ENV=test-m0
 ```
 
-`test-remote-manifests` verifies byte-for-byte render equality against `rhanka/sentropic@SENTROPIC_REF` for both `preprod` and `prod`, runs `render-activation.sh` + `splitRelease` end-to-end, and runs unit tests for `split-release.mjs`, expiry validation, and `render-pre-m0-rollback.mjs`. A TAP witness enforces `# pass 19`, `# skipped 0`, `# fail 0`.
+`test-remote-manifests` verifies byte-for-byte render equality against `rhanka/sentropic@SENTROPIC_REF` for both `preprod` and `prod`, runs `render-activation.sh` + `splitRelease` end-to-end, and runs unit tests for `split-release.mjs`, expiry validation, and `render-pre-m0-rollback.mjs`. A TAP witness enforces `# pass 20`, `# skipped 0`, `# fail 0`.
 
 ## Re-pinning `SENTROPIC_REF`
 
 1. Update the single line in [`SENTROPIC_REF`](./SENTROPIC_REF) to the full 40-character lowercase commit SHA.
 2. Re-sync `deploy/k8s/{base,overlays/preprod,overlays/prod}`, `deploy/sql`, and `scripts/render-activation.sh` verbatim from that commit.
-3. Re-run `make lint-repo` and `make test-remote-manifests` and confirm `# pass 19`.
+3. Re-run `make lint-repo` and `make test-remote-manifests` and confirm `# pass 20`.

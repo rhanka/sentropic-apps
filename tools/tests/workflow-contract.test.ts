@@ -232,9 +232,10 @@ test('deploy.yml declares the per-workload digest inputs for sentropic-legacy', 
     assert.equal(inputs[name].default, 'keep', `${name} must default to the "keep" sentinel`);
     assert.equal(inputs[name].required, false, `${name} must be optional`);
   }
-  // The single digest input keeps existing for remote/pages but defaults to the
-  // sentinel so a sentropic-legacy dispatch can leave it untouched.
-  assert.ok(inputs.digest, 'deploy.yml must keep the digest input for remote/pages');
+  // The single digest input keeps existing for pages only (remote forbids it
+  // and uses remote_digest instead) and defaults to the sentinel so a
+  // sentropic-legacy or remote dispatch can leave it untouched.
+  assert.ok(inputs.digest, 'deploy.yml must keep the digest input for pages');
   assert.equal(inputs.digest.default, 'keep', 'digest must default to the "keep" sentinel');
 });
 

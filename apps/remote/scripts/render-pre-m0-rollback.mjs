@@ -2,15 +2,19 @@
 // Generates a pre-M0 rollback manifest from an M0 rollout.yaml.
 //
 // Live preprod image 04ba8270 (rhanka/sentropic f09a5c02) uses a strict env
-// parser (packages/remote/src/config/startup.ts:339-341) that REFUSES unknown
-// REMOTE_* keys such as REMOTE_CLUSTER_PROFILE, REMOTE_ENROLMENT_USAGES_ENABLED,
-// REMOTE_CLIENT_PROFILE_PATH, REMOTE_API_BASE_URL, and REMOTE_API_BEARER_TOKEN_REF.
+// parser (packages/remote/src/config/startup.ts:337-342) that REFUSES
+// TRUSTED_PROXY_CIDRS and any unknown REMOTE_* key (such as
+// REMOTE_CLUSTER_PROFILE, REMOTE_ENROLMENT_USAGES_ENABLED,
+// REMOTE_CLIENT_PROFILE_PATH, REMOTE_API_BASE_URL, and
+// REMOTE_API_BEARER_TOKEN_REF), while ignoring other non-REMOTE_ keys.
 //
 // Never use `kubectl rollout undo`: the old immutable ConfigMap's
-// REMOTE_V1_EXPIRES_AT may be expired. This generator builds a fresh immutable
-// pre-M0 ConfigMap containing only keys accepted by f09a5c02, updates
-// Deployment/remote's configMapRef to match, sets a fresh REMOTE_V1_EXPIRES_AT,
-// and pins the image to 04ba8270 (or an explicit rollback digest).
+// REMOTE_V1_EXPIRES_AT may be expired. This generator enforces an exact
+// allowlist: it strips M0_ONLY_KEYS, fails closed on any other ConfigMap key
+// or Deployment env name not in PRE_M0_ALLOWED_KEYS (regardless of prefix),
+// builds a fresh immutable pre-M0 ConfigMap, updates Deployment/remote's
+// configMapRef to match, sets a fresh REMOTE_V1_EXPIRES_AT, and pins the
+// image to 04ba8270 (or an explicit rollback digest).
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -134,7 +138,7 @@ export function renderPreM0Rollback(rolloutYaml, options = {}) {
       removedKeys.push(key);
       continue;
     }
-    if (key.startsWith('REMOTE_') && !PRE_M0_ALLOWED_KEYS.has(key)) {
+    if (!PRE_M0_ALLOWED_KEYS.has(key)) {
       throw new Error(`ConfigMap contains unsupported pre-M0 key "${key}"`);
     }
     nextData[key] = value;
@@ -155,7 +159,7 @@ export function renderPreM0Rollback(rolloutYaml, options = {}) {
   }
 
   for (const envName of extractDeploymentEnvNames(deployDoc.raw)) {
-    if (envName.startsWith('REMOTE_') && !PRE_M0_ALLOWED_KEYS.has(envName)) {
+    if (!PRE_M0_ALLOWED_KEYS.has(envName)) {
       throw new Error(`Deployment/remote env contains unsupported pre-M0 key "${envName}"`);
     }
   }

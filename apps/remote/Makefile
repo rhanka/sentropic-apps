@@ -11,9 +11,9 @@ REMOTE_OVERLAYS := preprod prod
 # The TAP witness in root Makefile pins the exact test total (2 render checks +
 # 2 equality checks against rhanka/sentropic@REMOTE_SENTROPIC_REF + 1 end-to-end
 # activation/split check + 9 split-release unit tests + 2 expiry validation
-# tests + 3 pre-M0 rollback generator tests = 19) so a skipped or missing check
+# tests + 4 pre-M0 rollback generator tests = 20) so a skipped or missing check
 # fails the target instead of passing silently. Update with any test change.
-REMOTE_MANIFESTS_EXPECTED_PASS := 19
+REMOTE_MANIFESTS_EXPECTED_PASS := 20
 
 render-remote-manifests: APP := remote
 endif
