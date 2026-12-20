@@ -235,8 +235,14 @@ function resolveRepoPath(args, path) {
 
 // Minimal rendered-manifest reader: splits the kustomize output into documents and
 // extracts kind/metadata.name, without a YAML dependency (the script runs inside
-// the pinned node image, which carries no packages).
+// the pinned node image, which carries no packages). Fails closed on a truncated
+// render: kustomize always ends its output with a single newline, so a render
+// that does not end with one (or ends with a blank line) was cut short and must
+// never be planned or mapped from.
 export function parseRendered(text) {
+  if (!text.endsWith('\n') || text.endsWith('\n\n')) {
+    throw new Error('render is truncated: it must end with exactly one newline');
+  }
   const documents = [];
   for (const chunk of text.split(/^---\s*$/m)) {
     if (!chunk.trim()) continue;
@@ -309,10 +315,15 @@ function podSpecPrefix(workload) {
 // baseline (renamed, removed, or unparsed) is an error, never a silent skip,
 // so a truncated or drifted render cannot pass vacuously.
 export function planPatches(digests, baselineText, keepDigest = 'keep', overlay = null) {
-  const documents = parseRendered(baselineText);
   const patches = [];
   const applied = [];
   const errors = [];
+  let documents;
+  try {
+    documents = parseRendered(baselineText);
+  } catch (error) {
+    return { patches, applied, errors: [error.message] };
+  }
   for (const target of TARGETS) {
     const digest = digests[target.input] ?? keepDigest;
     for (const workload of target.workloads) {
@@ -323,12 +334,15 @@ export function planPatches(digests, baselineText, keepDigest = 'keep', overlay 
         }
         continue; // workload absent from this overlay (e.g. export CronJob in preprod)
       }
-      if (digest === keepDigest) continue;
+      // The container check runs for every rendered workload, including a
+      // "keep" input: a kept workload whose target container was renamed or
+      // moved must fail closed here, not only later in --verify.
       const found = findContainerImage(doc.text, workload.list, workload.container);
       if (!found) {
         errors.push(`baseline render has no ${workload.list} entry named ${workload.container} in ${workload.kind}/${workload.name}`);
         continue;
       }
+      if (digest === keepDigest) continue;
       if (found.index !== workload.index) {
         errors.push(
           `${workload.kind}/${workload.name} ${workload.list}[${found.index}] is ${workload.container}, ` +
@@ -406,36 +420,48 @@ export function collectImageRefs(text) {
     // env/secretKeyRef `name:` can never be attributed to the container.
     const containersByLine = new Map();
     for (const list of ['containers', 'initContainers']) {
-      const listMatch = lines.findIndex((line) => new RegExp(`^(\\s*)${list}:\\s*$`).test(line));
-      if (listMatch < 0) continue;
-      const listIndent = lines[listMatch].match(/^(\s*)/)[1].length;
-      const entries = [];
-      for (let i = listMatch + 1; i < lines.length; i += 1) {
-        const line = lines[i];
-        if (!line.trim()) continue;
-        const indent = line.match(/^(\s*)/)[1].length;
-        if (indent < listIndent) break;
-        if (indent === listIndent && !line.startsWith(' '.repeat(listIndent) + '- ')) break;
-        if (indent === listIndent) {
-          entries.push({ start: i, end: lines.length });
-          if (entries.length > 1) entries[entries.length - 2].end = i;
-        }
+      // Every block of this list kind in the document is collected, so a
+      // future CRD or document with several pod templates cannot leave later
+      // container lists unattributed (container: null). More than one block of
+      // the SAME list kind in one document is ambiguous (which pod template
+      // owns the image line?) and fails closed instead of guessing.
+      const listMatches = [];
+      lines.forEach((line, index) => {
+        if (new RegExp(`^(\\s*)${list}:\\s*$`).test(line)) listMatches.push(index);
+      });
+      if (listMatches.length > 1) {
+        throw new Error(`${doc.kind}/${doc.name} has ${listMatches.length} ${list} lists; refusing to attribute image refs`);
       }
-      for (const { start, end } of entries) {
-        let name = null;
-        const imageLines = [];
-        for (let i = start; i < end; i += 1) {
+      for (const listMatch of listMatches) {
+        const listIndent = lines[listMatch].match(/^(\s*)/)[1].length;
+        const entries = [];
+        for (let i = listMatch + 1; i < lines.length; i += 1) {
           const line = lines[i];
+          if (!line.trim()) continue;
           const indent = line.match(/^(\s*)/)[1].length;
-          const isFirst = i === start;
-          if (indent !== listIndent + 2 && !(isFirst && indent === listIndent)) continue;
-          const key = isFirst ? line.trim().replace(/^- /, '') : line.trim();
-          const nameMatch = /^name:\s*(.+?)\s*$/.exec(key);
-          if (nameMatch && name === null) name = nameMatch[1];
-          const imageMatch = /^image:\s*(\S+)\s*$/.exec(key);
-          if (imageMatch) imageLines.push(i);
+          if (indent < listIndent) break;
+          if (indent === listIndent && !line.startsWith(' '.repeat(listIndent) + '- ')) break;
+          if (indent === listIndent && line.startsWith(' '.repeat(listIndent) + '- ')) {
+            entries.push({ start: i, end: lines.length });
+            if (entries.length > 1) entries[entries.length - 2].end = i;
+          }
         }
-        for (const i of imageLines) containersByLine.set(i, name);
+        for (const { start, end } of entries) {
+          let name = null;
+          const imageLines = [];
+          for (let i = start; i < end; i += 1) {
+            const line = lines[i];
+            const indent = line.match(/^(\s*)/)[1].length;
+            const isFirst = i === start;
+            if (indent !== listIndent + 2 && !(isFirst && indent === listIndent)) continue;
+            const key = isFirst ? line.trim().replace(/^- /, '') : line.trim();
+            const nameMatch = /^name:\s*(.+?)\s*$/.exec(key);
+            if (nameMatch && name === null) name = nameMatch[1];
+            const imageMatch = /^image:\s*(\S+)\s*$/.exec(key);
+            if (imageMatch) imageLines.push(i);
+          }
+          for (const i of imageLines) containersByLine.set(i, name);
+        }
       }
     }
     lines.forEach((line, i) => {
@@ -465,8 +491,16 @@ export function collectImageRefs(text) {
 // (e.g. a postgres/s5cmd helper of the identity CronJobs) is a violation.
 export function checkIsolation(baselineText, renderedText, applied, changedContainers, assertIsolation) {
   const problems = [];
-  const baselineRefs = collectImageRefs(baselineText);
-  const renderedRefs = collectImageRefs(renderedText);
+  let baselineRefs;
+  let renderedRefs;
+  try {
+    baselineRefs = collectImageRefs(baselineText);
+    renderedRefs = collectImageRefs(renderedText);
+  } catch (error) {
+    // An ambiguous document (several lists of the same kind) fails closed as an
+    // isolation problem rather than crashing the caller.
+    return { ok: false, problems: [`cannot attribute image refs: ${error.message}`] };
+  }
   if (baselineRefs.length !== renderedRefs.length) {
     problems.push(`image ref count changed (${baselineRefs.length} -> ${renderedRefs.length})`);
     return { ok: false, problems };
@@ -526,7 +560,12 @@ export function checkIsolation(baselineText, renderedText, applied, changedConta
 // never retargeted. `overlay` is the overlay family being rendered: every
 // workload this overlay must render must be found, or the map fails closed.
 export function workloadImageMap(renderedText, overlay = null) {
-  const documents = parseRendered(renderedText);
+  let documents;
+  try {
+    documents = parseRendered(renderedText);
+  } catch (error) {
+    return { error: error.message };
+  }
   const workloads = {};
   for (const target of TARGETS) {
     for (const workload of target.workloads) {

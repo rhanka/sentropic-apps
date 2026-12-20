@@ -178,11 +178,110 @@ test('deploy.yml receipt verification checks every workload image for sentropic-
   assert.match(script, /\.workloads == \$expected/, 'receipt verification must require .workloads to equal the expected map exactly');
   assert.match(script, /--argjson expected/, 'receipt verification must pass the expected workload map to jq');
   assert.match(script, /overlays\/preprod/, 'receipt verification must derive the expected map from the committed PREPROD overlay render');
-  assert.match(script, /extract_container_image/, 'receipt verification must read the committed pin of every targetable workload container');
+  // The awk extractor is gone: the expected map comes from the standalone,
+  // unit-tested Node module, called with node through env vars only.
+  assert.doesNotMatch(script, /extract_container_image|awk /, 'the embedded awk extractor must be gone');
+  assert.match(script, /receipt-workloads\.mjs/, 'receipt verification must call the receipt-workloads.mjs module');
+  assert.match(script, /node apps\/sentropic-legacy\/deploy\/receipt-workloads\.mjs/, 'the module must be called with node');
+  assert.match(script, /RECEIPT_WORKLOADS_RENDER=/, 'the render path must reach the module through an env var');
+  assert.match(script, /RECEIPT_WORKLOADS_OVERLAY=preprod/, 'the overlay family must reach the module through an env var');
+  assert.match(script, /RECEIPT_WORKLOADS_DIGESTS=/, 'the promoted digests must reach the module through an env var');
   assert.doesNotMatch(script, /\.workloads \| all\(/, 'the vacuous all() workload check must be gone');
   assert.doesNotMatch(script, /== "keep" or/, '"keep" must never be accepted as a workload value');
+  // MAJOR 2: the .digests equality assertion is restored IN ADDITION to
+  // .workloads == $expected: the receipt must record this dispatch's four
+  // inputs, so a stale or arbitrary .digests cannot pass.
+  assert.match(script, /\.digests == \{api: \$api, ui: \$ui, artifactContent: \$artifact, identityExport: \$identity\}/, 'receipt verification must assert .digests equality with the dispatch inputs');
   // The digest inputs still drive the expected map: every non-"keep" input is
   // overlaid on its workloads, and an invalid input fails closed.
   assert.match(script, /Invalid digest input for/, 'receipt verification must fail closed on an invalid digest input');
   assert.match(script, /Invalid promoted digest for/, 'receipt verification must fail closed on a malformed promoted digest');
+  // No ${{ }} interpolation in any run block of the workflow.
+  const workflow = parse(readFileSync(new URL('deploy.yml', workflows), 'utf8'));
+  for (const [jobId, job] of Object.entries(workflow.jobs ?? {})) {
+    for (const step of (job as { steps?: { run?: string }[] }).steps ?? []) {
+      if (typeof step.run === 'string') {
+        assert.ok(
+          !step.run.includes('${{'),
+          `deploy.yml ${jobId} run block must not use workflow expression interpolation`,
+        );
+      }
+    }
+  }
+});
+
+// --- receipt-workloads.mjs executed against fixtures ---
+//
+// The contract test must EXECUTE the module the workflow calls, not just
+// regex-match deploy.yml: the module parses a rendered multi-document YAML and
+// prints the workload -> image map, and its failure modes (truncated input,
+// drifted render, missing workload, renamed container, sibling mutation,
+// quoted values) are exercised here against fixtures.
+
+import { receiptWorkloadMap } from '../../../apps/sentropic-legacy/deploy/receipt-workloads.mjs';
+
+const receiptFixtures = new URL('./fixtures/receipt-workloads/', import.meta.url);
+
+function readFixture(name: string): string {
+  return readFileSync(new URL(name, receiptFixtures), 'utf8');
+}
+
+test('receipt-workloads.mjs extracts the workload map from a valid preprod render', () => {
+  const { workloads } = receiptWorkloadMap(readFixture('preprod-valid.yaml'), 'preprod');
+  assert.deepEqual(Object.keys(workloads).sort(), [
+    'CronJob/sentropic-idp-identity-sync/replica-sync',
+    'Deployment/api/api',
+    'Deployment/artifact-content/artifact-content',
+    'Deployment/auth-idp/auth-idp',
+    'Deployment/ui/ui',
+  ]);
+  // The prod-only export CronJob is absent from the preprod render by explicit
+  // per-family expectation, and the preprod sync CronJob is required.
+  assert.equal(workloads['CronJob/sentropic-idp-identity-export/export-replica'], undefined);
+  for (const image of Object.values(workloads)) {
+    assert.match(image, imageDigest, 'every workload image must be digest-pinned');
+  }
+});
+
+test('receipt-workloads.mjs extracts the workload map from a valid prod render', () => {
+  const { workloads } = receiptWorkloadMap(readFixture('prod-valid.yaml'), 'prod');
+  assert.deepEqual(Object.keys(workloads).sort(), [
+    'CronJob/sentropic-idp-identity-export/export-replica',
+    'Deployment/api/api',
+    'Deployment/artifact-content/artifact-content',
+    'Deployment/auth-idp/auth-idp',
+    'Deployment/ui/ui',
+  ]);
+  assert.equal(workloads['CronJob/sentropic-idp-identity-sync/replica-sync'], undefined);
+});
+
+test('receipt-workloads.mjs overlays a promoted digest on one workload only', () => {
+  const promoted = `sha256:${'a'.repeat(64)}`;
+  const { workloads } = receiptWorkloadMap(readFixture('preprod-valid.yaml'), 'preprod', {
+    'Deployment/ui/ui': promoted,
+  });
+  assert.ok(workloads['Deployment/ui/ui'].endsWith(`@${promoted}`));
+  assert.ok(!workloads['Deployment/api/api'].endsWith(`@${promoted}`));
+});
+
+for (const [fixture, overlay, label] of [
+  ['truncated.yaml', 'preprod', 'a truncated render (no final newline)'],
+  ['missing-workload.yaml', 'preprod', 'a render without Deployment/ui'],
+  ['missing-identity-cronjob.yaml', 'preprod', 'a preprod render without its sync CronJob'],
+  ['renamed-container.yaml', 'preprod', 'a renamed target container'],
+  ['sibling-mutation.yaml', 'preprod', 'a sibling container colliding with the target name'],
+  ['quoted-values.yaml', 'preprod', 'quoted name/image values'],
+  ['trailing-space.yaml', 'preprod', 'a trailing-space image value'],
+  ['drifted-family.yaml', 'preprod', 'a prod render checked as preprod (missing sync CronJob)'],
+] as const) {
+  test(`receipt-workloads.mjs fails closed on ${label}`, () => {
+    assert.throws(() => receiptWorkloadMap(readFixture(fixture), overlay), undefined, fixture);
+  });
+}
+
+test('receipt-workloads.mjs rejects an unknown overlay family and a malformed promoted digest', () => {
+  const valid = readFixture('preprod-valid.yaml');
+  assert.throws(() => receiptWorkloadMap(valid, 'preprod-a4'));
+  assert.throws(() => receiptWorkloadMap(valid, 'preprod', { 'Deployment/ui/ui': 'sha256:XYZ' }));
+  assert.throws(() => receiptWorkloadMap(valid, 'preprod', { 'Deployment/ui/ui': 'keep' }));
 });

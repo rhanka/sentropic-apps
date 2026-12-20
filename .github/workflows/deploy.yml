@@ -190,121 +190,38 @@ jobs:
             # the committed PREPROD overlay render of THIS dispatch (the receipt
             # being verified is the preprod one): build that overlay untouched
             # with the pinned kustomize image, read the committed pin of every
-            # targetable workload container from that render, overlay the
-            # promoted digest of this run on the inputs that are not "keep",
-            # and require .workloads to equal that map key for key. "keep" must
-            # never appear as a workload value: a kept workload matches its
-            # committed overlay pin, not the sentinel. Every container is
-            # capped and network-isolated.
+            # targetable workload container from that render with
+            # receipt-workloads.mjs (a standalone, unit-tested Node module; the
+            # embedded shell extractor it replaces was only regex-checked and
+            # kept producing findings), overlay the promoted digest of this run
+            # on the inputs that are not "keep", and require .workloads to equal
+            # that map key for key AND .digests to record this dispatch's four
+            # inputs.
+            # "keep" must never appear as a workload value: a kept workload
+            # matches its committed overlay pin, not the sentinel. Every
+            # container is capped and network-isolated.
             runner_user="$(id -u):$(id -g)"
             committed="$RUNNER_TEMP/preprod/committed-overlay.yaml"
             docker run --rm --network=none --user "$runner_user" --memory 1g --memory-swap 1g --pids-limit 4096 --volume "$PWD:/repo:ro" --workdir /repo registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:937e7832dc0b09288b1398399dadb97382a27bbc35bee8fdcac47c7de4fff14d build "apps/$APP/deploy/k8s/overlays/preprod" > "$committed"
-            # extract_container_image <file> <kind> <workload> <container> <list>:
-            # print the image ref of one container of one document of a
-            # kustomize render. Mirrors render-digest-overlay.mjs
-            # findContainerImage: the list key is found by name, entries are the
-            # `- ` lines at the list key's indent, and only the entry's own keys
-            # (the dash line plus keys at list indent + 2) are considered, so a
-            # nested env/secretKeyRef `name:` or a sibling helper container can
-            # never be mistaken for the targeted one. Exits 1 when the document,
-            # the list or the named container is absent.
-            extract_container_image() {
-              awk -v kind="$2" -v workload="$3" -v container="$4" -v list="$5" '
-                function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
-                function parsekey(key) {
-                  if (key ~ /^name:[[:space:]]/) { entryname = key; sub(/^name:[[:space:]]*/, "", entryname) }
-                  else if (key ~ /^image:[[:space:]]/) { entryimage = key; sub(/^image:[[:space:]]*/, "", entryimage) }
-                }
-                function flushentry() {
-                  if (found) exit 0
-                  if (inentry && entryname == container && entryimage != "") {
-                    print entryimage
-                    found = 1
-                    exit 0
-                  }
-                }
-                /^---[[:space:]]*$/ { curkind = ""; curname = ""; inlist = 0; inentry = 0; next }
-                /^kind: / {
-                  curkind = trim($0)
-                  sub(/^kind:[[:space:]]*/, "", curkind)
-                  curname = ""
-                  inlist = 0
-                  inentry = 0
-                  next
-                }
-                /^  name: / && curname == "" {
-                  curname = trim($0)
-                  sub(/^name:[[:space:]]*/, "", curname)
-                  inlist = 0
-                  inentry = 0
-                  next
-                }
-                {
-                  if (curkind != kind || curname != workload) next
-                  line = $0
-                  stripped = line
-                  sub(/^[[:space:]]*/, "", stripped)
-                  if (stripped == "") next
-                  indent = length(line) - length(stripped)
-                  if (!inlist) {
-                    if (stripped == list ":") {
-                      inlist = 1
-                      listindent = indent
-                    }
-                    next
-                  }
-                  if (indent < listindent) { flushentry(); inlist = 0; inentry = 0; next }
-                  if (indent == listindent) {
-                    if (substr(stripped, 1, 2) == "- ") {
-                      flushentry()
-                      inentry = 1
-                      entryname = ""
-                      entryimage = ""
-                      parsekey(trim(substr(stripped, 3)))
-                      next
-                    }
-                    flushentry()
-                    inlist = 0
-                    inentry = 0
-                    next
-                  }
-                  if (inentry && indent == listindent + 2) parsekey(stripped)
-                  next
-                }
-                END {
-                  flushentry()
-                  if (!found) exit 1
-                }
-              ' "$1"
-            }
-            expected='{}'
+            # receipt-workloads.mjs parses the render and prints the workload ->
+            # image map for the preprod family. It fails closed on a missing
+            # workload (only the prod-only export CronJob may be absent from the
+            # preprod render, by explicit per-family expectation), a missing or
+            # duplicate container, a truncated render, and quoted or
+            # trailing-space values. Every input arrives through env vars; no
+            # workflow expression interpolation appears in this run block. Node
+            # is the one already on the runner.
+            export RECEIPT_WORKLOADS_RENDER="$committed"
+            export RECEIPT_WORKLOADS_OVERLAY=preprod
+            promoted='{}'
             for entry in \
-              "Deployment/api/api|containers|$API_DIGEST" \
-              "Deployment/auth-idp/auth-idp|containers|$API_DIGEST" \
-              "Deployment/ui/ui|containers|$UI_DIGEST" \
-              "Deployment/artifact-content/artifact-content|containers|$ARTIFACT_CONTENT_DIGEST" \
-              "CronJob/sentropic-idp-identity-sync/replica-sync|initContainers|$IDENTITY_EXPORT_DIGEST" \
-              "CronJob/sentropic-idp-identity-export/export-replica|initContainers|$IDENTITY_EXPORT_DIGEST"; do
-              key="${entry%%|*}"
-              rest="${entry#*|}"
-              list="${rest%%|*}"
-              digest="${rest#*|}"
-              IFS='/' read -r kind workload container <<< "$key"
-              if ! pin=$(extract_container_image "$committed" "$kind" "$workload" "$container" "$list"); then
-                # The identity CronJob of the other overlay family is absent
-                # from the preprod render by design; any other miss fails closed.
-                case "$key" in
-                  CronJob/sentropic-idp-identity-sync/replica-sync|CronJob/sentropic-idp-identity-export/export-replica) continue ;;
-                  *)
-                    echo "Cannot derive the committed pin of $key from the committed preprod overlay render" >&2
-                    exit 1
-                    ;;
-                esac
-              fi
-              if [[ ! "$pin" =~ ^[^[:space:]@]+@sha256:[a-f0-9]{64}$ ]]; then
-                echo "Committed pin of $key is not digest-pinned: $pin" >&2
-                exit 1
-              fi
+              "Deployment/api/api:$API_DIGEST" \
+              "Deployment/auth-idp/auth-idp:$API_DIGEST" \
+              "Deployment/ui/ui:$UI_DIGEST" \
+              "Deployment/artifact-content/artifact-content:$ARTIFACT_CONTENT_DIGEST" \
+              "CronJob/sentropic-idp-identity-sync/replica-sync:$IDENTITY_EXPORT_DIGEST"; do
+              key="${entry%%:*}"
+              digest="${entry#*:}"
               case "$digest" in
                 keep) ;;
                 sha256:*)
@@ -312,19 +229,24 @@ jobs:
                     echo "Invalid promoted digest for $key: $digest" >&2
                     exit 1
                   fi
-                  pin="${pin%%@*}@$digest"
+                  promoted=$(jq --arg key "$key" --arg digest "$digest" '. + {($key): $digest}' <<< "$promoted")
                   ;;
                 *)
                   echo "Invalid digest input for $key: $digest" >&2
                   exit 1
                   ;;
               esac
-              expected=$(jq --arg key "$key" --arg pin "$pin" '. + {($key): $pin}' <<< "$expected")
             done
+            export RECEIPT_WORKLOADS_DIGESTS="$promoted"
+            expected=$(node apps/sentropic-legacy/deploy/receipt-workloads.mjs)
             jq -e --arg app "$APP" --arg sha "$GITHUB_SHA" --arg manifest_sha "$manifest_sha" \
+              --arg api "$API_DIGEST" --arg ui "$UI_DIGEST" \
+              --arg artifact "$ARTIFACT_CONTENT_DIGEST" --arg identity "$IDENTITY_EXPORT_DIGEST" \
               --argjson expected "$expected" '
               .app == $app and .environment == "preprod" and .sourceCommit == $sha and
               .manifestSha256 == $manifest_sha and
+              (.digests | type == "object") and
+              .digests == {api: $api, ui: $ui, artifactContent: $artifact, identityExport: $identity} and
               (.workloads | type == "object") and
               (.workloads == $expected)
             ' "$preprod/receipt.json"

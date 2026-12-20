@@ -9,10 +9,10 @@ SENTROPIC_REF_FILE := $(REPO_ROOT)/apps/sentropic-legacy/SENTROPIC_REF
 SENTROPIC_REF ?= $(strip $(file < $(SENTROPIC_REF_FILE)))
 SENTROPIC_LEGACY_OVERLAYS := preprod prod preprod-a4 prod-a4 restore-a4/runtime
 # The TAP witness in root Makefile pins the exact test total (5 render checks +
-# 5 equality checks against rhanka/sentropic@SENTROPIC_REF + 16 per-workload
-# digest checks = 26) so a skipped or missing check fails the target instead of
+# 5 equality checks against rhanka/sentropic@SENTROPIC_REF + 20 per-workload
+# digest checks = 30) so a skipped or missing check fails the target instead of
 # passing silently. Update the number together with any test change.
-SENTROPIC_LEGACY_EXPECTED_PASS := 26
+SENTROPIC_LEGACY_EXPECTED_PASS := 30
 # Candidate digests used by the per-workload isolation renders (test-only, never
 # pushed anywhere): one distinct full sha256 per input.
 SENTROPIC_LEGACY_TEST_API_DIGEST := sha256:1111111111111111111111111111111111111111111111111111111111111111
