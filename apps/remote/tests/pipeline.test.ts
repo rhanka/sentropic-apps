@@ -202,3 +202,94 @@ test('rejects each banned form of commit attribution', () => {
     assert.match(result.stderr, /^commit message: .*\[attribution\]/m);
   }
 });
+
+test('accepts capped docker run, capped variables, sub-Makefiles, and capped compose services', (context) => {
+  const root = mkdtempSync(join(tmpdir(), 'pipeline-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const image = 'node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00';
+  writeFileSync(join(root, 'Makefile'), [
+    `NODE_IMAGE := ${image}`,
+    'TEST_NODE_MEMORY ?= 6g',
+    'TEST_PIDS_LIMIT ?= 4096',
+    'RUN_NODE = docker run --rm --memory $(TEST_NODE_MEMORY) --memory-swap $(TEST_NODE_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) "$(NODE_IMAGE)"',
+    'test:',
+    '\t$(RUN_NODE) node --test',
+    '\tdocker run --rm --memory=1g --memory-swap=1g --pids-limit=256 "$(NODE_IMAGE)" node --version',
+    '\tdocker compose -f compose.yaml -f scripts/qualify/compose.limits.yml run --rm app node --version',
+  ].join('\n'));
+  mkdirSync(join(root, 'apps/demo'), { recursive: true });
+  writeFileSync(join(root, 'apps/demo/Makefile'), [
+    'ifndef REPO_ROOT',
+    'include $(dir $(lastword $(MAKEFILE_LIST)))../../Makefile',
+    'else',
+    'demo:',
+    '\t$(RUN_NODE) node --version',
+    '\tdocker run --rm --memory $(TEST_NODE_MEMORY) --memory-swap $(TEST_NODE_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) "$(NODE_IMAGE)" node --version',
+    'endif',
+  ].join('\n'));
+  mkdirSync(join(root, '.github/workflows'), { recursive: true });
+  writeFileSync(join(root, '.github/workflows/ok.yml'), [
+    'on: workflow_dispatch',
+    'jobs:',
+    '  check:',
+    '    runs-on: ubuntu-24.04',
+    '    steps:',
+    '      - run: |',
+    `          docker run --rm --memory 1g --memory-swap 1g --pids-limit 512 ${image} node --version`,
+  ].join('\n'));
+  writeFileSync(join(root, 'compose.yaml'), [
+    'services:',
+    '  app:',
+    '    mem_limit: 1g',
+    '    memswap_limit: 1g',
+    '    pids_limit: 256',
+  ].join('\n'));
+
+  const result = lint(root);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('rejects uncapped docker run, docker compose run, and compose services with file:line', (context) => {
+  const root = mkdtempSync(join(tmpdir(), 'pipeline-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const image = 'node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00';
+  writeFileSync(join(root, 'Makefile'), [
+    `IMAGE := ${image}`,
+    'multi:',
+    '\t@set -e; \\',
+    '\techo start; \\',
+    '\tdocker run --rm "$(IMAGE)" node --test; \\',
+    '\tdocker run --rm --memory 1g --memory-swap -1 --pids-limit 0 "$(IMAGE)" node --test; \\',
+    `\tdocker run --rm "$(IMAGE)" node --memory 1g --memory-swap 1g --pids-limit 64; \\`,
+    '\tdocker compose -f compose.yaml run --rm app node --test',
+  ].join('\n'));
+  mkdirSync(join(root, '.github/workflows'), { recursive: true });
+  writeFileSync(join(root, '.github/workflows/bad.yml'), [
+    'on: workflow_dispatch',
+    'jobs:',
+    '  check:',
+    '    runs-on: ubuntu-24.04',
+    '    steps:',
+    '      - name: Uncapped',
+    '        run: |',
+    '          set -euo pipefail',
+    `          docker run --rm --memory 1g ${image} node --version`,
+  ].join('\n'));
+  writeFileSync(join(root, 'compose.yaml'), [
+    'services:',
+    '  db:',
+    '    mem_limit: 1g',
+  ].join('\n'));
+
+  const result = lint(root);
+  assert.equal(result.status, 1, result.stderr);
+  const lines = result.stderr.trim().split('\n').sort();
+  assert.deepEqual(lines, [
+    '.github/workflows/bad.yml:9: docker run must set --memory-swap, --pids-limit [container-limits]',
+    'Makefile:5: docker run must set --memory, --memory-swap, --pids-limit [container-limits]',
+    'Makefile:6: docker run must set --memory-swap, --pids-limit [container-limits]',
+    'Makefile:7: docker run must set --memory, --memory-swap, --pids-limit [container-limits]',
+    'Makefile:8: docker compose run must set --memory, --memory-swap, --pids-limit [container-limits]',
+    'compose.yaml:2: compose service "db" must set memswap_limit, pids_limit [container-limits]',
+  ]);
+});

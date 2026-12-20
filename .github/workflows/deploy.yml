@@ -149,7 +149,7 @@ jobs:
             kustomize() {
               local volume="$1" workdir="$2"
               shift 2
-              docker run --rm --network=none --user "$runner_user" --volume "$volume" --workdir "$workdir" registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:937e7832dc0b09288b1398399dadb97382a27bbc35bee8fdcac47c7de4fff14d "$@"
+              docker run --rm --network=none --memory 1g --memory-swap 1g --pids-limit 512 --user "$runner_user" --volume "$volume" --workdir "$workdir" registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:937e7832dc0b09288b1398399dadb97382a27bbc35bee8fdcac47c7de4fff14d "$@"
             }
             kustomize "$PWD:/repo" "/repo/$overlay" edit set image "$IMAGE_REPOSITORY=$IMAGE_REPOSITORY@$DIGEST"
             kustomize "$PWD:/repo:ro" /repo build "$overlay" > "$bundle/manifests.yaml"
