@@ -68,6 +68,7 @@ test-remote-db: check-env
 	docker rm -f "$$c" >/dev/null 2>&1 || true; docker network rm -f "$$n" >/dev/null 2>&1 || true; docker network create "$$n" >/dev/null; \
 	mkdir -p "$(REMOTE_JOB_RUN_DIR)/renders" "$(REMOTE_JOB_RUN_DIR)/sql"; \
 	cid=$$(docker run -d --name "$$c" --network "$$n" --hostname remote-pg -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=postgres \
+		--memory $(TEST_PG_MEMORY) --memory-swap $(TEST_PG_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 		--mount "type=bind,source=$(REPO_ROOT)/$(REMOTE_JOB_RUN_DIR)/sql,target=/sql,readonly" \
 		--mount "type=bind,source=$(REPO_ROOT)/$(REMOTE_JOB_RUN_DIR),target=/jobrun,readonly" \
 		$(REMOTE_PG_IMAGE)); [ -n "$$cid" ] || { echo "remote-pg did not start" >&2; exit 1; }; \
@@ -80,6 +81,7 @@ test-remote-db: check-env
 	$(RUN_KUSTOMIZE) "apps/remote/deploy/k8s/overlays/preprod" > "$(REMOTE_JOB_RUN_DIR)/renders/preprod.yaml"; \
 	$(RUN_KUSTOMIZE) "apps/remote/deploy/k8s/overlays/prod" > "$(REMOTE_JOB_RUN_DIR)/renders/prod.yaml"; \
 	docker run --rm -i --network "$$n" --env ENV --env SCOPE --env HOME=$(NODE_HOME) \
+		--memory $(TEST_NODE_MEMORY) --memory-swap $(TEST_NODE_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 		--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec \
 		--env REMOTE_JOB_RUN_DIR="$(REMOTE_JOB_RUN_DIR)" --env DATABASE_URL=postgres://postgres:postgres@remote-pg:5432/postgres \
 		--user "$$(id -u):$$(id -g)" \
@@ -99,6 +101,7 @@ test-remote-db: check-env
 	present=""; for f in $(REMOTE_DB_TESTS); do [ -f "$$f" ] && present="$$present $$f"; done; \
 	[ -n "$$present" ] || { echo "test-remote-db selection is empty" >&2; exit 1; }; \
 	status=0; out=$$(docker run --rm -i --network "$$n" --env ENV --env SCOPE --env HOME=$(NODE_HOME) \
+		--memory $(TEST_NODE_MEMORY) --memory-swap $(TEST_NODE_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 		--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec \
 		--env REMOTE_DB_SERVER_URL=postgres://postgres:postgres@remote-pg:5432/postgres \
 		--env DATABASE_URL=postgres://postgres:postgres@remote-pg:5432/postgres \
