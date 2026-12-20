@@ -12,7 +12,29 @@ const pinned = /^.+@sha256:[a-f0-9]{64}$/;
 const python = /^(?:python(?:[23](?:\.\d+)?)?|pip(?:[23](?:\.\d+)?)?|uv|uvx)$/i;
 const attribution = /^\s*(?:co-authored-by|claude-session|generated-by)\s*:|generated\s+(?:with|by)\s+\[?(?:ai\b|claude|codex|gemini|antigravity|mistral\s+vibe|vibe|muse|copilot|cursor)|claude\.com\/claude-code|claude\.ai\/code\/session_|🤖/i;
 const secretKey = /(?:^|[-_])(?:password|passwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?)(?:$|[-_])/i;
-const secretMetadataSuffix = /_(?:ENDPOINT|URL|TTL|TTL_SECONDS|NAME|REF|FILE|PATH|ISSUER)$/i;
+const secretMetadataSuffix = /_(?:ENDPOINT|URL|TTL|TTL_SEC|TTL_SECONDS|NAME|REF|FILE|PATH|ISSUER)$/i;
+// Exact (path, key, literal value) exemptions for documented inert placeholders.
+// TODO: remove both SCW_TEM_SECRET_KEY entries once the upstream identity-replica
+// runner scripts validate env lazily instead of parsing the shared API env
+// schema at module load (they never send mail or mount the sentropic-api Secret).
+const allowedPlaceholderSecrets = [
+  {
+    path: 'apps/sentropic-legacy/deploy/k8s/overlays/preprod/idp-identity-sync/cronjob.yaml',
+    key: 'SCW_TEM_SECRET_KEY',
+    value: 'unused-by-identity-replica-runner',
+  },
+  {
+    path: 'apps/sentropic-legacy/deploy/k8s/overlays/prod/idp-identity-sync/cronjob.yaml',
+    key: 'SCW_TEM_SECRET_KEY',
+    value: 'unused-by-identity-replica-runner',
+  },
+];
+
+function isAllowedPlaceholderSecret(path, key, value) {
+  return allowedPlaceholderSecrets.some(
+    (entry) => entry.path === path && entry.key === key && entry.value === value,
+  );
+}
 let violations = 0;
 
 function report(path, rule, message) {
@@ -178,7 +200,7 @@ function checkManifest(path, object, field) {
     }
   }
 
-  if (isSecretKey(object.name ?? '') && raw(object.value)) {
+  if (isSecretKey(object.name ?? '') && raw(object.value) && !isAllowedPlaceholderSecret(path, object.name, object.value)) {
     report(path, 'raw-secret', 'secret environment variable must use a reference');
   }
   for (const [key, value] of Object.entries(object)) {

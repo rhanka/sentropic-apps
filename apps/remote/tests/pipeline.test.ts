@@ -68,6 +68,7 @@ test('accepts workflow permissions, booleans, expressions and metadata while rej
     '  OIDC_TOKEN_ENDPOINT: /auth/token',
     '  OIDC_TOKEN_URL: https://example.com/token',
     '  SESSION_TOKEN_TTL: 3600',
+    '  SESSION_TOKEN_TTL_SEC: 3600',
     '  SESSION_TOKEN_TTL_SECONDS: 3600',
     '  ADMIN_SECRET_NAME: admin',
     '  ADMIN_SECRET_REF: admin-v2',
@@ -87,6 +88,51 @@ test('accepts workflow permissions, booleans, expressions and metadata while rej
   const diagnostics = rejected.stderr.trim().split('\n');
   assert.equal(diagnostics.length, 2, rejected.stderr);
   for (const diagnostic of diagnostics) assert.match(diagnostic, /^literals\.yml: .*\[raw-secret\]$/);
+});
+
+test('exempts only the exact documented SCW_TEM_SECRET_KEY placeholder path, key, and value', (context) => {
+  const allowedPaths = [
+    'apps/sentropic-legacy/deploy/k8s/overlays/preprod/idp-identity-sync/cronjob.yaml',
+    'apps/sentropic-legacy/deploy/k8s/overlays/prod/idp-identity-sync/cronjob.yaml',
+  ];
+  const literal = 'unused-by-identity-replica-runner';
+
+  function writeCronJob(root: string, relPath: string, key: string, value: string) {
+    const dir = join(root, relPath, '..');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(root, relPath), `env:\n  - { name: ${key}, value: ${JSON.stringify(value)} }\n`);
+  }
+
+  for (const relPath of allowedPaths) {
+    const okRoot = mkdtempSync(join(tmpdir(), 'pipeline-'));
+    context.after(() => rmSync(okRoot, { recursive: true, force: true }));
+    writeCronJob(okRoot, relPath, 'SCW_TEM_SECRET_KEY', literal);
+    const allowed = lint(okRoot);
+    assert.equal(allowed.status, 0, allowed.stderr);
+
+    for (const badValue of ['real-secret-value', `${literal} `, `${literal}-2`]) {
+      const badRoot = mkdtempSync(join(tmpdir(), 'pipeline-'));
+      context.after(() => rmSync(badRoot, { recursive: true, force: true }));
+      writeCronJob(badRoot, relPath, 'SCW_TEM_SECRET_KEY', badValue);
+      const rejected = lint(badRoot);
+      assert.equal(rejected.status, 1, rejected.stderr);
+      assert.match(rejected.stderr.trim(), new RegExp(`^${relPath.replaceAll('.', '\\.')}: .*\\[raw-secret\\]$`));
+    }
+
+    const wrongKeyRoot = mkdtempSync(join(tmpdir(), 'pipeline-'));
+    context.after(() => rmSync(wrongKeyRoot, { recursive: true, force: true }));
+    writeCronJob(wrongKeyRoot, relPath, 'OTHER_SECRET_KEY', literal);
+    const wrongKey = lint(wrongKeyRoot);
+    assert.equal(wrongKey.status, 1, wrongKey.stderr);
+    assert.match(wrongKey.stderr.trim(), new RegExp(`^${relPath.replaceAll('.', '\\.')}: .*\\[raw-secret\\]$`));
+  }
+
+  const wrongPathRoot = mkdtempSync(join(tmpdir(), 'pipeline-'));
+  context.after(() => rmSync(wrongPathRoot, { recursive: true, force: true }));
+  writeCronJob(wrongPathRoot, 'apps/other/cronjob.yaml', 'SCW_TEM_SECRET_KEY', literal);
+  const wrongPath = lint(wrongPathRoot);
+  assert.equal(wrongPath.status, 1, wrongPath.stderr);
+  assert.match(wrongPath.stderr.trim(), /^apps\/other\/cronjob\.yaml: .*\[raw-secret\]$/);
 });
 
 test('runs both files in a whitespace-separated SCOPE and propagates a failure in the second file', (context) => {

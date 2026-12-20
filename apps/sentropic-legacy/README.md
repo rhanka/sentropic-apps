@@ -33,14 +33,15 @@ The first commit copies all 73 files verbatim. A second commit applies only poli
 
 - `base/30-api.yaml`, `base/35-auth-idp.yaml`, `base/artifact-content-deployment.yaml`, `overlays/preprod/idp-identity-sync/cronjob.yaml`: `:main` replaced with the preprod baseline digest `sha256:8a0039e8198e98b1433003266ae389c6f0cf2360b05d1ac77c97f01144675c61` (zero rendered diff across all 5 overlays).
 - `base/40-ui.yaml`: indented line 13 continuation of `PLACEHOLDER` for strict YAML 1.2 parsing (`yaml@2.8.2`), and replaced `:main` with the preprod baseline digest `sha256:bf1aa5096ad41750a3dec307c37d0929a418f76c168588d3b8dc8287ab34d3e0` (zero rendered diff across all 5 overlays).
-- `base/20-postgres.yaml`: `postgres:17-alpine` pinned to `postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24` (the digest already used by `45-postgres-app-dbs-job.yaml`, `70-pgbackup-cronjob.yaml`, and both `idp-identity-sync/cronjob.yaml` files). Zero diff on `prod`, `prod-a4`, and `restore-a4/runtime`; 1-line diff on `preprod` and `preprod-a4`.
+- `base/20-postgres.yaml`: `postgres:17-alpine` pinned to `postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73` (the multi-arch OCI image index actually running on live preprod `postgres-0`, `17.12-alpine3.24`, revision `ac9627dcf544a8454f212a12ddeebfcdc0803d3e`, created `2026-11-18T21:29:50Z`). Read-only `docker --context kiri buildx imagetools inspect` confirmed `sha256:f9cf3e1f...` is itself an `application/vnd.oci.image.index.v1+json` index (not a child platform manifest); the floating `postgres:17-alpine` tag now resolves to `17.12-alpine3.25` (`sha256:84962f84...`), and the older `sentropic` Job/CronJob pin (`sha256:b0f9560a...`) is `17.11-alpine3.24`, so neither matches live preprod. Pinning to `sha256:f9cf3e1f...` (also pinned by `apps/pages` and `apps/remote`) ensures the first apply from `sentropic-apps` does not change the DB image. Zero diff on `prod`, `prod-a4`, and `restore-a4/runtime`; 1-line diff on `preprod` and `preprod-a4`.
 
 ## Phase 1 Cutover Conditions
 
 1. Create GitHub Environment `sentropic-legacy-prod` with the owner as a required reviewer.
 2. Complete a dry-run receipt via `deploy.yml` (`app: sentropic-legacy`, `env: preprod`, then `prod`).
-3. Run **one green preprod rollout from `sentropic-apps`** using `sentropic` digests (verifying the live preprod `StatefulSet/postgres` image digest first).
-4. Once that rollout is green, `rhanka/sentropic` removes `deploy-preprod` (and follow-up `preprod-repin` / `deploy/k8s/` cleanup per handover).
+3. Run **one green preprod rollout from `sentropic-apps`** using `sentropic` digests (re-verifying the live preprod `StatefulSet/postgres` image digest still matches `sha256:f9cf3e1f...` first).
+4. **Gate — split `deploy.yml` digest inputs before any live apply automation:** `.github/workflows/deploy.yml` takes a single `digest` targeting `ghcr.io/rhanka/sentropic-api`; `ui` and `artifact-content` need separate digest inputs before any live apply automation is enabled (see Open Point 3).
+5. Once that rollout is green, `rhanka/sentropic` removes `deploy-preprod` (and follow-up `preprod-repin` / `deploy/k8s/` cleanup per handover).
 
 ## Verification
 
@@ -48,15 +49,15 @@ The first commit copies all 73 files verbatim. A second commit applies only poli
 DOCKER_CONTEXT=kiri make test-sentropic-legacy-manifests ENV=test-legacy
 ```
 
-When `SENTROPIC_REPO` (default `/home/antoinefa/src/sentropic`) has `origin/main` available, the test also extracts `origin/main:deploy/k8s` read-only, renders all 5 overlays with the pinned Kustomize v5.7.1 image, and asserts render equality (allowing only the single documented `postgres:17-alpine` digest pin line in `preprod` and `preprod-a4`).
+When `SENTROPIC_REPO` (default `/home/antoinefa/src/sentropic`) has `origin/main` available, the test also extracts `origin/main:deploy/k8s` read-only, renders all 5 overlays with the pinned Kustomize v5.7.1 image, and asserts render equality: the only intended diff from `sentropic` is the single-line pin of `postgres:17-alpine` to the live preprod digest (`sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73`) in `preprod` and `preprod-a4`.
 
 ## Open Points
 
-1. **`tools/lint-repo.mjs` conflicts (3 findings, rule not weakened):**
-   - `overlays/preprod/patch-auth-idp-config.yaml`: `OAUTH_ACCESS_TOKEN_TTL_SEC: "3600"` triggers `[raw-secret]` because `secretMetadataSuffix` allows `_TTL` / `_TTL_SECONDS` but not `_TTL_SEC`. It is a non-secret numeric TTL read verbatim by `auth-idp`.
-   - `overlays/preprod/idp-identity-sync/cronjob.yaml` and `overlays/prod/idp-identity-sync/cronjob.yaml`: `SCW_TEM_SECRET_KEY: "unused-by-identity-replica-runner"` triggers `[raw-secret]`. It is an intentional inert placeholder required at module load by the shared API env schema in the least-privilege identity-sync runners (they do not mount `sentropic-api`). Resolve upstream by making the env optional/lazy in those runner scripts, or decide on a separate ConfigMap key.
-2. **Preprod Postgres live digest check:** Before applying `preprod` / `preprod-a4` from `sentropic-apps`, confirm whether the running preprod `StatefulSet/postgres` image matches `sha256:b0f9560a...` to avoid an unintended StatefulSet rollout.
-3. **Multi-image `deploy.yml` promotion:** Day 0 `deploy.yml` accepts one `digest` targeting `ghcr.io/rhanka/sentropic-api`. Rewriting `sentropic-api` in `prod` affects both `api`/`auth-idp` and `artifact-content` (which currently sits on a separate T3 digest `sha256:405a2759...`). Separate image inputs for `ui` and `artifact-content` (or per-app splits in Phases 2–3) are needed before real apply automation.
+1. **`tools/lint-repo.mjs` conflicts (resolved narrowly):**
+   - `overlays/preprod/patch-auth-idp-config.yaml`: `OAUTH_ACCESS_TOKEN_TTL_SEC: "3600"` is a non-secret numeric TTL read verbatim by `auth-idp`; `_TTL_SEC` was added to `secretMetadataSuffix` next to `_TTL` and `_TTL_SECONDS` (covered in `apps/remote/tests/pipeline.test.ts`).
+   - `overlays/preprod/idp-identity-sync/cronjob.yaml` and `overlays/prod/idp-identity-sync/cronjob.yaml`: `SCW_TEM_SECRET_KEY: "unused-by-identity-replica-runner"` is an intentional inert placeholder required at module load by the shared API env schema in the least-privilege identity-sync runners (they do not mount `sentropic-api`). `tools/lint-repo.mjs` has an exact `(path, key, literal value)` exemption for those two files only, with a `TODO` to remove it once the upstream env check becomes lazy (negative cases covered in `apps/remote/tests/pipeline.test.ts`).
+2. **Preprod Postgres live digest check (resolved for current preprod):** Live preprod `postgres-0` runs `docker.io/library/postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73` (multi-arch OCI index for `17.12-alpine3.24`), and `base/20-postgres.yaml` is now pinned to it so the first apply from `sentropic-apps` does not change the DB image. Re-confirm live state before cutover in case the cluster image moves.
+3. **Multi-image `deploy.yml` promotion (Phase 1 gate):** Day 0 `deploy.yml` accepts one `digest` targeting `ghcr.io/rhanka/sentropic-api`. Rewriting `sentropic-api` in `prod` affects both `api`/`auth-idp` and `artifact-content` (which currently sits on a separate T3 digest `sha256:405a2759...`). Separate digest inputs for `ui` and `artifact-content` (or per-app splits in Phases 2–3) are an explicit Phase 1 gate before any live apply automation.
 4. **Shared infra & `idp-identity-sync` ownership:** Final split between `k8s` ops and `sentropic-apps` for Postgres 17, backups, `idp-sync-registrations`, and `idp-identity-sync.yml` / secret rotation workflows remains to be finalized.
 5. **Unreferenced base jobs (`36..39-*.yaml`) and `idp-sync-registrations/`:** Not listed in `base/kustomization.yaml` and not referenced by any overlay, so not copied on Day 0.
 6. **GitHub Environment `sentropic-legacy-prod`:** Must be created manually in repository settings with required reviewers before `prod` dry runs pass validation.
