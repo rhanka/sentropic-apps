@@ -25,4 +25,4 @@ data:
   # refuses to boot without a bound in 1..250 — the deploy fails closed.
   # The v1 deadline is a timebox, re-issued at each deploy: startup refuses a
   # value that is already past or more than 14 days ahead.
-  REMOTE_V1_EXPIRES_AT: "2026-12-20T00:00:00Z"
+  REMOTE_V1_EXPIRES_AT: "2026-12-25T05:12:10Z"
