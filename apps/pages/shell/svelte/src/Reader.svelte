@@ -123,6 +123,12 @@
   let account = $state<Awaited<typeof accountReady>>(null);
   let handshake = $state(0);
   let saving = $state(false);
+  // Opening a page records the reader's consent without a click. The automatic
+  // grant runs at most twice per release (a store lagging a fresh publication
+  // refuses the first one); past that, or after a failure, a button asks.
+  let consentFailed = $state(false);
+  const autoConsent = new Map<string, number>();
+  const autoConsentAttempts = 2;
   let error = $state('');
   let handleMessage: ReaderBridge | undefined;
   let renewal: ReturnType<typeof setTimeout> | undefined;
@@ -347,7 +353,8 @@
         error = '';
         openRelease(artifactId, access);
       }
-      if (gate && !gate.consentRequired) {
+      if (gate?.consentRequired) admit();
+      else if (gate) {
         handshake += 1;
         renew();
       }
@@ -621,16 +628,34 @@
       }
       const access = await pages.readerGate();
       openRelease(id, access);
-      if (!access.consentRequired) renew();
+      if (access.consentRequired) admit();
+      else renew();
     } catch (cause) {
       error = artifactId ? pageError(cause, readerError) : readerError;
     }
   }
 
+  // Navigating to a page is the consent: the shell sends the same grant the
+  // former « Autoriser la lecture » button sent. The server keeps every check
+  // (verified session, same origin, read access, current release), so this
+  // never opens a page the reader could not open with the button.
+  function admit() {
+    if (!gate?.consentRequired || account?.readOnly || saving || disposed) return;
+    const attempts = autoConsent.get(gate.releaseId) ?? 0;
+    if (attempts >= autoConsentAttempts) {
+      consentFailed = true;
+      return;
+    }
+    autoConsent.set(gate.releaseId, attempts + 1);
+    void consent();
+  }
+
   async function consent() {
     if (!gate || saving) return;
     saving = true;
+    consentFailed = false;
     error = '';
+    let reopened = false;
     try {
       await grantPageConsent(gate.releaseId);
       gate.consentRequired = false;
@@ -644,13 +669,19 @@
       if (artifactId && (code === 'release_not_visible' || code === 'release_mismatch')) {
         try {
           const access = await pages.readerGate();
-          if (!disposed) openRelease(artifactId, access);
+          if (!disposed) {
+            openRelease(artifactId, access);
+            reopened = true;
+          }
         } catch { /* Fall through to the refusal message below. */ }
       }
       error = artifactId ? pageError(cause, 'Impossible d’enregistrer votre accord.') : 'Reader consent could not be saved.';
+      consentFailed = true;
     } finally {
       saving = false;
     }
+    // A refreshed gate is granted automatically again, within the per-release bound.
+    if (reopened) admit();
   }
 </script>
 
@@ -663,15 +694,17 @@
 <main class="reader" class:agent-missing={agentBannerShown} class:navigation-pending={pendingNavigation !== null} lang={artifactId ? undefined : 'en'} data-reader-state={readerState}>
   {#if error}<Alert class="reader-error" tone="error" title={error} />{/if}
   {#if gate?.consentRequired}
-    <section class="reader-consent" aria-labelledby="reader-heading">
-      <h2 id="reader-heading">{artifactId ? $translate('Ouvrir la page publiée', 'Open the published page') : 'Reader consent'}</h2>
-      <p>{artifactId ? $translate('Le contenu publié s’affiche dans un cadre séparé après votre accord.', 'Published content loads in a separate frame after you give consent.') : 'Allow this published page to open in the Pages reader.'}</p>
-      {#if account?.readOnly}
+    <!-- No consent screen: the grant is sent on open (admit). Only a read-only
+      account, which cannot record a grant, or a failed grant shows anything. -->
+    {#if account?.readOnly}
+      <section class="reader-consent">
         <p>{$translate('La lecture de cette version nécessite un accord déjà enregistré.', 'An existing consent is required to read this version.')}</p>
-      {:else}
-        <Button onclick={consent} disabled={saving}>{artifactId ? $translate('Autoriser la lecture', 'Allow reader') : 'Allow reader'}</Button>
-      {/if}
-    </section>
+      </section>
+    {:else if consentFailed && !saving}
+      <section class="reader-consent">
+        <Button onclick={consent}>{artifactId ? $translate('Autoriser la lecture', 'Allow reader') : 'Allow reader'}</Button>
+      </section>
+    {/if}
   {:else if gate}
     {#key handshake}
       <iframe bind:this={bridge} title={artifactId ? 'Connexion au lecteur' : 'Reader bridge'} src={gate.targetOrigin + '/_reader/bridge'} {sandbox} hidden></iframe>

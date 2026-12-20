@@ -14,7 +14,8 @@ const bare = `${raw}/index.html`;
 type Gate = { releaseId: string; targetOrigin: string; consentRequired: boolean; commentsEnabled: boolean };
 const gateOf = (overrides: Partial<Gate> = {}): Gate => ({ releaseId: id, targetOrigin: raw, consentRequired: false, commentsEnabled: false, ...overrides });
 
-async function openReader(t: TestContext, hash: string, gate: (visit: number) => Gate, clock = false) {
+async function openReader(t: TestContext, hash: string, gate: (visit: number) => Gate, clock = false,
+  onGrant: () => Promise<void> = async () => {}) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -25,7 +26,10 @@ async function openReader(t: TestContext, hash: string, gate: (visit: number) =>
     const { origin, pathname } = new URL(route.request().url());
     if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
     if (pathname === '/reader-gate') return route.fulfill({ json: gate(++beats.gate) });
-    if (pathname === '/reader-consents/grant') return route.fulfill({ status: 204 });
+    if (pathname === '/reader-consents/grant') {
+      await onGrant();
+      return route.fulfill({ status: 204 });
+    }
     if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
     if (pathname.endsWith('/context')) return route.fulfill({ json: { releaseId: id, principal: 'camille', canComment: true } });
     if (origin === raw && pathname === '/_reader/bridge') {
@@ -65,12 +69,21 @@ async function publishedUrl(page: Page, hash: string) {
 const shellState = (page: Page, state: string) => page.locator(`main.reader[data-reader-state="${state}"]`).waitFor();
 
 test('initial-anchor-after-consent', { timeout: 60_000 }, async (t) => {
-  const { page } = await openReader(t, '', (visit) => gateOf({ consentRequired: visit === 1 }));
-  await page.getByRole('button', { name: 'Autoriser la lecture' }).waitFor();
+  // The consent the shell records on open is held until the fragment changed.
+  let granting!: () => void;
+  const asked = new Promise<void>((resolve) => { granting = resolve; });
+  let grant!: () => void;
+  const held = new Promise<void>((resolve) => { grant = resolve; });
+  const { page } = await openReader(t, '', (visit) => gateOf({ consentRequired: visit === 1 }), false, () => {
+    granting();
+    return held;
+  });
+  await asked;
   assert.equal(await frame(page).count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Autoriser la lecture' }).count(), 0);
   // The fragment is read when the frame mounts, after consent — not at init.
   await page.evaluate(() => { location.hash = '#x'; });
-  await page.getByRole('button', { name: 'Autoriser la lecture' }).click();
+  grant();
   assert.equal(await publishedSrc(page, '/index.html#x'), `${bare}#x`);
   // Sandbox and referrer policy stay exactly as they were on the frame.
   assert.equal(await frame(page).getAttribute('referrerpolicy'), 'no-referrer');
