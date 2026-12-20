@@ -30,7 +30,7 @@ TEST_FILES = apps/$(APP)/tests/$(TEST_PATTERN).test.*
 
 .DEFAULT_GOAL := build
 
-include $(REPO_ROOT)/apps/remote/Makefile $(REPO_ROOT)/apps/pages/Makefile $(REPO_ROOT)/apps/lms/Makefile
+include $(REPO_ROOT)/apps/remote/Makefile $(REPO_ROOT)/apps/pages/Makefile $(REPO_ROOT)/apps/lms/Makefile $(REPO_ROOT)/apps/sentropic-legacy/Makefile
 
 .PHONY: build typecheck test lint lint-repo down-volumes check-env
 build: build-remote build-pages build-lms
