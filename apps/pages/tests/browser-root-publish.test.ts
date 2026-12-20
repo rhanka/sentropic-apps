@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ensureBrowserRootAt, publishBrowserRootAt } from './fixtures/static-page/browser.ts';
+import { ensureBrowserRootAt, filterPackageUrls, publishBrowserRootAt } from './fixtures/static-page/browser.ts';
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
@@ -304,4 +304,16 @@ test('non-empty root without .ready fails explicitly without deleting it', async
 
   assert.equal(await readFile(join(root, 'foreign'), 'utf8'), 'keep-me\n');
   assert.deepEqual(await readdir(cacheDir), ['root-v1']);
+});
+
+test('apk fetch --simulate output keeps only non-empty https:// lines', () => {
+  // Interior blank lines and warning lines must be dropped: they would
+  // otherwise reach fetch() and throw `TypeError: Failed to parse URL from ''`.
+  assert.deepEqual(
+    filterPackageUrls('https://dl-cdn.alpinelinux.org/a.apk\n\nWARNING: untrusted signature\nhttps://dl-cdn.alpinelinux.org/b.apk\n   \nhttps://dl-cdn.alpinelinux.org/python3-foo.apk\n'),
+    ['https://dl-cdn.alpinelinux.org/a.apk', 'https://dl-cdn.alpinelinux.org/b.apk'],
+  );
+  assert.deepEqual(filterPackageUrls(''), []);
+  assert.deepEqual(filterPackageUrls('\n\n'), []);
+  assert.deepEqual(filterPackageUrls('  https://x/a.apk  \n'), ['https://x/a.apk']);
 });

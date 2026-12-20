@@ -109,6 +109,15 @@ async function sweepDeadStagingDirs(cacheDir: string, maxStagingAgeMs: number): 
   }
 }
 
+// Keep only non-empty https:// lines from `apk fetch --simulate` stdout:
+// interior blank lines or warning lines would otherwise reach fetch() and
+// throw `TypeError: Failed to parse URL from ''`.
+export function filterPackageUrls(stdout: string): string[] {
+  return stdout.split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('https://') && !/\/(?:python3|pyc)-/.test(line));
+}
+
 async function extractBrowserPackages(
   staging: string,
   stagedRoot: string,
@@ -120,7 +129,7 @@ async function extractBrowserPackages(
     '--no-cache', 'fetch', '--recursive', '--url', '--simulate',
     ...browserPackages,
   ], { cwd: packagesDir, signal });
-  const urls = stdout.trim().split('\n').filter((url) => !/\/(?:python3|pyc)-/.test(url));
+  const urls = filterPackageUrls(stdout);
   const packages = [];
   for (let start = 0; start < urls.length; start += 10) {
     packages.push(...await Promise.all(urls.slice(start, start + 10).map((url) => downloadPackage(url, packagesDir, signal))));
