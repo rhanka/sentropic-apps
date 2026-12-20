@@ -1,0 +1,319 @@
+---
+
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: api
+    app.kubernetes.io/name: sentropic
+  name: api
+  namespace: sentropic-preprod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: api
+      app.kubernetes.io/name: sentropic
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: api
+        app.kubernetes.io/name: sentropic
+    spec:
+      containers:
+      - env:
+        - name: JEV_API_KEY
+          valueFrom:
+            secretKeyRef:
+              key: JEV_API_KEY
+              name: sentropic-api
+              optional: true
+        - name: DECISION_EXECUTION_PROFILE
+          valueFrom:
+            secretKeyRef:
+              key: DECISION_EXECUTION_PROFILE
+              name: sentropic-api
+              optional: true
+        - name: REMOTE_ACTION_ROLE
+          value: product
+        - name: APP_ARTIFACT_HOST_ENABLED
+          value: "0"
+        - name: APP_ARTIFACT_CONTENT_ENABLED
+          value: "0"
+        - name: APP_ARTIFACT_READER_ENABLED
+          value: "0"
+        envFrom:
+        - configMapRef:
+            name: api
+        - secretRef:
+            name: sentropic-api
+        image: ghcr.io/rhanka/sentropic-api@sha256:8a0039e8198e98b1433003266ae389c6f0cf2360b05d1ac77c97f01144675c61
+        imagePullPolicy: Always
+        livenessProbe:
+          httpGet:
+            path: /api/v1/health
+            port: http
+          initialDelaySeconds: 20
+          periodSeconds: 15
+        name: api
+        ports:
+        - containerPort: 8787
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /api/v1/health
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 500m
+            memory: 512Mi
+          requests:
+            cpu: 20m
+            memory: 256Mi
+        startupProbe:
+          failureThreshold: 60
+          httpGet:
+            path: /api/v1/health
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 5
+      enableServiceLinks: false
+      serviceAccountName: sentropic-app
+---
+
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: artifact-content
+  namespace: sentropic-preprod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: artifact-content
+      app.kubernetes.io/name: sentropic
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: artifact-content
+        app.kubernetes.io/name: sentropic
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - node
+        - apps/artifact-content/dist/index.js
+        env:
+        - name: APP_ARTIFACT_CONTENT_ENABLED
+          value: "1"
+        - name: APP_ARTIFACT_HOST_ENABLED
+          value: "0"
+        - name: APP_ARTIFACT_READER_ENABLED
+          value: "0"
+        envFrom:
+        - configMapRef:
+            name: artifact-content
+        - secretRef:
+            name: artifact-content-runtime
+            optional: false
+        image: ghcr.io/rhanka/sentropic-api@sha256:8a0039e8198e98b1433003266ae389c6f0cf2360b05d1ac77c97f01144675c61
+        imagePullPolicy: Always
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 15
+        name: artifact-content
+        ports:
+        - containerPort: 8791
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 500m
+            memory: 256Mi
+          requests:
+            cpu: 10m
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        startupProbe:
+          failureThreshold: 12
+          httpGet:
+            path: /healthz
+            port: http
+          periodSeconds: 5
+        volumeMounts:
+        - mountPath: /var/run/artifact-content
+          name: signing-key
+          readOnly: true
+        workingDir: /workspace
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: artifact-content
+      volumes:
+      - name: signing-key
+        secret:
+          defaultMode: 288
+          items:
+          - key: key
+            path: key
+          optional: false
+          secretName: artifact-content-signing
+---
+
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: auth-idp
+    app.kubernetes.io/name: sentropic
+  name: auth-idp
+  namespace: sentropic-preprod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: auth-idp
+      app.kubernetes.io/name: sentropic
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: auth-idp
+        app.kubernetes.io/name: sentropic
+    spec:
+      containers:
+      - command:
+        - node
+        - apps/auth-idp/dist/index.js
+        env:
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              key: JWT_SECRET
+              name: auth-idp-session-signing
+        - name: REMOTE_ACTION_ROLE
+          value: auth-idp
+        - name: REMOTE_ACTION_SESSION_STATE_DIR
+          value: /var/lib/sentropic-idp/sessions
+        envFrom:
+        - configMapRef:
+            name: auth-idp
+        - secretRef:
+            name: sentropic-api
+        image: ghcr.io/rhanka/sentropic-api@sha256:8a0039e8198e98b1433003266ae389c6f0cf2360b05d1ac77c97f01144675c61
+        imagePullPolicy: Always
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 20
+          periodSeconds: 15
+        name: auth-idp
+        ports:
+        - containerPort: 8787
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 300m
+            memory: 320Mi
+          requests:
+            cpu: 15m
+            memory: 192Mi
+        startupProbe:
+          failureThreshold: 60
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 5
+        volumeMounts:
+        - mountPath: /var/lib/sentropic-idp/sessions
+          name: issuer-session-authority
+        workingDir: /workspace
+      serviceAccountName: sentropic-app
+      volumes:
+      - name: issuer-session-authority
+        persistentVolumeClaim:
+          claimName: auth-idp-session-authority
+---
+
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: ui
+    app.kubernetes.io/name: sentropic
+  name: ui
+  namespace: sentropic-preprod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: ui
+      app.kubernetes.io/name: sentropic
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: ui
+        app.kubernetes.io/name: sentropic
+    spec:
+      containers:
+      - image: ghcr.io/rhanka/sentropic-ui@sha256:bf1aa5096ad41750a3dec307c37d0929a418f76c168588d3b8dc8287ab34d3e0
+        imagePullPolicy: Always
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 20
+          periodSeconds: 15
+        name: ui
+        ports:
+        - containerPort: 5173
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 100m
+            memory: 128Mi
+          requests:
+            cpu: 10m
+            memory: 64Mi
+      serviceAccountName: sentropic-app
