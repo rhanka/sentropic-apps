@@ -446,6 +446,14 @@ test('return flow: owner, non-owner, edited, stale and archived comments through
   const dbName = `pages_rf2_${process.pid}_${Date.now()}`;
   try { await admin.query(`CREATE DATABASE ${dbName}`); }
   finally { await admin.end(); }
+  // Dropped in a t.after hook registered after every pool and server close hook below (node:test
+  // runs t.after hooks in registration order, so this one runs last). WITH (FORCE) terminates a
+  // backend a close hook left behind, so a broken run still cleans up after itself.
+  const dropDatabase = async () => {
+    const maintenance = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 2000 });
+    try { await maintenance.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`); }
+    finally { await maintenance.end(); }
+  };
   const databaseUrl = new URL(`/${dbName}`, url).href;
   const db = new Pool({ connectionString: databaseUrl, max: 2 });
   let importEnv: Awaited<ReturnType<typeof importEmptyPreprod>>;
@@ -526,6 +534,8 @@ test('return flow: owner, non-owner, edited, stale and archived comments through
   const editor = openPagesComments(env, { capabilities: { check: async (who: string) => who === principal },
     resolver: { resolve: async () => 'exact' }, decisions: { resolve: async () => null } } as never);
   t.after(() => editor.close());
+  // Last teardown hook to register, so it runs after every pool and server above is closed.
+  t.after(dropDatabase);
   const runtime = await editor.opened!;
   const day = new Date().toISOString().slice(0, 10);
   const grant = { token: 'pages:' + createHash('sha256').update(JSON.stringify(['grant-v1', resource.scope.tenantId, resource.scope.workspaceId, principal, ['read', 'write'], '1', '1', day])).digest('hex'),
@@ -548,7 +558,7 @@ test('return flow: owner, non-owner, edited, stale and archived comments through
 
   // 6. The real MCP tool, with an IdP-shaped access token, paged with limit 2.
   const token = await idp.accessToken({ sub: 'owner', aud: site + '/api/v1/mcp/apps/pages', scope: 'pages:artifacts:read', client_id: 'h2a' });
-  type Item = { commentId: string; threadId: string; threadReleaseId: string; isOwner: boolean; editedAt: string | null; archived: boolean; body: string };
+  type Item = { commentId: string; threadId: string; threadReleaseId: string; isOwner: boolean; createdAt: string; editedAt: string | null; archived: boolean; body: string };
   type Listed = { isError: boolean; structuredContent: { items: Item[]; nextCursor: string | null } };
   const calls: Array<{ request: unknown; response: unknown }> = [];
   let rpcId = 0;
@@ -564,21 +574,49 @@ test('return flow: owner, non-owner, edited, stale and archived comments through
     return response.result.structuredContent;
   };
   const pages: Array<Awaited<ReturnType<typeof list>>> = [];
+  const seenCursors = new Set<string>();
   let since: string | undefined;
   for (;;) {
     const page = await list({ limit: 2, ...(since ? { since } : {}) });
     pages.push(page);
-    if (page.items.length < 2 || !page.nextCursor || pages.length >= 3) break;
+    // The store has no monotonic sequence, so the server never answers null once items exist: an
+    // exhausted read resumes 120 s earlier (items repeat) and the cursor chain cycles back to a
+    // cursor already handed out. A repeated (or null) nextCursor is the stop signal — the same
+    // rule fetchThreads uses in assemble.ts — not a page cap.
+    if (!page.nextCursor || seenCursors.has(page.nextCursor)) break;
+    if (pages.length > 8) assert.fail('artifacts_comments_list never signalled exhaustion: the cursor chain did not repeat');
+    seenCursors.add(page.nextCursor);
     since = page.nextCursor;
   }
   assert.equal(pages.length, 3, 'two exact pages, then the overlapping resume of the exhausted read');
+  const pageIds = pages.map((page) => page.items.map((item) => item.commentId));
+  // Activity order is editedAt ?? createdAt, then commentId (comments-tool.ts): the stale comment
+  // (created before the second publish), the guest comment, the edited owner comment (the edit
+  // moves it past the guest comment), then the archived one.
+  assert.deepEqual(pageIds, [[id(31), id(21)], [id(11), id(41)], [id(31), id(21)]]);
+  // Page 2 resumes exactly after page 1: no item repeats, and both pages together cover all four.
+  assert.deepEqual([...pageIds[0], ...pageIds[1]].sort(), [id(11), id(21), id(31), id(41)].sort());
+  // The exhausted read resumes 120 s earlier, so page 3 repeats exactly page 1's items.
+  assert.deepEqual(pageIds[2], pageIds[0]);
+  // Cursor values per the server contract (comments-tool.ts): a full page with more behind resumes
+  // exactly after its last item; an exhausted read resumes COMMENTS_CURSOR_OVERLAP_MS (120 s)
+  // earlier with an empty commentId tiebreak.
+  const decode = (cursor: string) => JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as [number, number, string];
+  const activityOf = (item: Item) => Date.parse(item.editedAt ?? item.createdAt);
+  const lastOf = (index: number) => pages[index].items.at(-1)!;
+  assert.deepEqual(decode(pages[0].nextCursor!), [1, activityOf(lastOf(0)), lastOf(0).commentId]);
+  assert.deepEqual(decode(pages[1].nextCursor!), [1, activityOf(lastOf(1)) - 120_000, '']);
+  // Exhaustion surfaces as a cursor the caller has already seen: page 3 hands back page 1's
+  // cursor, which is what ends the polling loop above instead of paginating forever.
+  assert.equal(pages[2].nextCursor, pages[0].nextCursor);
   const items = new Map(pages.flatMap((page) => page.items).map((item) => [item.commentId, item]));
   assert.equal(items.size, 4);
   const owned = items.get(id(11))!;
   assert.deepEqual([owned.body, owned.isOwner, owned.threadReleaseId, owned.archived], [answer, true, publishedReleaseId, false]);
   assert.notEqual(owned.editedAt, null);
   const guestItem = items.get(id(21))!;
-  assert.deepEqual([guestItem.isOwner, guestItem.editedAt, guestItem.threadReleaseId], [false, null, publishedReleaseId]);
+  assert.deepEqual([guestItem.body, guestItem.isOwner, guestItem.editedAt, guestItem.threadReleaseId],
+    ['Commentaire du second utilisateur', false, null, publishedReleaseId]);
   const stale = items.get(id(31))!;
   assert.equal(stale.threadReleaseId, previousReleaseId);
   assert.equal(stale.isOwner, true);
