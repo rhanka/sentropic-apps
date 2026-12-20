@@ -17,4 +17,5 @@ coverage/
 *.pem
 *.key
 !**/*.env.example
+!apps/remote/deploy/k8s/overlays/*/config.env
 .h2a-report*.md

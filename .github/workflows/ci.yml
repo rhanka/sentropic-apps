@@ -49,7 +49,7 @@ jobs:
                 apps/pages/*|.github/workflows/ci.yml|Makefile|.dockerignore) pages_image=true ;;
               esac
               case "$path" in
-                Makefile) sentropic_legacy=true ;;
+                Makefile) sentropic_legacy=true remote=true ;;
               esac
             done < "$paths"
           else
@@ -82,20 +82,42 @@ jobs:
         run: |
           make lint typecheck build test ENV=test-wave0
           make test-qualify ENV=test-wave0
-          make test-remote-manifests ENV=test-remote
+          make test-repo-policy ENV=test-wave0
           make test-pages-manifests ENV=test-pages
       - name: App checks
-        if: matrix.scope != 'wave0' && matrix.scope != 'sentropic-legacy'
+        if: matrix.scope != 'wave0' && matrix.scope != 'sentropic-legacy' && matrix.scope != 'remote'
         env:
           APP: ${{ matrix.scope }}
         run: |
           make lint-repo "lint-$APP" "typecheck-$APP" "build-$APP" "test-$APP" ENV="test-$APP"
-          if [[ "$APP" == pages || "$APP" == remote ]]; then
+          if [[ "$APP" == pages ]]; then
             make "test-$APP-manifests" ENV="test-$APP"
           fi
-          if [[ "$APP" == remote ]]; then
-            make test-remote-db ENV=test-remote-db
+      - name: Read pinned remote sentropic ref
+        if: matrix.scope == 'remote'
+        id: remote-sentropic-ref
+        run: |
+          ref=$(tr -d '[:space:]' < apps/remote/SENTROPIC_REF)
+          if [[ ! "$ref" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "apps/remote/SENTROPIC_REF must contain a full lowercase 40-char commit SHA, got: $ref" >&2
+            exit 1
           fi
+          printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+      - name: Check out rhanka/sentropic at pinned remote ref
+        if: matrix.scope == 'remote'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rhanka/sentropic
+          ref: ${{ steps.remote-sentropic-ref.outputs.ref }}
+          path: .tmp/sentropic-remote
+          persist-credentials: false
+      - name: Remote deploy manifest checks
+        if: matrix.scope == 'remote'
+        env:
+          REMOTE_SENTROPIC_REPO: ${{ github.workspace }}/.tmp/sentropic-remote
+        run: |
+          make lint-repo ENV=test-remote
+          make test-remote-manifests ENV=test-remote REMOTE_SENTROPIC_REPO="$REMOTE_SENTROPIC_REPO"
       - name: Read pinned sentropic ref
         if: matrix.scope == 'sentropic-legacy'
         id: sentropic-ref
@@ -124,11 +146,8 @@ jobs:
       - name: Pages database tests (pinned PostgreSQL 17)
         if: matrix.scope == 'pages'
         run: make test-pages-db ENV=test-pages-db
-      - name: Remote database tests (pinned PostgreSQL 17)
-        if: matrix.scope == 'remote'
-        run: make test-remote-db ENV=test-remote-db
       - name: Record candidate inputs
-        if: matrix.scope == 'pages' || matrix.scope == 'remote'
+        if: matrix.scope == 'pages'
         env:
           APP: ${{ matrix.scope }}
         run: |
@@ -145,7 +164,7 @@ jobs:
                digest: null, wet2TextHash: null, sbom: null, provenance: null, vulnerabilityScan: null}
             ' > candidate-inputs.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: matrix.scope == 'pages' || matrix.scope == 'remote'
+        if: matrix.scope == 'pages'
         with:
           name: ${{ matrix.scope }}-candidate-inputs
           path: candidate-inputs.json

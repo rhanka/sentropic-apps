@@ -32,11 +32,11 @@ TEST_FILES = apps/$(APP)/tests/$(TEST_PATTERN).test.*
 
 include $(REPO_ROOT)/apps/remote/Makefile $(REPO_ROOT)/apps/pages/Makefile $(REPO_ROOT)/apps/lms/Makefile $(REPO_ROOT)/apps/sentropic-legacy/Makefile
 
-.PHONY: build typecheck test lint lint-repo lint-workflows test-qualify down-volumes check-env
-build: build-remote build-pages build-lms
-typecheck: typecheck-remote typecheck-pages typecheck-lms
-test: test-remote test-pages test-lms
-lint: lint-repo lint-remote lint-pages lint-lms
+.PHONY: build typecheck test lint lint-repo lint-workflows test-repo-policy test-qualify down-volumes check-env
+build: build-pages build-lms
+typecheck: typecheck-pages typecheck-lms
+test: test-pages test-lms
+lint: lint-repo lint-pages lint-lms
 
 check-env:
 	$(if $(filter 1,$(words $(ENV))),,$(error ENV must match test-* or e2e-* with a nonempty suffix))
@@ -51,7 +51,11 @@ test-qualify: MOUNT_MODE := ,readonly
 test-qualify: check-env
 	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --test scripts/qualify/test/*.test.mjs'
 
-lint-workflows: test-qualify
+test-repo-policy: MOUNT_MODE := ,readonly
+test-repo-policy: check-env
+	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --disable-warning=ExperimentalWarning --test -- tools/tests/pipeline.test.ts tools/tests/workflow-contract.test.ts'
+
+lint-workflows: test-qualify test-repo-policy
 
 .PHONY: $(PACKAGE_TARGETS) $(TEST_TARGETS) $(MANIFEST_TARGETS)
 $(PACKAGE_TARGETS): check-env
@@ -84,6 +88,59 @@ down-volumes: check-env
 	@if [ -f "$(REPO_ROOT)/compose.yaml" ]; then \
 		docker compose -f "$(REPO_ROOT)/compose.yaml" --project-name "sentropic-apps-$$ENV" down --volumes; \
 	else printf '%s\n' "No Compose volumes for $$ENV"; fi
+
+# Remote deploy manifest tests (mirror fidelity against pinned rhanka/sentropic ref,
+# activation render + split-release, expiry validation, and pre-M0 rollback).
+# Kept here so the repo linter sees RUN_NODE and RUN_KUSTOMIZE.
+.PHONY: test-remote-manifests
+test-remote-manifests: MOUNT_MODE := ,readonly
+test-remote-manifests: TEST_ENV = --env REMOTE_RENDERED_MANIFESTS="/repo/$$render_dir"
+test-remote-manifests: check-env
+	@set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
+	if [ ! -d "$(REMOTE_SENTROPIC_REPO)" ]; then \
+		echo "ERROR: REMOTE_SENTROPIC_REPO directory not found: $(REMOTE_SENTROPIC_REPO)" >&2; exit 1; \
+	fi; \
+	if [ -z "$(REMOTE_SENTROPIC_REF)" ] || ! git -C "$(REMOTE_SENTROPIC_REPO)" rev-parse --verify "$(REMOTE_SENTROPIC_REF)^{commit}" >/dev/null 2>&1; then \
+		echo "ERROR: REMOTE_SENTROPIC_REF ($(REMOTE_SENTROPIC_REF)) not found in $(REMOTE_SENTROPIC_REPO)" >&2; exit 1; \
+	fi; \
+	render_dir=$$(mktemp -d .tmp/remote-manifests.XXXXXX); trap 'rm -rf -- "$$render_dir"' EXIT; \
+	mkdir -p "$$render_dir/new" "$$render_dir/orig-src" "$$render_dir/orig" "$$render_dir/activation" "$$render_dir/tmp"; \
+	for ov in $(REMOTE_OVERLAYS); do \
+		$(RUN_KUSTOMIZE) "apps/remote/deploy/k8s/overlays/$$ov" > "$$render_dir/new/$$ov.yaml"; \
+	done; \
+	git -C "$(REMOTE_SENTROPIC_REPO)" archive --format=tar "$(REMOTE_SENTROPIC_REF)" -- \
+		packages/remote/deploy/k8s/base \
+		packages/remote/deploy/k8s/overlays/preprod \
+		packages/remote/deploy/k8s/overlays/prod \
+		packages/remote/deploy/sql | \
+		tar -xf - -C "$$render_dir/orig-src" --strip-components=3; \
+	for ov in $(REMOTE_OVERLAYS); do \
+		$(RUN_KUSTOMIZE) "$$render_dir/orig-src/k8s/overlays/$$ov" > "$$render_dir/orig/$$ov.yaml"; \
+	done; \
+	now_iso=$$(date -u +"%Y-%m-%dT%H:%M:%SZ"); \
+	exp_iso=$$(date -u -d "+7 days" +"%Y-%m-%dT%H:%M:%SZ"); \
+	printf '%s\n' "$$now_iso" > "$$render_dir/activation/now.txt"; \
+	printf '%s\n' \
+		"REMOTE_AUTH_ALLOWED_USER_IDS=test-owner" \
+		"REMOTE_OWNER_USER_ID=test-owner" \
+		"REMOTE_PINNED_NODE_ID=test-node-1" \
+		"REMOTE_UTC_ERROR_BOUND_MS=100" \
+		"REMOTE_V1_EXPIRES_AT=$$exp_iso" > "$$render_dir/activation/activation.env"; \
+	printf '%s\n' \
+		'#!/bin/sh' \
+		'set -eu' \
+		'repo_root="$(REPO_ROOT)"' \
+		'target=$$1' \
+		'rel="$${target#"$$repo_root"/}"' \
+		'exec docker run --rm --network=none --user "$$(id -u):$$(id -g)" --memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) --mount "type=bind,source=$$repo_root,target=/repo,readonly" --workdir /repo "$(KUSTOMIZE_IMAGE)" build "/repo/$$rel"' \
+		> "$$render_dir/activation/kustomize-wrap.sh"; \
+	chmod +x "$$render_dir/activation/kustomize-wrap.sh"; \
+	TMPDIR="$(REPO_ROOT)/$$render_dir/tmp" KUSTOMIZE="$(REPO_ROOT)/$$render_dir/activation/kustomize-wrap.sh" \
+		sh apps/remote/scripts/render-activation.sh preprod "$$render_dir/activation/activation.env" "$$render_dir/activation/preprod.yaml"; \
+	status=0; out=$$($(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --disable-warning=ExperimentalWarning --test -- apps/remote/tests/manifests.test.ts' 2>&1) || status=$$?; \
+	printf '%s\n' "$$out"; \
+	[ $$status -eq 0 ] && printf '%s\n' "$$out" | grep -q "^# pass $(REMOTE_MANIFESTS_EXPECTED_PASS)$$" && \
+	printf '%s\n' "$$out" | grep -q '^# skipped 0$$' && printf '%s\n' "$$out" | grep -q '^# fail 0$$'
 
 # Sentropic legacy manifest tests (mirror fidelity against pinned rhanka/sentropic ref).
 # Kept here so the repo linter sees RUN_NODE.

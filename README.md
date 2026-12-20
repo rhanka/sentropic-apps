@@ -2,7 +2,8 @@
 
 Deployable Sentropic applications and their single deploy chain.
 
-Apps born here (stage 3 of the staging plan): the artifact site `pages.sent-tech.ca` and the remote control `remote.sent-tech.ca`.
+Apps born here (stage 3 of the staging plan): the artifact site `pages.sent-tech.ca` and the LMS app.
+`apps/remote` (`remote.sent-tech.ca`) and `apps/sentropic-legacy` are **deploy-only mirrors** of `rhanka/sentropic` at pinned `SENTROPIC_REF` commits; their images are built and published by `rhanka/sentropic` CI.
 Libraries (`@sentropic/*`) stay in their own repositories and are consumed as published packages.
 
 Design reference: `spec/SPEC_EVOL_SENTROPIC_APPS_MONOREPO.md` in `rhanka/sentropic` (owner decision 2026-11-15: staged creation).
