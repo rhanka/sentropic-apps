@@ -7,7 +7,9 @@ const manifest = JSON.parse(read('../package.json')) as {
   dependencies: Record<string, string>;
   overrides?: Record<string, unknown>;
 };
-const lock = JSON.parse(read('../package-lock.json')) as { packages: Record<string, { version?: string }> };
+const lock = JSON.parse(read('../package-lock.json')) as {
+  packages: Record<string, { version?: string; dev?: boolean; peerDependencies?: Record<string, string> }>;
+};
 
 const parse = (version: string): number[] => version.split('.').map(Number);
 const atLeast = (version: string, floor: string): boolean => {
@@ -37,8 +39,51 @@ test('mcp-auth and jose satisfy the cluster-mesh module catalog (mcp-auth >=0.2.
   const jose = lock.packages['node_modules/jose']?.version ?? '';
   assert.ok(jose.startsWith('5.') && atLeast(jose, '5.10.0'), jose);
   assert.equal(manifest.dependencies.jose, jose);
-  // No global jose override: only the optional peers of cluster-mesh are relaxed.
-  assert.deepEqual(Object.keys(manifest.overrides ?? {}), ['@sentropic/cluster-mesh']);
+  // The overrides pin the SDK's @hono/node-server major and align the SDK
+  // version cluster-mesh peers on; nothing else is overridden.
+  assert.deepEqual(manifest.overrides, {
+    '@modelcontextprotocol/sdk': { '@hono/node-server': '2.1.13' },
+    '@sentropic/cluster-mesh': {
+      '@sentropic/design-system-svelte': '$@sentropic/design-system-svelte',
+      '@modelcontextprotocol/sdk': '$@modelcontextprotocol/sdk',
+    },
+  });
+});
+
+test('exactly one @modelcontextprotocol/sdk copy, in the production tree at the pinned version', () => {
+  const copies = Object.keys(lock.packages).filter((key) => key.endsWith('node_modules/@modelcontextprotocol/sdk'));
+  assert.deepEqual(copies, ['node_modules/@modelcontextprotocol/sdk']);
+  const sdk = lock.packages['node_modules/@modelcontextprotocol/sdk'];
+  assert.equal(sdk?.version, '1.32.2');
+  // mcp-platform (a production dependency of cluster-mesh) depends on the SDK,
+  // so the SDK and its transitive deps must not be flagged dev-only in the lock.
+  assert.equal(sdk?.dev, undefined);
+  assert.equal(lock.packages['node_modules/@sentropic/mcp-platform']?.dev, undefined);
+});
+
+test('exactly one @hono/node-server copy, at the override-pinned 2.1.13 under the SDK', () => {
+  const copies = Object.keys(lock.packages).filter((key) => key.endsWith('node_modules/@hono/node-server'));
+  assert.deepEqual(copies, ['node_modules/@modelcontextprotocol/sdk/node_modules/@hono/node-server']);
+  assert.equal(lock.packages['node_modules/@modelcontextprotocol/sdk/node_modules/@hono/node-server']?.version, '2.1.13');
+});
+
+test('exactly the two intended jose copies exist: 5.10.0 at the root and 6.x nested under the SDK', () => {
+  const copies = Object.keys(lock.packages).filter((key) => key.endsWith('node_modules/jose')).sort();
+  assert.deepEqual(copies, [
+    'node_modules/@modelcontextprotocol/sdk/node_modules/jose',
+    'node_modules/jose',
+  ]);
+  assert.equal(lock.packages['node_modules/jose']?.version, '5.10.0');
+  // The SDK declares jose ^6.1.3 as a direct dependency, so its copy nests
+  // under the SDK; any additional copy (or a moved one) fails this test.
+  const nested = lock.packages['node_modules/@modelcontextprotocol/sdk/node_modules/jose']?.version ?? '';
+  assert.ok(nested.startsWith('6.'), nested);
+  // Pages code and the sentropic verifiers all resolve the root jose 5 copy:
+  // no sentropic package may declare a jose ^6 peer that would pull another copy.
+  for (const name of ['@sentropic/oauth-verify', '@sentropic/artifacts', '@sentropic/mcp-auth', '@sentropic/cluster-mesh']) {
+    const peer = (lock.packages[`node_modules/${name}`] as { peerDependencies?: Record<string, string> } | undefined)?.peerDependencies?.jose;
+    assert.ok(peer === undefined || peer.startsWith('^5.'), `${name} jose peer: ${peer}`);
+  }
 });
 
 test('the image installs the single package and no nested comments install', () => {

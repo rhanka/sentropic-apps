@@ -86,13 +86,15 @@ export const artifactStorageEnv = {
 
 /**
  * Capability check, not a version string: browser upload needs the installed
- * artifacts package to admit the per-file and per-release budgets Pages
- * advertises to the browser (32 MiB per file within 64 MiB). The limits are read
- * from the package itself, so a compatible later release keeps the feature on.
+ * artifacts package to admit the per-file, per-release byte and file-count
+ * budgets Pages advertises to the browser (120 files, 32 MiB per file within
+ * 64 MiB). The limits are read from the package itself, so a compatible later
+ * release keeps the feature on.
  */
-export function pagesBrowserUploadCapable(limits: { maxFileBytes?: unknown; maxTotalBytes?: unknown } = DEFAULT_PUBLICATION_LIMITS) {
-  return typeof limits.maxFileBytes === 'number' && limits.maxFileBytes >= maxFileBytes
-    && typeof limits.maxTotalBytes === 'number' && limits.maxTotalBytes >= maxReleaseBytes;
+export function pagesBrowserUploadCapable(limits: { maxFiles?: unknown; maxFileBytes?: unknown; maxTotalBytes?: unknown } = DEFAULT_PUBLICATION_LIMITS) {
+  return typeof limits.maxFiles === 'number' && Number.isFinite(limits.maxFiles) && limits.maxFiles >= maxFiles
+    && typeof limits.maxFileBytes === 'number' && Number.isFinite(limits.maxFileBytes) && limits.maxFileBytes >= maxFileBytes
+    && typeof limits.maxTotalBytes === 'number' && Number.isFinite(limits.maxTotalBytes) && limits.maxTotalBytes >= maxReleaseBytes;
 }
 
 export function pagesBrowserUploadEnabled(value: string | undefined, limits?: Parameters<typeof pagesBrowserUploadCapable>[0]) {
