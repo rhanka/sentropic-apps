@@ -7,7 +7,7 @@ on:
         description: Application to render
         required: true
         type: choice
-        options: [remote, pages]
+        options: [remote, pages, sentropic-legacy]
       env:
         description: Overlay to render
         required: true
@@ -40,12 +40,16 @@ jobs:
     steps:
       - name: Validate dispatch inputs
         run: |
-          if [[ ! "$APP" =~ ^(remote|pages)$ || ! "$TARGET_ENV" =~ ^(preprod|prod)$ ]]; then
+          if [[ ! "$APP" =~ ^(remote|pages|sentropic-legacy)$ || ! "$TARGET_ENV" =~ ^(preprod|prod)$ ]]; then
             echo 'Select a supported app and environment.' >&2
             exit 1
           fi
           if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
             echo 'Supply a full lowercase sha256 image digest.' >&2
+            exit 1
+          fi
+          if [[ "$APP" == sentropic-legacy && "$TARGET_ENV" == prod ]]; then
+            echo 'Production dry runs for sentropic-legacy are blocked until deploy.yml supports separate digests for sentropic-api, sentropic-ui, artifact-content, and the identity-export CronJob (Phase 1 blocker).' >&2
             exit 1
           fi
           if [[ "$TARGET_ENV" == prod && ! "$PREPROD_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
@@ -60,7 +64,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/environments/$APP-prod" |
             jq -e 'any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length > 0))'
 
-  # Configure the owner as a required reviewer on both GitHub Environments.
+  # Configure the owner as a required reviewer on all three GitHub Environments.
   remote-production:
     needs: validate
     if: inputs.env == 'prod' && inputs.app == 'remote'
@@ -77,13 +81,22 @@ jobs:
     steps:
       - run: echo 'Pages production dry run approved.'
 
+  sentropic-legacy-production:
+    needs: validate
+    if: inputs.env == 'prod' && inputs.app == 'sentropic-legacy'
+    runs-on: ubuntu-24.04
+    environment: sentropic-legacy-prod
+    steps:
+      - run: echo 'Sentropic legacy production dry run approved.'
+
   render:
-    needs: [validate, remote-production, pages-production]
+    needs: [validate, remote-production, pages-production, sentropic-legacy-production]
     if: >-
       ${{ !cancelled() && needs.validate.result == 'success' && (
           inputs.env == 'preprod' ||
           (inputs.app == 'remote' && needs.remote-production.result == 'success') ||
-          (inputs.app == 'pages' && needs.pages-production.result == 'success')
+          (inputs.app == 'pages' && needs.pages-production.result == 'success') ||
+          (inputs.app == 'sentropic-legacy' && needs.sentropic-legacy-production.result == 'success')
         ) }}
     runs-on: ubuntu-24.04
     permissions:
@@ -93,7 +106,8 @@ jobs:
       APP: ${{ inputs.app }}
       TARGET_ENV: ${{ inputs.env }}
       DIGEST: ${{ inputs.digest }}
-      IMAGE_REPOSITORY: ghcr.io/rhanka/sentropic-apps-${{ inputs.app }}
+      # Phase 1 Day 0: sentropic-legacy consumes the API image from rhanka/sentropic.
+      IMAGE_REPOSITORY: ${{ inputs.app == 'sentropic-legacy' && 'ghcr.io/rhanka/sentropic-api' || format('ghcr.io/rhanka/sentropic-apps-{0}', inputs.app) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -121,6 +135,10 @@ jobs:
             ' "$preprod/receipt.json"
       - name: Render overlay and write dry-run receipt
         run: |
+          if [[ "$APP" == sentropic-legacy && "$TARGET_ENV" == prod ]]; then
+            echo 'Refusing to render sentropic-legacy prod overlay with a single digest input (would rewrite artifact-content and the identity-export CronJob off their pinned digests).' >&2
+            exit 1
+          fi
           overlay="apps/$APP/deploy/k8s/overlays/$TARGET_ENV"
           bundle="$RUNNER_TEMP/dry-run"
           mkdir -p "$bundle"

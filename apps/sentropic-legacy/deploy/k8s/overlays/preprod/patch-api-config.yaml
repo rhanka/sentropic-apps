@@ -1,0 +1,185 @@
+# PREPROD api ConfigMap overrides (strategic-merge: only these keys change; all
+# other base `api` ConfigMap keys are preserved).
+#
+# WebAuthn RP-ID isolation (D11R, FORK-2 verdict (b), architect-verified the api
+# runs a LIVE WebAuthn path — webauthn-adapter.ts / webauthn-config.ts): the api's
+# RP ID is the preprod PRODUCT host. It is a registrable suffix of the api's own
+# serving origin AND is fully isolated from prod's RP ID (`sent-tech.ca`), so
+# synthetic preprod passkeys never share scope with prod. Distinct from the IdP's
+# RP ID (preprod.auth.sent-tech.ca) — both isolated from prod; preprod users are
+# synthetic, so cross-surface passkey portability is a non-issue.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api
+data:
+  WEBAUTHN_RP_ID: "preprod.sentropic.sent-tech.ca"
+  WEBAUTHN_ORIGIN: "https://preprod.sentropic.sent-tech.ca"
+  # Public base URL for magic-link login emails, and the base of the POST-OAuth app RETURN url
+  # (`resolveGoogleDriveAppReturnBaseUrl`, google-drive-oauth.ts:190) — must be the preprod product
+  # host.
+  #
+  # It is NOT the Google OAuth `redirect_uri` base, contrary to what this comment claimed until now.
+  # `resolveCallbackBaseUrl` (google-drive-oauth.ts:158) never reads this key: its chain is
+  # GOOGLE_DRIVE_AUTH_CALLBACK_BASE_URL → the `google_drive_oauth_callback_base_url` setting → the
+  # request origin. The two keys look interchangeable and are not.
+  AUTH_CALLBACK_BASE_URL: "https://preprod.sentropic.sent-tech.ca"
+  # The Google OAuth `redirect_uri` base, for BOTH connectors — Gmail resolves it through the same
+  # function (gmail-oauth.ts:29 reuses `resolveCallbackBaseUrl`), so this one key fixes:
+  #   https://preprod.sentropic.sent-tech.ca/api/v1/google-drive/oauth/callback
+  #   https://preprod.sentropic.sent-tech.ca/api/v1/gmail/oauth/callback
+  # Both must be registered verbatim on the Google OAuth client (exact-string match).
+  #
+  # Pinned for homogeneity with every other host-derived value in this overlay. Unpinned, the chain
+  # falls through to its last candidate, the REQUEST origin (`x-forwarded-host`), which happens to
+  # yield the right host behind this ingress — but it is derived rather than declared, so any call
+  # arriving without that header would build a redirect_uri Google has never seen, and the failure
+  # (`redirect_uri_mismatch`) would point at the Console rather than at the deployment.
+  GOOGLE_DRIVE_AUTH_CALLBACK_BASE_URL: "https://preprod.sentropic.sent-tech.ca"
+  # Rollout condition A for owner UAT of the Gmail/Drive MCP resource server (L4,
+  # PR #489). The surface is OFF by default (api/src/routes/api/mcp.ts reads this
+  # flag at request time and 404s the whole /api/v1/mcp/* prefix while disabled);
+  # enabling it exposes the RFC 9728 PRM well-known + the guarded /invoke and
+  # /resources/read routes. PREPROD ONLY — prod stays default-off.
+  # NOTE: this is an overlay-only (ConfigMap) change, so API_VERSION is unchanged
+  # (b98669) and no new image publish is required. `kubectl apply -k` updates the
+  # ConfigMap but does NOT restart the api pods on its own — a one-time
+  # `kubectl rollout restart deploy/api -n sentropic-preprod` is required to apply.
+  MCP_RESOURCE_SERVER_ENABLED: "true"
+  # RFC 8707 resource identifier for the MCP resource server. It MUST be pinned, and it MUST
+  # be byte-identical to the `resource_indicators` entry of the claude.ai connector's
+  # `oauth_clients` row — a mismatch is an `invalid_target` denial at the token endpoint.
+  #
+  # Pinned rather than left to the default, and NOT for the reason one would expect. The
+  # default (api/src/routes/api/mcp.ts:40) is `${resolveOAuthIssuer(request)}/api/v1/mcp`. The
+  # `api` ConfigMap does not set OAUTH_ISSUER_URL — only the separate auth-idp one does — so
+  # `resolveOAuthIssuer` falls through to the REQUEST origin (x-forwarded-host, oauth.ts:476).
+  # Behind the ingress that already yields the right host, so the default is not simply wrong.
+  #
+  # The hazard is that `getMcpAuth` memoises into `cachedMcp` on the FIRST call and never
+  # recomputes: the resource identifier of a pod is frozen to whatever the first request that
+  # touched the route happened to carry. A first request without x-forwarded-host — an internal
+  # probe, a direct ClusterIP call, a different ingress host — freezes a wrong identifier for
+  # the whole pod lifetime, and the failure is then intermittent across restarts rather than
+  # reproducible. Pinning the value makes it deterministic and independent of call order.
+  MCP_RESOURCE_URI: "https://preprod.sentropic.sent-tech.ca/api/v1/mcp"
+  # Issuer used ONLY when `resolveOAuthIssuer` is called with NO request (oauth.ts:79). Today the
+  # single request-less caller in the whole api is `getMcpAuth()` at mcp.ts:133,142 — invoked at
+  # ROUTE-REGISTRATION time, before any request exists — which memoises `cachedMcp` for the pod's
+  # lifetime. Without this key that call reaches the last fallback, `http://localhost:${PORT}`, and
+  # the PRM then advertises `authorization_servers: ["http://localhost:8787"]` — a dev-loopback
+  # address no external client (claude.ai) can reach. Verified live on preprod.
+  #
+  # WHY NOT `OAUTH_ISSUER_URL`, the obvious-looking knob: it sits at the TOP of the precedence
+  # chain (oauth.ts:77) and so overrides the issuer for EVERY consumer, not just MCP — including
+  # `federationCallbackUrl(resolveOAuthIssuer(c.req.raw), providerId)` (federation.ts:44,187,418),
+  # which builds the social-login `redirect_uri`. Setting it here would rewrite the Google/GitHub/
+  # Microsoft/Apple/Facebook callbacks to a host that is neither registered at those providers nor
+  # routed to this api: it would break social federation on preprod to fix MCP. `API_BASE_URL` is
+  # consulted ONLY on the request-less branch, so every request-bearing consumer keeps deriving the
+  # issuer from the request origin exactly as today.
+  #
+  # WHY THE PRODUCT HOST AND NOT THE auth-idp HOST: this api is itself an authorization server —
+  # it mounts `/.well-known` (well-known.ts:12 serves the RFC 8414 document) and `/api/v1/auth`
+  # (app.ts:193,195), and it owns the `oauth_clients` rows. `mcp.ts` states the co-location
+  # explicitly and validates tokens with a LOCAL key source (`fromJwksPort`), not a remote JWKS
+  # fetch. Pointing `authorization_servers` at preprod.auth.sent-tech.ca would advertise an issuer
+  # that does not mint these tokens, and the `iss` claim would no longer match.
+  API_BASE_URL: "https://preprod.sentropic.sent-tech.ca"
+  # The authorization server the MCP resource server trusts — the standalone IdP, NOT this api.
+  #
+  # Measured, not assumed: `preprod.auth.sent-tech.ca` answers 200 on both
+  # /.well-known/openid-configuration and /.well-known/oauth-authorization-server, while the
+  # product host answers 404 on every /.well-known path. The reason is the ingress topology:
+  # `preprod.sentropic.sent-tech.ca` routes `/` to the `ui` service (overlays/preprod/ingress.yaml),
+  # and that nginx proxies ONLY `^/api/v1/.*` to the api (`ui/nginx/default.conf:22`). The api's
+  # own well-known router is therefore unreachable on the product host, so pointing MCP clients
+  # there gives them nothing to discover.
+  #
+  # This value is also the expected `iss` of every MCP access token (mcp-auth core.ts:158), which
+  # is consistent: the IdP mints them. Verification still uses the api's LOCAL key port — the IdP
+  # runs the same image against the same database and shares the JWKS rows and OAUTH_SIGNING_KEK
+  # (deploy/k8s/base/35-auth-idp.yaml), so those are the keys that signed the token.
+  MCP_AUTHORIZATION_SERVER_URL: "https://preprod.auth.sent-tech.ca"
+  # Issuer and audience of the S2S client_credentials tokens accepted by the github-app broker
+  # (/api/v1/github-app/broker/*) and the artifact builder (/api/v1/artifacts/builder) guards. Both
+  # are DECLARED because the request-derived origin is wrong on this hop: the ui nginx listens in
+  # plain HTTP and sets `X-Forwarded-Proto $scheme` (ui/nginx/default.conf), so the api derives
+  # `http://preprod.sentropic.sent-tech.ca`. Unset, the guards expected that value as `iss` AND
+  # `aud`, while the standalone IdP mints immo-preprod-host tokens with
+  # `iss=https://preprod.auth.sent-tech.ca` and `aud=https://preprod.sentropic.sent-tech.ca`: every
+  # broker call answered 403 access_denied (the host router discards the guard 401).
+  # Not OAUTH_ISSUER_URL, for the federation reason above. The resource value equals the
+  # AUTH_CALLBACK_BASE_URL default that the service-client register Job already uses, and the IdP
+  # reads its own auth-idp ConfigMap only. Read at api start: effective at the next api rollout.
+  OAUTH_SERVICE_ISSUER_URL: "https://preprod.auth.sent-tech.ca"
+  OAUTH_SERVICE_RESOURCE_URI: "https://preprod.sentropic.sent-tech.ca"
+  # GB4 note (PREPROD ONLY): the api artifact host stays CLOSED on this tier
+  # (s-conductor decision 2026-11-08 — with #954 the builder composition no longer
+  # reads APP_ARTIFACT_HOST_ENABLED and no APP_ARTIFACT_S3_* credential is minted
+  # in Secret/sentropic-api, so there is no storage behind an opened host). No
+  # APP_ARTIFACT_QUOTA_BYTES either: instance.ts only asks for one when the host
+  # is enabled, and the base env keeps it at "0".
+  # GB4 builder composition (s-archi builder-composition contract, 2026-11-08; owner GO 2026-11-07 « Oui, GB4 GO
+  # préprod »). PREPROD ONLY. ARTIFACT_BUILDER_ENABLED=1 is fail-closed: with the flag on, a missing or invalid value
+  # below refuses the builder gracefully (#954: `artifact_builder_refused`, builder routes 503, api process up). Secrets (handoff, receipt, supervisor, live controller and dependency cache keys) stay in
+  # Secret sentropic-api. A ConfigMap change restarts nothing: it is read at the next api rollout.
+  # Build capacity was removed (owner directive 2026-11-13). Keep routes on 503
+  # builder_unavailable instead of creating pods with no matching worker nodes.
+  ARTIFACT_BUILDER_ENABLED: "0"
+  # Worker placement (placement.ts): pods and their Services live in the per-environment builder namespace.
+  ARTIFACT_BUILDER_NAMESPACE: "sentropic-artifact-builders"
+  ARTIFACT_BUILDER_SERVICE_DOMAIN: "sentropic-artifact-builders.svc.cluster.local"
+  # Logical node of the cluster-mesh heavy-phase queue: one d2-4 builder node for this environment.
+  ARTIFACT_BUILDER_NODE: "d2-4-preprod"
+  # Both ride the internal Service of this namespace (never a public host): supervisor frames through the relay, and the
+  # f1 route fences (POST /_live-fence/v1) to the live edge.
+  ARTIFACT_SUPERVISOR_RELAY_URL: "http://artifact-content.sentropic-preprod.svc.cluster.local:8791"
+  ARTIFACT_LIVE_EDGE_INTERNAL_URL: "http://artifact-content.sentropic-preprod.svc.cluster.local:8791"
+  # Remote host live API of immo preprod (remote-host.ts BUILDER_REMOTE_HOST_ENV).
+  ARTIFACT_BUILDER_REMOTE_HOST_URL: "https://preprod.immo.sent-tech.ca/api/v1/artifacts"
+  # Verified service client -> host identity (default deny without it): the immo preprod service client
+  # (client_credentials, scopes github-app:broker artifacts:builder), its host and its storage scope.
+  ARTIFACT_BUILDER_HOST_BINDINGS_JSON: '[{"clientId":"immo-preprod-host","hostId":"immo-preprod","storageScopeId":"radar-immobilier-preprod"}]'
+  # Own dependency-cache storage of the builder (F1, cache-storage.ts): dedicated private bucket on the namespace-local
+  # object store (overlays/preprod/artifact-object-store, qualified by a signed GetPublicAccessBlock, 4 x true). The
+  # endpoint forces path-style URLs. The bucket-scoped read/write credential pair stays in Secret sentropic-api
+  # (ARTIFACT_BUILDER_CACHE_S3_ACCESS_KEY_ID, ARTIFACT_BUILDER_CACHE_S3_SECRET_ACCESS_KEY).
+  ARTIFACT_BUILDER_CACHE_S3_BUCKET: "artifact-builder-cache"
+  ARTIFACT_BUILDER_CACHE_S3_REGION: "us-east-1"
+  ARTIFACT_BUILDER_CACHE_S3_ENDPOINT: "http://artifact-object-store.sentropic-preprod.svc.cluster.local:9000"
+  # SG0-app GitHub App broker. repoId is the opaque handle immo sends (IMMO_GIT_REPO_ID); the numeric GitHub id is
+  # resolved from the locator at enrollment and checked at every mint.
+  GITHUB_APP_PUBLIC_BASE_URL: "https://preprod.sentropic.sent-tech.ca"
+  GITHUB_APP_TARGETS_JSON: '[{"locator":"rhanka/radar-immobilier","storageScopeId":"radar-immobilier-preprod","repoId":"radar-immobilier"}]'
+  GITHUB_APP_BROKER_BINDINGS_JSON: '[{"clientId":"immo-preprod-host","storageScopeId":"radar-immobilier-preprod","repoId":"radar-immobilier"}]'
+  # Builder repositories (forge-binding.ts forgeConfig, #955): the forge the builder reads through the SG0-app lease.
+  # installationRef is the SG0-app enrollment ref of the immo installation (`enroll_<36 hex/dash>`), never a numeric
+  # GitHub installation id; the entry must match the GITHUB_APP_TARGETS_JSON target above. allowedSubPaths stays ['']
+  # until the pod bootstrap is subPath-aware. installWorkspaces scopes the dependency install to the artifact build
+  # workspaces (npm ci --workspace each, no root dependencies; immo 09/11: the full monorepo install OOMs a builder pod).
+  # Absent or invalid, every forge read and binding refuses forge_unconfigured.
+  ARTIFACT_BUILDER_REPOSITORIES_JSON: '[{"storageScopeId":"radar-immobilier-preprod","repoId":"radar-immobilier","locator":"rhanka/radar-immobilier","installationRef":"enroll_d6fac2e1-8328-4e74-8bc4-08aeafe54f11","allowedSubPaths":[""],"installWorkspaces":["ui","packages/radar-domain","packages/radar-scoring","packages/radar-sources"]}]'
+  # Ops job-failure alerts L1 (PREPROD ONLY, feat/ops-notify-l1-preprod-wiring).
+  # Ingest allowlist (api/src/routes/ops-job-failures.ts, fail-closed: unset denies
+  # every ingestion with 403 before any write): the dedicated immo emitter client for
+  # target immo-preprod, source app (immo radar-refresh-pv end-of-run emission).
+  # Registered via the governed make oauth-register-service-client-job with scope
+  # service:ops-job-failure-ingest (see docs/runbooks/ops-job-failure-notify.md).
+  # The k8s watcher (source k8s) does not exist yet (L2); no wildcard entry.
+  OPS_JOB_FAILURE_INGEST_CLIENTS_JSON: '{"immo-preprod-ops-ingest":{"targets":["immo-preprod"],"sources":["app"]}}'
+  # Product recipients pull (api/src/services/notifications/ops-recipients.ts): target
+  # immo-preprod resolves through this URL instead of the platform declaration, so
+  # OPS_JOB_FAILURE_TARGETS_JSON stays unset. The value is the BASE URL only: the
+  # fetcher appends ?target=<productKey> itself
+  # (packages/cluster-mesh/src/notifications/recipients-http.ts). The bearer the
+  # platform presents lives in Secret sentropic-api (OPS_JOB_FAILURE_RECIPIENTS_BEARER),
+  # never in this ConfigMap. Read at api start: effective at the next api rollout
+  # (this ConfigMap is not hash-suffixed: kubectl apply -k then
+  # kubectl rollout restart deploy/api -n sentropic-preprod).
+  OPS_JOB_FAILURE_RECIPIENTS_URLS_JSON: '{"immo-preprod":"https://preprod.immo.sent-tech.ca/api/v1/ops/recipients"}'
+  # Browser origins allowed to call the preprod API with credentials: EXACT
+  # origins only, no host wildcard (security fix 30/11) — the preprod pair,
+  # byte-identical to the preprod IdP overlay, instead of inheriting the
+  # base image default.
+  CORS_ALLOWED_ORIGINS: "https://preprod.auth.sent-tech.ca,https://preprod.sentropic.sent-tech.ca"
