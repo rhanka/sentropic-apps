@@ -16,7 +16,7 @@ const tiers = {
 // Option A compensation: the v1 deadline may never be more than 14 days ahead,
 // so the staged value is re-issued at each deploy and the bound below is the
 // invariant the overlays must keep.
-const v1ExpiresAt = '2026-12-20T00:00:00Z';
+const v1ExpiresAt = '2026-12-25T05:12:10Z';
 const maxTimeboxMs = 14 * 86_400_000;
 
 type Manifest = {
