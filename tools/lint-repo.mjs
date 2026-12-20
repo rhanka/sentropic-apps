@@ -135,6 +135,8 @@ function hasValidCapValue(value, flag = '--memory', rootVariables = rootMakeVari
 }
 
 const composeServicesCache = new Map();
+const checkedComposePaths = new Set();
+const referencedComposePaths = new Set();
 
 function resolveRepoComposePath(ref, sourcePath) {
   if (typeof ref !== 'string') return { inRepo: false, external: true, absolute: null };
@@ -142,6 +144,7 @@ function resolveRepoComposePath(ref, sourcePath) {
   if (cleaned === '') return { inRepo: false, external: true, absolute: null };
 
   // Strip known repo-root prefixes used by Makefiles and shell scripts.
+  const hasRepoRootPrefix = /^(?:\$\(REPO_ROOT\)|\$\{REPO_ROOT\}|\$PWD|\$\{PWD\})\//.test(cleaned);
   cleaned = cleaned.replace(/^(?:\$\(REPO_ROOT\)|\$\{REPO_ROOT\}|\$PWD|\$\{PWD\})\//, '');
 
   // Gitignored external checkouts (e.g. .sentropic/) are outside the scanned repo tree.
@@ -155,22 +158,26 @@ function resolveRepoComposePath(ref, sourcePath) {
   }
 
   const resolvedRoot = resolve(root);
+  if (!isAbsolute(cleaned) && !hasRepoRootPrefix && sourcePath) {
+    const localCandidate = resolve(dirname(resolve(resolvedRoot, sourcePath)), cleaned);
+    const localRel = relative(resolvedRoot, localCandidate);
+    if (!localRel.startsWith('..') && !isAbsolute(localRel)) {
+      if (/(?:^|\/)\.sentropic(?:\/|$)/.test(localRel)) {
+        return { inRepo: false, external: true, absolute: null };
+      }
+      if (existsSync(localCandidate)) {
+        return { inRepo: true, external: false, absolute: localCandidate };
+      }
+    }
+  }
+
   const candidate = isAbsolute(cleaned) ? resolve(cleaned) : resolve(resolvedRoot, cleaned);
   const rel = relative(resolvedRoot, candidate);
   if (rel.startsWith('..') || isAbsolute(rel)) {
     return { inRepo: false, external: true, absolute: null };
   }
-  if (existsSync(candidate)) {
-    return { inRepo: true, external: false, absolute: candidate };
-  }
-  if (!isAbsolute(cleaned) && sourcePath) {
-    const localCandidate = resolve(dirname(resolve(resolvedRoot, sourcePath)), cleaned);
-    const localRel = relative(resolvedRoot, localCandidate);
-    if (!localRel.startsWith('..') && !isAbsolute(localRel) && !/(?:^|\/)\.sentropic(?:\/|$)/.test(localRel)) {
-      if (existsSync(localCandidate)) {
-        return { inRepo: true, external: false, absolute: localCandidate };
-      }
-    }
+  if (/(?:^|\/)\.sentropic(?:\/|$)/.test(rel)) {
+    return { inRepo: false, external: true, absolute: null };
   }
   return { inRepo: true, external: false, absolute: candidate };
 }
@@ -435,6 +442,14 @@ function checkWords(path, words, hostMake, options = {}) {
         composeFiles.push(value);
       }
     }
+    if (checkCaps) {
+      for (const file of composeFiles) {
+        const resolved = resolveRepoComposePath(file, path);
+        if (resolved.inRepo && resolved.absolute) {
+          referencedComposePaths.add(resolved.absolute);
+        }
+      }
+    }
     const action = words.shift();
     checkComposeCommand(path, line, action, composeFiles, words, checkCaps);
     return;
@@ -450,7 +465,8 @@ function checkWords(path, words, hostMake, options = {}) {
     const eq = option.indexOf('=');
     const flag = eq >= 0 ? option.slice(0, eq) : option;
     const value = eq >= 0 ? stripQuotes(option.slice(eq + 1)) : dockerValueOptions.has(flag) ? words.shift() : undefined;
-    if (requiredCapFlags.includes(flag) && hasValidCapValue(value, flag, rootMakeVariables)) caps.add(flag);
+    const canonicalFlag = flag === '-m' ? '--memory' : flag;
+    if (requiredCapFlags.includes(canonicalFlag) && hasValidCapValue(value, canonicalFlag, rootMakeVariables)) caps.add(canonicalFlag);
   }
   if (checkCaps && (action === 'run' || action === 'create')) checkContainerCaps(path, line, 'docker ' + action, caps);
   if (!capsOnly && words.length) checkImage(path, words.shift());
@@ -461,7 +477,8 @@ function checkWords(path, words, hostMake, options = {}) {
 function checkShell(path, script, hostMake = false, options = {}) {
   const { checkCaps = false, capsOnly = false, startLine = 1, spans = [{ offset: 0, line: startLine }] } = options;
   // Keep quoted shell scripts and $(VAR) references together so only their interpreter checks their contents.
-  const tokenPattern = /(?:[^\s;&|<>"'()]+|\$\([A-Za-z0-9_.-]+\)|"[^"]*"|'[^']*')+|[\n;&|()]+|[<>]+/g;
+  // Split on backticks like parentheses so command substitutions are scanned as commands.
+  const tokenPattern = /(?:[^\s;&|<>"'()`]+|\$\([A-Za-z0-9_.-]+\)|"[^"]*"|'[^']*')+|[\n;&|()`]+|[<>]+/g;
   let words = [];
   let commandLine = lineAt(spans, 0);
   let redirect = false;
@@ -471,7 +488,7 @@ function checkShell(path, script, hostMake = false, options = {}) {
     const tokenLine = lineAt(spans, match.index ?? 0);
     if (comment && !token.includes('\n')) continue;
     comment = false;
-    if (/^[\n;&|()]+$/.test(token)) {
+    if (/^[\n;&|()`]+$/.test(token)) {
       checkWords(path, words, hostMake, { checkCaps, capsOnly, line: commandLine });
       words = [];
       commandLine = tokenLine;
@@ -754,7 +771,7 @@ function checkComposeNodeCaps(path, rootNode, lineCounter) {
 }
 
 function isComposeYaml(path) {
-  return /(?:^|\/)(?:docker-)?compose(?:\.[^/]+)?\.ya?ml$/.test(path);
+  return /(?:^|\/)(?:docker-)?compose[^/]*\.ya?ml$/.test(path);
 }
 
 const rootMakeVariables = loadRootMakeVariables();
@@ -795,7 +812,10 @@ function scan(directory) {
           // Enforce container caps on run: scalars in all YAML (workflows, composite action.yml, etc.);
           // checkManifest handles image/secret/python policy checks on the parsed object.
           checkWorkflowNodeCaps(path, document.contents, lineCounter);
-          if (isComposeYaml(path)) checkComposeNodeCaps(path, document.contents, lineCounter);
+          if (isComposeYaml(path)) {
+            checkedComposePaths.add(resolve(absolute));
+            checkComposeNodeCaps(path, document.contents, lineCounter);
+          }
         }
       }
       if (name === 'package.json') {
@@ -816,6 +836,26 @@ function scan(directory) {
 }
 
 scan(root);
+const resolvedRoot = resolve(root);
+for (const absolute of referencedComposePaths) {
+  if (checkedComposePaths.has(absolute) || !existsSync(absolute)) continue;
+  const relPath = relative(resolvedRoot, absolute);
+  if (relPath.startsWith('..') || isAbsolute(relPath)) continue;
+  if (/(?:^|\/)tests\/fixtures\//.test(relPath)) continue;
+  if (!/\.ya?ml$/.test(relPath)) continue;
+  if (relPath.split('/').some((segment) => ignored.has(segment))) continue;
+  try {
+    const content = readFileSync(absolute, 'utf8');
+    const lineCounter = new LineCounter();
+    for (const document of parseAllDocuments(content, { lineCounter })) {
+      if (document.errors.length) break;
+      checkComposeNodeCaps(relPath, document.contents, lineCounter);
+    }
+    checkedComposePaths.add(absolute);
+  } catch {
+    // Parse failures are already reported during scan().
+  }
+}
 if (!process.stdin.isTTY && readFileSync(0, 'utf8').split(/\r?\n/).some((line) => attribution.test(line))) {
   report('commit message', 'attribution', 'AI attribution is forbidden');
 }
