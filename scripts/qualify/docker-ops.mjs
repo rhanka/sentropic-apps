@@ -3,9 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SHA256_DIGEST } from './parse-receipt.mjs';
-
-export const TRIVY_IMAGE =
-  'aquasec/trivy@sha256:2e6c00d711ab4ae41d8a30c2c1fd3bd3b62704c177bb120f95012e939edfb3df';
+import { PLATFORM_REF, REPOSITORY_REF } from './parse-trivy-toolchain.mjs';
 
 const SCAN_TARGETS = [
   ['api', 'container-api.json'],
@@ -30,6 +28,29 @@ function parseArgs(argv) {
   return args;
 }
 
+export function validateScannerRef(ref) {
+  if (typeof ref !== 'string') {
+    throw new Error(`Refusing missing or non-string scanner image reference: ${String(ref)}`);
+  }
+  const atIndex = ref.indexOf('@');
+  if (atIndex <= 0 || ref.indexOf('@', atIndex + 1) !== -1) {
+    throw new Error(`Refusing non-digest scanner image reference: ${ref}`);
+  }
+  const repo = ref.slice(0, atIndex);
+  const digest = ref.slice(atIndex + 1);
+  if (!REPOSITORY_REF.test(repo) || !SHA256_DIGEST.test(digest)) {
+    throw new Error(`Invalid digest-pinned scanner image reference: ${ref}`);
+  }
+  return ref;
+}
+
+export function validatePlatform(platform) {
+  if (typeof platform !== 'string' || !PLATFORM_REF.test(platform)) {
+    throw new Error(`Invalid scanner platform: ${String(platform)}`);
+  }
+  return platform;
+}
+
 export function validatePinnedRef(ref) {
   if (typeof ref !== 'string' || !/^ghcr\.io\/rhanka\/[a-z0-9._-]+@sha256:[a-f0-9]{64}$/.test(ref)) {
     throw new Error(`Refusing non-digest or unexpected image reference: ${String(ref)}`);
@@ -46,20 +67,27 @@ function pullImage(ref) {
   execFileSync('docker', ['pull', '--quiet', ref], { stdio: 'inherit' });
 }
 
-export function buildTrivyDockerArgs({ pinnedRef, ignoreFile, memory, pidsLimit }) {
+export function buildTrivyDockerArgs({ scannerRef, platform, pinnedRef, ignoreFile, memory, pidsLimit }) {
+  validateScannerRef(scannerRef);
+  if (platform !== undefined) {
+    validatePlatform(platform);
+  }
   validatePinnedRef(pinnedRef);
   const dockerArgs = [
     'run', '--rm',
     '--memory', memory,
     '--memory-swap', memory,
     '--pids-limit', pidsLimit,
-    '-v', '/var/run/docker.sock:/var/run/docker.sock',
   ];
+  if (platform !== undefined) {
+    dockerArgs.push('--platform', platform);
+  }
+  dockerArgs.push('-v', '/var/run/docker.sock:/var/run/docker.sock');
   if (ignoreFile) {
     dockerArgs.push('-v', `${ignoreFile}:/work/.trivyignore:ro`);
   }
   dockerArgs.push(
-    TRIVY_IMAGE,
+    scannerRef,
     'image',
     '--severity', 'HIGH,CRITICAL',
     '--exit-code', '1',
@@ -74,6 +102,8 @@ export function buildTrivyDockerArgs({ pinnedRef, ignoreFile, memory, pidsLimit 
 }
 
 function scanImages(args) {
+  const scannerRef = validateScannerRef(args['scanner-image']);
+  const platform = args['scanner-platform'] ? validatePlatform(args['scanner-platform']) : undefined;
   const resolved = JSON.parse(readFileSync(args.resolved, 'utf8'));
   const outDir = resolve(args['out-dir'] || '.security');
   const ignoreFile = args['ignore-file'] ? resolve(args['ignore-file']) : null;
@@ -91,6 +121,8 @@ function scanImages(args) {
     pullImage(entry.pinned);
 
     const dockerArgs = buildTrivyDockerArgs({
+      scannerRef,
+      platform,
       pinnedRef: entry.pinned,
       ignoreFile,
       memory,
@@ -237,7 +269,7 @@ function main(argv) {
     assertCaps(args);
   } else {
     process.stderr.write(
-      'Usage: docker-ops.mjs scan --resolved <file> [--out-dir <dir>] [--ignore-file <file>]\n'
+      'Usage: docker-ops.mjs scan --resolved <file> --scanner-image <repo@sha256:...> [--scanner-platform <os/arch>] [--out-dir <dir>] [--ignore-file <file>]\n'
       + '       docker-ops.mjs pull-restore --resolved <file> [--require-api-tool true] [--api-tag <ref>] [--api-tool-tag <ref>]\n'
       + '       docker-ops.mjs write-restore-pins --resolved <file> --out <file>\n'
       + '       docker-ops.mjs assert-caps [--project <compose-project>]\n',
