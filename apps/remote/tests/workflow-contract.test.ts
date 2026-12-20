@@ -174,3 +174,24 @@ test('rejects an uncapped docker run in a workflow file with file:line', (contex
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr.trim(), /^workflow\.yml:6: .*\[container-limits\]$/);
 });
+
+test('enforces container caps on composite action.yml run steps', (context) => {
+  const root = mkdtempSync(join(tmpdir(), 'action-caps-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const image = 'node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00';
+  writeFileSync(join(root, 'action.yml'), [
+    'name: Example composite action',
+    'runs:',
+    '  using: composite',
+    '  steps:',
+    '    - shell: bash',
+    `      run: docker run --rm ${image} node --version`,
+    '    - shell: bash',
+    `      run: docker run --rm --memory 1g --memory-swap 1g --pids-limit 256 ${image} node --version`,
+  ].join('\n'));
+  const linter = fileURLToPath(new URL('../../../tools/lint-repo.mjs', import.meta.url));
+  const result = spawnSync(process.execPath, [linter, root], { encoding: 'utf8', input: '' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr.trim(), /^action\.yml:6: docker run must set --memory, --memory-swap, --pids-limit \[container-limits\]$/);
+});

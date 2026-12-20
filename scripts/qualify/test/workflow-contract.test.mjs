@@ -169,6 +169,24 @@ test('every docker compose up/run/create invocation in qualify-release.yml uses 
   assert.ok(checkedCount >= 3, `expected at least 3 docker compose up/run/create invocations, found ${checkedCount}`);
 });
 
+test('every docker compose up/run/create invocation in qualify-release.yml includes the repo compose.limits.yml overlay', () => {
+  const wf = parse(readFileSync(qualifyWorkflowPath, 'utf8'));
+  let checkedCount = 0;
+  for (const script of collectRunBlocks(wf.jobs)) {
+    const joined = script.replace(/\\\r?\n/g, ' ');
+    const limitsIsRepoOverlay = /\blimits="\$PWD\/scripts\/qualify\/compose\.limits\.yml"/.test(joined);
+    const arrayIncludesLimits = /\bcompose_files=\([^)]*-f\s+"\$limits"/.test(joined);
+    for (const line of joined.split('\n')) {
+      if (!/\bdocker\s+compose\b[^|;&]*\s(?:up|run|create)\b/.test(line)) continue;
+      checkedCount += 1;
+      const directLimits = /-f\s+(?:"?[^"\s]*compose\.limits\.ya?ml"?)/.test(line);
+      const viaArray = /"\$\{compose_files\[@\]\}"/.test(line) && limitsIsRepoOverlay && arrayIncludesLimits;
+      assert.ok(directLimits || viaArray, `docker compose invocation missing repo compose.limits.yml overlay: ${line.trim()}`);
+    }
+  }
+  assert.ok(checkedCount >= 3, `expected at least 3 docker compose up/run/create invocations, found ${checkedCount}`);
+});
+
 test('smoke-restore pins api, api-sut, and auth-idp to exact scanned digests with no build fallback', () => {
   const wf = parse(readFileSync(qualifyWorkflowPath, 'utf8'));
   const restoreScript = collectRunBlocks(wf.jobs['smoke-restore']).join('\n');

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 const { LineCounter, parseAllDocuments } = createRequire(join(process.env.HOME, 'repo-lint/package.json'))('yaml');
 const root = process.argv[2] ?? process.cwd();
@@ -61,12 +61,301 @@ const composeValueOptions = new Set([
   '-f', '--file', '-p', '--project-name', '--env-file', '--profile',
   '--project-directory', '--progress', '--ansi', '--parallel',
 ]);
+const composeRunValueOptions = new Set([
+  ...dockerValueOptions,
+  '--pull',
+]);
+const composeUpValueOptions = new Set([
+  '-t', '--attach', '--exit-code-from', '--menu', '--no-attach',
+  '--pull', '--scale', '--timeout', '--wait-timeout',
+]);
 const requiredCapFlags = ['--memory', '--memory-swap', '--pids-limit'];
+const requiredComposeLimits = ['mem_limit', 'memswap_limit', 'pids_limit'];
+const limitsFilePattern = /(?:^|\/)(?:docker-)?compose\.limits\.ya?ml$/;
+const positiveMemoryLiteral = /^(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9]\d*)(?:[bBkKmMgGtT](?:[iI]?[bB])?)?$/;
+const positivePidsLiteral = /^[1-9]\d*$/;
+const knownCapVariable = /^(?:TEST_[A-Z0-9_]*_MEMORY|TEST_PIDS_LIMIT)$/;
 
-function hasValidCapValue(value) {
+function stripQuotes(value) {
+  return typeof value === 'string' ? value.replace(/^(["'])([\s\S]*)\1$/, '$2') : value;
+}
+
+function isPositiveCapLiteral(flag, value) {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
-  return trimmed !== '' && !trimmed.startsWith('-') && trimmed !== '0';
+  if (flag === '--pids-limit' || flag === 'pids_limit') {
+    return positivePidsLiteral.test(trimmed);
+  }
+  return positiveMemoryLiteral.test(trimmed);
+}
+
+function resolveMakeVariable(name, variables, active = new Set()) {
+  if (active.has(name) || !variables.has(name)) return undefined;
+  const rawValue = variables.get(name).trim();
+  return rawValue.replace(/(?<!\$)\$\((\w+)\)|(?<!\$)\$\{(\w+)\}/g, (reference, paren, brace) => {
+    const refName = paren ?? brace;
+    const expanded = resolveMakeVariable(refName, variables, new Set([...active, name]));
+    return expanded ?? reference;
+  });
+}
+
+function isKnownCappedMakeVariable(flag, name, rootVariables) {
+  if (!knownCapVariable.test(name)) return false;
+  if (flag === '--pids-limit' || flag === 'pids_limit') {
+    if (name !== 'TEST_PIDS_LIMIT') return false;
+  } else if (!/^TEST_[A-Z0-9_]*_MEMORY$/.test(name)) {
+    return false;
+  }
+  if (!rootVariables.has(name)) return false;
+  const resolved = resolveMakeVariable(name, rootVariables);
+  return isPositiveCapLiteral(flag, resolved);
+}
+
+function hasValidCapValue(value, flag = '--memory', rootVariables = rootMakeVariables) {
+  if (typeof value !== 'string') return false;
+  const trimmed = stripQuotes(value).trim();
+  if (trimmed === '') return false;
+  if (isPositiveCapLiteral(flag, trimmed)) return true;
+
+  // Accept bare references only for known capped root-Makefile variables (TEST_*_MEMORY / TEST_PIDS_LIMIT).
+  const bareVar = /^(?:\$\((\w+)\)|\$\{(\w+)\}|\$(\w+))$/.exec(trimmed);
+  if (bareVar) {
+    const name = bareVar[1] ?? bareVar[2] ?? bareVar[3];
+    return isKnownCappedMakeVariable(flag, name, rootVariables);
+  }
+
+  // Accept ${VAR:-DEFAULT} only when VAR is a known capped variable and DEFAULT is a positive literal.
+  const fallbackVar = /^\$\{(\w+):-([^}]+)\}$/.exec(trimmed);
+  if (fallbackVar) {
+    const [, name, fallback] = fallbackVar;
+    return isKnownCappedMakeVariable(flag, name, rootVariables) && isPositiveCapLiteral(flag, fallback);
+  }
+
+  return false;
+}
+
+const composeServicesCache = new Map();
+
+function resolveRepoComposePath(ref, sourcePath) {
+  if (typeof ref !== 'string') return { inRepo: false, external: true, absolute: null };
+  let cleaned = stripQuotes(ref).trim();
+  if (cleaned === '') return { inRepo: false, external: true, absolute: null };
+
+  // Strip known repo-root prefixes used by Makefiles and shell scripts.
+  cleaned = cleaned.replace(/^(?:\$\(REPO_ROOT\)|\$\{REPO_ROOT\}|\$PWD|\$\{PWD\})\//, '');
+
+  // Gitignored external checkouts (e.g. .sentropic/) are outside the scanned repo tree.
+  if (/(?:^|\/)\.sentropic(?:\/|$)/.test(cleaned)) {
+    return { inRepo: false, external: true, absolute: null };
+  }
+
+  // Unexpanded variable paths cannot be verified inside the repo.
+  if (cleaned.includes('$')) {
+    return { inRepo: false, external: true, absolute: null };
+  }
+
+  const resolvedRoot = resolve(root);
+  const candidate = isAbsolute(cleaned) ? resolve(cleaned) : resolve(resolvedRoot, cleaned);
+  const rel = relative(resolvedRoot, candidate);
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    return { inRepo: false, external: true, absolute: null };
+  }
+  if (existsSync(candidate)) {
+    return { inRepo: true, external: false, absolute: candidate };
+  }
+  if (!isAbsolute(cleaned) && sourcePath) {
+    const localCandidate = resolve(dirname(resolve(resolvedRoot, sourcePath)), cleaned);
+    const localRel = relative(resolvedRoot, localCandidate);
+    if (!localRel.startsWith('..') && !isAbsolute(localRel) && !/(?:^|\/)\.sentropic(?:\/|$)/.test(localRel)) {
+      if (existsSync(localCandidate)) {
+        return { inRepo: true, external: false, absolute: localCandidate };
+      }
+    }
+  }
+  return { inRepo: true, external: false, absolute: candidate };
+}
+
+function parseComposeServices(absolutePath) {
+  if (composeServicesCache.has(absolutePath)) return composeServicesCache.get(absolutePath);
+  if (!absolutePath || !existsSync(absolutePath)) {
+    composeServicesCache.set(absolutePath, null);
+    return null;
+  }
+  const services = new Map();
+  try {
+    const content = readFileSync(absolutePath, 'utf8');
+    for (const document of parseAllDocuments(content)) {
+      if (document.errors.length) {
+        composeServicesCache.set(absolutePath, null);
+        return null;
+      }
+      const obj = document.toJS();
+      if (!obj || typeof obj !== 'object' || !obj.services || typeof obj.services !== 'object') continue;
+      for (const [serviceName, config] of Object.entries(obj.services)) {
+        if (!config || typeof config !== 'object' || Array.isArray(config)) {
+          if (!services.has(serviceName)) services.set(serviceName, {});
+          continue;
+        }
+        const merged = { ...(services.get(serviceName) ?? {}) };
+        for (const key of requiredComposeLimits) {
+          if (key in config) merged[key] = config[key];
+        }
+        services.set(serviceName, merged);
+      }
+    }
+  } catch {
+    composeServicesCache.set(absolutePath, null);
+    return null;
+  }
+  composeServicesCache.set(absolutePath, services);
+  return services;
+}
+
+function checkComposeCommand(path, line, action, composeFiles, words, checkCaps) {
+  if (!['run', 'up', 'create'].includes(action)) return;
+  const caps = new Set();
+  const services = [];
+  if (action === 'run') {
+    while (words[0]?.startsWith('-')) {
+      const option = words.shift();
+      if (option === '--') break;
+      const eq = option.indexOf('=');
+      const flag = eq >= 0 ? option.slice(0, eq) : option;
+      const value = eq >= 0 ? stripQuotes(option.slice(eq + 1)) : composeRunValueOptions.has(flag) ? words.shift() : undefined;
+      if (requiredCapFlags.includes(flag) && hasValidCapValue(value, flag, rootMakeVariables)) caps.add(flag);
+    }
+    const target = words.shift();
+    if (target) services.push(target);
+  } else {
+    let afterDoubleDash = false;
+    while (words.length) {
+      const word = words.shift();
+      if (!afterDoubleDash && word === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && word.startsWith('-')) {
+        const eq = word.indexOf('=');
+        const flag = eq >= 0 ? word.slice(0, eq) : word;
+        if (eq < 0 && composeUpValueOptions.has(flag)) words.shift();
+        continue;
+      }
+      services.push(word);
+    }
+  }
+  if (!checkCaps) return;
+
+  const hasExternalFile = composeFiles.some((file) => resolveRepoComposePath(file, path).external);
+  const limitsFileRefs = composeFiles.filter((file) => limitsFilePattern.test(stripQuotes(file)));
+  const mergedLimits = new Map();
+  let validLimitsFiles = 0;
+  const invalidLimitsFiles = [];
+  for (const ref of limitsFileRefs) {
+    const resolved = resolveRepoComposePath(ref, path);
+    if (!resolved.inRepo) {
+      invalidLimitsFiles.push(ref);
+      continue;
+    }
+    const parsed = parseComposeServices(resolved.absolute);
+    if (!parsed) {
+      invalidLimitsFiles.push(ref);
+      continue;
+    }
+    validLimitsFiles += 1;
+    for (const [svc, cfg] of parsed.entries()) {
+      mergedLimits.set(svc, { ...(mergedLimits.get(svc) ?? {}), ...cfg });
+    }
+  }
+
+  function missingLimitsFor(serviceName) {
+    const cfg = mergedLimits.get(serviceName) ?? {};
+    return requiredComposeLimits.filter((key) => !hasComposeLimit(cfg[key], key));
+  }
+
+  function hasAnyCappedService() {
+    for (const serviceName of mergedLimits.keys()) {
+      if (missingLimitsFor(serviceName).length === 0) return true;
+    }
+    return false;
+  }
+
+  if (hasExternalFile) {
+    if (validLimitsFiles === 0) {
+      report(
+        path,
+        'container-limits',
+        'docker compose ' + action + ' with external compose files must reference an existing repo compose.limits.yml overlay defining mem_limit, memswap_limit, pids_limit',
+        line,
+      );
+      return;
+    }
+    if (services.length) {
+      for (const svc of services) {
+        const missing = missingLimitsFor(svc);
+        if (missing.length) {
+          report(
+            path,
+            'container-limits',
+            'docker compose ' + action + ' service "' + svc + '" must define ' + missing.join(', ') + ' in repo compose.limits.yml overlay',
+            line,
+          );
+        }
+      }
+    } else if (!hasAnyCappedService()) {
+      report(
+        path,
+        'container-limits',
+        'docker compose ' + action + ' repo compose.limits.yml overlay must define mem_limit, memswap_limit, pids_limit',
+        line,
+      );
+    }
+    return;
+  }
+
+  if (action === 'run') {
+    if (requiredCapFlags.every((flag) => caps.has(flag))) return;
+    if (limitsFileRefs.length) {
+      if (validLimitsFiles === 0) {
+        report(
+          path,
+          'container-limits',
+          'docker compose run limits file must exist in the repo and be valid YAML (' + invalidLimitsFiles.join(', ') + ')',
+          line,
+        );
+        return;
+      }
+      if (services.length) {
+        const missing = missingLimitsFor(services[0]);
+        if (missing.length) {
+          report(
+            path,
+            'container-limits',
+            'docker compose run service "' + services[0] + '" must define ' + missing.join(', ') + ' in compose.limits.yml',
+            line,
+          );
+        }
+      } else if (!hasAnyCappedService()) {
+        report(
+          path,
+          'container-limits',
+          'docker compose run limits file must define mem_limit, memswap_limit, pids_limit',
+          line,
+        );
+      }
+      return;
+    }
+    checkContainerCaps(path, line, 'docker compose run', caps);
+    return;
+  }
+
+  if (limitsFileRefs.length && validLimitsFiles === 0) {
+    report(
+      path,
+      'container-limits',
+      'docker compose ' + action + ' limits file must exist in the repo and be valid YAML (' + invalidLimitsFiles.join(', ') + ')',
+      line,
+    );
+  }
 }
 
 function checkContainerCaps(path, line, action, caps) {
@@ -135,29 +424,19 @@ function checkWords(path, words, hostMake, options = {}) {
     isCompose = true;
   }
   if (isCompose) {
-    let hasLimitsFile = false;
+    const composeFiles = [];
     while (words[0]?.startsWith('-')) {
       const option = words.shift();
       if (option === '--') break;
       const eq = option.indexOf('=');
       const flag = eq >= 0 ? option.slice(0, eq) : option;
-      const value = eq >= 0 ? option.slice(eq + 1) : composeValueOptions.has(flag) ? words.shift() : undefined;
-      if ((flag === '-f' || flag === '--file') && /(?:^|\/)(?:docker-)?compose\.limits\.ya?ml$/.test(value ?? '')) {
-        hasLimitsFile = true;
+      const value = eq >= 0 ? stripQuotes(option.slice(eq + 1)) : composeValueOptions.has(flag) ? words.shift() : undefined;
+      if ((flag === '-f' || flag === '--file') && value !== undefined) {
+        composeFiles.push(value);
       }
     }
     const action = words.shift();
-    if (action !== 'run') return;
-    const caps = new Set();
-    while (words[0]?.startsWith('-')) {
-      const option = words.shift();
-      if (option === '--') break;
-      const eq = option.indexOf('=');
-      const flag = eq >= 0 ? option.slice(0, eq) : option;
-      const value = eq >= 0 ? option.slice(eq + 1) : dockerValueOptions.has(flag) ? words.shift() : undefined;
-      if (requiredCapFlags.includes(flag) && hasValidCapValue(value)) caps.add(flag);
-    }
-    if (checkCaps && !hasLimitsFile) checkContainerCaps(path, line, 'docker compose run', caps);
+    checkComposeCommand(path, line, action, composeFiles, words, checkCaps);
     return;
   }
 
@@ -170,10 +449,10 @@ function checkWords(path, words, hostMake, options = {}) {
     if (option === '--') break;
     const eq = option.indexOf('=');
     const flag = eq >= 0 ? option.slice(0, eq) : option;
-    const value = eq >= 0 ? option.slice(eq + 1) : dockerValueOptions.has(flag) ? words.shift() : undefined;
-    if (requiredCapFlags.includes(flag) && hasValidCapValue(value)) caps.add(flag);
+    const value = eq >= 0 ? stripQuotes(option.slice(eq + 1)) : dockerValueOptions.has(flag) ? words.shift() : undefined;
+    if (requiredCapFlags.includes(flag) && hasValidCapValue(value, flag, rootMakeVariables)) caps.add(flag);
   }
-  if (checkCaps && action === 'run') checkContainerCaps(path, line, 'docker run', caps);
+  if (checkCaps && (action === 'run' || action === 'create')) checkContainerCaps(path, line, 'docker ' + action, caps);
   if (!capsOnly && words.length) checkImage(path, words.shift());
   else if (words.length) words.shift();
   checkWords(path, words, false, { checkCaps, capsOnly, line });
@@ -437,11 +716,19 @@ function checkWorkflowNodeCaps(path, node, lineCounter) {
   }
 }
 
-function hasComposeLimit(value) {
-  if (typeof value === 'number') return Number.isFinite(value) && value > 0;
+function checkShellContinuations(path, content, options = {}) {
+  const stripped = content.replace(/^\s*#.*$/gm, '');
+  for (const entry of joinContinuations(stripped)) {
+    checkShell(path, entry.text, false, { ...options, startLine: entry.line, spans: entry.spans });
+  }
+}
+
+function hasComposeLimit(value, key = 'mem_limit') {
+  if (typeof value === 'number') {
+    return key === 'pids_limit' ? Number.isInteger(value) && value > 0 : Number.isFinite(value) && value > 0;
+  }
   if (typeof value === 'string') {
-    const trimmed = value.trim();
-    return trimmed !== '' && !trimmed.startsWith('-') && trimmed !== '0';
+    return hasValidCapValue(value, key, rootMakeVariables);
   }
   return false;
 }
@@ -459,16 +746,11 @@ function checkComposeNodeCaps(path, rootNode, lineCounter) {
         fields.set(String(field?.key?.value ?? ''), field?.value?.value);
       }
     }
-    const missing = ['mem_limit', 'memswap_limit', 'pids_limit'].filter((key) => !hasComposeLimit(fields.get(key)));
+    const missing = requiredComposeLimits.filter((key) => !hasComposeLimit(fields.get(key), key));
     if (missing.length) {
       report(path, 'container-limits', 'compose service "' + serviceName + '" must set ' + missing.join(', '), serviceLine);
     }
   }
-}
-
-function isWorkflowYaml(path, object) {
-  if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(path)) return true;
-  return Boolean(object && typeof object === 'object' && object.jobs && typeof object.jobs === 'object' && !Array.isArray(object.jobs));
 }
 
 function isComposeYaml(path) {
@@ -488,8 +770,14 @@ function scan(directory) {
     }
     const name = entry.name;
     if (/\.py$/i.test(name)) report(path, 'python-file', 'Python file is forbidden');
-    // Fixture content may deliberately violate policy when scanned as part of the repository.
-    if (/(?:^|\/)tests\/fixtures\//.test(path)) continue;
+    // Fixture content may deliberately violate policy when scanned as part of the repository,
+    // but every .sh file (including executed fixture scripts) must still enforce container caps.
+    if (/(?:^|\/)tests\/fixtures\//.test(path)) {
+      if (name.endsWith('.sh') && entry.isFile()) {
+        checkShellContinuations(path, readFileSync(absolute, 'utf8'), { checkCaps: true, capsOnly: true });
+      }
+      continue;
+    }
     if (!entry.isFile()) continue;
     if (!/^(?:GNUmakefile|[Mm]akefile(?:\..*)?|Dockerfile(?:\..*)?|Containerfile(?:\..*)?|Kustomization|.*\.(?:mk|sh|ya?ml|json|[cm]?[jt]sx?))$/.test(name)) continue;
 
@@ -497,19 +785,26 @@ function scan(directory) {
     try {
       if (/^(?:GNUmakefile|[Mm]akefile)(?:\..*)?$|\.mk$/.test(name)) checkMake(path, content, rootMakeVariables);
       if (/^(?:Dockerfile|Containerfile)(?:\..*)?$/.test(name)) checkDockerfile(path, content);
-      if (name.endsWith('.sh')) checkShell(path, content.replace(/^\s*#.*$/gm, ''));
+      if (name.endsWith('.sh')) checkShellContinuations(path, content, { checkCaps: true });
       if (/\.ya?ml$|^Kustomization$/.test(name)) {
         const lineCounter = new LineCounter();
         for (const document of parseAllDocuments(content, { lineCounter })) {
           if (document.errors.length) throw new Error('invalid YAML');
           const object = document.toJS();
           checkManifest(path, object);
-          if (isWorkflowYaml(path, object)) checkWorkflowNodeCaps(path, document.contents, lineCounter);
+          // Enforce container caps on run: scalars in all YAML (workflows, composite action.yml, etc.);
+          // checkManifest handles image/secret/python policy checks on the parsed object.
+          checkWorkflowNodeCaps(path, document.contents, lineCounter);
           if (isComposeYaml(path)) checkComposeNodeCaps(path, document.contents, lineCounter);
         }
       }
       if (name === 'package.json') {
-        for (const script of Object.values(JSON.parse(content).scripts ?? {})) checkShell(path, script);
+        for (const script of Object.values(JSON.parse(content).scripts ?? {})) {
+          if (typeof script !== 'string') continue;
+          for (const entry of joinContinuations(script)) {
+            checkShell(path, entry.text, false, { checkCaps: true, startLine: entry.line, spans: entry.spans });
+          }
+        }
       } else if (name.endsWith('.json') && /(?:^|\/)(?:deploy|manifests|k8s)\//.test(path)) {
         checkManifest(path, JSON.parse(content));
       }
