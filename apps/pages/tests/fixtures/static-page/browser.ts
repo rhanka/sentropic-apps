@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -13,7 +13,6 @@ import type { LaunchOptions } from 'playwright-core';
 
 const exec = promisify(execFile);
 const browserPackages = ['chromium-headless-shell=149.0.7827.53-r0', 'font-dejavu=2.37-r6'] as const;
-const staleLockWithoutPidMs = 10_000;
 
 // Transient Alpine CDN failures (`TypeError: fetch failed`) flake the single
 // browser download that every Chromium test depends on. Retry the package
@@ -58,47 +57,94 @@ async function isReady(path: string): Promise<boolean> {
   return access(path).then(() => true, () => false);
 }
 
-async function isStaleLock(lockDir: string): Promise<boolean> {
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
   try {
-    const pid = Number.parseInt((await readFile(join(lockDir, 'pid'), 'utf8')).trim(), 10);
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (cause) {
-      return (cause as NodeJS.ErrnoException).code === 'ESRCH';
-    }
+    process.kill(pid, 0);
+    return true;
   } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') return false;
-    try {
-      return Date.now() - (await stat(lockDir)).mtimeMs > staleLockWithoutPidMs;
-    } catch {
-      return false;
-    }
+    return (cause as NodeJS.ErrnoException).code !== 'ESRCH';
   }
 }
 
-async function installBrowserRoot(cacheDir: string, root: string, readyFile: string, signal: AbortSignal | undefined): Promise<void> {
-  const staging = await mkdtemp(join(cacheDir, 'staging-'));
+// Reclaim staging dirs left behind if a previous installer died (e.g. SIGKILL/OOM)
+// before its finally block ran. Because each dir carries its creator PID and a
+// unique mkdtemp suffix, removing a dir whose PID returns ESRCH never races with
+// a live installer (even after PID reuse, which allocates a new suffix).
+async function sweepDeadStagingDirs(cacheDir: string): Promise<void> {
+  let entries;
   try {
-    const packagesDir = join(staging, 'packages');
+    entries = await readdir(cacheDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const match = /^staging-(\d+)-/.exec(entry.name);
+    if (!match) continue;
+    const pid = Number.parseInt(match[1], 10);
+    if (pid === process.pid || isProcessAlive(pid)) continue;
+    await rm(join(cacheDir, entry.name), { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function extractBrowserPackages(
+  staging: string,
+  stagedRoot: string,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const packagesDir = join(staging, 'packages');
+  await mkdir(packagesDir);
+  const { stdout } = await exec('apk', [
+    '--no-cache', 'fetch', '--recursive', '--url', '--simulate',
+    ...browserPackages,
+  ], { cwd: packagesDir, signal });
+  const urls = stdout.trim().split('\n').filter((url) => !/\/(?:python3|pyc)-/.test(url));
+  const packages = [];
+  for (let start = 0; start < urls.length; start += 10) {
+    packages.push(...await Promise.all(urls.slice(start, start + 10).map((url) => downloadPackage(url, packagesDir, signal))));
+  }
+  await exec('apk', ['extract', '--no-chown', '--destination', stagedRoot, ...packages], { signal });
+  await rm(packagesDir, { recursive: true, force: true });
+}
+
+export interface EnsureBrowserRootOptions {
+  cacheDir: string;
+  extract: (staging: string, stagedRoot: string, signal: AbortSignal | undefined) => Promise<void>;
+  signal?: AbortSignal;
+}
+
+// Lock-free publish: every caller that finds no ready root extracts into its own
+// PID-tagged staging directory under cacheDir, writes `.ready` inside the staged
+// root, and atomically publishes via rename(stagedRoot, root). Because a
+// published root is non-empty and never deleted, a racing loser's rename fails
+// with EEXIST/ENOTEMPTY; the loser discards only its own staging dir and uses the
+// existing published root.
+export async function ensureBrowserRootAt({ cacheDir, extract, signal }: EnsureBrowserRootOptions): Promise<string> {
+  const root = join(cacheDir, 'root');
+  const readyFile = join(root, '.ready');
+
+  await sweepDeadStagingDirs(cacheDir);
+  if (await isReady(readyFile)) return root;
+  if (signal?.aborted) throw signal.reason ?? new Error('Browser setup aborted');
+
+  await mkdir(cacheDir, { recursive: true });
+  const staging = await mkdtemp(join(cacheDir, `staging-${process.pid}-`));
+  try {
     const stagedRoot = join(staging, 'root');
-    await mkdir(packagesDir);
     await mkdir(stagedRoot);
-    const { stdout } = await exec('apk', [
-      '--no-cache', 'fetch', '--recursive', '--url', '--simulate',
-      ...browserPackages,
-    ], { cwd: packagesDir, signal });
-    const urls = stdout.trim().split('\n').filter((url) => !/\/(?:python3|pyc)-/.test(url));
-    const packages = [];
-    for (let start = 0; start < urls.length; start += 10) {
-      packages.push(...await Promise.all(urls.slice(start, start + 10).map((url) => downloadPackage(url, packagesDir, signal))));
+    await extract(staging, stagedRoot, signal);
+    await writeFile(join(stagedRoot, '.ready'), 'ok\n');
+    try {
+      await rename(stagedRoot, root);
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code;
+      if ((code === 'EEXIST' || code === 'ENOTEMPTY') && await isReady(readyFile)) {
+        return root;
+      }
+      throw cause;
     }
-    await exec('apk', ['extract', '--no-chown', '--destination', stagedRoot, ...packages], { signal });
-    await rm(packagesDir, { recursive: true, force: true });
-    await rm(root, { recursive: true, force: true });
-    await rename(stagedRoot, root);
-    await writeFile(readyFile, 'ok\n');
+    return root;
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
@@ -108,37 +154,7 @@ async function ensureBrowserRoot(signal: AbortSignal | undefined): Promise<strin
   const cacheKey = createHash('sha256').update(browserPackages.join('\n')).digest('hex').slice(0, 12);
   const uid = process.getuid?.() ?? 'user';
   const cacheDir = join(tmpdir(), `pages-browser-${uid}-${cacheKey}`);
-  const root = join(cacheDir, 'root');
-  const readyFile = join(cacheDir, '.ready');
-  const lockDir = join(cacheDir, '.lock');
-
-  if (await isReady(readyFile)) return root;
-  await mkdir(cacheDir, { recursive: true });
-
-  while (true) {
-    if (signal?.aborted) throw signal.reason ?? new Error('Browser setup aborted');
-    if (await isReady(readyFile)) return root;
-    try {
-      await mkdir(lockDir);
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
-      if (await isStaleLock(lockDir)) {
-        await rm(lockDir, { recursive: true, force: true });
-        continue;
-      }
-      await delay(200, undefined, { signal }).catch(() => {});
-      continue;
-    }
-    try {
-      await writeFile(join(lockDir, 'pid'), `${process.pid}\n`);
-      if (!await isReady(readyFile)) {
-        await installBrowserRoot(cacheDir, root, readyFile, signal);
-      }
-      return root;
-    } finally {
-      await rm(lockDir, { recursive: true, force: true });
-    }
-  }
+  return ensureBrowserRootAt({ cacheDir, extract: extractBrowserPackages, signal });
 }
 
 export async function browserOptions(t: TestContext): Promise<LaunchOptions> {
