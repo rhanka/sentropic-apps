@@ -39,7 +39,7 @@ jobs:
           if git diff --no-renames --name-only -z "$range" -- > "$paths"; then
             while IFS= read -r -d '' path; do
               case "$path" in
-                .github/*|tools/*|Makefile|.gitignore|.dockerignore) wave0=true ;;
+                .github/*|tools/*|scripts/qualify/*|Makefile|.gitignore|.dockerignore) wave0=true ;;
                 apps/remote/*) remote=true ;;
                 apps/pages/*) pages=true ;;
                 apps/lms/*) lms=true ;;
@@ -78,6 +78,7 @@ jobs:
         if: matrix.scope == 'wave0'
         run: |
           make lint typecheck build test ENV=test-wave0
+          make test-qualify ENV=test-wave0
           make test-remote-manifests ENV=test-remote
           make test-pages-manifests ENV=test-pages
       - name: App checks

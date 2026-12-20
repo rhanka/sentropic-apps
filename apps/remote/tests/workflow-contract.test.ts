@@ -73,7 +73,7 @@ function lintWorkflows(directory: URL) {
   return result;
 }
 
-for (const name of ['ci.yml', 'deploy.yml']) {
+for (const name of ['ci.yml', 'deploy.yml', 'qualify-release.yml', 'workflow-lint.yml']) {
   test(`${name} satisfies the workflow contract`, () => {
     assert.deepEqual(violations(new URL(name, workflows), name === 'deploy.yml'), []);
   });
