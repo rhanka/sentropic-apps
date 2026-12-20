@@ -210,6 +210,54 @@ test('smoke-restore pins api, api-sut, and auth-idp to exact scanned digests wit
   assert.match(scanScript, /--ignore-file \.security\/\.trivyignore/);
 });
 
+test('scan-containers uses the parsed trivy-toolchain.json output with no hardcoded Trivy digest', () => {
+  const rawWorkflow = readFileSync(qualifyWorkflowPath, 'utf8');
+  const wf = parse(rawWorkflow);
+  const steps = wf.jobs['scan-containers']?.steps ?? [];
+
+  const parseStep = steps.find(
+    (s) => typeof s.run === 'string' && s.run.includes('scripts/qualify/parse-trivy-toolchain.mjs'),
+  );
+  assert.ok(parseStep, 'scan-containers must run scripts/qualify/parse-trivy-toolchain.mjs');
+  assert.ok(typeof parseStep.id === 'string' && parseStep.id.length > 0, 'parse step must define an id');
+  assert.match(parseStep.run, /--toolchain\s+\.sentropic\/\.security\/trivy-toolchain\.json/);
+  assert.match(parseStep.run, /--github-output\s+"\$GITHUB_OUTPUT"/);
+
+  const scanStep = steps.find(
+    (s) => typeof s.run === 'string' && s.run.includes('scripts/qualify/docker-ops.mjs scan'),
+  );
+  assert.ok(scanStep, 'scan-containers must run scripts/qualify/docker-ops.mjs scan');
+  assert.equal(
+    scanStep.env?.TRIVY_SCANNER_IMAGE,
+    `\${{ steps.${parseStep.id}.outputs.scanner_image }}`,
+    'scan step must take its scanner image from the parsed toolchain output',
+  );
+  assert.equal(
+    scanStep.env?.TRIVY_SCANNER_PLATFORM,
+    `\${{ steps.${parseStep.id}.outputs.platform }}`,
+    'scan step must take its scanner platform from the parsed toolchain output',
+  );
+  assert.match(scanStep.run, /--scanner-image\s+"\$TRIVY_SCANNER_IMAGE"/);
+  assert.match(scanStep.run, /--scanner-platform\s+"\$TRIVY_SCANNER_PLATFORM"/);
+
+  const nonCommentLines = rawWorkflow
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+  assert.doesNotMatch(
+    nonCommentLines,
+    /trivy[^\s"']*@sha256:[a-f0-9]{64}/i,
+    'qualify-release.yml must not contain a literal Trivy image digest outside comments',
+  );
+
+  const dockerOps = readFileSync(join(qualifyDir, 'docker-ops.mjs'), 'utf8');
+  assert.doesNotMatch(
+    dockerOps,
+    /trivy[^\s"']*@sha256:[a-f0-9]{64}/i,
+    'docker-ops.mjs must not hardcode a Trivy image digest',
+  );
+});
+
 test('qualify-release.yml never passes SENTROPIC_READ_PAT in git argv', () => {
   const wf = parse(readFileSync(qualifyWorkflowPath, 'utf8'));
   for (const script of collectRunBlocks(wf.jobs)) {

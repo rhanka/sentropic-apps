@@ -286,17 +286,34 @@ test('docker-ops validates pinned GHCR refs and flags uncapped containers', () =
   ]);
   assert.deepEqual(uncapped.map((r) => r.name), ['/no-mem', '/swap-mismatch', '/no-pids']);
 
+  const scannerRef = `aquasec/trivy@${DIGEST_API}`;
   const trivyArgs = buildTrivyDockerArgs({
+    scannerRef,
+    platform: 'linux/amd64',
     pinnedRef: `ghcr.io/rhanka/sentropic-api@${DIGEST_API}`,
     ignoreFile: '/work/host/.trivyignore',
     memory: '2g',
     pidsLimit: '512',
   });
+  assert.ok(trivyArgs.includes(scannerRef));
+  assert.ok(trivyArgs.includes('--platform'));
+  assert.ok(trivyArgs.includes('linux/amd64'));
   assert.ok(trivyArgs.includes('--ignorefile'));
   assert.ok(trivyArgs.includes('/work/.trivyignore'));
   assert.ok(trivyArgs.includes('--memory'));
   assert.ok(trivyArgs.includes('--memory-swap'));
   assert.ok(trivyArgs.includes('--pids-limit'));
+  assert.throws(() => buildTrivyDockerArgs({
+    pinnedRef: `ghcr.io/rhanka/sentropic-api@${DIGEST_API}`,
+    memory: '2g',
+    pidsLimit: '512',
+  }), /scanner image reference/);
+  assert.throws(() => buildTrivyDockerArgs({
+    scannerRef: 'aquasec/trivy:0.76.1',
+    pinnedRef: `ghcr.io/rhanka/sentropic-api@${DIGEST_API}`,
+    memory: '2g',
+    pidsLimit: '512',
+  }), /non-digest scanner image reference/);
 
   assert.deepEqual(buildAssertCapsArgs('sentropic-test-ci-restore'), [
     'ps',

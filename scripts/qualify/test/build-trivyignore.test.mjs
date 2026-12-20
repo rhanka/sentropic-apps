@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -168,19 +166,26 @@ test('extractVulnIds normalizes CVE and GHSA IDs from entry key and source', () 
   );
 });
 
-test('parseVulnerabilityRegister parses real rhanka/sentropic register when mounted', (t) => {
-  const sentropicDir = process.env.SENTROPIC_TREE_DIR || '/home/antoinefa/src/sentropic';
-  if (!existsSync(join(sentropicDir, '.git'))) {
-    t.skip('real rhanka/sentropic tree not mounted in this environment');
-    return;
-  }
-  const raw = execFileSync('git', ['-C', sentropicDir, 'show', 'origin/main:.security/vulnerability-register.yaml'], {
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-  });
+// The real rhanka/sentropic register, committed as a fixture so the test always
+// runs (it used to skip silently when the sentropic tree was not mounted).
+// Source: rhanka/sentropic origin/main:.security/vulnerability-register.yaml at
+// commit 6a8603b3b7049c0fe7e0010af2fdffa51867dbc6 (recorded in the fixture
+// header); the register is public and holds no secrets. Refresh the fixture and
+// the pinned counts below together when the upstream register moves.
+const upstreamFixturePath = fileURLToPath(
+  new URL('./fixtures/vulnerability-register-upstream.yaml', import.meta.url),
+);
+
+test('parseVulnerabilityRegister parses the real rhanka/sentropic register fixture', () => {
+  const raw = readFileSync(upstreamFixturePath, 'utf8');
+  assert.match(raw, /^# Source commit: [a-f0-9]{40} /m, 'the fixture must record its source commit');
   const entries = parseVulnerabilityRegister(raw);
-  assert.ok(entries.length > 50, `expected >50 entries from real register, got ${entries.length}`);
+  assert.equal(entries.length, 202, 'expected 202 entries from the real register fixture');
   const { summary } = buildTrivyIgnore(entries, { today: '2026-12-20' });
-  assert.ok(summary.expired > 0, 'expected real register to contain expired entries');
-  assert.ok(summary.accepted > 0, 'expected real register to contain active accepted entries');
+  assert.equal(summary.total, 202);
+  assert.equal(summary.accepted, 54, 'expected 54 active accepted ids from the real register fixture');
+  assert.equal(summary.expired, 87, 'expected 87 expired entries from the real register fixture');
+  assert.equal(summary.skippedStatus, 18);
+  assert.equal(summary.skippedNoId, 0);
+  assert.equal(summary.skippedInvalidDate, 0);
 });

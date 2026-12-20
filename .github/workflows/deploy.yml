@@ -14,11 +14,32 @@ on:
         type: choice
         options: [preprod, prod]
       digest:
-        description: Candidate image digest (sha256 followed by 64 lowercase hex digits)
+        description: Candidate image digest for remote/pages (sha256 + 64 lowercase hex). For sentropic-legacy this input is forbidden; leave it as "keep" and use the per-workload digest inputs below.
         required: true
+        default: keep
+        type: string
+      api_digest:
+        description: 'sentropic-legacy only: full sha256 digest for Deployment/api + Deployment/auth-idp (shared sentropic-api image), or "keep"'
+        required: false
+        default: keep
+        type: string
+      ui_digest:
+        description: 'sentropic-legacy only: full sha256 digest for Deployment/ui (sentropic-ui), or "keep"'
+        required: false
+        default: keep
+        type: string
+      artifact_content_digest:
+        description: 'sentropic-legacy only: full sha256 digest for Deployment/artifact-content, or "keep"'
+        required: false
+        default: keep
+        type: string
+      identity_export_digest:
+        description: 'sentropic-legacy only: full sha256 digest for the identity CronJob runner (sentropic-idp-identity-export in prod, sentropic-idp-identity-sync in preprod), or "keep"'
+        required: false
+        default: keep
         type: string
       preprod_run_id:
-        description: Successful preprod dry-run ID for this app, digest and source commit (required for prod)
+        description: Successful preprod dry-run ID for this app, digests and source commit (required for prod)
         type: string
 
 permissions: {}
@@ -36,6 +57,10 @@ jobs:
       APP: ${{ inputs.app }}
       TARGET_ENV: ${{ inputs.env }}
       DIGEST: ${{ inputs.digest }}
+      API_DIGEST: ${{ inputs.api_digest }}
+      UI_DIGEST: ${{ inputs.ui_digest }}
+      ARTIFACT_CONTENT_DIGEST: ${{ inputs.artifact_content_digest }}
+      IDENTITY_EXPORT_DIGEST: ${{ inputs.identity_export_digest }}
       PREPROD_RUN_ID: ${{ inputs.preprod_run_id }}
     steps:
       - name: Validate dispatch inputs
@@ -44,13 +69,39 @@ jobs:
             echo 'Select a supported app and environment.' >&2
             exit 1
           fi
-          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-            echo 'Supply a full lowercase sha256 image digest.' >&2
-            exit 1
-          fi
-          if [[ "$APP" == sentropic-legacy && "$TARGET_ENV" == prod ]]; then
-            echo 'Production dry runs for sentropic-legacy are blocked until deploy.yml supports separate digests for sentropic-api, sentropic-ui, artifact-content, and the identity-export CronJob (Phase 1 blocker).' >&2
-            exit 1
+          if [[ "$APP" == sentropic-legacy ]]; then
+            # Per-workload digests (Phase 1, Open Point 3): the single `digest`
+            # input is forbidden for sentropic-legacy because rewriting
+            # ghcr.io/rhanka/sentropic-api by image name would move api, auth-idp,
+            # artifact-content and the identity CronJob together while leaving
+            # sentropic-ui untouched. The agreed sentinel is the literal "keep".
+            if [[ "$DIGEST" != keep ]]; then
+              echo 'app=sentropic-legacy forbids the single digest input: set digest to the literal "keep" and use api_digest, ui_digest, artifact_content_digest and identity_export_digest instead.' >&2
+              exit 1
+            fi
+            changed=0
+            for value in "$API_DIGEST" "$UI_DIGEST" "$ARTIFACT_CONTENT_DIGEST" "$IDENTITY_EXPORT_DIGEST"; do
+              if [[ "$value" != keep ]]; then
+                if [[ ! "$value" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                  echo 'Every per-workload digest must be a full lowercase sha256 digest or the literal "keep".' >&2
+                  exit 1
+                fi
+                changed=$((changed + 1))
+              fi
+            done
+            if [[ "$changed" -eq 0 ]]; then
+              echo 'app=sentropic-legacy requires at least one per-workload digest (api_digest, ui_digest, artifact_content_digest, identity_export_digest) to differ from "keep".' >&2
+              exit 1
+            fi
+          else
+            if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo 'Supply a full lowercase sha256 image digest.' >&2
+              exit 1
+            fi
+            if [[ "$API_DIGEST" != keep || "$UI_DIGEST" != keep || "$ARTIFACT_CONTENT_DIGEST" != keep || "$IDENTITY_EXPORT_DIGEST" != keep ]]; then
+              echo 'The per-workload digest inputs (api_digest, ui_digest, artifact_content_digest, identity_export_digest) are only valid for app=sentropic-legacy.' >&2
+              exit 1
+            fi
           fi
           if [[ "$TARGET_ENV" == prod && ! "$PREPROD_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
             echo 'Production dry runs require a numeric preprod run ID.' >&2
@@ -106,6 +157,10 @@ jobs:
       APP: ${{ inputs.app }}
       TARGET_ENV: ${{ inputs.env }}
       DIGEST: ${{ inputs.digest }}
+      API_DIGEST: ${{ inputs.api_digest }}
+      UI_DIGEST: ${{ inputs.ui_digest }}
+      ARTIFACT_CONTENT_DIGEST: ${{ inputs.artifact_content_digest }}
+      IDENTITY_EXPORT_DIGEST: ${{ inputs.identity_export_digest }}
       # Phase 1 Day 0: sentropic-legacy consumes the API image from rhanka/sentropic.
       IMAGE_REPOSITORY: ${{ inputs.app == 'sentropic-legacy' && 'ghcr.io/rhanka/sentropic-api' || format('ghcr.io/rhanka/sentropic-apps-{0}', inputs.app) }}
     steps:
@@ -128,17 +183,83 @@ jobs:
             --name "$APP-preprod-dry-run" --dir "$RUNNER_TEMP/preprod"
           preprod="$RUNNER_TEMP/preprod"
           manifest_sha=$(sha256sum "$preprod/manifests.yaml" | cut -d ' ' -f 1)
-          jq -e --arg app "$APP" --arg image "$IMAGE_REPOSITORY@$DIGEST" --arg sha "$GITHUB_SHA" \
-            --arg manifest_sha "$manifest_sha" '
-              .app == $app and .environment == "preprod" and .image == $image and .sourceCommit == $sha and
-              .manifestSha256 == $manifest_sha
+          if [[ "$APP" == sentropic-legacy ]]; then
+            # begin sentropic-legacy receipt verification
+            # Per-workload path: the preprod receipt must record the same source
+            # commit and manifest. The workload map is verified EXACTLY against
+            # the committed PREPROD overlay render of THIS dispatch (the receipt
+            # being verified is the preprod one): build that overlay untouched
+            # with the pinned kustomize image, read the committed pin of every
+            # targetable workload container from that render with
+            # receipt-workloads.mjs (a standalone, unit-tested Node module; the
+            # embedded shell extractor it replaces was only regex-checked and
+            # kept producing findings), overlay the promoted digest of this run
+            # on the inputs that are not "keep", and require .workloads to equal
+            # that map key for key AND .digests to record this dispatch's four
+            # inputs.
+            # "keep" must never appear as a workload value: a kept workload
+            # matches its committed overlay pin, not the sentinel. Every
+            # container is capped and network-isolated.
+            runner_user="$(id -u):$(id -g)"
+            committed="$RUNNER_TEMP/preprod/committed-overlay.yaml"
+            docker run --rm --network=none --user "$runner_user" --memory 1g --memory-swap 1g --pids-limit 4096 --volume "$PWD:/repo:ro" --workdir /repo registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:937e7832dc0b09288b1398399dadb97382a27bbc35bee8fdcac47c7de4fff14d build "apps/$APP/deploy/k8s/overlays/preprod" > "$committed"
+            # receipt-workloads.mjs parses the render and prints the workload ->
+            # image map for the preprod family. It fails closed on a missing
+            # workload (only the prod-only export CronJob may be absent from the
+            # preprod render, by explicit per-family expectation), a missing or
+            # duplicate container, a truncated render, and quoted or
+            # trailing-space values. Every input arrives through env vars; no
+            # workflow expression interpolation appears in this run block. Node
+            # is the one already on the runner.
+            export RECEIPT_WORKLOADS_RENDER="$committed"
+            export RECEIPT_WORKLOADS_OVERLAY=preprod
+            promoted='{}'
+            for entry in \
+              "Deployment/api/api:$API_DIGEST" \
+              "Deployment/auth-idp/auth-idp:$API_DIGEST" \
+              "Deployment/ui/ui:$UI_DIGEST" \
+              "Deployment/artifact-content/artifact-content:$ARTIFACT_CONTENT_DIGEST" \
+              "CronJob/sentropic-idp-identity-sync/replica-sync:$IDENTITY_EXPORT_DIGEST"; do
+              key="${entry%%:*}"
+              digest="${entry#*:}"
+              case "$digest" in
+                keep) ;;
+                sha256:*)
+                  if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                    echo "Invalid promoted digest for $key: $digest" >&2
+                    exit 1
+                  fi
+                  promoted=$(jq --arg key "$key" --arg digest "$digest" '. + {($key): $digest}' <<< "$promoted")
+                  ;;
+                *)
+                  echo "Invalid digest input for $key: $digest" >&2
+                  exit 1
+                  ;;
+              esac
+            done
+            export RECEIPT_WORKLOADS_DIGESTS="$promoted"
+            expected=$(node apps/sentropic-legacy/deploy/receipt-workloads.mjs)
+            jq -e --arg app "$APP" --arg sha "$GITHUB_SHA" --arg manifest_sha "$manifest_sha" \
+              --arg api "$API_DIGEST" --arg ui "$UI_DIGEST" \
+              --arg artifact "$ARTIFACT_CONTENT_DIGEST" --arg identity "$IDENTITY_EXPORT_DIGEST" \
+              --argjson expected "$expected" '
+              .app == $app and .environment == "preprod" and .sourceCommit == $sha and
+              .manifestSha256 == $manifest_sha and
+              (.digests | type == "object") and
+              .digests == {api: $api, ui: $ui, artifactContent: $artifact, identityExport: $identity} and
+              (.workloads | type == "object") and
+              (.workloads == $expected)
             ' "$preprod/receipt.json"
+            # end sentropic-legacy receipt verification
+          else
+            jq -e --arg app "$APP" --arg image "$IMAGE_REPOSITORY@$DIGEST" --arg sha "$GITHUB_SHA" \
+              --arg manifest_sha "$manifest_sha" '
+                .app == $app and .environment == "preprod" and .image == $image and .sourceCommit == $sha and
+                .manifestSha256 == $manifest_sha
+              ' "$preprod/receipt.json"
+          fi
       - name: Render overlay and write dry-run receipt
         run: |
-          if [[ "$APP" == sentropic-legacy && "$TARGET_ENV" == prod ]]; then
-            echo 'Refusing to render sentropic-legacy prod overlay with a single digest input (would rewrite artifact-content and the identity-export CronJob off their pinned digests).' >&2
-            exit 1
-          fi
           overlay="apps/$APP/deploy/k8s/overlays/$TARGET_ENV"
           bundle="$RUNNER_TEMP/dry-run"
           mkdir -p "$bundle"
@@ -149,22 +270,98 @@ jobs:
             kustomize() {
               local volume="$1" workdir="$2"
               shift 2
-              docker run --rm --network=none --memory 1g --memory-swap 1g --pids-limit 512 --user "$runner_user" --volume "$volume" --workdir "$workdir" registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:937e7832dc0b09288b1398399dadb97382a27bbc35bee8fdcac47c7de4fff14d "$@"
+              docker run --rm --network=none --user "$runner_user" --memory 1g --memory-swap 1g --pids-limit 4096 --volume "$volume" --workdir "$workdir" registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:937e7832dc0b09288b1398399dadb97382a27bbc35bee8fdcac47c7de4fff14d "$@"
             }
-            kustomize "$PWD:/repo" "/repo/$overlay" edit set image "$IMAGE_REPOSITORY=$IMAGE_REPOSITORY@$DIGEST"
-            kustomize "$PWD:/repo:ro" /repo build "$overlay" > "$bundle/manifests.yaml"
-            grep -Fq "image: $IMAGE_REPOSITORY@$DIGEST" "$bundle/manifests.yaml"
+            if [[ "$APP" == sentropic-legacy ]]; then
+              # Per-workload path (Phase 1, Open Point 3): render through
+              # render-digest-overlay.mjs in two containerized phases around the
+              # pinned kustomize build — emit the wrapper kustomization that
+              # patches ONLY the targeted workloads, build it, then verify that
+              # every other image ref stayed byte-identical to the committed
+              # overlay render. Node runs inside the pinned node image and
+              # kustomize inside its pinned image; every container is capped and
+              # network-isolated. Scratch stays under the gitignored .tmp/.
+              work="$PWD/.tmp/legacy-digest"
+              wrapper="$work/wrapper"
+              mkdir -p "$wrapper" "$work/out"
+              runner_user="$(id -u):$(id -g)"
+              node_run() {
+                docker run --rm --network=none --user "$runner_user" --memory 1g --memory-swap 1g --pids-limit 4096 --volume "$PWD:/repo:ro" --workdir /repo node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00 "$@"
+              }
+              digest_args=()
+              [[ "$API_DIGEST" != keep ]] && digest_args+=(--api-digest "$API_DIGEST")
+              [[ "$UI_DIGEST" != keep ]] && digest_args+=(--ui-digest "$UI_DIGEST")
+              [[ "$ARTIFACT_CONTENT_DIGEST" != keep ]] && digest_args+=(--artifact-content-digest "$ARTIFACT_CONTENT_DIGEST")
+              [[ "$IDENTITY_EXPORT_DIGEST" != keep ]] && digest_args+=(--identity-export-digest "$IDENTITY_EXPORT_DIGEST")
+              # 1. Baseline render of the committed overlay, untouched.
+              kustomize "$PWD:/repo:ro" /repo build "$overlay" > "$work/out/baseline.yaml"
+              # 2. Emit the wrapper kustomization (targeted workloads only).
+              node_run node apps/sentropic-legacy/deploy/render-digest-overlay.mjs \
+                --repo-root /repo --overlay "$TARGET_ENV" \
+                --baseline .tmp/legacy-digest/out/baseline.yaml \
+                "${digest_args[@]}" \
+                --emit-wrapper .tmp/legacy-digest/wrapper \
+                > "$wrapper/kustomization.yaml"
+              # 3. Build the wrapper: only the targeted workloads move.
+              kustomize "$PWD:/repo:ro" /repo build .tmp/legacy-digest/wrapper > "$work/out/rendered.yaml"
+              # 4. Prove isolation and record the workload -> image map.
+              node_run node apps/sentropic-legacy/deploy/render-digest-overlay.mjs \
+                --repo-root /repo --overlay "$TARGET_ENV" \
+                --baseline .tmp/legacy-digest/out/baseline.yaml \
+                --rendered .tmp/legacy-digest/out/rendered.yaml \
+                "${digest_args[@]}" \
+                --verify --print-workloads > "$work/out/workloads.json"
+              cp "$work/out/rendered.yaml" "$bundle/manifests.yaml"
+              cp "$work/out/workloads.json" "$bundle/workloads.json"
+              # Every promoted (non-"keep") workload must actually carry its
+              # digest in the recorded workload map: a per-workload assertion,
+              # not a single any-digest grep that another workload could
+              # satisfy. Keys absent from this overlay's map (the identity
+              # CronJob of the other family) are skipped; the renderer already
+              # fails closed on a required workload missing from the render.
+              for entry in \
+                "Deployment/api/api:$API_DIGEST" \
+                "Deployment/auth-idp/auth-idp:$API_DIGEST" \
+                "Deployment/ui/ui:$UI_DIGEST" \
+                "Deployment/artifact-content/artifact-content:$ARTIFACT_CONTENT_DIGEST" \
+                "CronJob/sentropic-idp-identity-sync/replica-sync:$IDENTITY_EXPORT_DIGEST" \
+                "CronJob/sentropic-idp-identity-export/export-replica:$IDENTITY_EXPORT_DIGEST"; do
+                key="${entry%%:*}"
+                digest="${entry#*:}"
+                [[ "$digest" == keep ]] && continue
+                jq -e --arg key "$key" --arg digest "$digest" \
+                  'if has($key) then .[$key] | endswith("@" + $digest) else true end' \
+                  "$work/out/workloads.json" > /dev/null
+              done
+            else
+              kustomize "$PWD:/repo" "/repo/$overlay" edit set image "$IMAGE_REPOSITORY=$IMAGE_REPOSITORY@$DIGEST"
+              kustomize "$PWD:/repo:ro" /repo build "$overlay" > "$bundle/manifests.yaml"
+              grep -Fq "image: $IMAGE_REPOSITORY@$DIGEST" "$bundle/manifests.yaml"
+            fi
             rendered=true
           else
             printf 'Scaffold dry run: overlay %s is pending.\n' "$overlay"
           fi
           manifest_sha=$(sha256sum "$bundle/manifests.yaml" | cut -d ' ' -f 1)
-          jq -n --arg app "$APP" --arg env "$TARGET_ENV" --arg image "$IMAGE_REPOSITORY@$DIGEST" \
-            --arg digest "$DIGEST" --arg sha "$GITHUB_SHA" --arg manifest_sha "$manifest_sha" \
-            --argjson rendered "$rendered" '
+          if [[ "$APP" == sentropic-legacy ]]; then
+            jq -n --arg app "$APP" --arg env "$TARGET_ENV" --arg sha "$GITHUB_SHA" \
+              --arg manifest_sha "$manifest_sha" --argjson rendered "$rendered" \
+              --arg api "$API_DIGEST" --arg ui "$UI_DIGEST" \
+              --arg artifact "$ARTIFACT_CONTENT_DIGEST" --arg identity "$IDENTITY_EXPORT_DIGEST" \
+              --slurpfile workloads "$bundle/workloads.json" '
+              {app: $app, environment: $env, sourceCommit: $sha, rendered: $rendered,
+               manifestSha256: $manifest_sha,
+               digests: {api: $api, ui: $ui, artifactContent: $artifact, identityExport: $identity},
+               workloads: $workloads[0]}
+            ' > "$bundle/receipt.json"
+          else
+            jq -n --arg app "$APP" --arg env "$TARGET_ENV" --arg image "$IMAGE_REPOSITORY@$DIGEST" \
+              --arg digest "$DIGEST" --arg sha "$GITHUB_SHA" --arg manifest_sha "$manifest_sha" \
+              --argjson rendered "$rendered" '
               {app: $app, environment: $env, image: $image, digest: $digest, sourceCommit: $sha,
                rendered: $rendered, manifestSha256: $manifest_sha}
             ' > "$bundle/receipt.json"
+          fi
           if [[ "$TARGET_ENV" == prod ]]; then
             preprod="$RUNNER_TEMP/preprod"
             jq -e --argjson rendered "$rendered" '.rendered == $rendered' "$preprod/receipt.json"

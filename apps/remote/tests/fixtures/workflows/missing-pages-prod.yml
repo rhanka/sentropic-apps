@@ -6,9 +6,14 @@ jobs:
       name: remote-prod
     steps:
       - run: echo dry-run
+  sentropic-legacy-production:
+    runs-on: ubuntu-24.04
+    environment: sentropic-legacy-prod
+    steps:
+      - run: echo dry-run
   render:
-    needs: [remote-production]
-    if: needs.remote-production.result == 'success'
+    needs: [remote-production, sentropic-legacy-production]
+    if: needs.remote-production.result == 'success' && needs.sentropic-legacy-production.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - run: echo render
