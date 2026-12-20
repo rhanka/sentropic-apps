@@ -48,11 +48,11 @@ export function controlReaderBridge(
 
   async function activate(source: Window, nonce: string) {
     phase = 'activating';
-    lastActivation = { ticks: performance.now(), wall: Date.now() };
     try {
       const ticket = await api.activateReader({ ...state, nonce });
       if (stopped || bridge()?.contentWindow !== source) return;
       if (ticket.targetOrigin !== state.targetOrigin) throw new Error('Reader origin mismatch');
+      lastActivation = { ticks: performance.now(), wall: Date.now() };
       phase = 'ack';
       source.postMessage({ type: 'reader-ticket', flowId: ticket.flowId, ticketId: ticket.ticketId }, state.targetOrigin);
     } catch {

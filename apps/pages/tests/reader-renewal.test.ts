@@ -99,17 +99,74 @@ test('a failed renewal recovers by itself instead of leaving a dead error screen
     assert.equal(await heading(page).count(), 1);
   });
 
-test('a renewal refused by the gate still ends the reading',
+for (const [status, body, message] of [
+  [401, { code: 'unauthorized' }, 'Votre session a expiré. Reconnectez-vous.'],
+  [403, { code: 'forbidden' }, 'Impossible de renouveler l’accès à la page.'],
+  [404, { code: 'page_not_found' }, 'Cette page est introuvable ou n’est plus partagée.'],
+] as const) {
+  test(`a renewal refused with ${status} ends the reading`,
+    { skip: !databaseUrl && 'Run test-pages-db', timeout: 240_000 }, async (t) => {
+      const { page, artifactId } = await openReader(t, `pages_reader_renewal_refused_${status}`);
+      await page.clock.install();
+      await page.goto(`${site}/p/${artifactId}`);
+      await heading(page).waitFor({ timeout: 30_000 });
+      let refusedCalls = 0;
+      await page.route('**/reader-gate?*', (route) => {
+        refusedCalls += 1;
+        return route.fulfill({ status, json: body });
+      });
+      await page.clock.fastForward(40_000);
+      await page.getByText(message).waitFor({ timeout: 30_000 });
+      assert.equal(await page.locator('iframe.published-page').count(), 0);
+      assert.equal(refusedCalls, 1);
+      await page.clock.fastForward(120_000);
+      await delay(200);
+      assert.equal(await page.locator('iframe.published-page').count(), 0);
+      assert.equal(refusedCalls, 1);
+    });
+}
+
+test('renewal error stays silent for two failures, shows on the third, and clears on recovery',
   { skip: !databaseUrl && 'Run test-pages-db', timeout: 240_000 }, async (t) => {
-    const { page, artifactId } = await openReader(t, 'pages_reader_renewal_refused');
+    const { page, artifactId, log } = await openReader(t, 'pages_reader_renewal_threshold');
     await page.clock.install();
     await page.goto(`${site}/p/${artifactId}`);
     await heading(page).waitFor({ timeout: 30_000 });
-    // Access withdrawn: the gate answers page_not_found, which is final.
-    await page.route('**/reader-gate?*', (route) => route.fulfill({ status: 404, json: { code: 'page_not_found' } }));
+    assert.equal(await readerState(page), 'reading-1');
+    let failures = 3;
+    let attempts = 0;
+    await page.route('**/reader-gate?*', (route) => {
+      attempts += 1;
+      return failures-- > 0 ? route.fulfill({ status: 503, json: { code: 'unavailable' } }) : route.continue();
+    });
+    const waitAttempts = async (expected: number) => {
+      for (let step = 0; step < 60 && attempts < expected; step += 1) await delay(100);
+      assert.equal(attempts, expected, log.join('\n'));
+    };
+
+    // Failure 1 (at 40 s): silent, frame stays mounted.
     await page.clock.fastForward(40_000);
-    await page.getByText('Cette page est introuvable ou n’est plus partagée.').waitFor({ timeout: 30_000 });
-    assert.equal(await page.locator('iframe.published-page').count(), 0);
-    await page.clock.fastForward(120_000);
-    assert.equal(await page.locator('iframe.published-page').count(), 0);
+    await waitAttempts(1);
+    await delay(200);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    assert.equal(await heading(page).count(), 1);
+
+    // Failure 2 (backoff 2 s): still silent, frame stays mounted.
+    await page.clock.fastForward(2_000);
+    await waitAttempts(2);
+    await delay(200);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    assert.equal(await heading(page).count(), 1);
+
+    // Failure 3 (backoff 5 s): error surfaces while frame stays mounted.
+    await page.clock.fastForward(5_000);
+    await waitAttempts(3);
+    await page.getByText('Impossible de renouveler l’accès à la page.').waitFor({ timeout: 30_000 });
+    assert.equal(await heading(page).count(), 1);
+
+    // Attempt 4 (backoff 10 s): succeeds, clears the error, completes renewal.
+    await page.clock.fastForward(10_000);
+    await waitState(page, 'reading-2', log);
+    assert.equal(await readerError(page).count(), 0, log.join('\n'));
+    assert.equal(await heading(page).count(), 1);
   });

@@ -149,3 +149,54 @@ test('renewal-does-not-remount', { timeout: 60_000 }, async (t) => {
   // Exactly one published load and one renewal: the frame never remounted.
   assert.deepEqual(beats, { gate: 2, frames: 1, bridges: 2 });
 });
+
+for (const [status, body, message] of [
+  [401, { code: 'unauthorized' }, 'Votre session a expiré. Reconnectez-vous.'],
+  [403, { code: 'forbidden' }, 'Impossible de renouveler l’accès à la page.'],
+  [404, { code: 'page_not_found' }, 'Cette page est introuvable ou n’est plus partagée.'],
+] as const) {
+  test(`legacy-gate-refused-${status}-ends-reading`, { timeout: 60_000 }, async (t) => {
+    const browser = await chromium.launch(await browserOptions(t));
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    page.setDefaultTimeout(20_000);
+    const shell = createShell(site, rawBase, 'v0');
+    let gateCalls = 0;
+    await page.route('**/*', async (route) => {
+      const { origin, pathname } = new URL(route.request().url());
+      if (pathname === '/auth/me') return route.fulfill({ json: { displayName: 'Camille', approved: true } });
+      if (pathname === '/reader-gate') {
+        gateCalls += 1;
+        // Legacy/v0 gate omits `channel`.
+        return gateCalls === 1
+          ? route.fulfill({ json: gateOf() })
+          : route.fulfill({ status, json: body });
+      }
+      if (pathname === '/reader-activation') return route.fulfill({ json: { targetOrigin: raw } });
+      if (origin === raw && pathname === '/_reader/bridge') {
+        return route.fulfill({ contentType: 'text/html', body: `<script>
+        parent.postMessage({type:'reader-nonce',nonce:'${'A'.repeat(43)}'}, '${site}');
+        onmessage = () => { document.documentElement.dataset.ack = 'true'; parent.postMessage({type:'reader-active'}, '${site}'); };</script>` });
+      }
+      if (origin === raw && pathname === '/index.html') {
+        return route.fulfill({ contentType: 'text/html', body: '<h1>Published page</h1>' });
+      }
+      const response = await shell.render(pathname, id);
+      return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
+    });
+    await page.clock.install();
+    await page.goto(`${site}/p/${id}`);
+    await shellState(page, 'reading-1');
+    assert.equal(await frame(page).count(), 1);
+    const refused = page.waitForResponse((response) => new URL(response.url()).pathname === '/reader-gate' && response.status() === status);
+    await Promise.all([refused, page.clock.fastForward(40_000)]);
+    await page.getByText(message).waitFor();
+    assert.equal(await frame(page).count(), 0);
+    assert.equal(gateCalls, 2);
+    // Renewal loop stopped: advancing well past 40 s issues no more gate reads.
+    await page.clock.fastForward(120_000);
+    await delay(200);
+    assert.equal(await frame(page).count(), 0);
+    assert.equal(gateCalls, 2);
+  });
+}

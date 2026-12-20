@@ -124,10 +124,10 @@
   let handshake = $state(0);
   let saving = $state(false);
   // Opening a page records the reader's consent without a click. The automatic
-  // grant runs at most twice per release (a store lagging a fresh publication
-  // refuses the first one); past that, or after a failure, a button asks.
+  // grant runs at most twice per page open (not per releaseId); past that, a
+  // button asks.
   let consentFailed = $state(false);
-  const autoConsent = new Map<string, number>();
+  let autoConsentUsed = 0;
   const autoConsentAttempts = 2;
   let error = $state('');
   let handleMessage: ReaderBridge | undefined;
@@ -333,18 +333,14 @@
           renewalFailed(pageError(cause, renewError));
           return;
         }
-        if (gate?.channel) {
-          resetReview();
-          reading = false;
-          gate = undefined;
-          handleMessage?.stop();
-          handleMessage = undefined;
-        }
+        resetReview();
+        reading = false;
+        gate = undefined;
+        handleMessage?.stop();
+        handleMessage = undefined;
+        clearTimeout(renewal);
+        renewalFailures = 0;
         error = pageError(cause, renewError);
-        if (gate && !gate.consentRequired) {
-          handshake += 1;
-          renew();
-        }
         return;
       }
       if (disposed) return;
@@ -641,26 +637,31 @@
   // never opens a page the reader could not open with the button.
   function admit() {
     if (!gate?.consentRequired || account?.readOnly || saving || disposed) return;
-    const attempts = autoConsent.get(gate.releaseId) ?? 0;
-    if (attempts >= autoConsentAttempts) {
+    if (autoConsentUsed >= autoConsentAttempts) {
       consentFailed = true;
       return;
     }
-    autoConsent.set(gate.releaseId, attempts + 1);
-    void consent();
+    autoConsentUsed += 1;
+    void submitConsent(true);
   }
 
-  async function consent() {
-    if (!gate || saving) return;
+  function consent() {
+    return submitConsent(false);
+  }
+
+  async function submitConsent(automatic: boolean) {
+    if (!gate || saving || disposed) return;
     saving = true;
     consentFailed = false;
     error = '';
-    let reopened = false;
+    let retry = false;
     try {
       await grantPageConsent(gate.releaseId);
+      if (disposed) return;
       gate.consentRequired = false;
       renew();
     } catch (cause) {
+      if (disposed) return;
       // A release refusal means the gate snapshot may be stale (republished
       // while the consent screen was open) or the store lagging: refresh the
       // gate so the next attempt uses the current release instead of looping
@@ -669,19 +670,28 @@
       if (artifactId && (code === 'release_not_visible' || code === 'release_mismatch')) {
         try {
           const access = await pages.readerGate();
-          if (!disposed) {
-            openRelease(artifactId, access);
-            reopened = true;
+          if (disposed) return;
+          openRelease(artifactId, access);
+          if (!access.consentRequired) {
+            renew();
+            return;
           }
-        } catch { /* Fall through to the refusal message below. */ }
+        } catch {
+          if (disposed) return;
+          /* Fall through to retry/refusal handling below. */
+        }
       }
-      error = artifactId ? pageError(cause, 'Impossible d’enregistrer votre accord.') : 'Reader consent could not be saved.';
-      consentFailed = true;
+      if (automatic && autoConsentUsed < autoConsentAttempts && gate?.consentRequired && !account?.readOnly) {
+        retry = true;
+      } else {
+        error = artifactId ? pageError(cause, 'Impossible d’enregistrer votre accord.') : 'Reader consent could not be saved.';
+        consentFailed = true;
+      }
     } finally {
       saving = false;
     }
-    // A refreshed gate is granted automatically again, within the per-release bound.
-    if (reopened) admit();
+    // Retry automatically only within the per-page-open cap.
+    if (retry) admit();
   }
 </script>
 

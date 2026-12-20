@@ -73,3 +73,67 @@ test('opening a page displays it with no consent click, and access control is un
     assert.notEqual(forged.status, 204);
     assert.deepEqual(await gateFor(stranger), { status: 404, consentRequired: undefined });
   });
+
+test('auto-consent skips read-only accounts and caps retries at two per page open',
+  { skip: !databaseUrl && 'Run test-pages-db', timeout: 240_000 }, async (t) => {
+    const { call, port, sign } = await startReaderStack(t, 'pages_reader_open_cap');
+    const owner = await sign('owner');
+    const published = await call('/upload/publish?title=Cap', {
+      method: 'POST', headers: { ...sameOrigin(site), Cookie: owner, 'Content-Type': 'text/html' }, body: pageHtml,
+    });
+    assert.equal(published.status, 201, published.body);
+    const { artifactId } = JSON.parse(published.body);
+
+    // 1. Read-only account sends zero consent grants and shows the read-only consent notice.
+    {
+      const page = await openPagesBrowser(t, port, owner, { width: 390, height: 800 }, 'fr');
+      const grants = grantsOf(page);
+      await page.route('**/auth/me', (route) =>
+        route.fulfill({ json: { displayName: 'owner', email: 'owner@example.test', approved: true, artifacts: true, readOnly: true } }));
+      await page.goto(`${site}/p/${artifactId}`);
+      await page.getByText('La lecture de cette version nécessite un accord déjà enregistré.').waitFor({ timeout: 30_000 });
+      assert.equal(await page.locator('iframe.published-page').count(), 0);
+      assert.equal(await page.getByRole('button', { name: 'Autoriser la lecture' }).count(), 0);
+      assert.deepEqual(grants, []);
+    }
+
+    // 2. Two transient 500 failures stop automatic grants and show the button.
+    {
+      const page = await openPagesBrowser(t, port, owner, { width: 390, height: 800 }, 'fr');
+      const grants = grantsOf(page);
+      await page.route('**/reader-consents/grant', (route) => route.fulfill({ status: 500, json: { code: 'internal_error' } }));
+      await page.goto(`${site}/p/${artifactId}`);
+      await page.getByRole('button', { name: 'Autoriser la lecture' }).waitFor({ timeout: 30_000 });
+      assert.equal(await page.locator('iframe.published-page').count(), 0);
+      assert.deepEqual(grants, [500, 500]);
+    }
+
+    // 3. release_mismatch returning a new releaseId each time is still capped at two per page open.
+    {
+      const baseGateResponse = await call(`/reader-gate?pageId=${artifactId}`, { headers: { Cookie: owner } });
+      assert.equal(baseGateResponse.status, 200, baseGateResponse.body);
+      const baseGate = JSON.parse(baseGateResponse.body);
+      const page = await openPagesBrowser(t, port, owner, { width: 390, height: 800 }, 'fr');
+      const grants = grantsOf(page);
+      const grantedReleases: string[] = [];
+      let releaseSeq = 0;
+      await page.route('**/reader-gate?*', (route) => {
+        releaseSeq += 1;
+        const releaseId = `00000000-0000-4000-8000-${String(releaseSeq).padStart(12, '0')}`;
+        return route.fulfill({ json: { ...baseGate, consentRequired: true, releaseId } });
+      });
+      await page.route('**/reader-consents/grant', (route) => {
+        grantedReleases.push((route.request().postDataJSON() as { releaseId: string }).releaseId);
+        return route.fulfill({ status: 403, json: { code: 'release_mismatch' } });
+      });
+      await page.goto(`${site}/p/${artifactId}`);
+      await page.getByRole('button', { name: 'Autoriser la lecture' }).waitFor({ timeout: 30_000 });
+      assert.equal(await page.locator('iframe.published-page').count(), 0);
+      assert.deepEqual(grants, [403, 403]);
+      assert.deepEqual(grantedReleases, [
+        '00000000-0000-4000-8000-000000000001',
+        '00000000-0000-4000-8000-000000000002',
+      ]);
+      assert.equal(releaseSeq, 3);
+    }
+  });

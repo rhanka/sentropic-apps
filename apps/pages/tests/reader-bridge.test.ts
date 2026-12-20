@@ -81,3 +81,47 @@ test('a wall clock past the cooldown activates at once, and stop cancels a defer
   await settle();
   assert.equal(activations.length, 2);
 });
+
+test('a failed activation does not trigger the cooldown for the next fresh bridge', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+  const sent: unknown[][] = [];
+  const windowOf = (name: string) => ({ name, postMessage: (...args: unknown[]) => sent.push([name, ...args]) });
+  let frame: HTMLIFrameElement | undefined;
+  let shouldFail = true;
+  const activations: string[] = [];
+  let ready = 0;
+  let failures = 0;
+  const bridge = controlReaderBridge(() => frame, scope, {
+    activateReader: async (input) => {
+      activations.push(input.nonce);
+      if (shouldFail) throw new Error('network flap');
+      return { flowId: input.nonce, ticketId: 'ticket', targetOrigin: scope.targetOrigin };
+    },
+  }, () => { ready += 1; }, () => { failures += 1; });
+  const mount = (name: string) => {
+    const source = windowOf(name);
+    frame = { contentWindow: source } as unknown as HTMLIFrameElement;
+    return (data: unknown) => bridge({ data, source, origin: scope.targetOrigin } as unknown as MessageEvent);
+  };
+
+  const first = mount('first');
+  await first(nonceOf('a'));
+  assert.deepEqual(activations, ['a'.repeat(43)]);
+  assert.equal(failures, 1);
+  assert.equal(ready, 0);
+
+  // Two seconds later (well inside the 30 s cooldown), a fresh bridge recovers immediately.
+  shouldFail = false;
+  t.mock.timers.tick(2_000);
+  const second = mount('second');
+  await second(nonceOf('b'));
+  assert.deepEqual(activations, ['a'.repeat(43), 'b'.repeat(43)]);
+  assert.deepEqual(sent.at(-1), ['second', { type: 'reader-ticket', flowId: 'b'.repeat(43), ticketId: 'ticket' }, scope.targetOrigin]);
+  await second({ type: 'reader-active' });
+  assert.equal(ready, 1);
+
+  // Now that an activation succeeded, the cooldown applies again.
+  t.mock.timers.tick(2_000);
+  await mount('third')(nonceOf('c'));
+  assert.equal(activations.length, 2);
+});
