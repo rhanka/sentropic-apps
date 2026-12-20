@@ -1,0 +1,43 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# PREPROD tier (SPEC_DECISION_DEPLOYMENT_PLANE.md, RATIFIED). Re-stamps the shared
+# base/ into the isolated `sentropic-preprod` namespace (baseline — Namespace,
+# ResourceQuota, LimitRange, default-deny NetworkPolicy — owned by the poc-k8s
+# operator, k8s-ops #37/#39). Public GHCR images need no pull secret. The base ships
+# NO Namespace resource and its allow-traefik-to-{ui,auth-idp} NetworkPolicies are
+# namespace-agnostic (namespaceSelector: traefik), so the `namespace:` transformer
+# below is sufficient: no `$patch:delete`, no extra netpol. Postgres is the base
+# StatefulSet re-stamped here → its OWN PVC in this ns (D3, separate preprod DB).
+namespace: sentropic-preprod
+resources:
+  - ../../base
+  - ingress.yaml
+  - artifact-content-ingress.yaml
+  - artifact-content-live-edge-networkpolicy.yaml
+  - artifact-content-object-store-networkpolicy.yaml
+  - artifact-object-store
+  - idp-identity-sync
+# Per-tier host + isolated WebAuthn RP ID overrides (D4 nested hosts, D11R isolated
+# identity). Strategic-merge patches override only the listed ConfigMap keys
+# (Deployment patches: only the listed env entries — envFrom/volumes are list-replaced
+# and restated in full). The distinct KEK/DB/signing-key SealedSecrets are
+# operator-authored per ns (D6), not here.
+patches:
+  - path: patch-artifact-content-config.yaml
+  - path: patch-cpu-requests.yaml
+  - path: patch-artifact-content-deployment.yaml
+  - path: patch-api-config.yaml
+  - path: patch-auth-idp-config.yaml
+  - path: patch-postgres-storageclass.yaml
+# Image pins. deploy-preprod (`make preprod-repin`, scripts/ci/preprod-repin.mjs) rewrites this
+# block at deploy time to the deployed commit's images: the digests published by the same main run,
+# else the digest of the commit's immutable content tag. The committed digests (ec3c0bcc8 build,
+# 2026-11-09: API sha256:8a0039e8…61 from main CI run 42627071304; UI sha256:bf1aa509…e0 from the
+# 7106defa7 build, run 42485651003) are the render baseline. They are applied
+# unchanged only when a line `# preprod-image-hold: <reason>` is committed in this file (recovery
+# hold). Continuous deployment applies ../preprod-a4 (this overlay plus the A4 runtime wiring).
+images:
+  - name: ghcr.io/rhanka/sentropic-api
+    digest: sha256:8a0039e8198e98b1433003266ae389c6f0cf2360b05d1ac77c97f01144675c61
+  - name: ghcr.io/rhanka/sentropic-ui
+    digest: sha256:bf1aa5096ad41750a3dec307c37d0929a418f76c168588d3b8dc8287ab34d3e0
