@@ -25,8 +25,11 @@
 //
 //   2. --verify --rendered <file>: re-derive the patch plan from the baseline,
 //      prove that only the targeted workloads' image refs differ from the
-//      committed overlay render (every other line byte-identical), and print the
-//      workload -> image map for the dry-run receipt. Exits 1 on any violation.
+//      committed overlay render (every other line byte-identical, checked at
+//      container granularity: a sibling container of a targeted multi-container
+//      workload must not move either), and print the workload -> image map for
+//      the dry-run receipt. Exits 1 on any violation, including a targeted
+//      workload missing from the baseline or the rendered manifest.
 //
 // Each digest is a full `sha256:<64 lowercase hex>` or the literal `keep`, which
 // leaves the overlay's committed pin untouched. The kustomize `images:` transformer
@@ -67,19 +70,23 @@ const UI_IMAGE = 'ghcr.io/rhanka/sentropic-ui';
 
 // Workload targets, by overlay family. `index` is the container's position in its
 // list in the rendered output; it is asserted against the baseline render before
-// any patch is emitted (fail-closed on reordering).
+// any patch is emitted (fail-closed on reordering). `overlays` lists the overlay
+// families that must render this workload; a targeted workload missing from a
+// baseline/rendered manifest of one of its overlays is a hard error (fail-closed:
+// an upstream rename or a truncated render must never pass silently).
+const OVERLAY_FAMILIES = ['preprod', 'prod'];
 const TARGETS = [
   {
     input: 'api-digest',
     workloads: [
-      { kind: 'Deployment', name: 'api', list: 'containers', container: 'api', index: 0, image: API_IMAGE },
-      { kind: 'Deployment', name: 'auth-idp', list: 'containers', container: 'auth-idp', index: 0, image: API_IMAGE },
+      { kind: 'Deployment', name: 'api', list: 'containers', container: 'api', index: 0, image: API_IMAGE, overlays: OVERLAY_FAMILIES },
+      { kind: 'Deployment', name: 'auth-idp', list: 'containers', container: 'auth-idp', index: 0, image: API_IMAGE, overlays: OVERLAY_FAMILIES },
     ],
   },
   {
     input: 'ui-digest',
     workloads: [
-      { kind: 'Deployment', name: 'ui', list: 'containers', container: 'ui', index: 0, image: UI_IMAGE },
+      { kind: 'Deployment', name: 'ui', list: 'containers', container: 'ui', index: 0, image: UI_IMAGE, overlays: OVERLAY_FAMILIES },
     ],
   },
   {
@@ -92,6 +99,7 @@ const TARGETS = [
         container: 'artifact-content',
         index: 0,
         image: API_IMAGE,
+        overlays: OVERLAY_FAMILIES,
       },
     ],
   },
@@ -107,6 +115,7 @@ const TARGETS = [
         index: 1,
         image: API_IMAGE,
         cronJob: true,
+        overlays: ['prod'],
       },
       // preprod overlay: the sync CronJob (same sentropic-api runner image).
       {
@@ -117,10 +126,19 @@ const TARGETS = [
         index: 6,
         image: API_IMAGE,
         cronJob: true,
+        overlays: ['preprod'],
       },
     ],
   },
 ];
+
+// Whether this overlay family must render the workload. An unknown overlay
+// (unit tests calling the helpers without one) keeps the historical
+// always-required default.
+function workloadExpected(workload, overlay) {
+  if (!overlay) return true;
+  return (workload.overlays ?? OVERLAY_FAMILIES).includes(overlay);
+}
 
 function fail(message) {
   console.error(`render-digest-overlay: ${message}`);
@@ -273,7 +291,7 @@ export function findContainerImage(docText, list, container) {
         imageLine = i;
       }
     }
-    if (name === container && image !== null) return { index, image, line: imageLine };
+    if (name === container && image !== null) return { index, container: name, image, line: imageLine };
   }
   return null;
 }
@@ -285,17 +303,27 @@ function podSpecPrefix(workload) {
 // Decide the wrapper patches for a set of digest inputs against a baseline
 // render. Returns { patches, applied, errors } where errors lists workloads whose
 // baseline shape contradicts the targeting table (fail-closed conditions).
-export function planPatches(digests, baselineText, keepDigest = 'keep') {
+// `overlay` is the overlay family being rendered ('preprod'/'prod'): every
+// workload this overlay must render must be present in the baseline with its
+// expected container, whatever the digest inputs — a workload missing from the
+// baseline (renamed, removed, or unparsed) is an error, never a silent skip,
+// so a truncated or drifted render cannot pass vacuously.
+export function planPatches(digests, baselineText, keepDigest = 'keep', overlay = null) {
   const documents = parseRendered(baselineText);
   const patches = [];
   const applied = [];
   const errors = [];
   for (const target of TARGETS) {
     const digest = digests[target.input] ?? keepDigest;
-    if (digest === keepDigest) continue;
     for (const workload of target.workloads) {
       const doc = documents.find((entry) => entry.kind === workload.kind && entry.name === workload.name);
-      if (!doc) continue; // workload absent from this overlay (e.g. export CronJob in preprod)
+      if (!doc) {
+        if (workloadExpected(workload, overlay)) {
+          errors.push(`${workload.kind}/${workload.name} is missing from the baseline render (targeted by ${target.input})`);
+        }
+        continue; // workload absent from this overlay (e.g. export CronJob in preprod)
+      }
+      if (digest === keepDigest) continue;
       const found = findContainerImage(doc.text, workload.list, workload.container);
       if (!found) {
         errors.push(`baseline render has no ${workload.list} entry named ${workload.container} in ${workload.kind}/${workload.name}`);
@@ -357,19 +385,71 @@ export function planPatches(digests, baselineText, keepDigest = 'keep') {
 }
 
 // Collect every image ref in a rendered manifest, in output order, each tagged
-// with the line number (1-based) and the kind/name of the document that contains
-// it, so the isolation check can attribute every changed line to a workload.
+// with the line number (1-based) and the kind/name/container of the container
+// that owns it, so the isolation check can attribute every changed line to a
+// single container (a changed sibling container inside a multi-container
+// workload must not hide behind its document).
 export function collectImageRefs(text) {
   const refs = [];
   let offset = 0;
   for (const doc of parseRendered(text)) {
     const start = text.indexOf(doc.text, offset);
     offset = start + doc.text.length;
-    doc.text.split('\n').forEach((line, i) => {
+    const lines = doc.text.split('\n');
+    // Container name per image line, for both `containers` and `initContainers`
+    // lists; image lines outside a known list keep a null container. Entries are
+    // delimited exactly like findContainerImage (next `- ` at the list key's
+    // indent, or the end of the list) and scanned as a whole: the container name
+    // is the entry's `name:` key wherever it appears (kustomize sorts keys, so
+    // `image:` can precede `name:`), and only the entry's own keys (indent
+    // listIndent + 2, plus the first `- key:` line) are considered, so a nested
+    // env/secretKeyRef `name:` can never be attributed to the container.
+    const containersByLine = new Map();
+    for (const list of ['containers', 'initContainers']) {
+      const listMatch = lines.findIndex((line) => new RegExp(`^(\\s*)${list}:\\s*$`).test(line));
+      if (listMatch < 0) continue;
+      const listIndent = lines[listMatch].match(/^(\s*)/)[1].length;
+      const entries = [];
+      for (let i = listMatch + 1; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (!line.trim()) continue;
+        const indent = line.match(/^(\s*)/)[1].length;
+        if (indent < listIndent) break;
+        if (indent === listIndent && !line.startsWith(' '.repeat(listIndent) + '- ')) break;
+        if (indent === listIndent) {
+          entries.push({ start: i, end: lines.length });
+          if (entries.length > 1) entries[entries.length - 2].end = i;
+        }
+      }
+      for (const { start, end } of entries) {
+        let name = null;
+        const imageLines = [];
+        for (let i = start; i < end; i += 1) {
+          const line = lines[i];
+          const indent = line.match(/^(\s*)/)[1].length;
+          const isFirst = i === start;
+          if (indent !== listIndent + 2 && !(isFirst && indent === listIndent)) continue;
+          const key = isFirst ? line.trim().replace(/^- /, '') : line.trim();
+          const nameMatch = /^name:\s*(.+?)\s*$/.exec(key);
+          if (nameMatch && name === null) name = nameMatch[1];
+          const imageMatch = /^image:\s*(\S+)\s*$/.exec(key);
+          if (imageMatch) imageLines.push(i);
+        }
+        for (const i of imageLines) containersByLine.set(i, name);
+      }
+    }
+    lines.forEach((line, i) => {
       const match = /^\s*(?:- )?image:\s*(\S+)\s*$/.exec(line);
       if (match) {
         const before = text.slice(0, start).split('\n').length - 1;
-        refs.push({ doc: `${doc.kind}/${doc.name}`, line: before + i + 1, image: match[1] });
+        const container = containersByLine.get(i) ?? null;
+        refs.push({
+          doc: `${doc.kind}/${doc.name}`,
+          container,
+          key: container ? `${doc.kind}/${doc.name}/${container}` : `${doc.kind}/${doc.name}`,
+          line: before + i + 1,
+          image: match[1],
+        });
       }
     });
   }
@@ -377,10 +457,13 @@ export function collectImageRefs(text) {
 }
 
 // Attribute every changed line between a baseline render and a patched render.
-// Returns { ok, problems }: ok is true when only image lines of the workloads in
-// `changedWorkloads` (kind/name strings) differ, byte for byte otherwise, and
-// every applied patch actually landed.
-export function checkIsolation(baselineText, renderedText, applied, changedWorkloads, assertIsolation) {
+// Returns { ok, problems }: ok is true when only the image lines of the exact
+// targeted containers in `changedContainers` (kind/name/container strings)
+// differ, byte for byte otherwise, and every applied patch actually landed on
+// its own container. Isolation is asserted at container granularity: a changed
+// image line of a sibling container inside a targeted multi-container workload
+// (e.g. a postgres/s5cmd helper of the identity CronJobs) is a violation.
+export function checkIsolation(baselineText, renderedText, applied, changedContainers, assertIsolation) {
   const problems = [];
   const baselineRefs = collectImageRefs(baselineText);
   const renderedRefs = collectImageRefs(renderedText);
@@ -401,19 +484,37 @@ export function checkIsolation(baselineText, renderedText, applied, changedWorkl
   }
   for (const diff of diffs) {
     const ref = renderedRefs.find((entry) => entry.line === diff.line);
-    const doc = ref?.doc ?? '';
+    const key = ref?.key ?? '';
     const isImageLine = /^\s*(?:- )?image:/.test(diff.from) && /^\s*(?:- )?image:/.test(diff.to);
     if (!isImageLine) {
       problems.push(`non-image line ${diff.line} changed: ${JSON.stringify(diff.from)} -> ${JSON.stringify(diff.to)}`);
       continue;
     }
-    if (assertIsolation && !changedWorkloads.has(doc)) {
-      problems.push(`image ref of untouched workload ${doc || '<unknown>'} changed on line ${diff.line}`);
+    if (assertIsolation && !changedContainers.has(key)) {
+      problems.push(`image ref of untouched container ${key || '<unknown>'} changed on line ${diff.line}`);
+    }
+  }
+  // Every diff must be an applied patch landing on its own container, and every
+  // applied patch must land: the changed-line set and the applied set must
+  // correspond one to one, so a sibling container mutation cannot pass.
+  const appliedKeys = new Set(applied.map((entry) => `${entry.kind}/${entry.name}/${entry.container}`));
+  for (const diff of diffs) {
+    const ref = renderedRefs.find((entry) => entry.line === diff.line);
+    if (ref && !appliedKeys.has(ref.key)) {
+      problems.push(`changed image line ${diff.line} (${ref.key}) matches no applied patch`);
     }
   }
   for (const entry of applied) {
-    const ref = renderedRefs.find((r) => r.doc === `${entry.kind}/${entry.name}` && r.image === entry.image);
-    if (!ref) problems.push(`patched image ${entry.image} not found in ${entry.kind}/${entry.name}`);
+    const key = `${entry.kind}/${entry.name}/${entry.container}`;
+    const ref = renderedRefs.find((r) => r.key === key && r.image === entry.image);
+    if (!ref) {
+      problems.push(`patched image ${entry.image} not found in ${key}`);
+      continue;
+    }
+    const baselineRef = baselineRefs.find((r) => r.line === ref.line);
+    if (!baselineRef || baselineRef.image === entry.image) {
+      problems.push(`patched image ${entry.image} did not change line ${ref.line} of ${key}`);
+    }
   }
   return { ok: problems.length === 0, problems };
 }
@@ -422,14 +523,20 @@ export function checkIsolation(baselineText, renderedText, applied, changedWorkl
 // targetable workload container, with the image actually rendered (committed pin
 // when the digest is "keep"). Other containers of a multi-container workload
 // (postgres/s5cmd helpers in the CronJobs) are deliberately not listed: they are
-// never retargeted.
-export function workloadImageMap(renderedText) {
+// never retargeted. `overlay` is the overlay family being rendered: every
+// workload this overlay must render must be found, or the map fails closed.
+export function workloadImageMap(renderedText, overlay = null) {
   const documents = parseRendered(renderedText);
   const workloads = {};
   for (const target of TARGETS) {
     for (const workload of target.workloads) {
       const doc = documents.find((entry) => entry.kind === workload.kind && entry.name === workload.name);
-      if (!doc) continue;
+      if (!doc) {
+        if (workloadExpected(workload, overlay)) {
+          return { error: `workload ${workload.kind}/${workload.name} missing from render` };
+        }
+        continue;
+      }
       const found = findContainerImage(doc.text, workload.list, workload.container);
       if (!found) return { error: `workload ${workload.kind}/${workload.name} ${workload.container} not found in render` };
       workloads[`${workload.kind}/${workload.name}/${workload.container}`] = found.image;
@@ -438,11 +545,19 @@ export function workloadImageMap(renderedText) {
   return { workloads };
 }
 
+function overlayFamily(overlay) {
+  // 'preprod-a4' derives from the preprod family, 'restore-a4/runtime' renders
+  // neither targeted family; only the exact family names gate the fail-closed
+  // presence checks.
+  return OVERLAY_FAMILIES.includes(overlay) ? overlay : null;
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const baselineText = readFileSync(resolveRepoPath(args, args.baseline), 'utf8');
   const overlayDir = join(args.repoRoot, 'apps/sentropic-legacy/deploy/k8s/overlays', args.overlay);
-  const plan = planPatches(args.digests, baselineText, args.keepDigest);
+  const family = overlayFamily(args.overlay);
+  const plan = planPatches(args.digests, baselineText, args.keepDigest, family);
   if (plan.errors.length) fail(plan.errors.join('; '));
 
   if (args.emitWrapper !== null) {
@@ -471,11 +586,11 @@ function main() {
   // Verify mode: prove isolation against the committed overlay render and print
   // the workload -> image map for the receipt.
   const renderedText = readFileSync(resolveRepoPath(args, args.rendered), 'utf8');
-  const changedWorkloads = new Set(plan.applied.map((entry) => `${entry.kind}/${entry.name}`));
-  const isolation = checkIsolation(baselineText, renderedText, plan.applied, changedWorkloads, true);
+  const changedContainers = new Set(plan.applied.map((entry) => `${entry.kind}/${entry.name}/${entry.container}`));
+  const isolation = checkIsolation(baselineText, renderedText, plan.applied, changedContainers, true);
   if (!isolation.ok) fail(`isolation: ${isolation.problems.join('; ')}`);
   if (args.printWorkloads) {
-    const { workloads, error } = workloadImageMap(renderedText);
+    const { workloads, error } = workloadImageMap(renderedText, family);
     if (error) fail(error);
     process.stdout.write(`${JSON.stringify(workloads, null, 2)}\n`);
   }

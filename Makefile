@@ -115,12 +115,13 @@ test-sentropic-legacy-manifests: check-env
 		$(RUN_KUSTOMIZE) "$$render_dir/orig-src/overlays/$$ov" > "$$render_dir/orig/$$slug.yaml"; \
 	done; \
 	for ov in preprod prod; do \
-		for variant in api ui artifact-content identity-export; do \
+		for variant in api ui artifact-content identity-export all; do \
 			case "$$variant" in \
 				api) flag="--api-digest $(SENTROPIC_LEGACY_TEST_API_DIGEST)" ;; \
 				ui) flag="--ui-digest $(SENTROPIC_LEGACY_TEST_UI_DIGEST)" ;; \
 				artifact-content) flag="--artifact-content-digest $(SENTROPIC_LEGACY_TEST_ARTIFACT_CONTENT_DIGEST)" ;; \
 				identity-export) flag="--identity-export-digest $(SENTROPIC_LEGACY_TEST_IDENTITY_EXPORT_DIGEST)" ;; \
+				all) flag="--api-digest $(SENTROPIC_LEGACY_TEST_API_DIGEST) --ui-digest $(SENTROPIC_LEGACY_TEST_UI_DIGEST) --artifact-content-digest $(SENTROPIC_LEGACY_TEST_ARTIFACT_CONTENT_DIGEST) --identity-export-digest $(SENTROPIC_LEGACY_TEST_IDENTITY_EXPORT_DIGEST)" ;; \
 			esac; \
 			wrapper="$$render_dir/wrapper-$$ov-$$variant"; \
 			mkdir -p "$$wrapper"; \

@@ -171,8 +171,18 @@ test('deploy.yml render job uses the per-workload renderer for sentropic-legacy 
 
 test('deploy.yml receipt verification checks every workload image for sentropic-legacy', () => {
   const script = deployJobScript('render', 'Verify the preprod dry-run receipt');
-  assert.match(script, /\.workloads \| type == "object" and length > 0/, 'receipt verification must require a workloads map');
-  assert.match(script, /\.digests\.api == \$api and \.digests\.ui == \$ui/, 'receipt verification must compare every digest input');
-  assert.match(script, /\.workloads \| all\(/, 'receipt verification must check every workload image ref');
-  assert.match(script, /test\("\^\[\^\\\\s@\]\+@sha256:\[a-f0-9\]\{64\}\$"\)/, 'every workload image must be digest-pinned');
+  // The workload map is verified EXACTLY: the expected map is derived from the
+  // committed preprod overlay render of this dispatch (committed pins, with the
+  // promoted digest overlaid on the non-"keep" inputs) and .workloads must equal
+  // it key for key. "keep" must never appear as a workload value.
+  assert.match(script, /\.workloads == \$expected/, 'receipt verification must require .workloads to equal the expected map exactly');
+  assert.match(script, /--argjson expected/, 'receipt verification must pass the expected workload map to jq');
+  assert.match(script, /overlays\/preprod/, 'receipt verification must derive the expected map from the committed PREPROD overlay render');
+  assert.match(script, /extract_container_image/, 'receipt verification must read the committed pin of every targetable workload container');
+  assert.doesNotMatch(script, /\.workloads \| all\(/, 'the vacuous all() workload check must be gone');
+  assert.doesNotMatch(script, /== "keep" or/, '"keep" must never be accepted as a workload value');
+  // The digest inputs still drive the expected map: every non-"keep" input is
+  // overlaid on its workloads, and an invalid input fails closed.
+  assert.match(script, /Invalid digest input for/, 'receipt verification must fail closed on an invalid digest input');
+  assert.match(script, /Invalid promoted digest for/, 'receipt verification must fail closed on a malformed promoted digest');
 });

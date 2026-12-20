@@ -7,6 +7,7 @@ import { test } from 'node:test';
 
 import {
   checkIsolation,
+  collectImageRefs,
   planPatches,
   validateDigestValue,
   workloadImageMap,
@@ -303,7 +304,7 @@ for (const overlayName of ['preprod', 'prod']) {
       assert.ok(digest && fullDigest.test(digest), `test digest for ${variant.input} must be a full sha256`);
 
       // 1. The changed workload set is exactly the one this input owns.
-      const { workloads: renderedWorkloads, error } = workloadImageMap(rendered);
+      const { workloads: renderedWorkloads, error } = workloadImageMap(rendered, overlayName);
       assert.ifError(error);
       assert.ok(renderedWorkloads);
       const movedInputs = new Set<string>();
@@ -329,11 +330,12 @@ for (const overlayName of ['preprod', 'prod']) {
       }
 
       // 3. Byte-level isolation: every other line of the output is identical to
-      // the committed overlay render (checked with the script's own proof helper).
-      const plan = planPatches({ [`${variant.flag}`]: digest }, baseline);
+      // the committed overlay render (checked with the script's own proof helper,
+      // at container granularity).
+      const plan = planPatches({ [`${variant.flag}`]: digest }, baseline, 'keep', overlayName);
       assert.deepEqual(plan.errors, [], `${overlayName}: targeting table must match the baseline render`);
-      const changedWorkloads = new Set(plan.applied.map((entry) => `${entry.kind}/${entry.name}`));
-      const isolation = checkIsolation(baseline, rendered, plan.applied, changedWorkloads, true);
+      const changedContainers = new Set(plan.applied.map((entry) => `${entry.kind}/${entry.name}/${entry.container}`));
+      const isolation = checkIsolation(baseline, rendered, plan.applied, changedContainers, true);
       assert.deepEqual(isolation.problems, [], `${overlayName}: isolation violations for ${variant.input}`);
       assert.ok(isolation.ok);
 
@@ -361,5 +363,159 @@ for (const overlayName of ['preprod', 'prod']) {
     // exactly one identity workload.
     const identityKeys = expectedKeys.filter((key) => key.startsWith('CronJob/sentropic-idp-identity'));
     assert.equal(identityKeys.length, 1, `${overlayName}: exactly one identity CronJob workload`);
+  });
+
+  test(`${overlayName} per-workload digests: all inputs promoted together move exactly their workloads`, {
+    skip: !available && 'Run make test-sentropic-legacy-manifests to supply the digest renders',
+  }, () => {
+    // Multi-input combination: every digest input non-"keep" in ONE wrapper
+    // kustomization. Each workload must carry its own input's digest and nothing
+    // else may move — multi-patch interaction in kustomize is verified, not assumed.
+    const baseline = readFileSync(baselinePath, 'utf8');
+    const rendered = readFileSync(join(renderDir, 'digest', `${overlayName}-all.yaml`), 'utf8');
+    const baselineWorkloads = JSON.parse(readFileSync(workloadsPath, 'utf8')) as Record<string, string>;
+    const digests = {
+      'api-digest': testDigests.api,
+      'ui-digest': testDigests.ui,
+      'artifact-content-digest': testDigests.artifactContent,
+      'identity-export-digest': testDigests.identityExport,
+    };
+    for (const digest of Object.values(digests)) {
+      assert.ok(digest && fullDigest.test(digest), 'every test digest must be a full sha256');
+    }
+
+    const { workloads: renderedWorkloads, error } = workloadImageMap(rendered, overlayName);
+    assert.ifError(error);
+    assert.ok(renderedWorkloads);
+    // Every workload owned by an input runs that input's digest; the map covers
+    // exactly the workloads this overlay renders.
+    for (const [key, owner] of Object.entries(workloadOwners)) {
+      const after = renderedWorkloads[key];
+      if (after === undefined) continue; // workload absent from this overlay
+      assert.ok(
+        after.endsWith(`@${testDigests[owner]}`),
+        `${overlayName}: ${key} must run @${testDigests[owner]}, got ${after}`,
+      );
+    }
+    assert.deepEqual(
+      Object.keys(renderedWorkloads).sort(),
+      Object.keys(baselineWorkloads).sort(),
+      `${overlayName}: the promoted map must cover the same workloads as the baseline map`,
+    );
+
+    // Byte-level isolation of the combined render, at container granularity.
+    const plan = planPatches(digests, baseline, 'keep', overlayName);
+    assert.deepEqual(plan.errors, [], `${overlayName}: targeting table must match the baseline render`);
+    assert.equal(
+      plan.applied.length,
+      Object.keys(baselineWorkloads).length,
+      `${overlayName}: every workload of this overlay is patched exactly once`,
+    );
+    const changedContainers = new Set(plan.applied.map((entry) => `${entry.kind}/${entry.name}/${entry.container}`));
+    const isolation = checkIsolation(baseline, rendered, plan.applied, changedContainers, true);
+    assert.deepEqual(isolation.problems, [], `${overlayName}: isolation violations for the combined render`);
+    assert.ok(isolation.ok);
+  });
+
+  test(`${overlayName} per-workload digests: fail-closed negative cases`, {
+    skip: !available && 'Run make test-sentropic-legacy-manifests to supply the digest renders',
+  }, () => {
+    const baseline = readFileSync(baselinePath, 'utf8');
+    const digest = testDigests.api;
+    assert.ok(digest && fullDigest.test(digest));
+
+    // 1. A targeted workload missing from the baseline must be an error, whatever
+    // the digest inputs — including when only an unrelated input is promoted and
+    // when every input is "keep" (a truncated or drifted render must never pass
+    // vacuously).
+    const withoutUi = baseline
+      .split(/^---\s*$/m)
+      .filter((chunk) => !(chunk.includes('kind: Deployment') && /^ {2}name: ui\s*$/m.test(chunk)))
+      .join('---\n');
+    assert.notEqual(withoutUi, baseline, 'the ui document must actually be removed');
+    for (const digests of [{ 'ui-digest': testDigests.ui }, { 'api-digest': digest }, {}]) {
+      const plan = planPatches(digests, withoutUi, 'keep', overlayName);
+      assert.ok(
+        plan.errors.some((message) => message.includes('Deployment/ui is missing from the baseline render')),
+        `${overlayName}: a baseline without Deployment/ui must fail closed, got ${JSON.stringify(plan.errors)}`,
+      );
+      // The CLI refuses to emit anything when errors is non-empty (main fails
+      // before --emit-wrapper/--verify), so no patch plan is ever applied.
+      assert.ok(plan.errors.length > 0, `${overlayName}: the drifted baseline must produce errors`);
+    }
+
+    // 2. The identity CronJob of the OTHER overlay family is absent by design and
+    // must NOT be an error.
+    const otherFamilyName =
+      overlayName === 'preprod' ? 'sentropic-idp-identity-export' : 'sentropic-idp-identity-sync';
+    const plan = planPatches({ 'identity-export-digest': testDigests.identityExport }, baseline, 'keep', overlayName);
+    assert.deepEqual(
+      plan.errors,
+      [],
+      `${overlayName}: the other family's CronJob (${otherFamilyName}) is absent by design`,
+    );
+    assert.ok(plan.applied.every((entry) => entry.name !== otherFamilyName));
+
+    // 3. A renamed targeted container (shifted list position) must fail closed:
+    // patching by index would rewrite the wrong container.
+    const identityName = overlayName === 'preprod' ? 'sentropic-idp-identity-sync' : 'sentropic-idp-identity-export';
+    const identityContainer = overlayName === 'preprod' ? 'replica-sync' : 'export-replica';
+    const cronJobChunk = baseline
+      .split(/(?<=^---\s*$)/m)
+      .find((chunk) => chunk.includes(`name: ${identityName}`) && chunk.includes('kind: CronJob'));
+    assert.ok(cronJobChunk, `${overlayName}: identity CronJob document must exist in the baseline`);
+    const swapped = cronJobChunk.replace(
+      new RegExp(`^(\\s*)name: ${identityContainer}$`, 'm'),
+      '$1name: shifted-sibling',
+    );
+    assert.notEqual(swapped, cronJobChunk, 'the container name must actually change');
+    const shiftedPlan = planPatches(
+      { 'identity-export-digest': testDigests.identityExport },
+      baseline.replace(cronJobChunk, swapped),
+      'keep',
+      overlayName,
+    );
+    assert.ok(
+      shiftedPlan.errors.length > 0,
+      `${overlayName}: a renamed targeted container must fail closed, got ${JSON.stringify(shiftedPlan.errors)}`,
+    );
+
+    // 4. checkIsolation must reject a sibling container mutation inside a targeted
+    // multi-container workload (container granularity, not document granularity).
+    const rendered = readFileSync(join(renderDir, 'digest', `${overlayName}-identity-export.yaml`), 'utf8');
+    const identityPlan = planPatches(
+      { 'identity-export-digest': testDigests.identityExport },
+      baseline,
+      'keep',
+      overlayName,
+    );
+    assert.deepEqual(identityPlan.errors, []);
+    const changedContainers = new Set(
+      identityPlan.applied.map((entry) => `${entry.kind}/${entry.name}/${entry.container}`),
+    );
+    const siblingRef = collectImageRefs(rendered).find(
+      (ref) => ref.doc === `CronJob/${identityName}` && ref.container !== null && ref.container !== identityContainer,
+    );
+    assert.ok(siblingRef, `${overlayName}: the identity CronJob must have a sibling helper container`);
+    const renderedLines = rendered.split('\n');
+    const originalLine = renderedLines[siblingRef.line - 1];
+    renderedLines[siblingRef.line - 1] = originalLine.replace(/sha256:[a-f0-9]{64}/, `sha256:${'5'.repeat(64)}`);
+    assert.notEqual(renderedLines[siblingRef.line - 1], originalLine, 'the sibling image line must actually change');
+    const siblingIsolation = checkIsolation(
+      baseline,
+      renderedLines.join('\n'),
+      identityPlan.applied,
+      changedContainers,
+      true,
+    );
+    assert.equal(siblingIsolation.ok, false, `${overlayName}: a sibling container mutation must fail isolation`);
+    assert.ok(
+      siblingIsolation.problems.some((message) => message.includes('untouched container')),
+      `${overlayName}: the violation must name the sibling container, got ${JSON.stringify(siblingIsolation.problems)}`,
+    );
+
+    // 5. checkIsolation must reject an applied patch that did not land.
+    const noopIsolation = checkIsolation(baseline, baseline, identityPlan.applied, changedContainers, true);
+    assert.equal(noopIsolation.ok, false, `${overlayName}: an applied patch that did not land must fail`);
   });
 }
