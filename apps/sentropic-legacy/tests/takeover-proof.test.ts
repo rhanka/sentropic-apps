@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -8,7 +9,10 @@ import {
   ALLOWED_KUBECTL_VERBS,
   APPROVED_OPERATOR_SECRETS,
   INVENTORY_RESOURCES,
+  SNAPSHOT_LABEL_PATTERN,
   assertKubectlVerbAllowed,
+  assertReceiptDoesNotExist,
+  assertT0BaselineReceipt,
   buildSnapshot,
   checkReceiptComparability,
   classifyExtra,
@@ -21,11 +25,14 @@ import {
   normalizeServerUrl,
   parseInventoryLines,
   resolveClusterIdentity,
+  resolveCompareToPath,
   runLiveTakeoverProof,
+  snapshotArtifactPaths,
   validateContextName,
   validateExtraClassifications,
   validateSnapshotLabel,
   validateSourceCommit,
+  writeArtifacts,
 } from '../deploy/takeover-proof.mjs';
 
 const API_DIGEST = 'sha256:8a0039e8198e98b1433003266ae389c6f0cf2360b05d1ac77c97f01144675c61';
@@ -33,6 +40,16 @@ const UI_DIGEST = 'sha256:bf1aa5096ad41750a3dec307c37d0929a418f76c168588d3b8dc82
 const ALT_DIGEST = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
 const TEST_COMMIT = 'a'.repeat(40);
 const SCRIPT_PATH = fileURLToPath(new URL('../deploy/takeover-proof.mjs', import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
+
+function makeTestTempDir() {
+  const envTmp = process.env.TMPDIR;
+  const baseDir = envTmp && resolve(envTmp) !== '/tmp' && !resolve(envTmp).startsWith('/tmp/')
+    ? envTmp
+    : join(REPO_ROOT, '.tmp');
+  mkdirSync(baseDir, { recursive: true });
+  return mkdtempSync(join(baseDir, 'takeover-proof-test-'));
+}
 const PREPROD_SERVER = 'https://preprod-k8s.example.invalid:6443';
 const PROD_SERVER = 'https://prod-k8s.example.invalid:6443';
 const PREPROD_CONTEXT = 'sentropic-preprod-admin';
@@ -545,7 +562,8 @@ test('validators and CLI reject injection attempts and removed --kubectl flag', 
   ]) {
     assert.throws(() => normalizeServerUrl(badServer), undefined, `server must reject ${JSON.stringify(badServer)}`);
   }
-  assert.throws(() => validateSnapshotLabel('T3'));
+  assert.throws(() => validateSnapshotLabel('T'));
+  assert.throws(() => validateSnapshotLabel('t0'));
   assert.throws(() => validateSnapshotLabel('T0;id'));
   assert.throws(() => validateSourceCommit('HEAD'));
   assert.throws(() => validateSourceCommit(`${'a'.repeat(39)};`));
@@ -828,7 +846,10 @@ test('P6 snapshot compare mode verifies receipt comparability and detects worklo
 
   // Receipt comparability checks (env, namespace, server, sourceCommit, manifestSha256).
   const baseReceipt = makeReceipt();
-  const sameReceipt = makeReceipt({ snapshotLabel: 'T1' });
+  const sameReceipt = makeReceipt({
+    snapshotLabel: 'T1',
+    steps: { ...baseReceipt.steps, p6: { ...baseReceipt.steps.p6, label: 'T1' } },
+  });
   const comparableOk = compareSnapshots(baseReceipt, sameReceipt, { requireReceipt: true });
   assert.equal(comparableOk.ok, true);
   assert.equal(comparableOk.comparable, true);
@@ -896,9 +917,11 @@ test('runLiveTakeoverProof verifies cluster and namespace before diff, passes co
   assert.equal(receipt.steps.p4.status, 'pass');
   assert.equal(receipt.steps.p5.status, 'pass');
   assert.equal(receipt.steps.p6.label, 'T0');
+  assert.equal(artifacts.serverDiffPath, '.tmp/takeover/preprod/diff-server-side-T0.txt');
+  assert.equal(artifacts.clientDiffPath, '.tmp/takeover/preprod/diff-client-side-T0.txt');
   assert.equal(artifacts.serverDiffText, '');
   assert.equal(artifacts.clientDiffText, '');
-  assert.equal(artifacts.receiptPath, '.tmp/takeover/preprod/receipt.json');
+  assert.equal(artifacts.receiptPath, '.tmp/takeover/preprod/receipt-T0.json');
 
   assert.equal(calls.length, 7);
   for (let i = 0; i < calls.length; i += 1) {
@@ -978,6 +1001,12 @@ test('Makefile takeover-proof-sentropic-legacy delegates all kubectl calls to ta
   assert.match(makefile, /override TAKEOVER_EXPECTED_CONTEXT := \$\(value EXPECTED_CONTEXT\)/);
   assert.match(makefile, /override TAKEOVER_EXPECTED_SERVER := \$\(value EXPECTED_SERVER\)/);
   assert.match(makefile, /override TAKEOVER_COMPARE_TO := \$\(value COMPARE_TO\)/);
+  assert.match(makefile, /receipt-\$\$TAKEOVER_SNAPSHOT_LABEL\.json/);
+  assert.match(makefile, /refusing to overwrite existing receipt/);
+  assert.match(makefile, /compare_to="\$\$out_dir\/receipt-T0\.json"/);
+  assert.match(makefile, /TAKEOVER_SNAPSHOT_LABEL must match \^T\[0-9\]\+\$\$/);
+  assert.doesNotMatch(recipe, /T0\|T1\|T2/, 'Makefile must validate ^T[0-9]+$ rather than hardcoded T0|T1|T2');
+  assert.match(recipe, /\[ -e "\$\$receipt_path" \] \|\| \[ -L "\$\$receipt_path" \]/, 'Makefile must refuse existing receipt file or symlink');
 
   assert.doesNotMatch(recipe, /--force-conflicts/, 'P3 must never pass --force-conflicts');
   assert.doesNotMatch(recipe, /\/tmp\//, 'Makefile target must not write under /tmp');
@@ -1029,4 +1058,249 @@ test('Makefile pins kubectl by image digest and never mounts host PATH kubectl',
   assert.match(recipe, /docker cp "\$\$kubectl_cid:\/bin\/kubectl" "\$\$kubectl_bin"/, 'recipe must copy /bin/kubectl from the pinned container');
   assert.match(recipe, /trap '[\s\S]*docker rm -f "\$\$kubectl_cid"[\s\S]*rm -rf -- "\$\$kubectl_dir"[\s\S]*' EXIT/, 'recipe must clean up temporary container and directory on EXIT');
   assert.match(recipe, /--mount "type=bind,source=\$\$kubectl_real,target=\/usr\/local\/bin\/kubectl,readonly"/, 'recipe must bind-mount the extracted kubectl readonly');
+});
+
+test('snapshot label validation uses ^T[0-9]+$ and suffixes receipt and diff artifacts', () => {
+  assert.equal(SNAPSHOT_LABEL_PATTERN.source, '^T[0-9]+$');
+
+  for (const okLabel of ['T0', 'T1', 'T2', 'T10', 'T00', 'T999']) {
+    assert.equal(validateSnapshotLabel(okLabel), okLabel);
+    const paths = snapshotArtifactPaths('.tmp/takeover/preprod', okLabel);
+    assert.deepEqual(paths, {
+      receiptPath: `.tmp/takeover/preprod/receipt-${okLabel}.json`,
+      serverDiffPath: `.tmp/takeover/preprod/diff-server-side-${okLabel}.txt`,
+      clientDiffPath: `.tmp/takeover/preprod/diff-client-side-${okLabel}.txt`,
+    });
+  }
+
+  for (const badLabel of ['', 'T', 't0', 'T-1', 'T0a', 'TT0', '0', 'T0\n', 'T0\nT1', ' T0', 'T0 ', 'T0;id', null, 0]) {
+    assert.throws(() => validateSnapshotLabel(badLabel), undefined, `must reject label ${JSON.stringify(badLabel)}`);
+    assert.throws(() => snapshotArtifactPaths('.tmp/takeover/preprod', badLabel as string));
+  }
+
+  const t3Result = evaluateTakeoverProof({
+    env: 'preprod',
+    renderedText: preprodRenderedFixture,
+    renderedPath: '.tmp/takeover/preprod/rendered.yaml',
+    sourceCommit: TEST_COMMIT,
+    snapshotLabel: 'T3',
+    clusterInfo: {
+      context: PREPROD_CONTEXT,
+      server: PREPROD_SERVER,
+      expectedContext: PREPROD_CONTEXT,
+      expectedServer: PREPROD_SERVER,
+      namespaceVerification: 'get-namespace',
+    },
+    workloadsJson: makeWorkloadsFixture(),
+    podsJson: makePodsFixture(),
+    diffServerSide: { command: ['diff', '--server-side'], exitCode: 0, stdout: '', stderr: '' },
+    diffClientSide: { command: ['diff'], exitCode: 0, stdout: '', stderr: '' },
+    inventoryItems: parseInventoryLines(makeInventoryTsv(['Secret\tsentropic-api\ttrue'])),
+    outDir: '.tmp/takeover/preprod',
+    compareToReceipt: makeReceipt(),
+  });
+  assert.equal(t3Result.receipt.overall, 'pass');
+  assert.equal(t3Result.receipt.snapshotLabel, 'T3');
+  assert.equal(t3Result.receipt.steps.p6.label, 'T3');
+  assert.equal(t3Result.artifacts.receiptPath, '.tmp/takeover/preprod/receipt-T3.json');
+  assert.equal(t3Result.artifacts.serverDiffPath, '.tmp/takeover/preprod/diff-server-side-T3.txt');
+  assert.equal(t3Result.artifacts.clientDiffPath, '.tmp/takeover/preprod/diff-client-side-T3.txt');
+});
+
+test('writeArtifacts and CLI refuse to overwrite an existing receipt with the same label', () => {
+  const tmpDir = makeTestTempDir();
+  try {
+    const outDir = join(tmpDir, 'preprod');
+    const t0Result = evaluateTakeoverProof({
+      env: 'preprod',
+      renderedText: preprodRenderedFixture,
+      renderedPath: join(outDir, 'rendered.yaml'),
+      sourceCommit: TEST_COMMIT,
+      snapshotLabel: 'T0',
+      takenAt: '2026-12-20T21:00:00Z',
+      workloadsJson: makeWorkloadsFixture(),
+      podsJson: makePodsFixture(),
+      diffServerSide: { command: ['diff', '--server-side'], exitCode: 0, stdout: '', stderr: '' },
+      diffClientSide: { command: ['diff'], exitCode: 0, stdout: '', stderr: '' },
+      inventoryItems: parseInventoryLines(makeInventoryTsv(['Secret\tsentropic-api\ttrue'])),
+      outDir,
+    });
+
+    writeArtifacts(t0Result);
+    const originalT0 = readFileSync(t0Result.artifacts.receiptPath, 'utf8');
+
+    // Re-writing T0 must fail closed and leave the original receipt untouched.
+    assert.throws(() => writeArtifacts(t0Result), /refusing to overwrite existing receipt/);
+    assert.equal(readFileSync(t0Result.artifacts.receiptPath, 'utf8'), originalT0);
+
+    // Writing T1 in the same outDir succeeds and does not overwrite receipt-T0.json.
+    const t1Result = evaluateTakeoverProof({
+      env: 'preprod',
+      renderedText: preprodRenderedFixture,
+      renderedPath: join(outDir, 'rendered.yaml'),
+      sourceCommit: TEST_COMMIT,
+      snapshotLabel: 'T1',
+      takenAt: '2026-12-20T22:00:00Z',
+      workloadsJson: makeWorkloadsFixture(),
+      podsJson: makePodsFixture(),
+      diffServerSide: { command: ['diff', '--server-side'], exitCode: 0, stdout: '', stderr: '' },
+      diffClientSide: { command: ['diff'], exitCode: 0, stdout: '', stderr: '' },
+      inventoryItems: parseInventoryLines(makeInventoryTsv(['Secret\tsentropic-api\ttrue'])),
+      outDir,
+      compareToReceipt: t0Result.receipt,
+    });
+    writeArtifacts(t1Result);
+    assert.equal(readFileSync(t0Result.artifacts.receiptPath, 'utf8'), originalT0);
+    assert.equal(JSON.parse(readFileSync(t1Result.artifacts.receiptPath, 'utf8')).snapshotLabel, 'T1');
+
+    // Symlink at receipt path (even dangling) must fail closed.
+    const symlinkPath = join(outDir, 'receipt-T2.json');
+    symlinkSync(join(outDir, 'does-not-exist.json'), symlinkPath);
+    assert.throws(() => assertReceiptDoesNotExist(symlinkPath), /refusing to overwrite existing receipt/);
+
+    // CLI refuses to overwrite an existing receipt before reading kubeconfig or invoking kubectl.
+    const cliRes = spawnSync(
+      process.execPath,
+      [
+        SCRIPT_PATH,
+        '--env', 'preprod',
+        '--rendered', join(outDir, 'rendered.yaml'),
+        '--kubeconfig', join(outDir, 'missing-kubeconfig'),
+        '--expected-context', PREPROD_CONTEXT,
+        '--out-dir', outDir,
+        '--snapshot-label', 'T0',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cliRes.status, 1);
+    assert.match(cliRes.stderr, /refusing to overwrite existing receipt/);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('COMPARE_TO defaults to receipt-T0.json when label is not T0 and must point at a T0 receipt', () => {
+  assert.equal(resolveCompareToPath({ outDir: '.tmp/takeover/preprod', snapshotLabel: 'T0' }), null);
+  assert.equal(
+    resolveCompareToPath({ outDir: '.tmp/takeover/preprod', snapshotLabel: 'T1' }),
+    '.tmp/takeover/preprod/receipt-T0.json',
+  );
+  assert.equal(
+    resolveCompareToPath({ outDir: '.tmp/takeover/preprod', snapshotLabel: 'T2' }),
+    '.tmp/takeover/preprod/receipt-T0.json',
+  );
+  assert.equal(
+    resolveCompareToPath({ outDir: '.tmp/takeover/preprod', snapshotLabel: 'T12' }),
+    '.tmp/takeover/preprod/receipt-T0.json',
+  );
+  assert.equal(
+    resolveCompareToPath({ outDir: '.tmp/takeover/preprod', snapshotLabel: 'T1', compareTo: '/custom/receipt-T0.json' }),
+    '/custom/receipt-T0.json',
+  );
+
+  const t0Receipt = makeReceipt();
+  assert.equal(assertT0BaselineReceipt(t0Receipt), t0Receipt);
+
+  const t1Receipt = makeReceipt({
+    snapshotLabel: 'T1',
+    steps: { ...t0Receipt.steps, p6: { ...t0Receipt.steps.p6, label: 'T1' } },
+  });
+  const mismatchedP6 = makeReceipt({
+    snapshotLabel: 'T0',
+    steps: { ...t0Receipt.steps, p6: { ...t0Receipt.steps.p6, label: 'T1' } },
+  });
+  const missingTop = makeReceipt({ snapshotLabel: undefined });
+  const missingP6 = makeReceipt({
+    steps: { ...t0Receipt.steps, p6: { ...t0Receipt.steps.p6, label: undefined } },
+  });
+
+  assert.throws(() => assertT0BaselineReceipt(t1Receipt), /must be a T0 receipt/);
+  assert.throws(() => assertT0BaselineReceipt(mismatchedP6), /steps\.p6\.label/);
+  assert.throws(() => assertT0BaselineReceipt(missingTop), /snapshotLabel/);
+  assert.throws(() => assertT0BaselineReceipt(missingP6), /steps\.p6\.label/);
+  assert.throws(() => assertT0BaselineReceipt(null), /JSON object/);
+
+  // compareSnapshots(requireReceipt: true) rejects a T1 baseline receipt.
+  assert.throws(() => compareSnapshots(t1Receipt, t1Receipt, { requireReceipt: true }), /must be a T0 receipt/);
+
+  // runLiveTakeoverProof rejects a non-T0 baseline before making any kubectl call.
+  const calls: string[][] = [];
+  const runKubectl = createKubectlRunner({
+    kubeconfig: '/safe/kubeconfig',
+    requireContext: true,
+    requireNamespace: true,
+    exec: makeMockExec({ calls }).exec,
+  });
+  assert.throws(
+    () => runLiveTakeoverProof({
+      env: 'preprod',
+      renderedPath: '.tmp/takeover/preprod/rendered.yaml',
+      renderedText: preprodRenderedFixture,
+      outDir: '.tmp/takeover/preprod',
+      sourceCommit: TEST_COMMIT,
+      snapshotLabel: 'T2',
+      compareToReceipt: t1Receipt,
+      clusterIdentity: { context: PREPROD_CONTEXT, server: PREPROD_SERVER, expectedContext: PREPROD_CONTEXT },
+      runKubectl,
+    }),
+    /must be a T0 receipt/,
+  );
+  assert.equal(calls.length, 0, 'kubectl must not run when baseline receipt is not T0');
+
+  // CLI checks default receipt-T0.json and explicit COMPARE_TO label.
+  const tmpDir = makeTestTempDir();
+  try {
+    const outDir = join(tmpDir, 'preprod');
+    mkdirSync(outDir, { recursive: true });
+    const t1Path = join(outDir, 'receipt-T1.json');
+    const t2Path = join(outDir, 'receipt-T2.json');
+    writeFileSync(t1Path, `${JSON.stringify(t1Receipt, null, 2)}\n`, 'utf8');
+    writeFileSync(t2Path, `${JSON.stringify({ ...t1Receipt, snapshotLabel: 'T2', steps: { ...t1Receipt.steps, p6: { ...t1Receipt.steps.p6, label: 'T2' } } }, null, 2)}\n`, 'utf8');
+
+    // Default COMPARE_TO -> receipt-T0.json fails closed when T0 is absent.
+    const missingDefaultRes = spawnSync(
+      process.execPath,
+      [
+        SCRIPT_PATH,
+        '--env', 'preprod',
+        '--rendered', join(outDir, 'rendered.yaml'),
+        '--kubeconfig', join(outDir, 'missing-kubeconfig'),
+        '--expected-context', PREPROD_CONTEXT,
+        '--out-dir', outDir,
+        '--snapshot-label', 'T4',
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(missingDefaultRes.status, 1);
+    assert.match(missingDefaultRes.stderr, /--compare-to is not accessible/);
+
+    // Explicit COMPARE_TO pointing at a T1 receipt fails closed (live mode).
+    const badExplicitRes = spawnSync(
+      process.execPath,
+      [
+        SCRIPT_PATH,
+        '--env', 'preprod',
+        '--rendered', join(outDir, 'rendered.yaml'),
+        '--kubeconfig', join(outDir, 'missing-kubeconfig'),
+        '--expected-context', PREPROD_CONTEXT,
+        '--out-dir', outDir,
+        '--snapshot-label', 'T3',
+        '--compare-to', t1Path,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(badExplicitRes.status, 1);
+    assert.match(badExplicitRes.stderr, /must be a T0 receipt/);
+
+    // Compare-only mode rejects a T1 receipt as --compare-to.
+    const badCompareOnlyRes = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, '--compare-to', t1Path, '--snapshot', t2Path],
+      { encoding: 'utf8' },
+    );
+    assert.equal(badCompareOnlyRes.status, 1);
+    assert.match(badCompareOnlyRes.stderr, /must be a T0 receipt/);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

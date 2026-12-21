@@ -70,10 +70,10 @@ DOCKER_CONTEXT=kiri make takeover-proof-sentropic-legacy \
 
 Optional variables:
 
-- `TAKEOVER_SNAPSHOT_LABEL=<T0|T1|T2>` (default `T0`)
-- `COMPARE_TO=<path/to/t0-receipt.json>` (compares the new snapshot against a prior receipt from the same `environment`, `namespace`, `cluster.server`, `sourceCommit`, and `manifestSha256`)
+- `TAKEOVER_SNAPSHOT_LABEL=T<N>` (default `T0`, validated as `^T[0-9]+$`)
+- `COMPARE_TO=<path/to/receipt-T0.json>` (defaults to `.tmp/takeover/<env>/receipt-T0.json` when `TAKEOVER_SNAPSHOT_LABEL` is not `T0`; an explicit `COMPARE_TO` must point at a `T0` receipt — its recorded `snapshotLabel` and `steps.p6.label` are verified — from the same `environment`, `namespace`, `cluster.server`, `sourceCommit`, and `manifestSha256`)
 
-Example follow-up snapshot (`T1` compared against `T0`):
+Example follow-up snapshot (`T1` automatically compares against `.tmp/takeover/preprod/receipt-T0.json`, and writes `receipt-T1.json` without touching `T0`; `T2` does the same so both `T1 == T0` and `T2 == T0`):
 
 ```sh
 DOCKER_CONTEXT=kiri make takeover-proof-sentropic-legacy \
@@ -81,15 +81,14 @@ DOCKER_CONTEXT=kiri make takeover-proof-sentropic-legacy \
   KUBECONFIG=<conductor kubeconfig> \
   EXPECTED_CONTEXT=<expected kubeconfig context> \
   EXPECTED_SERVER=<https://api-server-url> \
-  TAKEOVER_SNAPSHOT_LABEL=T1 \
-  COMPARE_TO=.tmp/takeover/preprod/receipt.json
+  TAKEOVER_SNAPSHOT_LABEL=T1
 ```
 
 Notes:
 
 - `kubectl` is **not** taken from the host `PATH`. The target extracts `/bin/kubectl` from the digest-pinned `KUBECTL_IMAGE` (`registry.k8s.io/kubectl:v1.35.0@sha256:0bb95b2a450875fc8ceaea2f9987a99fe27c228846e2e00b93b65ebb0d59034e`) inside a capped `--network=none` container into a temporary directory under `.tmp/` (removed on exit) and bind-mounts it read-only at `/usr/local/bin/kubectl` inside `NODE_IMAGE`.
 - Every `kubectl` invocation passes through `deploy/takeover-proof.mjs` with its strict read-only verb allowlist (`get`, `diff`, `version`; `--force-conflicts` forbidden; `shell: false`). `KUBECTL` and `EXTRA_CLASSIFICATIONS` Make overrides are unsupported.
-- Outputs are written under `.tmp/takeover/<env>/` (`receipt.json`, `diff-server-side.txt`, `diff-client-side.txt`); nothing is written under `/tmp`.
+- Outputs are written under `.tmp/takeover/<env>/` (`receipt-<LABEL>.json`, `diff-server-side-<LABEL>.txt`, `diff-client-side-<LABEL>.txt`). Existing receipts for the same label are never overwritten (fail closed). Nothing is written under `/tmp`.
 
 ### Updating the Mirror
 

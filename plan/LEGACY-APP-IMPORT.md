@@ -60,7 +60,7 @@ Rule: when the render and the cluster differ, the **mirror** is corrected, never
 
 ### 2.2 Zero-diff proof (read-only)
 
-`DOCKER_CONTEXT=kiri make takeover-proof-sentropic-legacy ENV=<preprod|prod> KUBECONFIG=<conductor kubeconfig> EXPECTED_CONTEXT=<context> EXPECTED_SERVER=<https-url>` (at least one of `EXPECTED_CONTEXT` or `EXPECTED_SERVER` is mandatory; both recommended; optional `TAKEOVER_SNAPSHOT_LABEL=<T0|T1|T2>` defaults to `T0`, optional `COMPARE_TO=<t0-receipt.json>`) runs `apps/sentropic-legacy/deploy/takeover-proof.mjs` (Node, with `kubectl` `v1.35.0` extracted from the digest-pinned `KUBECTL_IMAGE`, matching `ci.yml:4088`, rather than host `PATH`). It never calls `apply`, `patch`, `delete`, `set` or `rollout`; a test asserts the verb allowlist (`get`, `diff`, `version`).
+`DOCKER_CONTEXT=kiri make takeover-proof-sentropic-legacy ENV=<preprod|prod> KUBECONFIG=<conductor kubeconfig> EXPECTED_CONTEXT=<context> EXPECTED_SERVER=<https-url>` (at least one of `EXPECTED_CONTEXT` or `EXPECTED_SERVER` is mandatory; both recommended; optional `TAKEOVER_SNAPSHOT_LABEL=T<N>` matches `^T[0-9]+$`, defaults to `T0`; optional `COMPARE_TO=<receipt-T0.json>` defaults to `.tmp/takeover/<env>/receipt-T0.json` when label is not `T0` and must point at a `T0` receipt) runs `apps/sentropic-legacy/deploy/takeover-proof.mjs` (Node, with `kubectl` `v1.35.0` extracted from the digest-pinned `KUBECTL_IMAGE`, matching `ci.yml:4088`, rather than host `PATH`). It never calls `apply`, `patch`, `delete`, `set` or `rollout`; a test asserts the verb allowlist (`get`, `diff`, `version`).
 
 | Step | Command | Pass criterion |
 |---|---|---|
@@ -71,7 +71,7 @@ Rule: when the render and the cluster differ, the **mirror** is corrected, never
 | P5 | Inventory: live objects carrying `last-applied-configuration` in the namespace vs rendered objects | Same set. Extras are listed and classified (operator-authored Secrets, platform baseline, Jobs from F6 templates); an unclassified extra = FAIL |
 | P6 | Snapshot `T0`: per object `uid`, `generation`, `observedGeneration`, `resourceVersion`, `deployment.kubernetes.io/revision`; per pod `imageID`, `startTime`, restart count | Stored in the receipt |
 
-Output: `.tmp/takeover/<env>/receipt.json` (`sourceCommit`, `manifestSha256`, kubectl client/server versions, P2-P6 results). `kubectl diff` sends server dry-run requests only; nothing is persisted.
+Output: `.tmp/takeover/<env>/receipt-<LABEL>.json` (plus `diff-server-side-<LABEL>.txt` and `diff-client-side-<LABEL>.txt`; refuses to overwrite an existing receipt with the same label; records `sourceCommit`, `manifestSha256`, kubectl client/server versions, P2-P6 results). `kubectl diff` sends server dry-run requests only; nothing is persisted.
 
 ### 2.3 What is applied: nothing
 
