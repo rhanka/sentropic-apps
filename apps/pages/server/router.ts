@@ -160,6 +160,17 @@ async function body(req: IncomingMessage, limit: number) {
   return Buffer.concat(chunks, length);
 }
 
+// Consume a bounded body before refusing it, so the refusal reaches a client
+// still uploading instead of closing the socket mid-body (ERR_FAILED). An
+// over-limit body keeps the refusal it was about to receive.
+async function discardBody(req: IncomingMessage, limit: number) {
+  try {
+    await body(req, limit);
+  } catch (cause) {
+    if (!(cause instanceof RequestError)) throw cause;
+  }
+}
+
 async function json(req: IncomingMessage, limit = jsonLimit): Promise<Record<string, unknown>> {
   const bytes = await body(req, limit);
   try {
@@ -559,18 +570,19 @@ export function createSiteRouter(options: SiteOptions) {
 
   async function uploadLegacy(route: Route, actor: SiteActor, store: LegacySite) {
     const { pages } = store;
+    // Read the bounded body before any refusal below so a refused large
+    // upload gets a readable answer instead of a connection cut mid-body.
+    const bytes = await body(route.req, ZIP_LIMITS.maxRequestBytes);
     if (!actor.emailVerified) return forbidden();
     const params = query(route);
     // TEMPORARY (owner 30/11): interim page versioning, to be removed when Pages migrates to the cluster-mesh artifacts brick — see sentropic .tmp/cm-capitalize/OWNER-VERBATIM.md
     const existingId = params.get('pageId');
     if (existingId !== null) await requirePageOwner(existingId, actor);
     countLegacyUpload(actor);
-    checkLength(route.req, ZIP_LIMITS.maxRequestBytes);
     const title = params.get('title')?.trim() ?? '';
     if ((!title && existingId === null) || title.length > 200) return errorResponse(400, 'invalid_title');
     const format = route.req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
     if (format !== 'text/html' && format !== 'application/zip') return errorResponse(415, 'unsupported_media_type');
-    const bytes = await body(route.req, ZIP_LIMITS.maxRequestBytes);
     let files: ReleaseFile[];
     try {
       files = format === 'application/zip'
@@ -604,6 +616,8 @@ export function createSiteRouter(options: SiteOptions) {
   }
 
   async function upload(route: Route, host: ArtifactSite) {
+    // Read the bounded body before any refusal below (see uploadLegacy).
+    const bytes = await body(route.req, ZIP_LIMITS.maxRequestBytes);
     const actor = await host.artifacts.actor(webRequest(route));
     if (!actor) return unauthorized();
     if (!actor.emailVerified) return forbidden();
@@ -620,7 +634,6 @@ export function createSiteRouter(options: SiteOptions) {
     const key = route.req.headers['idempotency-key'] ?? randomUUID();
     if (typeof key !== 'string' || !pageIdPattern.test(key)) return errorResponse(400, 'invalid_request');
     await host.countUpload(actor);
-    const bytes = await body(route.req, ZIP_LIMITS.maxRequestBytes);
     let files: ReleaseFile[];
     try {
       files = format === 'application/zip'
@@ -888,6 +901,9 @@ export function createSiteRouter(options: SiteOptions) {
     if (isComments && !comments.enabled) return notFound();
     if (mutation(method) && !sameOrigin(route)) {
       if (readerEndpoint) logRefusal(endpoint, 403, 'origin_forbidden', {}, null);
+      // A publish body dwarfs socket buffers: drain it (bounded) so the
+      // refusal is readable instead of cutting the upload connection.
+      if (endpoint === 'POST /upload/publish') await discardBody(route.req, ZIP_LIMITS.maxRequestBytes);
       return errorResponse(403, 'origin_forbidden');
     }
     if (isComments) {
@@ -921,10 +937,18 @@ export function createSiteRouter(options: SiteOptions) {
         }) : unauthorized();
         case 'GET /api/workspaces_list':
           return actor ? Response.json([{ ref: personal, name: 'Personal workspace', canPublish: actor.emailVerified && !readOnly }]) : unauthorized();
-        case 'POST /upload/publish':
-          if (readOnly) return readOnlyResponse();
+        case 'POST /upload/publish': {
+          if (readOnly) {
+            await discardBody(route.req, ZIP_LIMITS.maxRequestBytes);
+            return readOnlyResponse();
+          }
           if (v1) return upload(route, v1);
-          return actor ? uploadLegacy(route, actor, legacy!) : unauthorized();
+          if (!actor) {
+            await discardBody(route.req, ZIP_LIMITS.maxRequestBytes);
+            return unauthorized();
+          }
+          return uploadLegacy(route, actor, legacy!);
+        }
       }
       if (!legacy) return notFound();
       switch (endpoint) {
