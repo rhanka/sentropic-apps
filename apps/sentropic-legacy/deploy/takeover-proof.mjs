@@ -3,48 +3,69 @@
 //
 // Verifies that the rendered <env>-a4 overlay matches the live cluster without
 // modifying anything:
+//   P0  verify kubeconfig context/server identity matches explicit expectation,
+//       query kubectl version, and verify the target namespace exists before
+//       any diff runs
 //   P1  record rendered manifest path and sha256
 //   P2  compare live workload container images and pod imageID digests against
-//       the render's workload map (receipt-workloads.mjs)
+//       the render's workload map (receipt-workloads.mjs); for CronJobs, check
+//       the pod imageID when a pod exists or mark it "not-applicable" explicitly
 //   P3  kubectl diff --server-side -f rendered.yaml (WITHOUT --force-conflicts)
 //   P4  kubectl diff -f rendered.yaml (client-side three-way diff)
 //   P5  inventory of live objects carrying last-applied-configuration vs the
-//       rendered objects, classifying known extras; unclassified extras fail
+//       rendered objects (scope: INVENTORY_RESOURCES — all rendered kinds plus
+//       secrets). Only named, operator-authored Secrets in
+//       APPROVED_OPERATOR_SECRETS[<env>] are classified as operator-secret; any
+//       other Secret or unknown extra is "unclassified" = FAIL
 //   P6  snapshot (uid, generation, observedGeneration, resourceVersion,
 //       deployment.kubernetes.io/revision, pod imageID, startTime, restarts)
 //
-// Verb safety: every kubectl call goes through assertKubectlVerbAllowed(), which
-// accepts ONLY the verbs `get`, `diff`, and `version` and rejects any other verb
-// or forbidden flag (including `--force-conflicts`).
+// Safety guarantees:
+//   - Every kubectl call goes through createKubectlRunner() and
+//     assertKubectlVerbAllowed(): ONLY verbs `get`, `diff`, and `version` are
+//     allowed; `--force-conflicts` is rejected; `--context` and `--namespace`
+//     are explicitly required on every call; child_process.spawnSync runs with
+//     argv arrays and `shell: false`.
+//   - The Makefile target does NOT invoke kubectl directly and does NOT expose
+//     free KUBECTL or EXTRA_CLASSIFICATIONS overrides.
 //
 // Modes:
-//   1. Live mode (invokes local kubectl binary):
+//   1. Live mode (used by Makefile inside the pinned, capped RUN_NODE container):
 //      node takeover-proof.mjs --env <preprod|prod> --kubeconfig <file>
-//        --rendered <rendered.yaml> [--kubectl <bin>] [--out-dir <dir>]
-//        [--source-commit <sha>] [--snapshot-label <T0|T1|T2>]
+//        --rendered <rendered.yaml>
+//        (--expected-context <ctx> | --expected-server <https-url>)
+//        [--out-dir <dir>] [--source-commit <sha>]
+//        [--snapshot-label <T0|T1|T2>]
 //        [--extra-classifications <file.json>] [--compare-to <t0-receipt.json>]
-//   2. Collected-inputs mode (used by Makefile so node runs inside RUN_NODE and
-//      kubectl stays local with the operator's KUBECONFIG):
-//      node takeover-proof.mjs --env <preprod|prod> --rendered <rendered.yaml>
-//        --inputs-dir <dir> [--out-dir <dir>] [--source-commit <sha>]
-//        [--snapshot-label <T0|T1|T2>] [--extra-classifications <file.json>]
-//        [--compare-to <t0-receipt.json>]
-//   3. Compare-only mode (checks T1 or T2 receipt against T0 receipt):
+//   2. Compare-only mode (checks T1 or T2 receipt against T0 receipt; verifies
+//      environment, namespace, cluster server URL, sourceCommit, and
+//      manifestSha256 match before accepting the snapshot comparison):
 //      node takeover-proof.mjs --compare-to <t0-receipt.json>
 //        --snapshot <t1-or-t2-receipt.json>
 //
-// Zero Python; nothing written under /tmp; Secret data and raw
-// last-applied-configuration values are never written to disk or stdout.
+// Zero Python; nothing written under /tmp. Raw workloads JSON, pods JSON,
+// Secret data, and raw last-applied-configuration annotations are held in
+// memory only and are never written to disk or stdout; only receipt.json,
+// diff-server-side.txt, and diff-client-side.txt are written to --out-dir.
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseDocuments, receiptWorkloadMap } from './receipt-workloads.mjs';
 
 export const ALLOWED_KUBECTL_VERBS = Object.freeze(['get', 'diff', 'version']);
+
+export const ALLOWED_SNAPSHOT_LABELS = Object.freeze(['T0', 'T1', 'T2']);
+
+export const ALLOWED_EXTRA_CLASSIFICATIONS = Object.freeze([
+  'operator-secret',
+  'platform-baseline',
+  'f6-job-template',
+]);
 
 export const ENV_CONFIG = Object.freeze({
   preprod: Object.freeze({
@@ -59,6 +80,51 @@ export const ENV_CONFIG = Object.freeze({
   }),
 });
 
+// Explicit, named operator-authored Secrets referenced by each rendered
+// <env>-a4 bundle (envFrom.secretRef, env.valueFrom.secretKeyRef,
+// volumes[].secret.secretName, ingress.spec.tls[].secretName). Any live Secret
+// carrying last-applied-configuration outside this list is "unclassified" = FAIL.
+export const APPROVED_OPERATOR_SECRETS = Object.freeze({
+  preprod: Object.freeze([
+    'artifact-content-runtime',
+    'artifact-content-signing',
+    'artifact-content-tls',
+    'artifact-object-store',
+    'auth-idp-session-signing',
+    'auth-idp-tls',
+    'email-code-hmac',
+    'immo-mcp-workload',
+    'sentropic-api',
+    'sentropic-identity-budgets',
+    'sentropic-idp-relay-reader',
+    'sentropic-pgbackup',
+    'sentropic-postgres',
+    'sentropic-tls',
+  ]),
+  prod: Object.freeze([
+    'artifact-content-runtime',
+    'artifact-content-signing',
+    'artifact-content-tls',
+    'auth-idp-session-signing',
+    'auth-idp-tls',
+    'email-code-hmac',
+    'sentropic-api',
+    'sentropic-identity-budgets',
+    'sentropic-idp-identity-reader',
+    'sentropic-idp-relay-writer',
+    'sentropic-pgbackup',
+    'sentropic-postgres',
+    'sentropic-tls',
+  ]),
+});
+
+// Scope of the P5 live object inventory query: covers all 12 kinds rendered by
+// preprod-a4 (10 kinds) and prod-a4 (12 kinds) — ConfigMap, CronJob, Deployment,
+// Ingress, Job, NetworkPolicy, PersistentVolumeClaim, Role, RoleBinding,
+// Service, ServiceAccount, StatefulSet — plus Secrets (checked against
+// APPROVED_OPERATOR_SECRETS[<env>]). Live objects of kinds outside this list
+// (e.g. HorizontalPodAutoscaler, PodDisruptionBudget, ServiceMonitor) are NOT
+// queried by P5.
 export const INVENTORY_RESOURCES = Object.freeze([
   'configmaps',
   'cronjobs',
@@ -75,6 +141,12 @@ export const INVENTORY_RESOURCES = Object.freeze([
   'secrets',
 ]);
 
+export const INVENTORY_SCOPE_NOTE =
+  'Queries only the 13 namespaced resource types listed in inventoryScope ' +
+  '(all kinds rendered by preprod-a4/prod-a4 plus secrets). Live objects of ' +
+  'kinds outside this list (e.g. HorizontalPodAutoscaler, PodDisruptionBudget, ' +
+  'ServiceMonitor) are not queried.';
+
 // Safe Go template for P5 inventory: emits only kind, name, and whether
 // last-applied-configuration is present (boolean), never secret data or raw
 // annotation contents.
@@ -84,9 +156,12 @@ export const INVENTORY_GO_TEMPLATE =
 const REVISION_ANNOTATION = 'deployment.kubernetes.io/revision';
 const DIGEST_SUFFIX_PATTERN = /@(sha256:[a-f0-9]{64})$/;
 const SHA256_PATTERN = /^sha256:[a-f0-9]{64}$/;
+const CONTEXT_NAME_PATTERN = /^[A-Za-z0-9._:@/-]+$/;
+const OBJECT_KEY_PATTERN = /^[A-Z][A-Za-z0-9]*\/[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$/;
+const SOURCE_COMMIT_PATTERN = /^[a-f0-9]{40}$/;
 
-// Default classifications for known non-rendered live objects carrying
-// last-applied-configuration in the namespace (plan §2.2 P5).
+// Default classifications for known non-rendered live Jobs from the 4 mirrored
+// F6 Job templates carrying last-applied-configuration (plan §2.2 P5).
 const F6_JOB_NAMES = new Set([
   'oauth-register-client',
   'oauth-register-service-client',
@@ -106,6 +181,17 @@ const GLOBAL_VALUE_FLAGS = new Set([
 
 const FORBIDDEN_FLAGS = new Set(['--force-conflicts']);
 
+const DISALLOWED_EXTRA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+let cachedYaml = null;
+function loadYamlParser() {
+  if (cachedYaml) return cachedYaml;
+  const home = process.env.HOME ?? '';
+  const pkgPath = join(home, 'repo-lint/package.json');
+  cachedYaml = createRequire(pkgPath)('yaml');
+  return cachedYaml;
+}
+
 function sha256Hex(content) {
   return createHash('sha256').update(content).digest('hex');
 }
@@ -118,10 +204,183 @@ export function objectKey(kind, name) {
   return `${normalizeKind(kind)}/${String(name ?? '').trim()}`;
 }
 
+export function validateContextName(value, label = 'context') {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (value.startsWith('-') || value.includes('\0') || !CONTEXT_NAME_PATTERN.test(value)) {
+    throw new Error(`invalid ${label}: ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+export function normalizeServerUrl(value, label = 'server URL') {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (value.startsWith('-') || /\s/.test(value) || value.includes('\0') || /[;`$|&<>]/.test(value)) {
+    throw new Error(`invalid ${label}: ${JSON.stringify(value)}`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`invalid ${label}: ${JSON.stringify(value)}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`${label} must use https:// protocol, got ${JSON.stringify(parsed.protocol)}`);
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error(`${label} must not include userinfo, query, or fragment`);
+  }
+  const pathname = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${pathname}`;
+}
+
+export function validateSnapshotLabel(label) {
+  if (!ALLOWED_SNAPSHOT_LABELS.includes(label)) {
+    throw new Error(`snapshot label must be one of ${ALLOWED_SNAPSHOT_LABELS.join(', ')}, got ${JSON.stringify(label)}`);
+  }
+  return label;
+}
+
+export function validateSourceCommit(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string' || !SOURCE_COMMIT_PATTERN.test(value)) {
+    throw new Error(`sourceCommit must be a 40-char lowercase hex SHA, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+export function validateExtraClassifications(input) {
+  if (input === null || input === undefined) return {};
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('extra classifications must be a JSON object');
+  }
+  const validated = Object.create(null);
+  for (const [key, value] of Object.entries(input)) {
+    if (DISALLOWED_EXTRA_KEYS.has(key) || !OBJECT_KEY_PATTERN.test(key)) {
+      throw new Error(`invalid extra classification object key: ${JSON.stringify(key)}`);
+    }
+    if (typeof value !== 'string' || !ALLOWED_EXTRA_CLASSIFICATIONS.includes(value)) {
+      throw new Error(
+        `invalid classification ${JSON.stringify(value)} for ${key} (allowed: ${ALLOWED_EXTRA_CLASSIFICATIONS.join(', ')})`,
+      );
+    }
+    validated[key] = value;
+  }
+  return validated;
+}
+
+function validateFilePath(filePath, label) {
+  if (typeof filePath !== 'string' || filePath.length === 0) {
+    throw new Error(`${label} must be a non-empty file path`);
+  }
+  if (filePath.startsWith('-') || filePath.includes('\0') || /[\r\n]/.test(filePath)) {
+    throw new Error(`invalid ${label}: ${JSON.stringify(filePath)}`);
+  }
+  let st;
+  try {
+    st = statSync(filePath);
+  } catch (error) {
+    throw new Error(`${label} is not accessible: ${error.message}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`${label} must be a regular file`);
+  }
+  return filePath;
+}
+
+function parseKubeconfigDocument(rawText) {
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
+    throw new Error('kubeconfig is empty');
+  }
+  if (rawText.trimStart().startsWith('{')) {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('kubeconfig JSON must be an object');
+    }
+    return parsed;
+  }
+  const { parseDocument } = loadYamlParser();
+  const doc = parseDocument(rawText, { uniqueKeys: true });
+  if (doc.errors.length > 0) {
+    throw new Error(`failed to parse kubeconfig YAML: ${doc.errors[0].message}`);
+  }
+  const parsed = doc.toJS();
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('kubeconfig YAML must be a mapping');
+  }
+  return parsed;
+}
+
+/**
+ * Parse a kubeconfig (JSON or YAML) and verify its context and cluster server
+ * URL against explicit expectations without invoking `kubectl config`.
+ * At least one of `expectedContext` or `expectedServer` is required.
+ */
+export function resolveClusterIdentity(rawKubeconfig, { expectedContext = null, expectedServer = null } = {}) {
+  const normExpectedContext = expectedContext ? validateContextName(expectedContext, 'expected context') : null;
+  const normExpectedServer = expectedServer ? normalizeServerUrl(expectedServer, 'expected server') : null;
+  if (!normExpectedContext && !normExpectedServer) {
+    throw new Error('at least one of --expected-context or --expected-server is required');
+  }
+
+  const kc = parseKubeconfigDocument(rawKubeconfig);
+  const selectedContext = normExpectedContext ?? kc['current-context'];
+  if (typeof selectedContext !== 'string' || selectedContext.length === 0) {
+    throw new Error('kubeconfig has no current-context and no --expected-context was supplied');
+  }
+  validateContextName(selectedContext, 'kubeconfig context');
+
+  const contexts = Array.isArray(kc.contexts) ? kc.contexts : [];
+  const matchingContexts = contexts.filter((entry) => entry?.name === selectedContext);
+  if (matchingContexts.length !== 1) {
+    throw new Error(
+      `kubeconfig must contain exactly 1 context named ${JSON.stringify(selectedContext)}, found ${matchingContexts.length}`,
+    );
+  }
+  const contextObj = matchingContexts[0]?.context;
+  const clusterName = contextObj?.cluster;
+  if (typeof clusterName !== 'string' || clusterName.length === 0) {
+    throw new Error(`context ${JSON.stringify(selectedContext)} has no cluster name`);
+  }
+
+  const clusters = Array.isArray(kc.clusters) ? kc.clusters : [];
+  const matchingClusters = clusters.filter((entry) => entry?.name === clusterName);
+  if (matchingClusters.length !== 1) {
+    throw new Error(
+      `kubeconfig must contain exactly 1 cluster named ${JSON.stringify(clusterName)}, found ${matchingClusters.length}`,
+    );
+  }
+  const rawServer = matchingClusters[0]?.cluster?.server;
+  const server = normalizeServerUrl(rawServer, `cluster ${JSON.stringify(clusterName)} server`);
+
+  if (normExpectedContext && selectedContext !== normExpectedContext) {
+    throw new Error(
+      `cluster context mismatch: expected ${JSON.stringify(normExpectedContext)}, got ${JSON.stringify(selectedContext)}`,
+    );
+  }
+  if (normExpectedServer && server !== normExpectedServer) {
+    throw new Error(
+      `cluster server mismatch: expected ${JSON.stringify(normExpectedServer)}, got ${JSON.stringify(server)}`,
+    );
+  }
+
+  return {
+    context: selectedContext,
+    clusterName,
+    server,
+    expectedContext: normExpectedContext,
+    expectedServer: normExpectedServer,
+  };
+}
+
 /**
  * Validate a kubectl argument array against the strict read-only verb allowlist.
  * Throws an Error if the verb is missing or not in ['get', 'diff', 'version'],
- * or if a forbidden flag (such as --force-conflicts) is present.
+ * if a forbidden flag (such as --force-conflicts) is present, or if any flag
+ * value contains NUL bytes or starts with '-'.
  * Returns the validated verb string.
  */
 export function assertKubectlVerbAllowed(args) {
@@ -131,6 +390,9 @@ export function assertKubectlVerbAllowed(args) {
   for (const arg of args) {
     if (typeof arg !== 'string') {
       throw new Error(`kubectl argument must be a string, got ${typeof arg}`);
+    }
+    if (arg.includes('\0')) {
+      throw new Error('kubectl argument must not contain NUL bytes');
     }
     const flagName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
     if (FORBIDDEN_FLAGS.has(flagName)) {
@@ -166,17 +428,58 @@ export function assertKubectlVerbAllowed(args) {
     if (!GLOBAL_VALUE_FLAGS.has(flag)) {
       throw new Error(`disallowed global kubectl flag before verb: ${flag}`);
     }
-    i += eq >= 0 ? 1 : 2;
+    if (eq >= 0) {
+      const value = token.slice(eq + 1);
+      if (value.length === 0 || value.startsWith('-')) {
+        throw new Error(`invalid value for kubectl flag ${flag}: ${JSON.stringify(value)}`);
+      }
+      i += 1;
+    } else {
+      const value = args[i + 1];
+      if (typeof value !== 'string' || value.length === 0 || value.startsWith('-')) {
+        throw new Error(`invalid or missing value for kubectl flag ${flag}`);
+      }
+      i += 2;
+    }
   }
 
   throw new Error('kubectl verb missing');
 }
 
+function hasFlagValue(args, names) {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === '--') break;
+    const eq = token.indexOf('=');
+    const flag = eq >= 0 ? token.slice(0, eq) : token;
+    if (!names.includes(flag)) continue;
+    const value = eq >= 0 ? token.slice(eq + 1) : args[i + 1];
+    if (typeof value === 'string' && value.length > 0 && !value.startsWith('-')) {
+      return value;
+    }
+  }
+  return null;
+}
+
 /**
  * Create a kubectl runner guarded by assertKubectlVerbAllowed.
+ * Runs via argv arrays with `shell: false`.
  * `exec` defaults to child_process.spawnSync and can be injected in tests.
  */
-export function createKubectlRunner({ kubectl = 'kubectl', kubeconfig = null, exec = spawnSync } = {}) {
+export function createKubectlRunner({
+  kubectl = 'kubectl',
+  kubeconfig = null,
+  requireContext = false,
+  requireNamespace = false,
+  exec = spawnSync,
+} = {}) {
+  if (typeof kubectl !== 'string' || kubectl.length === 0 || kubectl.includes('\0')) {
+    throw new Error(`invalid kubectl binary: ${JSON.stringify(kubectl)}`);
+  }
+  if (kubeconfig !== null && (typeof kubeconfig !== 'string' || kubeconfig.length === 0 || kubeconfig.startsWith('-') || kubeconfig.includes('\0'))) {
+    throw new Error(`invalid kubeconfig path: ${JSON.stringify(kubeconfig)}`);
+  }
+
   return function runKubectl(args) {
     const verb = assertKubectlVerbAllowed(args);
     const prefix = [];
@@ -186,8 +489,15 @@ export function createKubectlRunner({ kubectl = 'kubectl', kubeconfig = null, ex
     const fullArgs = [...prefix, ...args];
     // Re-check the assembled argv so prefix manipulation can never bypass the gate.
     assertKubectlVerbAllowed(fullArgs);
+    if (requireContext && !hasFlagValue(fullArgs, ['--context'])) {
+      throw new Error(`kubectl ${verb} call missing required --context flag`);
+    }
+    if (requireNamespace && !hasFlagValue(fullArgs, ['--namespace', '-n'])) {
+      throw new Error(`kubectl ${verb} call missing required --namespace flag`);
+    }
     const result = exec(kubectl, fullArgs, {
       encoding: 'utf8',
+      shell: false,
       maxBuffer: 64 * 1024 * 1024,
     });
     if (result?.error) {
@@ -241,12 +551,16 @@ export function parseInventoryLines(text) {
   return items;
 }
 
-export function classifyExtra(item, customClassifications = {}) {
-  if (customClassifications[item.key]) {
+export function classifyExtra(item, options = {}) {
+  const { customClassifications = {}, approvedOperatorSecrets = [] } = options;
+  if (Object.prototype.hasOwnProperty.call(customClassifications, item.key)) {
     return customClassifications[item.key];
   }
   if (item.kind === 'Secret') {
-    return 'operator-secret';
+    const approved = approvedOperatorSecrets instanceof Set
+      ? approvedOperatorSecrets
+      : new Set(approvedOperatorSecrets);
+    return approved.has(item.name) ? 'operator-secret' : 'unclassified';
   }
   if (item.kind === 'Job' && F6_JOB_NAMES.has(item.name)) {
     return 'f6-job-template';
@@ -284,7 +598,21 @@ function extractWorkloadImages(workloadsListJson) {
   return liveImages;
 }
 
-function resolvePodWorkloadOwner(pod, knownDeployments) {
+function buildJobToCronJobMap(workloadsListJson) {
+  const map = new Map();
+  for (const doc of workloadsListJson?.items ?? []) {
+    if (normalizeKind(doc?.kind) !== 'Job') continue;
+    const jobName = doc?.metadata?.name;
+    if (!jobName) continue;
+    const owner = (doc?.metadata?.ownerReferences ?? []).find((ref) => ref?.kind === 'CronJob' && typeof ref?.name === 'string');
+    if (owner) {
+      map.set(jobName, owner.name);
+    }
+  }
+  return map;
+}
+
+function resolvePodWorkloadOwner(pod, knownDeployments, jobToCronJob = new Map()) {
   const labels = pod?.metadata?.labels ?? {};
   const owner = (pod?.metadata?.ownerReferences ?? [])[0];
   if (owner?.kind === 'ReplicaSet' && typeof owner.name === 'string') {
@@ -298,6 +626,9 @@ function resolvePodWorkloadOwner(pod, knownDeployments) {
     return { kind: 'StatefulSet', name: owner.name };
   }
   if (owner?.kind === 'Job' && typeof owner.name === 'string') {
+    if (jobToCronJob.has(owner.name)) {
+      return { kind: 'CronJob', name: jobToCronJob.get(owner.name) };
+    }
     return { kind: 'Job', name: owner.name };
   }
   if (typeof labels['app.kubernetes.io/component'] === 'string') {
@@ -312,12 +643,12 @@ function resolvePodWorkloadOwner(pod, knownDeployments) {
   return { kind: 'Pod', name: pod?.metadata?.name ?? 'unknown' };
 }
 
-function extractPodSnapshots(podsListJson, knownDeployments) {
+function extractPodSnapshots(podsListJson, knownDeployments, jobToCronJob = new Map()) {
   const pods = {};
   for (const pod of podsListJson?.items ?? []) {
     const podName = pod?.metadata?.name;
     if (!podName) continue;
-    const owner = resolvePodWorkloadOwner(pod, knownDeployments);
+    const owner = resolvePodWorkloadOwner(pod, knownDeployments, jobToCronJob);
     const mapStatuses = (statuses) =>
       (statuses ?? []).map((st) => ({
         name: st?.name ?? null,
@@ -360,9 +691,23 @@ function extractObjectSnapshots(workloadsListJson) {
   return objects;
 }
 
+function findContainerStatus(pod, containerName) {
+  return [...pod.containers, ...pod.initContainers].find((c) => c.name === containerName) ?? null;
+}
+
+function compareStartTimeDesc(a, b) {
+  const at = a.startTime ?? '';
+  const bt = b.startTime ?? '';
+  if (at !== bt) return bt.localeCompare(at);
+  return b.name.localeCompare(a.name);
+}
+
 /**
  * Step P2: verify live workload container images and running pod imageID digests
  * against the rendered workload map from receipt-workloads.mjs.
+ * For CronJob workloads, checks the pod imageID digest when a CronJob pod
+ * exists (preferring active pods, otherwise the most recent pod with an
+ * imageID); when no pod exists, marks the pod imageID check "not-applicable".
  */
 export function evaluateP2({ expectedWorkloads, workloadsJson, podsJson }) {
   const liveImages = extractWorkloadImages(workloadsJson);
@@ -371,14 +716,17 @@ export function evaluateP2({ expectedWorkloads, workloadsJson, podsJson }) {
       .filter((doc) => doc?.kind === 'Deployment' && doc?.metadata?.name)
       .map((doc) => objectKey(doc.kind, doc.metadata.name)),
   );
-  const pods = extractPodSnapshots(podsJson, knownDeployments);
+  const jobToCronJob = buildJobToCronJobMap(workloadsJson);
+  const pods = extractPodSnapshots(podsJson, knownDeployments, jobToCronJob);
   const mismatches = [];
   const podImageIds = {};
+  const podImageIdChecks = {};
 
   for (const [workloadKey, expectedImage] of Object.entries(expectedWorkloads)) {
     const liveImage = liveImages[workloadKey];
     if (liveImage === undefined) {
       mismatches.push({ workload: workloadKey, reason: 'missing-live-workload', expected: expectedImage, actual: null });
+      podImageIdChecks[workloadKey] = { status: 'fail', reason: 'missing-live-workload' };
       continue;
     }
     if (liveImage !== expectedImage) {
@@ -387,19 +735,72 @@ export function evaluateP2({ expectedWorkloads, workloadsJson, podsJson }) {
 
     const expectedDigest = extractDigestFromImage(expectedImage);
     const [kind, name, containerName] = workloadKey.split('/');
-    if (kind !== 'Deployment' && kind !== 'StatefulSet') continue;
-
     const ownerKey = objectKey(kind, name);
+
+    if (kind === 'CronJob') {
+      const cronPods = Object.values(pods).filter((pod) => pod.ownerKey === ownerKey);
+      const activePods = cronPods.filter((pod) => pod.phase !== 'Succeeded' && pod.phase !== 'Failed');
+      const candidates = activePods.length > 0
+        ? activePods
+        : cronPods
+          .filter((pod) => {
+            const st = findContainerStatus(pod, containerName);
+            return Boolean(st?.imageID);
+          })
+          .sort(compareStartTimeDesc)
+          .slice(0, 1);
+
+      const podsWithImageId = candidates.filter((pod) => Boolean(findContainerStatus(pod, containerName)?.imageID));
+      if (podsWithImageId.length === 0) {
+        podImageIdChecks[workloadKey] = {
+          status: 'not-applicable',
+          reason: cronPods.length === 0 ? 'no-cronjob-pod-present' : 'no-cronjob-pod-image-id',
+        };
+        continue;
+      }
+
+      const checkedPods = [];
+      let cronFailed = false;
+      for (const pod of podsWithImageId) {
+        const containerStatus = findContainerStatus(pod, containerName);
+        const actualDigest = extractDigestFromImage(containerStatus.imageID);
+        podImageIds[`${pod.name}/${containerName}`] = containerStatus.imageID;
+        checkedPods.push(pod.name);
+        if (!expectedDigest || !SHA256_PATTERN.test(expectedDigest) || actualDigest !== expectedDigest) {
+          cronFailed = true;
+          mismatches.push({
+            workload: workloadKey,
+            pod: pod.name,
+            reason: 'pod-image-id-mismatch',
+            expected: expectedDigest,
+            actual: containerStatus.imageID,
+          });
+        }
+      }
+      podImageIdChecks[workloadKey] = { status: cronFailed ? 'fail' : 'pass', pods: checkedPods };
+      continue;
+    }
+
+    if (kind !== 'Deployment' && kind !== 'StatefulSet') {
+      podImageIdChecks[workloadKey] = { status: 'not-applicable', reason: `unsupported-kind:${kind}` };
+      continue;
+    }
+
     const matchingPods = Object.values(pods).filter(
       (pod) => pod.ownerKey === ownerKey && pod.phase !== 'Succeeded' && pod.phase !== 'Failed',
     );
     if (matchingPods.length === 0) {
       mismatches.push({ workload: workloadKey, reason: 'no-live-pods', expected: expectedDigest, actual: null });
+      podImageIdChecks[workloadKey] = { status: 'fail', reason: 'no-live-pods' };
       continue;
     }
+
+    const checkedPods = [];
+    let workloadFailed = false;
     for (const pod of matchingPods) {
-      const containerStatus = [...pod.containers, ...pod.initContainers].find((c) => c.name === containerName);
+      const containerStatus = findContainerStatus(pod, containerName);
       if (!containerStatus) {
+        workloadFailed = true;
         mismatches.push({
           workload: workloadKey,
           pod: pod.name,
@@ -411,7 +812,9 @@ export function evaluateP2({ expectedWorkloads, workloadsJson, podsJson }) {
       }
       const actualDigest = extractDigestFromImage(containerStatus.imageID);
       podImageIds[`${pod.name}/${containerName}`] = containerStatus.imageID;
+      checkedPods.push(pod.name);
       if (!expectedDigest || !SHA256_PATTERN.test(expectedDigest) || actualDigest !== expectedDigest) {
+        workloadFailed = true;
         mismatches.push({
           workload: workloadKey,
           pod: pod.name,
@@ -421,6 +824,7 @@ export function evaluateP2({ expectedWorkloads, workloadsJson, podsJson }) {
         });
       }
     }
+    podImageIdChecks[workloadKey] = { status: workloadFailed ? 'fail' : 'pass', pods: checkedPods };
   }
 
   return {
@@ -428,6 +832,7 @@ export function evaluateP2({ expectedWorkloads, workloadsJson, podsJson }) {
     expectedWorkloads,
     liveImages,
     podImageIds,
+    podImageIdChecks,
     mismatches,
   };
 }
@@ -454,9 +859,19 @@ export function evaluateDiff({ command, exitCode, stdout = '', stderr = '', outp
 
 /**
  * Step P5: compare live objects carrying last-applied-configuration against
- * the rendered object set. Unclassified extras or missing objects fail.
+ * the rendered object set. Only named Secrets in approvedOperatorSecrets are
+ * classified as operator-secret; any other Secret or unknown extra fails.
  */
-export function evaluateP5({ renderedObjects, inventoryItems, customClassifications = {} }) {
+export function evaluateP5({
+  renderedObjects,
+  inventoryItems,
+  customClassifications = {},
+  approvedOperatorSecrets = [],
+}) {
+  const validatedCustom = validateExtraClassifications(customClassifications);
+  const approvedList = [...new Set(approvedOperatorSecrets)].sort();
+  const approvedSet = new Set(approvedList);
+
   const renderedKeys = new Set(renderedObjects.map((obj) => obj.key));
   const liveLastApplied = inventoryItems.filter((item) => item.hasLastApplied);
   const liveLastAppliedKeys = new Set(liveLastApplied.map((item) => item.key));
@@ -473,15 +888,23 @@ export function evaluateP5({ renderedObjects, inventoryItems, customClassificati
       key: item.key,
       kind: item.kind,
       name: item.name,
-      classification: classifyExtra(item, customClassifications),
+      classification: classifyExtra(item, {
+        customClassifications: validatedCustom,
+        approvedOperatorSecrets: approvedSet,
+      }),
     }));
 
-  const unclassifiedExtras = extras.filter((extra) => extra.classification === 'unclassified').map((extra) => extra.key);
+  const unclassifiedExtras = extras
+    .filter((extra) => extra.classification === 'unclassified')
+    .map((extra) => extra.key);
 
   return {
     status: missingFromLive.length === 0 && unclassifiedExtras.length === 0 ? 'pass' : 'fail',
     renderedCount: renderedKeys.size,
     liveLastAppliedCount: liveLastApplied.length,
+    inventoryScope: [...INVENTORY_RESOURCES],
+    inventoryScopeNote: INVENTORY_SCOPE_NOTE,
+    approvedOperatorSecrets: approvedList,
     missingFromLive,
     extras,
     unclassifiedExtras,
@@ -497,22 +920,82 @@ export function buildSnapshot({ label = 'T0', workloadsJson, podsJson, takenAt =
       .filter((doc) => doc?.kind === 'Deployment' && doc?.metadata?.name)
       .map((doc) => objectKey(doc.kind, doc.metadata.name)),
   );
+  const jobToCronJob = buildJobToCronJobMap(workloadsJson);
   return {
     status: 'pass',
     label,
     takenAt,
     objects: extractObjectSnapshots(workloadsJson),
-    pods: extractPodSnapshots(podsJson, knownDeployments),
+    pods: extractPodSnapshots(podsJson, knownDeployments, jobToCronJob),
+  };
+}
+
+function isReceiptEnvelope(value) {
+  return Boolean(
+    value &&
+    typeof value === 'object' &&
+    (value.steps || value.schemaVersion !== undefined || value.environment !== undefined || value.manifestSha256 !== undefined),
+  );
+}
+
+function safeNormalizeServer(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    return normalizeServerUrl(value, 'receipt cluster.server');
+  } catch {
+    return value.trim();
+  }
+}
+
+/**
+ * Verify two receipts are comparable (same environment, namespace,
+ * cluster.server, sourceCommit, and manifestSha256).
+ */
+export function checkReceiptComparability(baselineReceipt, candidateReceipt) {
+  const mismatches = [];
+  const fields = [
+    ['environment', baselineReceipt?.environment ?? null, candidateReceipt?.environment ?? null],
+    ['namespace', baselineReceipt?.namespace ?? null, candidateReceipt?.namespace ?? null],
+    ['cluster.server', safeNormalizeServer(baselineReceipt?.cluster?.server), safeNormalizeServer(candidateReceipt?.cluster?.server)],
+    ['sourceCommit', baselineReceipt?.sourceCommit ?? null, candidateReceipt?.sourceCommit ?? null],
+    ['manifestSha256', baselineReceipt?.manifestSha256 ?? null, candidateReceipt?.manifestSha256 ?? null],
+  ];
+
+  for (const [field, before, after] of fields) {
+    if (!before || !after) {
+      mismatches.push({ field, reason: 'missing', before, after });
+    } else if (before !== after) {
+      mismatches.push({ field, reason: 'mismatch', before, after });
+    }
+  }
+
+  return {
+    comparable: mismatches.length === 0,
+    mismatches,
   };
 }
 
 /**
  * Compare a T1 or T2 snapshot (or receipt) against a T0 snapshot (or receipt).
+ * When given receipt envelopes, verifies environment, namespace,
+ * cluster.server, sourceCommit, and manifestSha256 match.
  * Requires identical uid, generation, revision annotation, pod startTime, and
  * pod container/initContainer imageID for every workload (plan §2.3).
- * resourceVersion changes are reported as informational only.
+ * resourceVersion and restartCount changes are reported as informational only.
  */
-export function compareSnapshots(baselineInput, candidateInput) {
+export function compareSnapshots(baselineInput, candidateInput, { requireReceipt = false } = {}) {
+  const baselineIsReceipt = isReceiptEnvelope(baselineInput);
+  const candidateIsReceipt = isReceiptEnvelope(candidateInput);
+
+  if (requireReceipt && (!baselineIsReceipt || !candidateIsReceipt)) {
+    throw new Error('compare-only mode requires two full receipts with environment, namespace, cluster.server, sourceCommit, and manifestSha256');
+  }
+
+  const checkComparability = baselineIsReceipt || candidateIsReceipt;
+  const comparability = checkComparability
+    ? checkReceiptComparability(baselineInput, candidateInput)
+    : { comparable: null, mismatches: [] };
+
   const baseline = baselineInput?.steps?.p6 ?? baselineInput;
   const candidate = candidateInput?.steps?.p6 ?? candidateInput;
   if (!baseline?.objects || !baseline?.pods) {
@@ -609,8 +1092,11 @@ export function compareSnapshots(baselineInput, candidateInput) {
     }
   }
 
+  const comparableOk = comparability.comparable === null || comparability.comparable === true;
   return {
-    ok: differences.length === 0,
+    ok: comparableOk && differences.length === 0,
+    comparable: comparability.comparable,
+    comparabilityMismatches: comparability.mismatches,
     baselineLabel: baseline.label ?? 'T0',
     candidateLabel: candidate.label ?? 'T1',
     differences,
@@ -630,6 +1116,7 @@ export function evaluateTakeoverProof({
   sourceCommit = null,
   snapshotLabel = 'T0',
   takenAt = new Date().toISOString(),
+  clusterInfo = null,
   versionInfo,
   workloadsJson,
   podsJson,
@@ -644,6 +1131,8 @@ export function evaluateTakeoverProof({
   if (!cfg) {
     throw new Error(`unsupported environment: ${JSON.stringify(env)} (expected preprod or prod)`);
   }
+  validateSnapshotLabel(snapshotLabel);
+  const validatedSourceCommit = validateSourceCommit(sourceCommit);
 
   const manifestSha256 = sha256Hex(renderedText);
   const documents = parseDocuments(renderedText);
@@ -677,13 +1166,45 @@ export function evaluateTakeoverProof({
     stderr: diffClientSide.stderr,
     outputPath: clientDiffPath,
   });
-  const p5 = evaluateP5({ renderedObjects, inventoryItems, customClassifications });
+  const p5 = evaluateP5({
+    renderedObjects,
+    inventoryItems,
+    customClassifications,
+    approvedOperatorSecrets: APPROVED_OPERATOR_SECRETS[cfg.env],
+  });
   const p6 = buildSnapshot({ label: snapshotLabel, workloadsJson, podsJson, takenAt });
-
-  const comparison = compareToReceipt ? compareSnapshots(compareToReceipt, p6) : null;
 
   const { _rawOutput: serverDiffText, ...p3 } = p3Full;
   const { _rawOutput: clientDiffText, ...p4 } = p4Full;
+
+  const receipt = {
+    schemaVersion: 2,
+    app: 'sentropic-legacy',
+    environment: cfg.env,
+    overlay: cfg.overlay,
+    namespace: cfg.namespace,
+    cluster: clusterInfo
+      ? {
+          context: clusterInfo.context,
+          server: clusterInfo.server,
+          expectedContext: clusterInfo.expectedContext ?? null,
+          expectedServer: clusterInfo.expectedServer ?? null,
+          namespace: cfg.namespace,
+          namespaceVerification: clusterInfo.namespaceVerification ?? null,
+        }
+      : null,
+    sourceCommit: validatedSourceCommit,
+    manifestSha256,
+    renderedPath,
+    snapshotLabel,
+    takenAt,
+    overall: 'fail',
+    kubectl: versionInfo,
+    steps: { p1, p2, p3, p4, p5, p6 },
+    comparison: null,
+  };
+
+  receipt.comparison = compareToReceipt ? compareSnapshots(compareToReceipt, receipt) : null;
 
   const allPass =
     p1.status === 'pass' &&
@@ -692,24 +1213,9 @@ export function evaluateTakeoverProof({
     p4.status === 'pass' &&
     p5.status === 'pass' &&
     p6.status === 'pass' &&
-    (comparison === null || comparison.ok);
+    (receipt.comparison === null || receipt.comparison.ok);
 
-  const receipt = {
-    schemaVersion: 1,
-    app: 'sentropic-legacy',
-    environment: cfg.env,
-    overlay: cfg.overlay,
-    namespace: cfg.namespace,
-    sourceCommit,
-    manifestSha256,
-    renderedPath,
-    snapshotLabel,
-    takenAt,
-    overall: allPass ? 'pass' : 'fail',
-    kubectl: versionInfo,
-    steps: { p1, p2, p3, p4, p5, p6 },
-    comparison,
-  };
+  receipt.overall = allPass ? 'pass' : 'fail';
 
   return {
     receipt,
@@ -723,8 +1229,52 @@ export function evaluateTakeoverProof({
   };
 }
 
+function verifyNamespaceBeforeDiff({ context, namespace, runKubectl }) {
+  const nsRes = runKubectl(['--context', context, '--namespace', namespace, 'get', 'namespace', namespace, '-o', 'json']);
+  if (nsRes.status === 0) {
+    const nsDoc = JSON.parse(nsRes.stdout);
+    if (nsDoc?.metadata?.name !== namespace) {
+      throw new Error(
+        `namespace verification mismatch: expected ${JSON.stringify(namespace)}, got ${JSON.stringify(nsDoc?.metadata?.name ?? null)}`,
+      );
+    }
+    return 'get-namespace';
+  }
+
+  // Namespace-scoped admin kubeconfigs cannot read cluster-scoped Namespace objects.
+  if (/forbidden/i.test(nsRes.stderr)) {
+    const cmRes = runKubectl([
+      '--context',
+      context,
+      '--namespace',
+      namespace,
+      'get',
+      'configmap',
+      'kube-root-ca.crt',
+      '-o',
+      'json',
+    ]);
+    if (cmRes.status === 0) {
+      const cmDoc = JSON.parse(cmRes.stdout);
+      if (cmDoc?.metadata?.namespace !== namespace || cmDoc?.metadata?.name !== 'kube-root-ca.crt') {
+        throw new Error(
+          `namespace fallback verification mismatch: got ${cmDoc?.metadata?.namespace ?? null}/${cmDoc?.metadata?.name ?? null}`,
+        );
+      }
+      return 'get-configmap/kube-root-ca.crt';
+    }
+    throw new Error(
+      `namespace ${JSON.stringify(namespace)} verification failed (namespace Forbidden and kube-root-ca.crt exit ${cmRes.status}): ${cmRes.stderr}`,
+    );
+  }
+
+  throw new Error(`namespace ${JSON.stringify(namespace)} verification failed (exit ${nsRes.status}): ${nsRes.stderr}`);
+}
+
 /**
  * Execute the live read-only takeover proof using a verb-allowlisted kubectl runner.
+ * Verifies cluster context/server identity and namespace existence BEFORE any diff runs.
+ * Passes --context and --namespace explicitly on EVERY kubectl call.
  */
 export function runLiveTakeoverProof({
   env,
@@ -735,40 +1285,53 @@ export function runLiveTakeoverProof({
   snapshotLabel = 'T0',
   customClassifications = {},
   compareToReceipt = null,
+  clusterIdentity,
   runKubectl,
 }) {
   const cfg = ENV_CONFIG[env];
   if (!cfg) {
     throw new Error(`unsupported environment: ${JSON.stringify(env)} (expected preprod or prod)`);
   }
+  validateSnapshotLabel(snapshotLabel);
+  if (!clusterIdentity?.context || !clusterIdentity?.server) {
+    throw new Error('clusterIdentity with verified context and server is required');
+  }
+  const context = validateContextName(clusterIdentity.context, 'cluster context');
+  const server = normalizeServerUrl(clusterIdentity.server, 'cluster server');
 
-  const versionRes = runKubectl(['version', '-o', 'json']);
-  const versionInfo = versionRes.status === 0 ? parseVersionJson(versionRes.stdout) : { clientVersion: null, serverVersion: null };
+  const ctxNs = ['--context', context, '--namespace', cfg.namespace];
 
-  const workloadsRes = runKubectl(['-n', cfg.namespace, 'get', 'deploy,sts,cronjob,job', '-o', 'json']);
+  // P0: verify server connectivity + kubectl versions + namespace existence BEFORE any diff.
+  const versionRes = runKubectl([...ctxNs, 'version', '-o', 'json']);
+  if (versionRes.status !== 0) {
+    throw new Error(`kubectl version failed for context ${JSON.stringify(context)} (exit ${versionRes.status}): ${versionRes.stderr}`);
+  }
+  const versionInfo = parseVersionJson(versionRes.stdout);
+  const namespaceVerification = verifyNamespaceBeforeDiff({ context, namespace: cfg.namespace, runKubectl });
+
+  const workloadsRes = runKubectl([...ctxNs, 'get', 'deploy,sts,cronjob,job', '-o', 'json']);
   if (workloadsRes.status !== 0) {
     throw new Error(`kubectl get workloads failed (exit ${workloadsRes.status}): ${workloadsRes.stderr}`);
   }
   const workloadsJson = JSON.parse(workloadsRes.stdout);
 
-  const podsRes = runKubectl(['-n', cfg.namespace, 'get', 'pods', '-o', 'json']);
+  const podsRes = runKubectl([...ctxNs, 'get', 'pods', '-o', 'json']);
   if (podsRes.status !== 0) {
     throw new Error(`kubectl get pods failed (exit ${podsRes.status}): ${podsRes.stderr}`);
   }
   const podsJson = JSON.parse(podsRes.stdout);
 
   // P3: server-side diff WITHOUT --force-conflicts (strictly forbidden).
-  const serverDiffArgs = ['-n', cfg.namespace, 'diff', '--server-side', '-f', renderedPath];
+  const serverDiffArgs = [...ctxNs, 'diff', '--server-side', '-f', renderedPath];
   const serverDiffRes = runKubectl(serverDiffArgs);
 
   // P4: client-side diff (three-way against last-applied-configuration).
-  const clientDiffArgs = ['-n', cfg.namespace, 'diff', '-f', renderedPath];
+  const clientDiffArgs = [...ctxNs, 'diff', '-f', renderedPath];
   const clientDiffRes = runKubectl(clientDiffArgs);
 
   // P5: inventory via Go template so Secret values and raw annotations are never emitted.
   const inventoryRes = runKubectl([
-    '-n',
-    cfg.namespace,
+    ...ctxNs,
     'get',
     INVENTORY_RESOURCES.join(','),
     '-o',
@@ -785,6 +1348,13 @@ export function runLiveTakeoverProof({
     renderedPath,
     sourceCommit,
     snapshotLabel,
+    clusterInfo: {
+      context,
+      server,
+      expectedContext: clusterIdentity.expectedContext ?? null,
+      expectedServer: clusterIdentity.expectedServer ?? null,
+      namespaceVerification,
+    },
     versionInfo,
     workloadsJson,
     podsJson,
@@ -811,9 +1381,9 @@ function parseCliArgs(argv) {
   const args = {
     env: null,
     kubeconfig: null,
-    kubectl: 'kubectl',
+    expectedContext: null,
+    expectedServer: null,
     rendered: null,
-    inputsDir: null,
     outDir: null,
     sourceCommit: null,
     snapshotLabel: 'T0',
@@ -835,14 +1405,14 @@ function parseCliArgs(argv) {
       case '--kubeconfig':
         args.kubeconfig = next();
         break;
-      case '--kubectl':
-        args.kubectl = next();
+      case '--expected-context':
+        args.expectedContext = next();
+        break;
+      case '--expected-server':
+        args.expectedServer = next();
         break;
       case '--rendered':
         args.rendered = next();
-        break;
-      case '--inputs-dir':
-        args.inputsDir = next();
         break;
       case '--out-dir':
         args.outDir = next();
@@ -890,96 +1460,87 @@ function main() {
     fail(error.message);
   }
 
-  // Compare-only mode: offline T1/T2 vs T0 comparison.
+  // Compare-only mode: offline T1/T2 vs T0 receipt comparison.
   if (args.snapshot) {
     if (!args.compareTo) fail('--snapshot requires --compare-to <t0-receipt.json>');
+    validateFilePath(args.compareTo, '--compare-to');
+    validateFilePath(args.snapshot, '--snapshot');
     const baseline = JSON.parse(readFileSync(args.compareTo, 'utf8'));
     const candidate = JSON.parse(readFileSync(args.snapshot, 'utf8'));
-    const comparison = compareSnapshots(baseline, candidate);
+    const comparison = compareSnapshots(baseline, candidate, { requireReceipt: true });
     process.stdout.write(`${JSON.stringify(comparison, null, 2)}\n`);
     process.exit(comparison.ok ? 0 : 1);
   }
 
-  if (!args.env || !ENV_CONFIG[args.env]) {
+  if (!args.env || !Object.prototype.hasOwnProperty.call(ENV_CONFIG, args.env)) {
     fail('--env must be "preprod" or "prod"');
   }
   if (!args.rendered) {
     fail('--rendered <rendered.yaml> is required');
   }
+  if (!args.kubeconfig) {
+    fail('--kubeconfig <file> is required');
+  }
+  if (!args.expectedContext && !args.expectedServer) {
+    fail('at least one of --expected-context or --expected-server is required');
+  }
+
+  validateSnapshotLabel(args.snapshotLabel);
+  validateSourceCommit(args.sourceCommit);
+  validateFilePath(args.kubeconfig, '--kubeconfig');
+  validateFilePath(args.rendered, '--rendered');
+
   const outDir = args.outDir ?? join('.tmp', 'takeover', args.env);
-  if (outDir.startsWith('/tmp/') || outDir === '/tmp') {
+  const resolvedOutDir = resolve(outDir);
+  if (resolvedOutDir === '/tmp' || resolvedOutDir.startsWith('/tmp/')) {
     fail('refusing to write under /tmp; use a repo-local .tmp/ path');
   }
+
+  const rawKubeconfig = readFileSync(args.kubeconfig, 'utf8');
+  const clusterIdentity = resolveClusterIdentity(rawKubeconfig, {
+    expectedContext: args.expectedContext,
+    expectedServer: args.expectedServer,
+  });
+
   const renderedText = readFileSync(args.rendered, 'utf8');
   const customClassifications = args.extraClassifications
-    ? JSON.parse(readFileSync(args.extraClassifications, 'utf8'))
+    ? validateExtraClassifications(JSON.parse(readFileSync(validateFilePath(args.extraClassifications, '--extra-classifications'), 'utf8')))
     : {};
-  const compareToReceipt = args.compareTo ? JSON.parse(readFileSync(args.compareTo, 'utf8')) : null;
+  const compareToReceipt = args.compareTo
+    ? JSON.parse(readFileSync(validateFilePath(args.compareTo, '--compare-to'), 'utf8'))
+    : null;
 
-  let result;
-  if (args.inputsDir) {
-    const versionInfo = existsSync(join(args.inputsDir, 'version.json'))
-      ? parseVersionJson(readFileSync(join(args.inputsDir, 'version.json'), 'utf8'))
-      : { clientVersion: null, serverVersion: null };
-    const workloadsJson = JSON.parse(readFileSync(join(args.inputsDir, 'workloads.json'), 'utf8'));
-    const podsJson = JSON.parse(readFileSync(join(args.inputsDir, 'pods.json'), 'utf8'));
-    const inventoryItems = parseInventoryLines(readFileSync(join(args.inputsDir, 'inventory.tsv'), 'utf8'));
-    const serverExitCode = Number.parseInt(readFileSync(join(args.inputsDir, 'diff-server-side.exit'), 'utf8').trim(), 10);
-    const clientExitCode = Number.parseInt(readFileSync(join(args.inputsDir, 'diff-client-side.exit'), 'utf8').trim(), 10);
-    const serverStdout = readFileSync(join(args.inputsDir, 'diff-server-side.out'), 'utf8');
-    const serverStderr = existsSync(join(args.inputsDir, 'diff-server-side.err'))
-      ? readFileSync(join(args.inputsDir, 'diff-server-side.err'), 'utf8')
-      : '';
-    const clientStdout = readFileSync(join(args.inputsDir, 'diff-client-side.out'), 'utf8');
-    const clientStderr = existsSync(join(args.inputsDir, 'diff-client-side.err'))
-      ? readFileSync(join(args.inputsDir, 'diff-client-side.err'), 'utf8')
-      : '';
-    const ns = ENV_CONFIG[args.env].namespace;
-    result = evaluateTakeoverProof({
-      env: args.env,
-      renderedText,
-      renderedPath: args.rendered,
-      sourceCommit: args.sourceCommit,
-      snapshotLabel: args.snapshotLabel,
-      versionInfo,
-      workloadsJson,
-      podsJson,
-      diffServerSide: {
-        command: ['-n', ns, 'diff', '--server-side', '-f', args.rendered],
-        exitCode: serverExitCode,
-        stdout: serverStdout,
-        stderr: serverStderr,
-      },
-      diffClientSide: {
-        command: ['-n', ns, 'diff', '-f', args.rendered],
-        exitCode: clientExitCode,
-        stdout: clientStdout,
-        stderr: clientStderr,
-      },
-      inventoryItems,
-      customClassifications,
-      outDir,
-      compareToReceipt,
-    });
-  } else {
-    if (!args.kubeconfig) fail('--kubeconfig <file> is required when --inputs-dir is not set');
-    const runKubectl = createKubectlRunner({ kubectl: args.kubectl, kubeconfig: args.kubeconfig });
-    result = runLiveTakeoverProof({
-      env: args.env,
-      renderedPath: args.rendered,
-      renderedText,
-      outDir,
-      sourceCommit: args.sourceCommit,
-      snapshotLabel: args.snapshotLabel,
-      customClassifications,
-      compareToReceipt,
-      runKubectl,
-    });
-  }
+  const runKubectl = createKubectlRunner({
+    kubectl: 'kubectl',
+    kubeconfig: args.kubeconfig,
+    requireContext: true,
+    requireNamespace: true,
+  });
+
+  const result = runLiveTakeoverProof({
+    env: args.env,
+    renderedPath: args.rendered,
+    renderedText,
+    outDir,
+    sourceCommit: args.sourceCommit,
+    snapshotLabel: args.snapshotLabel,
+    customClassifications,
+    compareToReceipt,
+    clusterIdentity,
+    runKubectl,
+  });
 
   writeArtifacts(result);
   process.stdout.write(
-    `${JSON.stringify({ overall: result.receipt.overall, receiptPath: result.artifacts.receiptPath, environment: result.receipt.environment, overlay: result.receipt.overlay }, null, 2)}\n`,
+    `${JSON.stringify({
+      overall: result.receipt.overall,
+      receiptPath: result.artifacts.receiptPath,
+      environment: result.receipt.environment,
+      overlay: result.receipt.overlay,
+      namespace: result.receipt.namespace,
+      context: result.receipt.cluster?.context ?? null,
+      server: result.receipt.cluster?.server ?? null,
+    }, null, 2)}\n`,
   );
   process.exit(result.receipt.overall === 'pass' ? 0 : 1);
 }

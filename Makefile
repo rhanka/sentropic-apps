@@ -199,55 +199,100 @@ test-sentropic-legacy-manifests: check-env
 			--rendered "/repo/$$render_dir/new/$$ov.yaml" \
 			--verify --print-workloads > "$$render_dir/digest/$$ov-workloads.json"; \
 	done; \
-	status=0; out=$$($(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --disable-warning=ExperimentalWarning --test -- apps/sentropic-legacy/tests/manifests.test.ts' 2>&1) || status=$$?; \
+	status=0; out=$$($(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --disable-warning=ExperimentalWarning --test -- apps/sentropic-legacy/tests/manifests.test.ts apps/sentropic-legacy/tests/takeover-proof.test.ts' 2>&1) || status=$$?; \
 	printf '%s\n' "$$out"; \
 	[ $$status -eq 0 ] && printf '%s\n' "$$out" | grep -q "^# pass $(SENTROPIC_LEGACY_EXPECTED_PASS)$$" && \
 	printf '%s\n' "$$out" | grep -q '^# skipped 0$$' && printf '%s\n' "$$out" | grep -q '^# fail 0$$'
 
 # Read-only takeover proof for sentropic-legacy (plan/LEGACY-APP-IMPORT.md §2.2).
-# Runs steps P1-P6 and writes .tmp/takeover/<env>/receipt.json.
+# Runs steps P0-P6 and writes .tmp/takeover/<env>/receipt.json.
 # Does NOT use check-env because ENV is preprod or prod (not test-*/e2e-*).
-# Only read-only kubectl verbs (version, get, diff) are ever invoked; no --force-conflicts.
-KUBECTL ?= kubectl
-TAKEOVER_SNAPSHOT_LABEL ?= T0
+# Every kubectl call goes through takeover-proof.mjs and its strict read-only
+# verb allowlist (get, diff, version; --force-conflicts forbidden; shell: false).
+# KUBECTL and EXTRA_CLASSIFICATIONS overrides are intentionally unsupported.
+# Values are captured with $(value ...) and exported via envp so Make/shell
+# metacharacters cannot expand into the recipe.
+override TAKEOVER_KUBECONFIG := $(value KUBECONFIG)
+override TAKEOVER_EXPECTED_CONTEXT := $(value EXPECTED_CONTEXT)
+override TAKEOVER_EXPECTED_SERVER := $(value EXPECTED_SERVER)
+override TAKEOVER_COMPARE_TO := $(value COMPARE_TO)
+override TAKEOVER_SNAPSHOT_LABEL := $(if $(strip $(value TAKEOVER_SNAPSHOT_LABEL)),$(value TAKEOVER_SNAPSHOT_LABEL),T0)
+export TAKEOVER_KUBECONFIG TAKEOVER_EXPECTED_CONTEXT TAKEOVER_EXPECTED_SERVER TAKEOVER_COMPARE_TO TAKEOVER_SNAPSHOT_LABEL
 .PHONY: takeover-proof-sentropic-legacy
 takeover-proof-sentropic-legacy:
-	@set -e; cd "$(REPO_ROOT)"; \
-	case "$(ENV)" in \
-		preprod) ns="sentropic-preprod" ;; \
-		prod) ns="sentropic" ;; \
-		*) echo "ERROR: ENV must be preprod or prod, got '$(ENV)'" >&2; exit 1 ;; \
+	@set -eu; cd "$(REPO_ROOT)"; \
+	case "$$ENV" in \
+		preprod|prod) ;; \
+		*) echo "ERROR: ENV must be preprod or prod, got '$$ENV'" >&2; exit 1 ;; \
 	esac; \
-	if [ -z "$(KUBECONFIG)" ] || [ ! -r "$(KUBECONFIG)" ]; then \
-		echo "ERROR: KUBECONFIG must point to a readable kubeconfig file" >&2; exit 1; \
+	case "$$TAKEOVER_SNAPSHOT_LABEL" in \
+		T0|T1|T2) ;; \
+		*) echo "ERROR: TAKEOVER_SNAPSHOT_LABEL must be T0, T1, or T2, got '$$TAKEOVER_SNAPSHOT_LABEL'" >&2; exit 1 ;; \
+	esac; \
+	if [ -z "$${TAKEOVER_KUBECONFIG:-}" ] || [ ! -f "$$TAKEOVER_KUBECONFIG" ] || [ ! -r "$$TAKEOVER_KUBECONFIG" ]; then \
+		echo "ERROR: KUBECONFIG must point to a readable regular kubeconfig file" >&2; exit 1; \
 	fi; \
-	out_dir=".tmp/takeover/$(ENV)"; \
-	inputs_dir="$$out_dir/inputs"; \
-	rm -rf -- "$$inputs_dir"; \
-	mkdir -p "$$inputs_dir"; \
-	trap 'rm -rf -- "$$inputs_dir"' EXIT; \
+	if [ -z "$${TAKEOVER_EXPECTED_CONTEXT:-}" ] && [ -z "$${TAKEOVER_EXPECTED_SERVER:-}" ]; then \
+		echo "ERROR: at least one of EXPECTED_CONTEXT or EXPECTED_SERVER is required" >&2; exit 1; \
+	fi; \
+	kubectl_bin=$$(command -v kubectl 2>/dev/null || true); \
+	if [ -z "$$kubectl_bin" ] || [ ! -f "$$kubectl_bin" ] || [ ! -x "$$kubectl_bin" ]; then \
+		echo "ERROR: kubectl executable not found in PATH" >&2; exit 1; \
+	fi; \
+	validate_mount_path() { \
+		case "$$1" in \
+			/*) ;; \
+			*) echo "ERROR: $$2 must resolve to an absolute path" >&2; exit 1 ;; \
+		esac; \
+		printf '%s\n' "$$1" | LC_ALL=C grep -qxE '/[A-Za-z0-9_./+-]+' || { \
+			echo "ERROR: $$2 contains disallowed characters" >&2; exit 1; \
+		}; \
+	}; \
+	kc_real=$$(realpath -e -- "$$TAKEOVER_KUBECONFIG"); \
+	kubectl_real=$$(realpath -e -- "$$kubectl_bin"); \
+	validate_mount_path "$$kc_real" "KUBECONFIG"; \
+	validate_mount_path "$$kubectl_real" "kubectl"; \
+	out_dir=".tmp/takeover/$$ENV"; \
+	mkdir -p "$$out_dir"; \
 	rendered="$$out_dir/rendered.yaml"; \
-	sha=$$(git -C "$(REPO_ROOT)" rev-parse HEAD); \
-	$(RUN_KUSTOMIZE) "apps/sentropic-legacy/deploy/k8s/overlays/$(ENV)-a4" > "$$rendered"; \
-	KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) version -o json > "$$inputs_dir/version.json"; \
-	KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" get deploy,sts,cronjob,job -o json > "$$inputs_dir/workloads.json"; \
-	KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" get pods -o json > "$$inputs_dir/pods.json"; \
-	KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" get configmaps,cronjobs,deployments,ingresses,jobs,networkpolicies,persistentvolumeclaims,roles,rolebindings,services,serviceaccounts,statefulsets,secrets -o go-template='{{range .items}}{{.kind}}{{"\t"}}{{.metadata.name}}{{"\t"}}{{if and .metadata.annotations (index .metadata.annotations "kubectl.kubernetes.io/last-applied-configuration")}}true{{else}}false{{end}}{{"\n"}}{{end}}' > "$$inputs_dir/inventory.tsv"; \
-	s=0; KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" diff --server-side -f "$$rendered" > "$$inputs_dir/diff-server-side.out" 2> "$$inputs_dir/diff-server-side.err" || s=$$?; \
-	printf '%s\n' "$$s" > "$$inputs_dir/diff-server-side.exit"; \
-	s=0; KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" diff -f "$$rendered" > "$$inputs_dir/diff-client-side.out" 2> "$$inputs_dir/diff-client-side.err" || s=$$?; \
-	printf '%s\n' "$$s" > "$$inputs_dir/diff-client-side.exit"; \
-	extra_args=""; \
-	if [ -n "$(COMPARE_TO)" ]; then extra_args="$$extra_args --compare-to $(COMPARE_TO)"; fi; \
-	if [ -n "$(EXTRA_CLASSIFICATIONS)" ]; then extra_args="$$extra_args --extra-classifications $(EXTRA_CLASSIFICATIONS)"; fi; \
-	$(RUN_NODE) node apps/sentropic-legacy/deploy/takeover-proof.mjs \
-		--env "$(ENV)" \
-		--rendered "$$rendered" \
-		--inputs-dir "$$inputs_dir" \
-		--out-dir "$$out_dir" \
-		--source-commit "$$sha" \
-		--snapshot-label "$(TAKEOVER_SNAPSHOT_LABEL)" \
-		$$extra_args
+	TAKEOVER_ENV="$$ENV"; \
+	TAKEOVER_SOURCE_COMMIT=$$(git -C "$(REPO_ROOT)" rev-parse HEAD); \
+	export TAKEOVER_ENV TAKEOVER_SOURCE_COMMIT; \
+	$(RUN_KUSTOMIZE) "apps/sentropic-legacy/deploy/k8s/overlays/$$ENV-a4" > "$$rendered"; \
+	proof_cmd='$(RUN_LINTER_DEPS); exec node apps/sentropic-legacy/deploy/takeover-proof.mjs --env "$$TAKEOVER_ENV" --kubeconfig /run/takeover/kubeconfig --rendered "/repo/.tmp/takeover/$$TAKEOVER_ENV/rendered.yaml" --out-dir "/repo/.tmp/takeover/$$TAKEOVER_ENV" --source-commit "$$TAKEOVER_SOURCE_COMMIT" --snapshot-label "$$TAKEOVER_SNAPSHOT_LABEL" $${TAKEOVER_EXPECTED_CONTEXT:+--expected-context "$$TAKEOVER_EXPECTED_CONTEXT"} $${TAKEOVER_EXPECTED_SERVER:+--expected-server "$$TAKEOVER_EXPECTED_SERVER"} $${TAKEOVER_COMPARE_TO_MOUNT:+--compare-to "$$TAKEOVER_COMPARE_TO_MOUNT"}'; \
+	if [ -n "$${TAKEOVER_COMPARE_TO:-}" ]; then \
+		if [ ! -f "$$TAKEOVER_COMPARE_TO" ] || [ ! -r "$$TAKEOVER_COMPARE_TO" ]; then \
+			echo "ERROR: COMPARE_TO must point to a readable regular receipt file" >&2; exit 1; \
+		fi; \
+		compare_real=$$(realpath -e -- "$$TAKEOVER_COMPARE_TO"); \
+		validate_mount_path "$$compare_real" "COMPARE_TO"; \
+		TAKEOVER_COMPARE_TO_MOUNT="/run/takeover/compare-to.json"; \
+		export TAKEOVER_COMPARE_TO_MOUNT; \
+		docker run --rm -i --env HOME=$(NODE_HOME) \
+			--memory $(TEST_NODE_MEMORY) --memory-swap $(TEST_NODE_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
+			--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec \
+			--env TAKEOVER_ENV --env TAKEOVER_SOURCE_COMMIT --env TAKEOVER_SNAPSHOT_LABEL \
+			--env TAKEOVER_EXPECTED_CONTEXT --env TAKEOVER_EXPECTED_SERVER --env TAKEOVER_COMPARE_TO_MOUNT \
+			--user "$$(id -u):$$(id -g)" \
+			--mount "type=bind,source=$(REPO_ROOT),target=/repo" \
+			--mount "type=bind,source=$$kubectl_real,target=/usr/local/bin/kubectl,readonly" \
+			--mount "type=bind,source=$$kc_real,target=/run/takeover/kubeconfig,readonly" \
+			--mount "type=bind,source=$$compare_real,target=/run/takeover/compare-to.json,readonly" \
+			--workdir /repo "$(NODE_IMAGE)" sh -ec "$$proof_cmd"; \
+	else \
+		TAKEOVER_COMPARE_TO_MOUNT=""; \
+		export TAKEOVER_COMPARE_TO_MOUNT; \
+		docker run --rm -i --env HOME=$(NODE_HOME) \
+			--memory $(TEST_NODE_MEMORY) --memory-swap $(TEST_NODE_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
+			--env TMPDIR=$(NODE_SCRATCH) --tmpfs $(NODE_SCRATCH):mode=1777,exec \
+			--env TAKEOVER_ENV --env TAKEOVER_SOURCE_COMMIT --env TAKEOVER_SNAPSHOT_LABEL \
+			--env TAKEOVER_EXPECTED_CONTEXT --env TAKEOVER_EXPECTED_SERVER --env TAKEOVER_COMPARE_TO_MOUNT \
+			--user "$$(id -u):$$(id -g)" \
+			--mount "type=bind,source=$(REPO_ROOT),target=/repo" \
+			--mount "type=bind,source=$$kubectl_real,target=/usr/local/bin/kubectl,readonly" \
+			--mount "type=bind,source=$$kc_real,target=/run/takeover/kubeconfig,readonly" \
+			--workdir /repo "$(NODE_IMAGE)" sh -ec "$$proof_cmd"; \
+	fi
 
 # Pages database tests (Step-1 A01). Kept here so the repo linter sees RUN_NODE.
 PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts apps/pages/tests/comments-driver.test.ts apps/pages/tests/comments-migrate.test.ts apps/pages/tests/comments-config.test.ts apps/pages/tests/artifacts-host.test.ts apps/pages/tests/artifact-sharing-reader.test.ts apps/pages/tests/artifact-routes.test.ts apps/pages/tests/comments-listings.test.ts apps/pages/tests/comments-lifecycle.test.ts apps/pages/tests/comments-deploy-migrations.test.ts apps/pages/tests/comments-ui.test.ts apps/pages/tests/reader-renewal.test.ts apps/pages/tests/reader-open.test.ts
