@@ -35,22 +35,25 @@
 //        --rendered <rendered.yaml>
 //        (--expected-context <ctx> | --expected-server <https-url>)
 //        [--out-dir <dir>] [--source-commit <sha>]
-//        [--snapshot-label <T0|T1|T2>]
-//        [--extra-classifications <file.json>] [--compare-to <t0-receipt.json>]
-//   2. Compare-only mode (checks T1 or T2 receipt against T0 receipt; verifies
-//      environment, namespace, cluster server URL, sourceCommit, and
-//      manifestSha256 match before accepting the snapshot comparison):
-//      node takeover-proof.mjs --compare-to <t0-receipt.json>
-//        --snapshot <t1-or-t2-receipt.json>
+//        [--snapshot-label <T[0-9]+>]
+//        [--extra-classifications <file.json>] [--compare-to <receipt-T0.json>]
+//   2. Compare-only mode (checks a T<N> receipt against a T0 receipt; verifies
+//      the baseline receipt label is T0 and that environment, namespace,
+//      cluster server URL, sourceCommit, and manifestSha256 match before
+//      accepting the snapshot comparison):
+//      node takeover-proof.mjs --compare-to <receipt-T0.json>
+//        --snapshot <receipt-TN.json>
 //
 // Zero Python; nothing written under /tmp. Raw workloads JSON, pods JSON,
 // Secret data, and raw last-applied-configuration annotations are held in
-// memory only and are never written to disk or stdout; only receipt.json,
-// diff-server-side.txt, and diff-client-side.txt are written to --out-dir.
+// memory only and are never written to disk or stdout; only
+// receipt-<LABEL>.json, diff-server-side-<LABEL>.txt, and
+// diff-client-side-<LABEL>.txt are written to --out-dir, and an existing
+// receipt for the same label is never overwritten.
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,7 +62,7 @@ import { parseDocuments, receiptWorkloadMap } from './receipt-workloads.mjs';
 
 export const ALLOWED_KUBECTL_VERBS = Object.freeze(['get', 'diff', 'version']);
 
-export const ALLOWED_SNAPSHOT_LABELS = Object.freeze(['T0', 'T1', 'T2']);
+export const SNAPSHOT_LABEL_PATTERN = /^T[0-9]+$/;
 
 export const ALLOWED_EXTRA_CLASSIFICATIONS = Object.freeze([
   'operator-secret',
@@ -238,10 +241,59 @@ export function normalizeServerUrl(value, label = 'server URL') {
 }
 
 export function validateSnapshotLabel(label) {
-  if (!ALLOWED_SNAPSHOT_LABELS.includes(label)) {
-    throw new Error(`snapshot label must be one of ${ALLOWED_SNAPSHOT_LABELS.join(', ')}, got ${JSON.stringify(label)}`);
+  if (typeof label !== 'string' || !SNAPSHOT_LABEL_PATTERN.test(label)) {
+    throw new Error(`snapshot label must match ${SNAPSHOT_LABEL_PATTERN}, got ${JSON.stringify(label)}`);
   }
   return label;
+}
+
+export function snapshotArtifactPaths(outDir, label) {
+  validateSnapshotLabel(label);
+  return {
+    receiptPath: join(outDir, `receipt-${label}.json`),
+    serverDiffPath: join(outDir, `diff-server-side-${label}.txt`),
+    clientDiffPath: join(outDir, `diff-client-side-${label}.txt`),
+  };
+}
+
+export function resolveCompareToPath({ outDir, snapshotLabel, compareTo = null }) {
+  validateSnapshotLabel(snapshotLabel);
+  if (compareTo !== null && compareTo !== undefined && compareTo !== '') {
+    return compareTo;
+  }
+  if (snapshotLabel !== 'T0') {
+    return join(outDir, 'receipt-T0.json');
+  }
+  return null;
+}
+
+export function assertT0BaselineReceipt(receipt, source = 'baseline receipt') {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+    throw new Error(`${source} must be a JSON object`);
+  }
+  const topLabel = receipt.snapshotLabel ?? null;
+  const p6Label = receipt.steps?.p6?.label ?? null;
+  if (topLabel !== 'T0') {
+    throw new Error(
+      `${source} must be a T0 receipt (snapshotLabel === "T0"), got ${JSON.stringify(topLabel)}`,
+    );
+  }
+  if (p6Label !== 'T0') {
+    throw new Error(
+      `${source} must be a T0 receipt (steps.p6.label === "T0"), got ${JSON.stringify(p6Label)}`,
+    );
+  }
+  return receipt;
+}
+
+export function assertReceiptDoesNotExist(receiptPath) {
+  try {
+    lstatSync(receiptPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw error;
+  }
+  throw new Error(`refusing to overwrite existing receipt: ${receiptPath}`);
 }
 
 export function validateSourceCommit(value) {
@@ -990,6 +1042,9 @@ export function compareSnapshots(baselineInput, candidateInput, { requireReceipt
   if (requireReceipt && (!baselineIsReceipt || !candidateIsReceipt)) {
     throw new Error('compare-only mode requires two full receipts with environment, namespace, cluster.server, sourceCommit, and manifestSha256');
   }
+  if (requireReceipt) {
+    assertT0BaselineReceipt(baselineInput, 'baseline receipt');
+  }
 
   const checkComparability = baselineIsReceipt || candidateIsReceipt;
   const comparability = checkComparability
@@ -1133,6 +1188,9 @@ export function evaluateTakeoverProof({
   }
   validateSnapshotLabel(snapshotLabel);
   const validatedSourceCommit = validateSourceCommit(sourceCommit);
+  if (compareToReceipt !== null) {
+    assertT0BaselineReceipt(compareToReceipt, 'compareToReceipt');
+  }
 
   const manifestSha256 = sha256Hex(renderedText);
   const documents = parseDocuments(renderedText);
@@ -1150,8 +1208,7 @@ export function evaluateTakeoverProof({
     objectCount: renderedObjects.length,
   };
   const p2 = evaluateP2({ expectedWorkloads, workloadsJson, podsJson });
-  const serverDiffPath = join(outDir, 'diff-server-side.txt');
-  const clientDiffPath = join(outDir, 'diff-client-side.txt');
+  const { receiptPath, serverDiffPath, clientDiffPath } = snapshotArtifactPaths(outDir, snapshotLabel);
   const p3Full = evaluateDiff({
     command: diffServerSide.command,
     exitCode: diffServerSide.exitCode,
@@ -1224,7 +1281,7 @@ export function evaluateTakeoverProof({
       serverDiffText,
       clientDiffPath,
       clientDiffText,
-      receiptPath: join(outDir, 'receipt.json'),
+      receiptPath,
     },
   };
 }
@@ -1293,6 +1350,9 @@ export function runLiveTakeoverProof({
     throw new Error(`unsupported environment: ${JSON.stringify(env)} (expected preprod or prod)`);
   }
   validateSnapshotLabel(snapshotLabel);
+  if (compareToReceipt !== null) {
+    assertT0BaselineReceipt(compareToReceipt, 'compareToReceipt');
+  }
   if (!clusterIdentity?.context || !clusterIdentity?.server) {
     throw new Error('clusterIdentity with verified context and server is required');
   }
@@ -1444,12 +1504,13 @@ function fail(message) {
   process.exit(1);
 }
 
-function writeArtifacts(result) {
+export function writeArtifacts(result) {
   const { serverDiffPath, serverDiffText, clientDiffPath, clientDiffText, receiptPath } = result.artifacts;
+  assertReceiptDoesNotExist(receiptPath);
   mkdirSync(resolve(receiptPath, '..'), { recursive: true });
   writeFileSync(serverDiffPath, serverDiffText, 'utf8');
   writeFileSync(clientDiffPath, clientDiffText, 'utf8');
-  writeFileSync(receiptPath, `${JSON.stringify(result.receipt, null, 2)}\n`, 'utf8');
+  writeFileSync(receiptPath, `${JSON.stringify(result.receipt, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
 }
 
 function main() {
@@ -1460,12 +1521,12 @@ function main() {
     fail(error.message);
   }
 
-  // Compare-only mode: offline T1/T2 vs T0 receipt comparison.
+  // Compare-only mode: offline T<N> vs T0 receipt comparison.
   if (args.snapshot) {
-    if (!args.compareTo) fail('--snapshot requires --compare-to <t0-receipt.json>');
+    if (!args.compareTo) fail('--snapshot requires --compare-to <receipt-T0.json>');
     validateFilePath(args.compareTo, '--compare-to');
     validateFilePath(args.snapshot, '--snapshot');
-    const baseline = JSON.parse(readFileSync(args.compareTo, 'utf8'));
+    const baseline = assertT0BaselineReceipt(JSON.parse(readFileSync(args.compareTo, 'utf8')), args.compareTo);
     const candidate = JSON.parse(readFileSync(args.snapshot, 'utf8'));
     const comparison = compareSnapshots(baseline, candidate, { requireReceipt: true });
     process.stdout.write(`${JSON.stringify(comparison, null, 2)}\n`);
@@ -1487,14 +1548,26 @@ function main() {
 
   validateSnapshotLabel(args.snapshotLabel);
   validateSourceCommit(args.sourceCommit);
-  validateFilePath(args.kubeconfig, '--kubeconfig');
-  validateFilePath(args.rendered, '--rendered');
 
   const outDir = args.outDir ?? join('.tmp', 'takeover', args.env);
   const resolvedOutDir = resolve(outDir);
   if (resolvedOutDir === '/tmp' || resolvedOutDir.startsWith('/tmp/')) {
     fail('refusing to write under /tmp; use a repo-local .tmp/ path');
   }
+  const { receiptPath } = snapshotArtifactPaths(outDir, args.snapshotLabel);
+  assertReceiptDoesNotExist(receiptPath);
+
+  const compareToPath = resolveCompareToPath({
+    outDir,
+    snapshotLabel: args.snapshotLabel,
+    compareTo: args.compareTo,
+  });
+  const compareToReceipt = compareToPath
+    ? assertT0BaselineReceipt(JSON.parse(readFileSync(validateFilePath(compareToPath, '--compare-to'), 'utf8')), compareToPath)
+    : null;
+
+  validateFilePath(args.kubeconfig, '--kubeconfig');
+  validateFilePath(args.rendered, '--rendered');
 
   const rawKubeconfig = readFileSync(args.kubeconfig, 'utf8');
   const clusterIdentity = resolveClusterIdentity(rawKubeconfig, {
@@ -1506,9 +1579,6 @@ function main() {
   const customClassifications = args.extraClassifications
     ? validateExtraClassifications(JSON.parse(readFileSync(validateFilePath(args.extraClassifications, '--extra-classifications'), 'utf8')))
     : {};
-  const compareToReceipt = args.compareTo
-    ? JSON.parse(readFileSync(validateFilePath(args.compareTo, '--compare-to'), 'utf8'))
-    : null;
 
   const runKubectl = createKubectlRunner({
     kubectl: 'kubectl',
