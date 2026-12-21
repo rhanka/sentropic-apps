@@ -172,6 +172,9 @@ function hasValidCapValue(value, flag = '--memory', rootVariables = rootMakeVari
 const composeServicesCache = new Map();
 const checkedComposePaths = new Set();
 const referencedComposePaths = new Set();
+const discoveredComposeFiles = new Map();
+const coveredComposeServices = new Set();
+const uncoveredComposeServices = new Set();
 
 function resolveRepoComposePath(ref, sourcePath) {
   if (typeof ref !== 'string') return { inRepo: false, external: true, absolute: null };
@@ -232,7 +235,7 @@ function parseComposeServices(absolutePath) {
         return null;
       }
       const obj = document.toJS();
-      if (!obj || typeof obj !== 'object' || !obj.services || typeof obj.services !== 'object') continue;
+      if (!obj || typeof obj !== 'object' || !obj.services || typeof obj.services !== 'object' || Array.isArray(obj.services)) continue;
       for (const [serviceName, config] of Object.entries(obj.services)) {
         if (!config || typeof config !== 'object' || Array.isArray(config)) {
           if (!services.has(serviceName)) services.set(serviceName, {});
@@ -309,16 +312,52 @@ function checkComposeCommand(path, line, action, composeFiles, words, checkCaps)
     }
   }
 
-  function missingLimitsFor(serviceName) {
-    const cfg = mergedLimits.get(serviceName) ?? {};
+  function missingLimitsFor(serviceName, limitsMap = mergedLimits) {
+    const cfg = limitsMap.get(serviceName) ?? {};
     return requiredComposeLimits.filter((key) => !hasComposeLimit(cfg[key], key));
   }
 
-  function hasAnyCappedService() {
-    for (const serviceName of mergedLimits.keys()) {
-      if (missingLimitsFor(serviceName).length === 0) return true;
+  function hasAnyCappedService(limitsMap = mergedLimits) {
+    for (const serviceName of limitsMap.keys()) {
+      if (missingLimitsFor(serviceName, limitsMap).length === 0) return true;
     }
     return false;
+  }
+
+  // Merge all in-repo compose files in -f order so layered overlays can supply
+  // mem_limit / memswap_limit / pids_limit regardless of filename.
+  const layeredLimits = new Map();
+  const inRepoParsedFiles = [];
+  let allFilesResolvedInRepo = true;
+  for (const ref of composeFiles) {
+    const resolved = resolveRepoComposePath(ref, path);
+    if (!resolved.inRepo) {
+      allFilesResolvedInRepo = false;
+      continue;
+    }
+    const parsed = parseComposeServices(resolved.absolute);
+    if (!parsed) {
+      allFilesResolvedInRepo = false;
+      continue;
+    }
+    inRepoParsedFiles.push(resolved.absolute);
+    for (const [svc, cfg] of parsed.entries()) {
+      layeredLimits.set(svc, { ...(layeredLimits.get(svc) ?? {}), ...cfg });
+    }
+  }
+  if (!hasExternalFile && inRepoParsedFiles.length) {
+    const targetServices = services.length ? services : [...layeredLimits.keys()];
+    const limitsFilesValid = limitsFileRefs.length === 0 || (validLimitsFiles === limitsFileRefs.length);
+    for (const svc of targetServices) {
+      const fullyCapped = limitsFilesValid && missingLimitsFor(svc, layeredLimits).length === 0 && (
+        limitsFileRefs.length === 0 || missingLimitsFor(svc, mergedLimits).length === 0
+      );
+      if (inRepoParsedFiles.length >= 2 && allFilesResolvedInRepo && fullyCapped) {
+        for (const abs of inRepoParsedFiles) coveredComposeServices.add(abs + '\0' + svc);
+      } else if (!fullyCapped) {
+        for (const abs of inRepoParsedFiles) uncoveredComposeServices.add(abs + '\0' + svc);
+      }
+    }
   }
 
   if (hasExternalFile) {
@@ -385,6 +424,13 @@ function checkComposeCommand(path, line, action, composeFiles, words, checkCaps)
         );
       }
       return;
+    }
+    if (composeFiles.length) {
+      if (services.length) {
+        if (missingLimitsFor(services[0], layeredLimits).length === 0) return;
+      } else if (hasAnyCappedService(layeredLimits)) {
+        return;
+      }
     }
     checkContainerCaps(path, line, 'docker compose run', caps);
     return;
@@ -498,8 +544,15 @@ function checkWords(path, words, hostMake, options = {}) {
     const option = words.shift();
     if (option === '--') break;
     const eq = option.indexOf('=');
-    const flag = eq >= 0 ? option.slice(0, eq) : option;
-    const value = eq >= 0 ? stripQuotes(option.slice(eq + 1)) : dockerValueOptions.has(flag) ? words.shift() : undefined;
+    const attachedShortMemory = eq < 0 && option.startsWith('-m') && option.length > 2;
+    const flag = attachedShortMemory ? '-m' : eq >= 0 ? option.slice(0, eq) : option;
+    const value = attachedShortMemory
+      ? stripQuotes(option.slice(2))
+      : eq >= 0
+        ? stripQuotes(option.slice(eq + 1))
+        : dockerValueOptions.has(flag)
+          ? words.shift()
+          : undefined;
     const canonicalFlag = flag === '-m' ? '--memory' : flag;
     if (requiredCapFlags.includes(canonicalFlag) && hasValidCapValue(value, canonicalFlag, rootMakeVariables)) caps.add(canonicalFlag);
   }
@@ -509,8 +562,95 @@ function checkWords(path, words, hostMake, options = {}) {
   checkWords(path, words, false, { checkCaps, capsOnly, line });
 }
 
+function findDoubleQuotedBackticks(script, spans) {
+  const results = [];
+  let i = 0;
+  while (i < script.length) {
+    const ch = script[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /[\s;&|(`]/.test(script[i - 1]))) {
+      while (i < script.length && script[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < script.length && script[i] !== "'") i += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < script.length) {
+        const dc = script[i];
+        if (dc === '\\') {
+          i += 2;
+          continue;
+        }
+        if (dc === '"') {
+          i += 1;
+          break;
+        }
+        if (dc === '`') {
+          const start = i + 1;
+          i += 1;
+          let body = '';
+          let lastLine = lineAt(spans, start);
+          const subSpans = [{ offset: 0, line: lastLine }];
+          let closed = false;
+          while (i < script.length) {
+            const curLine = lineAt(spans, i);
+            if (curLine !== lastLine) {
+              subSpans.push({ offset: body.length, line: curLine });
+              lastLine = curLine;
+            }
+            const bc = script[i];
+            if (bc === '\\' && i + 1 < script.length) {
+              const next = script[i + 1];
+              if (next === '`' || next === '\\' || next === '$' || next === '"') {
+                body += next;
+              } else {
+                body += bc + next;
+              }
+              i += 2;
+              continue;
+            }
+            if (bc === '`') {
+              closed = true;
+              i += 1;
+              break;
+            }
+            body += bc;
+            i += 1;
+          }
+          if (closed) {
+            results.push({ startLine: subSpans[0].line, body, spans: subSpans });
+          }
+          continue;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return results;
+}
+
 function checkShell(path, script, hostMake = false, options = {}) {
   const { checkCaps = false, capsOnly = false, startLine = 1, spans = [{ offset: 0, line: startLine }] } = options;
+  // Scan backtick command substitutions embedded inside double-quoted strings,
+  // which the outer tokenPattern keeps together as a single quoted token.
+  for (const substitution of findDoubleQuotedBackticks(script, spans)) {
+    checkShell(path, substitution.body, hostMake, {
+      checkCaps,
+      capsOnly,
+      startLine: substitution.startLine,
+      spans: substitution.spans,
+    });
+  }
   // Keep quoted shell scripts and $(VAR) references together so only their interpreter checks their contents.
   // Split on backticks like parentheses so command substitutions are scanned as commands.
   const tokenPattern = /(?:[^\s;&|<>"'()`]+|\$\([A-Za-z0-9_.-]+\)|"[^"]*"|'[^']*')+|[\n;&|()`]+|[<>]+/g;
@@ -785,12 +925,14 @@ function hasComposeLimit(value, key = 'mem_limit') {
   return false;
 }
 
-function checkComposeNodeCaps(path, rootNode, lineCounter) {
+function checkComposeNodeCaps(path, absolutePath, rootNode, lineCounter) {
   if (!Array.isArray(rootNode?.items)) return;
   const servicesPair = rootNode.items.find((pair) => String(pair?.key?.value ?? '') === 'services');
   if (!Array.isArray(servicesPair?.value?.items)) return;
   for (const servicePair of servicesPair.value.items) {
     const serviceName = String(servicePair?.key?.value ?? '');
+    const serviceKey = absolutePath + '\0' + serviceName;
+    if (coveredComposeServices.has(serviceKey) && !uncoveredComposeServices.has(serviceKey)) continue;
     const serviceLine = servicePair?.key?.range ? lineCounter.linePos(servicePair.key.range[0]).line : 1;
     const fields = new Map();
     if (Array.isArray(servicePair?.value?.items)) {
@@ -848,8 +990,7 @@ function scan(directory) {
           // checkManifest handles image/secret/python policy checks on the parsed object.
           checkWorkflowNodeCaps(path, document.contents, lineCounter);
           if (isComposeYaml(path)) {
-            checkedComposePaths.add(resolve(absolute));
-            checkComposeNodeCaps(path, document.contents, lineCounter);
+            discoveredComposeFiles.set(resolve(absolute), path);
           }
         }
       }
@@ -872,6 +1013,21 @@ function scan(directory) {
 
 scan(root);
 const resolvedRoot = resolve(root);
+// Check compose YAML limits after scan() completes so layered -f invocations
+// discovered in Makefiles, scripts, and workflows are resolved first.
+for (const [absolute, relPath] of discoveredComposeFiles) {
+  checkedComposePaths.add(absolute);
+  try {
+    const content = readFileSync(absolute, 'utf8');
+    const lineCounter = new LineCounter();
+    for (const document of parseAllDocuments(content, { lineCounter })) {
+      if (document.errors.length) break;
+      checkComposeNodeCaps(relPath, absolute, document.contents, lineCounter);
+    }
+  } catch {
+    // Parse failures are already reported during scan().
+  }
+}
 for (const absolute of referencedComposePaths) {
   if (checkedComposePaths.has(absolute) || !existsSync(absolute)) continue;
   const relPath = relative(resolvedRoot, absolute);
@@ -884,7 +1040,7 @@ for (const absolute of referencedComposePaths) {
     const lineCounter = new LineCounter();
     for (const document of parseAllDocuments(content, { lineCounter })) {
       if (document.errors.length) break;
-      checkComposeNodeCaps(relPath, document.contents, lineCounter);
+      checkComposeNodeCaps(relPath, absolute, document.contents, lineCounter);
     }
     checkedComposePaths.add(absolute);
   } catch {

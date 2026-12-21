@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { access, mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
@@ -16,10 +16,18 @@ const browserPackages = ['chromium-headless-shell=149.0.7827.53-r0', 'font-dejav
 const rootFormatVersion = 1;
 const rootDirName = `root-v${rootFormatVersion}`;
 // Extractions normally finish in ~15-20 s (and DB tests time out at 240 s), so
-// a staging directory older than 30 min cannot belong to a live installer.
-// Sweeping by age reclaims orphans whose PID was later reused.
+// a staging directory whose mtime is older than 30 min without activity cannot
+// belong to a live installer. Live installers touch their staging dir during
+// download/extract progress (and on a periodic heartbeat) so mtime reflects
+// activity rather than creation time.
 const defaultMaxStagingAgeMs = 30 * 60 * 1000;
+const defaultStagingTouchIntervalMs = 5 * 60 * 1000;
 const inFlightRoots = new Map<string, Promise<string>>();
+
+export async function touchStagingDir(staging: string): Promise<void> {
+  const now = new Date();
+  await utimes(staging, now, now).catch(() => {});
+}
 
 // Transient Alpine CDN failures (`TypeError: fetch failed`) flake the single
 // browser download that every Chromium test depends on. Retry the package
@@ -129,10 +137,12 @@ async function extractBrowserPackages(
     '--no-cache', 'fetch', '--recursive', '--url', '--simulate',
     ...browserPackages,
   ], { cwd: packagesDir, signal });
+  await touchStagingDir(staging);
   const urls = filterPackageUrls(stdout);
   const packages = [];
   for (let start = 0; start < urls.length; start += 10) {
     packages.push(...await Promise.all(urls.slice(start, start + 10).map((url) => downloadPackage(url, packagesDir, signal))));
+    await touchStagingDir(staging);
   }
   await exec('apk', ['extract', '--no-chown', '--destination', stagedRoot, ...packages], { signal });
   await rm(packagesDir, { recursive: true, force: true });
@@ -161,6 +171,10 @@ export async function publishBrowserRootAt({ cacheDir, extract, signal }: Ensure
 
   await mkdir(cacheDir, { recursive: true });
   const staging = await mkdtemp(join(cacheDir, `staging-${process.pid}-`));
+  const heartbeat = setInterval(() => {
+    void touchStagingDir(staging);
+  }, defaultStagingTouchIntervalMs);
+  heartbeat.unref?.();
   try {
     const stagedRoot = join(staging, 'root');
     await mkdir(stagedRoot);
@@ -182,6 +196,7 @@ export async function publishBrowserRootAt({ cacheDir, extract, signal }: Ensure
     }
     return root;
   } finally {
+    clearInterval(heartbeat);
     await rm(staging, { recursive: true, force: true });
   }
 }
