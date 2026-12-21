@@ -60,7 +60,7 @@ Rule: when the render and the cluster differ, the **mirror** is corrected, never
 
 ### 2.2 Zero-diff proof (read-only)
 
-`make takeover-proof-sentropic-legacy ENV=<preprod|prod> KUBECONFIG=<conductor kubeconfig>` runs `apps/sentropic-legacy/deploy/takeover-proof.mjs` (Node, `kubectl` v1.35 client as in `ci.yml:4088`). It never calls `apply`, `patch`, `delete`, `set` or `rollout`; a test asserts the verb allowlist (`get`, `diff`, `version`).
+`DOCKER_CONTEXT=kiri make takeover-proof-sentropic-legacy ENV=<preprod|prod> KUBECONFIG=<conductor kubeconfig> EXPECTED_CONTEXT=<context> EXPECTED_SERVER=<https-url>` (at least one of `EXPECTED_CONTEXT` or `EXPECTED_SERVER` is mandatory; both recommended; optional `TAKEOVER_SNAPSHOT_LABEL=<T0|T1|T2>` defaults to `T0`, optional `COMPARE_TO=<t0-receipt.json>`) runs `apps/sentropic-legacy/deploy/takeover-proof.mjs` (Node, with `kubectl` `v1.35.0` extracted from the digest-pinned `KUBECTL_IMAGE`, matching `ci.yml:4088`, rather than host `PATH`). It never calls `apply`, `patch`, `delete`, `set` or `rollout`; a test asserts the verb allowlist (`get`, `diff`, `version`).
 
 | Step | Command | Pass criterion |
 |---|---|---|

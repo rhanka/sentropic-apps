@@ -56,6 +56,41 @@ DOCKER_CONTEXT=kiri make test-sentropic-legacy-manifests ENV=test-legacy
 
 The target **fails (never skips)** if `SENTROPIC_REPO` is missing, if `SENTROPIC_REF` is absent from `SENTROPIC_REPO`, or if any equality test is skipped or missing (TAP witness enforces `# pass 30`, `# skipped 0`, `# fail 0`: 5 render checks + 5 equality checks against `rhanka/sentropic@SENTROPIC_REF` + 20 per-workload digest checks). In CI, the `sentropic-legacy` scope checks out `rhanka/sentropic` at `SENTROPIC_REF` into `.tmp/sentropic` (excluded from lint and git) and runs both `make lint-repo` and `make test-sentropic-legacy-manifests`.
 
+### Takeover Proof (Operator Runbook)
+
+Run the read-only takeover proof (`plan/LEGACY-APP-IMPORT.md` §2.2, steps P0–P6) against `preprod` or `prod` with the conductor kubeconfig. At least one of `EXPECTED_CONTEXT` or `EXPECTED_SERVER` is **mandatory** (both recommended) — the target fails closed before contacting any cluster when neither is supplied or when the kubeconfig does not match:
+
+```sh
+DOCKER_CONTEXT=kiri make takeover-proof-sentropic-legacy \
+  ENV=<preprod|prod> \
+  KUBECONFIG=<conductor kubeconfig> \
+  EXPECTED_CONTEXT=<expected kubeconfig context> \
+  EXPECTED_SERVER=<https://api-server-url>
+```
+
+Optional variables:
+
+- `TAKEOVER_SNAPSHOT_LABEL=<T0|T1|T2>` (default `T0`)
+- `COMPARE_TO=<path/to/t0-receipt.json>` (compares the new snapshot against a prior receipt from the same `environment`, `namespace`, `cluster.server`, `sourceCommit`, and `manifestSha256`)
+
+Example follow-up snapshot (`T1` compared against `T0`):
+
+```sh
+DOCKER_CONTEXT=kiri make takeover-proof-sentropic-legacy \
+  ENV=preprod \
+  KUBECONFIG=<conductor kubeconfig> \
+  EXPECTED_CONTEXT=<expected kubeconfig context> \
+  EXPECTED_SERVER=<https://api-server-url> \
+  TAKEOVER_SNAPSHOT_LABEL=T1 \
+  COMPARE_TO=.tmp/takeover/preprod/receipt.json
+```
+
+Notes:
+
+- `kubectl` is **not** taken from the host `PATH`. The target extracts `/bin/kubectl` from the digest-pinned `KUBECTL_IMAGE` (`registry.k8s.io/kubectl:v1.35.0@sha256:0bb95b2a450875fc8ceaea2f9987a99fe27c228846e2e00b93b65ebb0d59034e`) inside a capped `--network=none` container into a temporary directory under `.tmp/` (removed on exit) and bind-mounts it read-only at `/usr/local/bin/kubectl` inside `NODE_IMAGE`.
+- Every `kubectl` invocation passes through `deploy/takeover-proof.mjs` with its strict read-only verb allowlist (`get`, `diff`, `version`; `--force-conflicts` forbidden; `shell: false`). `KUBECTL` and `EXTRA_CLASSIFICATIONS` Make overrides are unsupported.
+- Outputs are written under `.tmp/takeover/<env>/` (`receipt.json`, `diff-server-side.txt`, `diff-client-side.txt`); nothing is written under `/tmp`.
+
 ### Updating the Mirror
 
 To sync a newer `rhanka/sentropic` commit before Phase 1 cutover:

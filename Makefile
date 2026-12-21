@@ -1,6 +1,7 @@
 override REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 override NODE_IMAGE := node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00
 override KUSTOMIZE_IMAGE := registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:937e7832dc0b09288b1398399dadb97382a27bbc35bee8fdcac47c7de4fff14d
+override KUBECTL_IMAGE := registry.k8s.io/kubectl:v1.35.0@sha256:0bb95b2a450875fc8ceaea2f9987a99fe27c228846e2e00b93b65ebb0d59034e
 override ENV := $(value ENV)
 override SCOPE := $(value SCOPE)
 export ENV SCOPE
@@ -209,6 +210,8 @@ test-sentropic-legacy-manifests: check-env
 # Does NOT use check-env because ENV is preprod or prod (not test-*/e2e-*).
 # Every kubectl call goes through takeover-proof.mjs and its strict read-only
 # verb allowlist (get, diff, version; --force-conflicts forbidden; shell: false).
+# The kubectl binary is extracted from the digest-pinned KUBECTL_IMAGE into a
+# repo-local .tmp/ dir (never host PATH) and mounted readonly into NODE_IMAGE.
 # KUBECTL and EXTRA_CLASSIFICATIONS overrides are intentionally unsupported.
 # Values are captured with $(value ...) and exported via envp so Make/shell
 # metacharacters cannot expand into the recipe.
@@ -235,9 +238,22 @@ takeover-proof-sentropic-legacy:
 	if [ -z "$${TAKEOVER_EXPECTED_CONTEXT:-}" ] && [ -z "$${TAKEOVER_EXPECTED_SERVER:-}" ]; then \
 		echo "ERROR: at least one of EXPECTED_CONTEXT or EXPECTED_SERVER is required" >&2; exit 1; \
 	fi; \
-	kubectl_bin=$$(command -v kubectl 2>/dev/null || true); \
-	if [ -z "$$kubectl_bin" ] || [ ! -f "$$kubectl_bin" ] || [ ! -x "$$kubectl_bin" ]; then \
-		echo "ERROR: kubectl executable not found in PATH" >&2; exit 1; \
+	kubectl_cid=""; \
+	kubectl_dir=""; \
+	trap 'if [ -n "$$kubectl_cid" ]; then docker rm -f "$$kubectl_cid" >/dev/null 2>&1 || true; fi; if [ -n "$$kubectl_dir" ]; then rm -rf -- "$$kubectl_dir"; fi' EXIT; \
+	mkdir -p .tmp; \
+	kubectl_dir=$$(mktemp -d .tmp/takeover-kubectl.XXXXXX); \
+	chmod 0700 "$$kubectl_dir"; \
+	kubectl_cid=$$(docker create --network=none \
+		--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
+		"$(KUBECTL_IMAGE)"); \
+	kubectl_bin="$$kubectl_dir/kubectl"; \
+	docker cp "$$kubectl_cid:/bin/kubectl" "$$kubectl_bin"; \
+	docker rm -f "$$kubectl_cid" >/dev/null; \
+	kubectl_cid=""; \
+	chmod 0555 "$$kubectl_bin"; \
+	if [ ! -f "$$kubectl_bin" ] || [ ! -x "$$kubectl_bin" ]; then \
+		echo "ERROR: pinned kubectl binary could not be extracted from $(KUBECTL_IMAGE)" >&2; exit 1; \
 	fi; \
 	validate_mount_path() { \
 		case "$$1" in \

@@ -964,7 +964,7 @@ test('Makefile takeover-proof-sentropic-legacy delegates all kubectl calls to ta
   assert.ok(match, 'Makefile must define takeover-proof-sentropic-legacy target');
   const recipe = match[1];
 
-  // No direct kubectl invocations in the Make recipe (only `command -v kubectl` / `realpath`).
+  // No direct kubectl invocations in the Make recipe (only extracting from KUBECTL_IMAGE / `realpath`).
   assert.doesNotMatch(recipe, /\$\(KUBECTL\)/, 'Makefile must not use free KUBECTL override');
   assert.doesNotMatch(recipe, /\bkubectl\s+(?:version|get|diff|apply|patch|delete|set|rollout|create|replace|exec|config)\b/, 'Makefile must not invoke kubectl directly');
   assert.doesNotMatch(makefile, /^KUBECTL\s*[?:]?=/m, 'Makefile must not define KUBECTL override');
@@ -1000,4 +1000,33 @@ test('Makefile takeover-proof-sentropic-legacy delegates all kubectl calls to ta
 
   const ci = readFileSync(fileURLToPath(new URL('../../../.github/workflows/ci.yml', import.meta.url)), 'utf8');
   assert.match(ci, /make test-sentropic-legacy-manifests/);
+});
+
+test('Makefile pins kubectl by image digest and never mounts host PATH kubectl', () => {
+  const makefile = readFileSync(fileURLToPath(new URL('../../../Makefile', import.meta.url)), 'utf8');
+  const pinMatch = /^override KUBECTL_IMAGE := (registry\.k8s\.io\/kubectl:v1\.35\.\d+@sha256:[a-f0-9]{64})$/m.exec(makefile);
+  assert.ok(pinMatch, 'Makefile must pin KUBECTL_IMAGE to registry.k8s.io/kubectl:v1.35.x with a full @sha256 digest via override :=');
+
+  const match = /^takeover-proof-sentropic-legacy:\n((?:\t.*\n?)+)/m.exec(makefile);
+  assert.ok(match, 'Makefile must define takeover-proof-sentropic-legacy target');
+  const recipe = match[1];
+
+  // Never resolve or bind-mount kubectl from the operator host PATH.
+  assert.doesNotMatch(recipe, /\bcommand\s+-v\s+kubectl\b/, 'recipe must not resolve kubectl from host PATH');
+  assert.doesNotMatch(recipe, /\bwhich\s+kubectl\b/, 'recipe must not resolve kubectl via which');
+  assert.doesNotMatch(recipe, /\btype\s+(?:-p\s+)?kubectl\b/, 'recipe must not resolve kubectl via type');
+  assert.doesNotMatch(recipe, /\/usr\/(?:local\/)?bin\/kubectl(?=[,\s"']|$)(?!,readonly)/, 'recipe must not reference a host kubectl path');
+
+  // Extract /bin/kubectl from a capped, network-isolated container using the pinned image.
+  const createMatch = /docker create[\s\S]*?"\$\(KUBECTL_IMAGE\)"/.exec(recipe);
+  assert.ok(createMatch, 'recipe must create a container from $(KUBECTL_IMAGE)');
+  assert.match(createMatch[0], /--network=none/, 'kubectl extractor container must use --network=none');
+  assert.match(createMatch[0], /--memory \$\(TEST_TOOL_MEMORY\)/, 'kubectl extractor container must cap --memory');
+  assert.match(createMatch[0], /--memory-swap \$\(TEST_TOOL_MEMORY\)/, 'kubectl extractor container must cap --memory-swap');
+  assert.match(createMatch[0], /--pids-limit \$\(TEST_PIDS_LIMIT\)/, 'kubectl extractor container must cap --pids-limit');
+
+  assert.match(recipe, /mktemp -d \.tmp\/takeover-kubectl\.XXXXXX/, 'kubectl extraction must use repo-local .tmp/');
+  assert.match(recipe, /docker cp "\$\$kubectl_cid:\/bin\/kubectl" "\$\$kubectl_bin"/, 'recipe must copy /bin/kubectl from the pinned container');
+  assert.match(recipe, /trap '[\s\S]*docker rm -f "\$\$kubectl_cid"[\s\S]*rm -rf -- "\$\$kubectl_dir"[\s\S]*' EXIT/, 'recipe must clean up temporary container and directory on EXIT');
+  assert.match(recipe, /--mount "type=bind,source=\$\$kubectl_real,target=\/usr\/local\/bin\/kubectl,readonly"/, 'recipe must bind-mount the extracted kubectl readonly');
 });
