@@ -264,7 +264,7 @@ jobs:
             # container is capped and network-isolated.
             runner_user="$(id -u):$(id -g)"
             committed="$RUNNER_TEMP/preprod/committed-overlay.yaml"
-            docker run --rm --network=none --user "$runner_user" --memory 1g --memory-swap 1g --pids-limit 4096 --volume "$PWD:/repo:ro" --workdir /repo registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:937e7832dc0b09288b1398399dadb97382a27bbc35bee8fdcac47c7de4fff14d build "apps/$APP/deploy/k8s/overlays/preprod" > "$committed"
+            docker run --rm --network=none --user "$runner_user" --memory 1g --memory-swap 1g --pids-limit 4096 --volume "$PWD:/repo:ro" --workdir /repo registry.k8s.io/kustomize/kustomize:v5.7.1@sha256:937e7832dc0b09288b1398399dadb97382a27bbc35bee8fdcac47c7de4fff14d build "apps/$APP/deploy/k8s/overlays/preprod-a4" > "$committed"
             # receipt-workloads.mjs parses the render and prints the workload ->
             # image map for the preprod family. It fails closed on a missing
             # workload (only the prod-only export CronJob may be absent from the
@@ -347,6 +347,9 @@ jobs:
       - name: Render overlay and write dry-run receipt
         run: |
           overlay="apps/$APP/deploy/k8s/overlays/$TARGET_ENV"
+          if [[ "$APP" == sentropic-legacy ]]; then
+            overlay="apps/$APP/deploy/k8s/overlays/${TARGET_ENV}-a4"
+          fi
           bundle="$RUNNER_TEMP/dry-run"
           mkdir -p "$bundle"
           if [[ "$APP" == remote ]]; then
@@ -442,7 +445,7 @@ jobs:
                 kustomize "$PWD:/repo:ro" /repo build "$overlay" > "$work/out/baseline.yaml"
                 # 2. Emit the wrapper kustomization (targeted workloads only).
                 node_run node apps/sentropic-legacy/deploy/render-digest-overlay.mjs \
-                  --repo-root /repo --overlay "$TARGET_ENV" \
+                  --repo-root /repo --overlay "${TARGET_ENV}-a4" \
                   --baseline .tmp/legacy-digest/out/baseline.yaml \
                   "${digest_args[@]}" \
                   --emit-wrapper .tmp/legacy-digest/wrapper \
@@ -451,7 +454,7 @@ jobs:
                 kustomize "$PWD:/repo:ro" /repo build .tmp/legacy-digest/wrapper > "$work/out/rendered.yaml"
                 # 4. Prove isolation and record the workload -> image map.
                 node_run node apps/sentropic-legacy/deploy/render-digest-overlay.mjs \
-                  --repo-root /repo --overlay "$TARGET_ENV" \
+                  --repo-root /repo --overlay "${TARGET_ENV}-a4" \
                   --baseline .tmp/legacy-digest/out/baseline.yaml \
                   --rendered .tmp/legacy-digest/out/rendered.yaml \
                   "${digest_args[@]}" \

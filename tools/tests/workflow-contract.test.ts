@@ -259,6 +259,8 @@ test('deploy.yml validate job enforces the sentropic-legacy digest contract', ()
 test('deploy.yml render job uses the per-workload renderer for sentropic-legacy only', () => {
   const script = deployJobScript('render', 'Render overlay and write dry-run receipt');
   assert.match(script, /render-digest-overlay\.mjs/, 'render must call the per-workload renderer');
+  assert.match(script, /--overlay "\$\{TARGET_ENV\}-a4"/, 'render must pass the -a4 overlay to render-digest-overlay.mjs');
+  assert.match(script, /overlay="apps\/\$APP\/deploy\/k8s\/overlays\/\$\{TARGET_ENV\}-a4"/, 'render must build the -a4 overlay for sentropic-legacy');
   assert.match(script, /--emit-wrapper/, 'render must emit the wrapper kustomization');
   assert.match(script, /--verify/, 'render must verify image-ref isolation');
   assert.match(script, /--print-workloads/, 'render must record the workload image map');
@@ -276,7 +278,7 @@ test('deploy.yml receipt verification checks every workload image for sentropic-
   // it key for key. "keep" must never appear as a workload value.
   assert.match(script, /\.workloads == \$expected/, 'receipt verification must require .workloads to equal the expected map exactly');
   assert.match(script, /--argjson expected/, 'receipt verification must pass the expected workload map to jq');
-  assert.match(script, /overlays\/preprod/, 'receipt verification must derive the expected map from the committed PREPROD overlay render');
+  assert.match(script, /overlays\/preprod-a4/, 'receipt verification must derive the expected map from the committed PREPROD-A4 overlay render');
   // The awk extractor is gone: the expected map comes from the standalone,
   // unit-tested Node module, called with node through env vars only.
   assert.doesNotMatch(script, /extract_container_image|awk /, 'the embedded awk extractor must be gone');

@@ -28,7 +28,42 @@ const allowedPlaceholderSecrets = [
     key: 'SCW_TEM_SECRET_KEY',
     value: 'unused-by-identity-replica-runner',
   },
+  // On-demand Job template mirrored verbatim from rhanka/sentropic (plan F6);
+  // oauth-remote has no mail path, but the shared API env parser requires a value.
+  {
+    path: 'apps/sentropic-legacy/deploy/k8s/base/39-oauth-remote-job.yaml',
+    key: 'SCW_TEM_SECRET_KEY',
+    value: 'unused-by-remote-job',
+  },
 ];
+
+// Exact (path, literal image) exemptions for unreferenced on-demand Job templates
+// mirrored verbatim from rhanka/sentropic (plan F6). None is in any kustomization
+// build; the operator Make targets substitute an immutable image digest at run time.
+const allowedTemplateImages = [
+  {
+    path: 'apps/sentropic-legacy/deploy/k8s/base/36-oauth-register-client-job.yaml',
+    image: 'ghcr.io/rhanka/sentropic-api:main',
+  },
+  {
+    path: 'apps/sentropic-legacy/deploy/k8s/base/37-oauth-register-service-client-job.yaml',
+    image: 'ghcr.io/rhanka/sentropic-api:main',
+  },
+  {
+    path: 'apps/sentropic-legacy/deploy/k8s/base/38-cm-account-approve-job.yaml',
+    image: 'ghcr.io/rhanka/sentropic-api:main',
+  },
+  {
+    path: 'apps/sentropic-legacy/deploy/k8s/base/39-oauth-remote-job.yaml',
+    image: 'ghcr.io/rhanka/sentropic-api:unset',
+  },
+];
+
+function isAllowedTemplateImage(path, image) {
+  return allowedTemplateImages.some(
+    (entry) => entry.path === path && entry.image === image,
+  );
+}
 
 function isAllowedPlaceholderSecret(path, key, value) {
   return allowedPlaceholderSecrets.some(
@@ -676,7 +711,7 @@ function checkManifest(path, object, field) {
     report(path, 'raw-secret', 'secret environment variable must use a reference');
   }
   for (const [key, value] of Object.entries(object)) {
-    if ((key === 'image' || key === 'container') && typeof value === 'string') checkImage(path, value);
+    if ((key === 'image' || key === 'container') && typeof value === 'string' && !(key === 'image' && isAllowedTemplateImage(path, value))) checkImage(path, value);
     if (key === 'uses' && typeof value === 'string' && value.startsWith('docker://')) checkImage(path, value.slice(9));
     if ((key === 'run' || key === 'command' || key === 'entrypoint') && typeof value === 'string') checkShell(path, value);
     if ((key === 'command' || key === 'entrypoint') && Array.isArray(value)) checkWords(path, [...value], false);

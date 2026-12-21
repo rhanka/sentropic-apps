@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import {
   checkIsolation,
   collectImageRefs,
+  overlayFamily,
   planPatches,
   validateDigestValue,
   workloadImageMap,
@@ -261,6 +262,40 @@ const digestVariants = [
   { input: 'artifactContent', file: 'artifact-content', flag: 'artifact-content-digest' },
   { input: 'identityExport', file: 'identity-export', flag: 'identity-export-digest' },
 ] as const;
+
+test('overlayFamily maps preprod-a4 and prod-a4 to their overlay families', () => {
+  assert.equal(overlayFamily('preprod'), 'preprod');
+  assert.equal(overlayFamily('preprod-a4'), 'preprod');
+  assert.equal(overlayFamily('prod'), 'prod');
+  assert.equal(overlayFamily('prod-a4'), 'prod');
+  assert.equal(overlayFamily('restore-a4/runtime'), null);
+  assert.equal(overlayFamily('unknown'), null);
+});
+
+const f6UnreferencedFiles = [
+  'base/36-oauth-register-client-job.yaml',
+  'base/37-oauth-register-service-client-job.yaml',
+  'base/38-cm-account-approve-job.yaml',
+  'base/39-oauth-remote-job.yaml',
+  'idp-sync-registrations/kustomization.yaml',
+  'idp-sync-registrations/reader-rbac.yaml',
+  'idp-sync-registrations/README.md',
+  'README.md',
+];
+
+test('F6 unreferenced deploy/k8s files match pinned sentropic ref verbatim', {
+  skip: !renderDir && 'Run make test-sentropic-legacy-manifests to supply pinned sentropic extract',
+}, () => {
+  assert.ok(renderDir);
+  const mirrorRoot = new URL('../deploy/k8s/', import.meta.url);
+  for (const relPath of f6UnreferencedFiles) {
+    const origPath = join(renderDir, 'orig-src', relPath);
+    assert.ok(existsSync(origPath), `missing ${origPath}`);
+    const origContent = readFileSync(origPath);
+    const mirrorContent = readFileSync(new URL(relPath, mirrorRoot));
+    assert.deepEqual(mirrorContent, origContent, `${relPath} must match pinned sentropic ref verbatim`);
+  }
+});
 
 for (const overlayName of ['preprod', 'prod']) {
   const baselinePath = join(renderDir ?? '', 'new', `${overlayName}.yaml`);

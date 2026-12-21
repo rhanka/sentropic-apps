@@ -204,6 +204,51 @@ test-sentropic-legacy-manifests: check-env
 	[ $$status -eq 0 ] && printf '%s\n' "$$out" | grep -q "^# pass $(SENTROPIC_LEGACY_EXPECTED_PASS)$$" && \
 	printf '%s\n' "$$out" | grep -q '^# skipped 0$$' && printf '%s\n' "$$out" | grep -q '^# fail 0$$'
 
+# Read-only takeover proof for sentropic-legacy (plan/LEGACY-APP-IMPORT.md §2.2).
+# Runs steps P1-P6 and writes .tmp/takeover/<env>/receipt.json.
+# Does NOT use check-env because ENV is preprod or prod (not test-*/e2e-*).
+# Only read-only kubectl verbs (version, get, diff) are ever invoked; no --force-conflicts.
+KUBECTL ?= kubectl
+TAKEOVER_SNAPSHOT_LABEL ?= T0
+.PHONY: takeover-proof-sentropic-legacy
+takeover-proof-sentropic-legacy:
+	@set -e; cd "$(REPO_ROOT)"; \
+	case "$(ENV)" in \
+		preprod) ns="sentropic-preprod" ;; \
+		prod) ns="sentropic" ;; \
+		*) echo "ERROR: ENV must be preprod or prod, got '$(ENV)'" >&2; exit 1 ;; \
+	esac; \
+	if [ -z "$(KUBECONFIG)" ] || [ ! -r "$(KUBECONFIG)" ]; then \
+		echo "ERROR: KUBECONFIG must point to a readable kubeconfig file" >&2; exit 1; \
+	fi; \
+	out_dir=".tmp/takeover/$(ENV)"; \
+	inputs_dir="$$out_dir/inputs"; \
+	rm -rf -- "$$inputs_dir"; \
+	mkdir -p "$$inputs_dir"; \
+	trap 'rm -rf -- "$$inputs_dir"' EXIT; \
+	rendered="$$out_dir/rendered.yaml"; \
+	sha=$$(git -C "$(REPO_ROOT)" rev-parse HEAD); \
+	$(RUN_KUSTOMIZE) "apps/sentropic-legacy/deploy/k8s/overlays/$(ENV)-a4" > "$$rendered"; \
+	KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) version -o json > "$$inputs_dir/version.json"; \
+	KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" get deploy,sts,cronjob,job -o json > "$$inputs_dir/workloads.json"; \
+	KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" get pods -o json > "$$inputs_dir/pods.json"; \
+	KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" get configmaps,cronjobs,deployments,ingresses,jobs,networkpolicies,persistentvolumeclaims,roles,rolebindings,services,serviceaccounts,statefulsets,secrets -o go-template='{{range .items}}{{.kind}}{{"\t"}}{{.metadata.name}}{{"\t"}}{{if and .metadata.annotations (index .metadata.annotations "kubectl.kubernetes.io/last-applied-configuration")}}true{{else}}false{{end}}{{"\n"}}{{end}}' > "$$inputs_dir/inventory.tsv"; \
+	s=0; KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" diff --server-side -f "$$rendered" > "$$inputs_dir/diff-server-side.out" 2> "$$inputs_dir/diff-server-side.err" || s=$$?; \
+	printf '%s\n' "$$s" > "$$inputs_dir/diff-server-side.exit"; \
+	s=0; KUBECONFIG="$(KUBECONFIG)" $(KUBECTL) -n "$$ns" diff -f "$$rendered" > "$$inputs_dir/diff-client-side.out" 2> "$$inputs_dir/diff-client-side.err" || s=$$?; \
+	printf '%s\n' "$$s" > "$$inputs_dir/diff-client-side.exit"; \
+	extra_args=""; \
+	if [ -n "$(COMPARE_TO)" ]; then extra_args="$$extra_args --compare-to $(COMPARE_TO)"; fi; \
+	if [ -n "$(EXTRA_CLASSIFICATIONS)" ]; then extra_args="$$extra_args --extra-classifications $(EXTRA_CLASSIFICATIONS)"; fi; \
+	$(RUN_NODE) node apps/sentropic-legacy/deploy/takeover-proof.mjs \
+		--env "$(ENV)" \
+		--rendered "$$rendered" \
+		--inputs-dir "$$inputs_dir" \
+		--out-dir "$$out_dir" \
+		--source-commit "$$sha" \
+		--snapshot-label "$(TAKEOVER_SNAPSHOT_LABEL)" \
+		$$extra_args
+
 # Pages database tests (Step-1 A01). Kept here so the repo linter sees RUN_NODE.
 PAGES_DB_TESTS := apps/pages/tests/gate-integrity.test.ts apps/pages/tests/migration-ledger.test.ts apps/pages/tests/host-history.test.ts apps/pages/tests/comments-driver.test.ts apps/pages/tests/comments-migrate.test.ts apps/pages/tests/comments-config.test.ts apps/pages/tests/artifacts-host.test.ts apps/pages/tests/artifact-sharing-reader.test.ts apps/pages/tests/artifact-routes.test.ts apps/pages/tests/comments-listings.test.ts apps/pages/tests/comments-lifecycle.test.ts apps/pages/tests/comments-deploy-migrations.test.ts apps/pages/tests/comments-ui.test.ts apps/pages/tests/reader-renewal.test.ts apps/pages/tests/reader-open.test.ts
 # Same digest as apps/pages/deploy/k8s/db/preprod/statefulset.yaml.
