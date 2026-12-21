@@ -597,11 +597,14 @@ export function workloadImageMap(renderedText, overlay = null) {
   return { workloads };
 }
 
-function overlayFamily(overlay) {
-  // 'preprod-a4' derives from the preprod family, 'restore-a4/runtime' renders
-  // neither targeted family; only the exact family names gate the fail-closed
-  // presence checks.
-  return OVERLAY_FAMILIES.includes(overlay) ? overlay : null;
+export function overlayFamily(overlay) {
+  // 'preprod-a4' and 'prod-a4' are the A4 runtime overlays applied live and
+  // derive from the preprod and prod families respectively. 'restore-a4/runtime'
+  // renders neither targeted family.
+  if (OVERLAY_FAMILIES.includes(overlay)) return overlay;
+  if (overlay === 'preprod-a4') return 'preprod';
+  if (overlay === 'prod-a4') return 'prod';
+  return null;
 }
 
 function main() {

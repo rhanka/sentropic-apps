@@ -135,6 +135,63 @@ test('exempts only the exact documented SCW_TEM_SECRET_KEY placeholder path, key
   assert.match(wrongPath.stderr.trim(), /^apps\/other\/cronjob\.yaml: .*\[raw-secret\]$/);
 });
 
+test('exempts only the exact F6 Job template images and oauth-remote placeholder secret', (context) => {
+  const mainTemplates = [
+    'apps/sentropic-legacy/deploy/k8s/base/36-oauth-register-client-job.yaml',
+    'apps/sentropic-legacy/deploy/k8s/base/37-oauth-register-service-client-job.yaml',
+    'apps/sentropic-legacy/deploy/k8s/base/38-cm-account-approve-job.yaml',
+  ];
+  const remoteTemplate = 'apps/sentropic-legacy/deploy/k8s/base/39-oauth-remote-job.yaml';
+
+  function writeYaml(root: string, relPath: string, body: string) {
+    mkdirSync(join(root, relPath, '..'), { recursive: true });
+    writeFileSync(join(root, relPath), body);
+  }
+
+  for (const relPath of mainTemplates) {
+    const okRoot = mkdtempSync(join(tmpdir(), 'pipeline-f6-'));
+    context.after(() => rmSync(okRoot, { recursive: true, force: true }));
+    writeYaml(okRoot, relPath, 'spec:\n  containers:\n    - image: ghcr.io/rhanka/sentropic-api:main\n');
+    const allowed = lint(okRoot);
+    assert.equal(allowed.status, 0, allowed.stderr);
+
+    const badTagRoot = mkdtempSync(join(tmpdir(), 'pipeline-f6-'));
+    context.after(() => rmSync(badTagRoot, { recursive: true, force: true }));
+    writeYaml(badTagRoot, relPath, 'spec:\n  containers:\n    - image: ghcr.io/rhanka/sentropic-api:latest\n');
+    const rejected = lint(badTagRoot);
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.match(rejected.stderr.trim(), new RegExp(`^${relPath.replaceAll('.', '\\.')}: .*\\[image-digest\\]$`));
+  }
+
+  const okRemote = mkdtempSync(join(tmpdir(), 'pipeline-f6-'));
+  context.after(() => rmSync(okRemote, { recursive: true, force: true }));
+  writeYaml(
+    okRemote,
+    remoteTemplate,
+    'spec:\n  containers:\n    - image: ghcr.io/rhanka/sentropic-api:unset\n      env:\n        - { name: SCW_TEM_SECRET_KEY, value: "unused-by-remote-job" }\n',
+  );
+  assert.equal(lint(okRemote).status, 0);
+
+  const badRemoteImage = mkdtempSync(join(tmpdir(), 'pipeline-f6-'));
+  context.after(() => rmSync(badRemoteImage, { recursive: true, force: true }));
+  writeYaml(badRemoteImage, remoteTemplate, 'spec:\n  containers:\n    - image: ghcr.io/rhanka/sentropic-api:main\n');
+  assert.match(lint(badRemoteImage).stderr.trim(), /\[image-digest\]$/);
+
+  const badRemoteSecret = mkdtempSync(join(tmpdir(), 'pipeline-f6-'));
+  context.after(() => rmSync(badRemoteSecret, { recursive: true, force: true }));
+  writeYaml(
+    badRemoteSecret,
+    remoteTemplate,
+    'spec:\n  containers:\n    - env:\n        - { name: SCW_TEM_SECRET_KEY, value: "real-secret" }\n',
+  );
+  assert.match(lint(badRemoteSecret).stderr.trim(), /\[raw-secret\]$/);
+
+  const wrongPath = mkdtempSync(join(tmpdir(), 'pipeline-f6-'));
+  context.after(() => rmSync(wrongPath, { recursive: true, force: true }));
+  writeYaml(wrongPath, 'apps/other/job.yaml', 'spec:\n  containers:\n    - image: ghcr.io/rhanka/sentropic-api:main\n');
+  assert.match(lint(wrongPath).stderr.trim(), /^apps\/other\/job\.yaml: .*\[image-digest\]$/);
+});
+
 test('runs both files in a whitespace-separated SCOPE and propagates a failure in the second file', (context) => {
   const root = mkdtempSync(join(tmpdir(), 'pipeline-'));
   context.after(() => rmSync(root, { recursive: true, force: true }));
