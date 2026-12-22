@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { tiers } from './fixtures/manifests/v0-contract.ts';
+import { tiers, uuid } from './fixtures/manifests/v0-contract.ts';
 
 const { parseAllDocuments } = createRequire(join(homedir(), 'repo-lint/package.json'))('yaml');
 const renderDir = process.env.PAGES_RENDERED_MANIFESTS;
+const deploy = new URL('../deploy/', import.meta.url);
 const skip = !renderDir && 'Run the dedicated Pages manifest target to supply Kustomize output';
 
 // Rendered YAML, compared as a whole.
@@ -20,6 +21,7 @@ function parse(yaml: string): Doc[] {
   });
 }
 const render = (name: string) => parse(readFileSync(join(renderDir as string, name + '.yaml'), 'utf8'));
+const routes = (tier: string) => parse(readFileSync(new URL(`k8s/routes/remote-${tier}/routes.yaml`, deploy), 'utf8'));
 
 function only(docs: Doc[], kind: string, name?: string): Doc {
   const found = docs.filter((doc) => doc.kind === kind && (!name || doc.metadata.name === name));
@@ -131,4 +133,48 @@ for (const { tier, live, namespace } of homes) {
       assert.deepEqual(render(`remote-${tier}${program}`), render(`remote-${tier}${program}-on`));
     }
   });
+
+  test(`${tier} routes are the text sent to the platform`, { skip }, () => {
+    const docs = routes(tier);
+    assert.deepEqual(docs.map(({ kind, metadata }) => [kind, metadata]), [
+      ['Middleware', { name: 'pages-content-permissions', namespace }],
+      ['IngressRoute', { name: 'pages-site', namespace }],
+      ['IngressRoute', { name: 'pages-content', namespace }],
+    ]);
+    const today = render(tier);
+    assert.deepEqual(docs[0].spec, only(today, 'Middleware').spec);
+    const service = [{ name: 'pages', port: 8081, passHostHeader: true }];
+    assert.deepEqual(docs[1].spec, {
+      entryPoints: ['websecure'], tls: { secretName: 'pages-site-tls' },
+      routes: [{ kind: 'Rule', match: `Host(\`${live.site}\`)`, priority: 1000, services: service }],
+    });
+    const match = only(today, 'IngressRoute').spec.routes[0].match;
+    assert.ok(new RegExp(/`(.+)`/.exec(match)![1]).test(`${uuid}.${live.raw}`));
+    assert.deepEqual(docs[2].spec, {
+      entryPoints: ['websecure'], tls: { secretName: 'pages-content-tls' },
+      routes: [{ kind: 'Rule', match, priority: 1000, middlewares: [{ name: 'pages-content-permissions' }], services: service }],
+    });
+  });
 }
+
+test('the new files hold no Secret and no credential', () => {
+  const files = readdirSync(new URL('k8s/', deploy), { recursive: true, encoding: 'utf8' })
+    .filter((path) => path.includes('remote-') && path.endsWith('.yaml'));
+  assert.equal(files.length, 12);
+  for (const path of files) {
+    const text = readFileSync(new URL('k8s/' + path, deploy), 'utf8');
+    assert.doesNotMatch(text, /kind:\s*Secret\b|stringData|secretGenerator|postgres(?:ql)?:\/\/|(?:PASSWORD|_KEY|_SECRET)["']?\s*[:=]/, path);
+  }
+});
+
+test('the runbook stops production first, prints no secret and names existing files', () => {
+  const runbook = readFileSync(new URL('MOVE.md', deploy), 'utf8');
+  const stop = runbook.indexOf('## STOP: production is not approved');
+  assert.ok(stop > 0 && stop < runbook.indexOf('```bash'));
+  const commands = [...runbook.matchAll(/```bash\n(.*?)```/gs)].map(([, block]) => block).join('\n');
+  assert.doesNotMatch(commands, /rollout undo|get secret[^\n]*-o (?:yaml|json\b|jsonpath)|base64|describe secret|printenv/);
+  assert.doesNotMatch(commands, /overlays\/(?:preprod|prod)\b/);
+  for (const [, path] of commands.matchAll(/\$APPS\/apps\/pages\/deploy\/([\w./$-]+)/g)) {
+    for (const { tier } of homes) assert.ok(existsSync(new URL(path.replace('$TIER', tier), deploy)), path);
+  }
+});
