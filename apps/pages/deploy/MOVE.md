@@ -219,3 +219,118 @@ Expected: `condition met`; a dump with at least as many tables in its manifest a
 Then `kubectl -n "$NEW_NS" delete job pages-home-backup`, to free its pod.
 Otherwise: report. Pages stays open, and the old database is still a full copy as of 1a.
 
+## Line W. Way back for 12 hours, keeping what was published
+
+Decide without waiting for an answer if Pages is unavailable for 10 minutes, if content or comments are missing,
+or if a page can be read by someone who should not read it. Pages is read-only for about as long as in step 1.
+This works the same way after step 2.
+
+**W1** (stp-apps) Freeze the new Pages, then copy back into the empty database `pages_return`.
+
+```bash
+date; set_mode "$NEW_NS" pages readonly; public_mode
+run_copy return
+```
+
+Expected: `readonly`, `503`, then `RESULT: Complete` with zero difference.
+Otherwise: if the new pod does not start, run `kubectl -n "$NEW_NS" scale deployment/pages --replicas=0`, then the copy.
+If the copy fails, Pages is still in place: `set_mode "$NEW_NS" pages on`, and call the conductor.
+**Do not reopen the old Pages on its old database**: it stopped at 1a, and what was published since would disappear.
+Only the owner may decide that.
+
+**W2** (stp-apps) Point the old Pages to the copy, still read-only, and check it before opening it.
+
+```bash
+kubectl -n "$OLD_NS" set env "deployment/$OLD" --from=secret/pages-return-db
+kubectl -n "$OLD_NS" rollout status "deployment/$OLD" --timeout=180s
+check_home "$OLD_NS" "$OLD" readonly pages_return
+echo "$signed_out" | new_sql | old_sql pages_return
+open_old && check_home "$OLD_NS" "$OLD" on pages_return
+```
+
+Expected: `successfully rolled out`; every check `yes`; `UPDATE` lines or nothing; `on`; every check `yes`.
+Otherwise: if a check says `no` before the last command, do not run it. Correct Secret `pages-return-db` and repeat W2.
+
+**W3** (k8s) Remove the two new routes. The old ones never left.
+
+```bash
+kubectl -n "$NEW_NS" delete ingressroute pages-site pages-content
+```
+
+Expected: two `deleted`. Then stp-apps: `public_mode` says `401` (the old Pages is the only open one).
+Otherwise: if it still says `503`, `kubectl -n "$NEW_NS" get ingressroute` must list neither route.
+
+**W4** (stp-apps) `stop_pages`. Keep the new database as it is, for the analysis.
+Point 3 of the acceptance list, published before W1, must be there with its comments.
+
+**After a return in production, do not run step 1 again.** The current data is in `pages_return`, and the copy
+Job only reads `$OLD_DB`. The conductor prepares the next attempt.
+
+**Preprod rehearsal only: switch again.** What was published after the first 1a is not copied again: that is the
+test page. Freeze with 1a, then:
+
+```bash
+drop_copy                                        # after W4; then lines 1b to 1e, and last:
+kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=0
+echo 'DROP DATABASE pages_return' | old_sql postgres
+echo "CREATE DATABASE pages_return OWNER $OLD_ROLE" | old_sql postgres
+```
+
+Expected: the results of 1b to 1e, then `scaled`, `DROP DATABASE`, `CREATE DATABASE`: a return is possible again.
+From here, W2 starts with `kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=1`.
+
+## Line 2: the joint program (stp-apps)
+
+Preprod on Tuesday, production on Wednesday at 10:00, only if step 1 stayed healthy. Pages is cut for less than a minute.
+
+```bash
+IMAGE_JOINT=sha256:...                           # paste the digest returned by the image build
+start_pages "remote-$TIER-joint" on "$IMAGE_JOINT"
+kubectl -n "$NEW_NS" exec deployment/pages -c pages -- node -e \
+  'fetch("http://127.0.0.1:9091/functions").then((r) => r.text()).then(console.log)'
+check_home "$NEW_NS" pages on remote; public_mode
+```
+
+Expected: the digest of `IMAGE_JOINT`; `successfully rolled out`; Pages `serving`, no restart, Remote absent;
+every check `yes`; `401`. Then the acceptance list. A pod that is ready is not proof: read `/functions`.
+Otherwise (about one minute, nothing is lost: same database, same files, same routes):
+
+```bash
+start_pages "remote-$TIER" on "$IMAGE_PAGES" && check_home "$NEW_NS" pages on remote; public_mode
+```
+
+**In production, Remote stays closed**: `curl -sS -o /dev/null -w '%{http_code}\n' https://remote.sent-tech.ca/` says `404`.
+
+## Line 3: both functions in one pod
+
+Preprod only. Its manifests are not in this repository: they come with Remote's joint overlays, in sentropic.
+
+## Line C: close, after the 12 hours of step 2
+
+Not if the old Pages is the one in use. First, `kubectl -n "$NEW_NS" get ingressroute pages-site pages-content` lists both.
+
+```bash
+# stp-apps
+kubectl -n "$OLD_NS" delete "deployment/$OLD" "service/$OLD" networkpolicy/pages-egress networkpolicy/pages-traefik-ingress
+echo 'DROP DATABASE pages_return' | old_sql postgres
+{ echo '\set remove yes'; cat "$SENTROPIC/packages/remote/deploy/k8s/copy/source-reader.sql"; } | old_sql "$OLD_DB"
+kubectl -n "$NEW_NS" delete job/pages-data-copy secret/pages-copy-source secret/pages-copy-return --ignore-not-found
+kubectl -n "$OLD_NS" delete secret/pages-return-db
+# k8s
+kubectl -n "$OLD_NS" delete networkpolicy allow-pages-data-copy-to-postgres
+kubectl -n "$OLD_NS" delete "ingress/$OLD" ingressroute/pages-content middleware/pages-content-permissions
+```
+
+Expected: each object `deleted`, `DROP DATABASE`, `source reader: removed`; then `public_mode` still says `401`.
+Otherwise: a "not found" is fine; anything else is reported, and nothing is at risk.
+**Keep the old database `$OLD_DB`** until the owner decides to delete it.
+
+## What differs from today's pod
+
+A closed list; `tests/remote-home-manifests.test.ts` refuses anything else, in both modes and both tiers.
+
+- Namespace, database address (Secret `pages-db`), network rules, port name `pages`, `enableServiceLinks: false`.
+- Old-format Secrets `pages-s3-writer` and `pages-s3-reader` left out: mode `on` never reads them.
+- Secret `pages-comments` is required: without its key the program turns comments off without an error.
+- Production only: the Deployment is named and labelled `pages`, not `pages-static`, because the network rules of the new namespace admit `pages`.
+- Line 2 only: image, `JOINT_FUNCTIONS=pages`, port 8081, health on 9091, 500m and 700Mi.
