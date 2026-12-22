@@ -437,15 +437,14 @@ test('an archive made with this machine tar and the release workflow options is 
 });
 
 test('--resolve read-back: real CLI flag, lookup honours Node all:true', async (t) => {
-  const ssl = spawnSync('openssl', ['version'], { encoding: 'utf8' });
-  if (ssl.status !== 0) return t.skip('openssl not available');
-  const { fx, cosignBin, digest, dir } = await setup(t, goodFiles());
-  const keyPath = join(dir, 'key.pem'), certPath = join(dir, 'cert.pem');
-  const gen = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyPath,
-    '-out', certPath, '-days', '1', '-subj', '/CN=games.sent-tech.ca',
-    '-addext', 'subjectAltName=DNS:games.sent-tech.ca'], { encoding: 'utf8' });
-  assert.equal(gen.status, 0, gen.stderr);
-  const tlsServer = createHttpsServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, (req, res) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  // Disposable self-signed fixture (tls-test.*.txt hold PEM text for
+  // games.sent-tech.ca; .txt so the *.pem gitignore does not swallow it):
+  // the CI node image is Alpine and may have no openssl binary.
+  const tlsServer = createHttpsServer({
+    key: readFileSync(join(here, 'tls-test.key.txt')),
+    cert: readFileSync(join(here, 'tls-test.cert.txt')),
+  }, (req, res) => {
     const obj = fx.objects.get(`stp-games/live${decodeURIComponent(new URL(req.url, 'http://x').pathname)}`);
     if (!obj) { res.writeHead(404); return res.end('nf'); }
     res.writeHead(200); res.end(obj.body);
