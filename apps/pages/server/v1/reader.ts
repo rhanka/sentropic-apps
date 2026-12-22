@@ -15,7 +15,7 @@ import type { ReaderActivation, ReaderGate } from '../../core/src/ports/pages.ts
 import type { SiteActor, SiteSession } from '../ports.ts';
 import { noncePattern } from '../reader-grant.ts';
 import { pageIdPattern } from '../../shell/svelte/host.ts';
-import { publishedIcon } from '../favicon.ts';
+import { createIconCache, publishedIcon } from '../favicon.ts';
 import { GRANT_COOKIE_NAME } from '@sentropic/artifacts/content/headers';
 import { approvedImportQuery, type ImportApproval } from './cutover.ts';
 import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing.ts';
@@ -179,6 +179,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
     deleteBlob: denyBlobWrite,
     listKeys: denyBlobWrite,
   } });
+  const iconCache = createIconCache();
 
   return {
     resolve, select, evaluateGate, issue, redeem, grantAge: CONTENT_GRANT_TTL_SECONDS,
@@ -259,15 +260,28 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       const subjectId = principalOf(actor);
       const page = await select(selector, subjectId);
       if (!page || !(await evaluateGate(page.artifactId, subjectId)).allowed) return;
-      const cookie = `${GRANT_COOKIE_NAME}=${grants.issue({ subjectId, artifactId: page.artifactId, releaseId: page.releaseId })}`;
-      const icon = await publishedIcon({
-        async getFile(_id, _releaseId, path) {
+      // The cache is consulted only after select() and the consent gate, and
+      // the gate runs again before the icon is returned: a hit can never
+      // serve a caller who lost access. Immutable releases key the cache.
+      const icon = await iconCache.resolve(`${page.artifactId}\0${page.releaseId}`, async () => {
+        const cookie = `${GRANT_COOKIE_NAME}=${grants.issue({ subjectId, artifactId: page.artifactId, releaseId: page.releaseId })}`;
+        // A range request goes through the same handler, grant, live ACL and
+        // manifest checks as a whole-file read. The slice itself carries no
+        // whole-file digest check (impossible without reading the file); the
+        // handler rejects slices whose length disagrees with the manifest.
+        const viaRaw = async (path: string, range?: string) => {
           const result = await raw.handle({ method: 'GET', host: new URL(page.targetOrigin).host,
-            path: '/' + path.split('/').map(encodeURIComponent).join('/'), cookie });
-          return result.status === 200 && result.bytes
+            path: '/' + path.split('/').map(encodeURIComponent).join('/'), cookie,
+            ...(range === undefined ? {} : { range }) });
+          return (result.status === 200 || result.status === 206) && result.bytes
             ? { bytes: result.bytes, contentType: result.headers['content-type'] } : null;
-        },
-      }, { id: page.artifactId, releaseId: page.releaseId }, page.targetOrigin);
+        };
+        return publishedIcon({
+          getFile: (_id, _releaseId, path) => viaRaw(path),
+          getFileRange: (_id, _releaseId, path, start, endInclusive) =>
+            viaRaw(path, `bytes=${start}-${endInclusive}`),
+        }, { id: page.artifactId, releaseId: page.releaseId }, page.targetOrigin);
+      });
       if ((await evaluateGate(page.artifactId, subjectId)).allowed) return icon;
     },
     async raw(selector: string, request: Parameters<typeof raw.handle>[0], token: string) {
