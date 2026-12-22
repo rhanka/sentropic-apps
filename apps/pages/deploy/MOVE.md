@@ -307,13 +307,19 @@ Not provable from here: the server's own write-ahead log may keep traces until P
 
 ## Step 1: Pages moves, with today's program
 
+**In production, the second gate is here.** Without the owner's GO for the switch, this line is the end. With it:
+`SWITCH_GO='<date and hour>'` and `BACKUP='<0.5>'`, then `switch_go && echo open` must print `open`.
+
 **1a. Freeze** (stp-apps). Pages is cut for some seconds, then read-only. In preprod this is 07:30, in production 18:30.
 
 ```bash
-date; set_mode "$OLD_NS" "$OLD" readonly; public_mode
+date; set_mode "$OLD_NS" "$OLD" readonly && watch_mode
 ```
 
-Expected: `readonly`; `{"code":"pages_read_only"} 503`. Pages can still be read, after a new sign-in.
+Expected: `readonly`; `{"code":"pages_read_only"} 503`, at the latest on the last lines.
+From here no publication, comment, share or deletion is accepted, so none can be lost. Reading works after a new
+sign-in. **Sign-ins and page activations still write in the old database**: those made from now on are not moved, and
+the visitor repeats them after the switch.
 Otherwise: `open_old`, check `public_mode` says 401, then report. Nothing is lost.
 
 **1b. Copy** (stp-apps).
@@ -322,9 +328,17 @@ Otherwise: `open_old`, check `public_mode` says 401, then report. Nothing is los
 date; run_copy forward; date
 ```
 
-Expected: `result: EQUAL` with the number of tables, rows and sequences, `copy kept`, then `RESULT: Complete`.
-Otherwise (way back, nothing is lost): `open_old`, then report with the log.
-The Job removes its own copy ("the target keeps nothing of this run"). Only if it says `THE COPY MAY REMAIN`: `drop_copy`.
+Expected: `result: EQUAL` with the number of tables, rows and sequences, `copy kept`, then `RESULT: Complete`. In production,
+58 tables or more: the backup of 21/12 had 58.
+If it takes much longer than in 0b or in the rehearsal, look from a second terminal before deciding:
+
+```bash
+kubectl -n "$NEW_NS" get pod -l app.kubernetes.io/name=pages-data-copy
+kubectl -n "$NEW_NS" describe pod -l app.kubernetes.io/name=pages-data-copy | sed -n '/^Events/,$p'
+```
+
+A Secret or a service account that is missing shows there, and will not repair itself: go back.
+Otherwise (way back, nothing is lost): Ctrl-C if it still runs, `open_old`, then `drop_copy`: `copy removed: yes`.
 
 **1c. New pod, without any route** (stp-apps).
 
@@ -333,39 +347,53 @@ start_pages "remote-$TIER" on "$IMAGE_PAGES" && check_home "$NEW_NS" pages on re
 ```
 
 Expected: the digest of `IMAGE_PAGES` and `"on"`; `successfully rolled out`; every check `yes`.
-Otherwise (way back, nothing is lost): `stop_pages`, then `open_old`, then `drop_copy`.
+Otherwise (way back, nothing is lost): `stop_pages; open_old`, then `drop_copy`: `copy removed: yes`.
 
 **1d. Route switch.** First, stp-apps repeats the sign-outs made during the freeze, and warns k8s:
 
 ```bash
-echo "$signed_out" | old_sql "$OLD_DB" | new_sql
+signouts_to_new
 ```
 
 Expected: only `UPDATE 0` or `UPDATE 1` lines, or nothing. Otherwise: run it again once, then go back as 1c.
 
-Then **k8s**, at the signal of stp-apps, in a checkout of sentropic-apps:
+Then **k8s**, at the signal of stp-apps. This block needs nothing from the settings above:
 
 ```bash
-kubectl apply -f "$APPS/apps/pages/deploy/k8s/routes/remote-$TIER/routes.yaml"
+APPS=~/src/sentropic-apps            # checkout of sentropic-apps, at the merged commit
+TIER=preprod                         # or: prod
+SWITCH_GO=''                         # prod only: date and hour of the owner's GO, given by the conductor
+if [ "$TIER" = prod ] && [ -z "$SWITCH_GO" ]; then echo 'STOP: no GO for the production switch'
+else kubectl apply -f "$APPS/apps/pages/deploy/k8s/routes/remote-$TIER/routes.yaml"; fi
 ```
 
 Expected: one Middleware and two IngressRoutes `created`. Then stp-apps:
 
 ```bash
-for _ in $(seq 6); do public_mode; sleep 5; done
+watch_mode; signouts_to_new
 curl -sS -m 10 -o /dev/null -w '%{http_code}\n' "http://$SITE/"
 curl -sS -m 10 -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' "https://$SITE/"
+curl -sS -m 10 -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' "https://00000000-0000-4000-8000-000000000000.$SITE/_reader/nonce"
 ```
 
-Expected: `401` within 30 seconds, and it stays: the new Pages answers. Then `301` or `308`; then `200 0`.
+Expected: `401` within 30 seconds, and it stays: the new Pages answers. Only `UPDATE` lines, or nothing: a sign-out made
+at the last second is repeated too. Then `301` or `308`; `200 0`; `200 0`.
+Then, before the acceptance list, **the content address**: in a browser that was signed in before 1a, open a page that was
+published before 1a. Its content appears without a new sign-in. If a sign-in is asked, the frozen Pages still answers.
 Then go through the nine points of the acceptance list. **Comments are part of it.**
 
-Otherwise, **if `401` was never seen** (nobody reached the new Pages, nothing is lost), in this order:
+Otherwise, **if `401` was never seen** (nobody reached the new Pages, nothing is lost), k8s first:
 
 ```bash
-kubectl -n "$NEW_NS" delete ingressroute pages-site pages-content     # k8s
-stop_pages && open_old; public_mode               # stp-apps; expected: 401
-drop_copy                                                             # stp-apps, once Pages is open again
+TIER=preprod                         # or: prod
+kubectl -n "sentropic-apps-remote-$TIER" delete ingressroute pages-site pages-content
+```
+
+Then stp-apps. Expected: `401`, then `copy removed: yes`.
+
+```bash
+stop_pages; open_old; public_mode
+drop_copy
 ```
 
 **If `401` was seen**, somebody may have published: use line W.
