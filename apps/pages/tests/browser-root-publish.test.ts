@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ensureBrowserRootAt, filterPackageUrls, publishBrowserRootAt } from './fixtures/static-page/browser.ts';
+import { ensureBrowserRootAt, filterPackageUrls, publishBrowserRootAt, touchStagingDir } from './fixtures/static-page/browser.ts';
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
@@ -275,6 +275,46 @@ test('expired staging dirs are swept even when their PID is alive', async (t) =>
     });
 
     assert.deepEqual((await readdir(cacheDir)).sort(), ['root-v1', `staging-${livePid}-new001`]);
+  });
+});
+
+test('a live staging dir refreshed by touchStagingDir survives while dead and stale recycled-PID dirs are swept', async (t) => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'pages-browser-touch-'));
+  t.after(() => rm(cacheDir, { recursive: true, force: true }));
+
+  const deadPid = await getDeadPid();
+  await withLiveChild(async (livePid) => {
+    assert.equal(process.kill(livePid, 0), true, 'child PID must be alive during sweep');
+    const oldTime = new Date(Date.now() - 31 * 60 * 1000);
+
+    // Created long ago, but refreshed by activity -> must NOT be swept.
+    const touchedLiveDir = join(cacheDir, `staging-${livePid}-touched`);
+    await mkdir(touchedLiveDir, { recursive: true });
+    await writeFile(join(touchedLiveDir, 'active'), 'downloading\n');
+    await utimes(touchedLiveDir, oldTime, oldTime);
+    await touchStagingDir(touchedLiveDir);
+
+    // Created long ago with a live (recycled) PID and never refreshed -> MUST be swept.
+    const staleRecycledDir = join(cacheDir, `staging-${livePid}-stale00`);
+    await mkdir(staleRecycledDir, { recursive: true });
+    await writeFile(join(staleRecycledDir, 'leftover'), 'recycled-pid\n');
+    await utimes(staleRecycledDir, oldTime, oldTime);
+
+    // Stale dir with a dead PID (even if freshly touched) -> MUST be swept.
+    const deadDir = join(cacheDir, `staging-${deadPid}-dead000`);
+    await mkdir(deadDir, { recursive: true });
+    await writeFile(join(deadDir, 'leftover'), 'dead-pid\n');
+    await utimes(deadDir, oldTime, oldTime);
+    await touchStagingDir(deadDir);
+
+    await ensureBrowserRootAt({
+      cacheDir,
+      extract: async (_staging, stagedRoot) => {
+        await writeFile(join(stagedRoot, 'owner'), 'ok\n');
+      },
+    });
+
+    assert.deepEqual((await readdir(cacheDir)).sort(), ['root-v1', `staging-${livePid}-touched`]);
   });
 });
 
