@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { crc32 } from 'node:zlib';
 import type { Page } from 'playwright-core';
@@ -170,7 +172,7 @@ function archive(files: { path: string; bytes: Buffer }[]) {
 
 test('a page of 120 files opened by two readers at once gets every file through PostgreSQL and S3',
   { skip: !databaseUrl && 'Run test-pages-db', timeout: 240_000 }, async (t) => {
-    const { call, sign } = await startReaderStack(t, 'pages_reader_many');
+    const { call, db, sign } = await startReaderStack(t, 'pages_reader_many');
     const owner = await sign('owner');
     const viewer = await sign('viewer');
     const files = [{ path: 'index.html', bytes: Buffer.from(pageHtml) }, ...Array.from({ length: 119 }, (_, i) =>
@@ -193,4 +195,18 @@ test('a page of 120 files opened by two readers at once gets every file through 
     const counted = Object.fromEntries([...new Set(statuses)].map((status) => [status, statuses.filter((other) => other === status).length]));
     t.diagnostic(`240 files: ${JSON.stringify(counted)}`);
     assert.deepEqual(counted, { 200: 240 });
+
+    // The count to run on a real database before the first deployment.
+    const count = async () => (await db.query(readFileSync(new URL('../deploy/unservable-releases.sql', import.meta.url), 'utf8'))).rows;
+    assert.deepEqual(await count(), [{ releases: 1, without_size: 0, without_date: 0, pinned: 0 }]);
+    const file = { path: 'index.html', digest: '0'.repeat(64) };
+    for (const [manifest, createdAt] of [
+      [{ files: [file, { ...file, size: 1 }] }, '2026-01-01T00:00:00Z'],
+      [{ files: [{ ...file, size: 1 }] }, 'infinity'],
+      [{ publicationMode: 'pinned', files: [{ ...file, size: 1 }] }, '2026-01-01T00:00:00Z'],
+    ] as const) {
+      await db.query(`INSERT INTO artifacts.releases (id, artifact_id, manifest_digest, manifest, created_at)
+        VALUES ($1, $2, 'test', $3, $4)`, [randomUUID(), artifactId, JSON.stringify(manifest), createdAt]);
+    }
+    assert.deepEqual(await count(), [{ releases: 4, without_size: 1, without_date: 1, pinned: 1 }]);
   });
