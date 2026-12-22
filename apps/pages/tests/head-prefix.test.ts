@@ -4,6 +4,7 @@ import { defaultTreeAdapter, parse, type DefaultTreeAdapterTypes } from 'parse5'
 import { publishedIcon } from '../server/favicon.ts';
 import { MAX_PREFIX, parseHeadPrefix } from '../server/head-prefix.ts';
 import { readerAgentInsertion } from '../server/router.ts';
+import { insertedBody } from '../server/stream.ts';
 const tag = '<script defer src="/_reader/agent.js"></script>';
 function injectReaderAgent(bytes: Buffer) {
   const { offset, bytes: unit } = readerAgentInsertion(bytes);
@@ -25,6 +26,8 @@ function injectOld(bytes: Buffer) {
   const unit = Buffer.from(tag, utf16 ? 'utf16le' : 'ascii'); if (utf16 === 'utf-16be') unit.swap16();
   return Buffer.concat([bytes.subarray(0, offset), unit, bytes.subarray(offset)]);
 }
+const policy = '<meta http-equiv="Content-Security-Policy" content="script-src \'nonce-own\'">';
+// Unchanged expectations: a head known within the first 64 KiB gives the position of the full parse.
 // Edge corpus: fake </head>/<body> in scripts, styles, titles, comments, attributes; implicit heads; templates.
 const corpus = [
   '<!doctype html><head><title>t</title></head><body>x</body>', '<head><script>const t="</head>";</script></head><p>x', '<head><!-- </head> --></head><p>x',
@@ -48,6 +51,17 @@ const corpus = [
   "<head data-x=a'b><title>t</title></head><p>x", '<head><meta content=a"></head>"><title>t</title></head><p>x', '<head><template><svg><foreignObject><p>x</p></foreignObject></svg></template></head><p>y',
   '<head><template><math><annotation-xml encoding="text/html"><p></head></p></annotation-xml></math></template></head><p>y', '<head><template><svg><script>a</head></script></svg></template></head><p>y',
   '<head><title>t</title><body><p>x</p>' + 'z'.repeat(70_000),
+  `<head>${policy}<title>t</title></head><p>x`, `<head>${policy}<p>x`, `<head>${policy}<body>${'z'.repeat(70_000)}`, `<head>${policy}<p>${'z'.repeat(70_000)}`,
+];
+// 64 KiB fallback expectations: the head goes on beyond the window, so the full parse is not followed.
+// Each page is given as what precedes the tag and what follows it.
+const long = `<script>/*${'x'.repeat(70_000)}*/</script>`;
+const fallback = [
+  ['<head>', `<!--${'x'.repeat(70_000)}--></head><p>y`], ['<!doctype html><html lang="fr"><head data-x="a">', `<title>t</title>${long}</head><p>y`],
+  [`<head><title>t</title>${policy}`, `${long}</head><p>y`],
+  [`<head>${policy}<title>t</title><META CONTENT="img-src *" HTTP-EQUIV=" content-security-policy ">`, `<style>a{}</style>${long}</head><p>y`],
+  ['<head>', `<meta http-equiv="refresh" content="9">${long}${policy}</head><p>y`],
+  ['<!doctype html>', `<title>t</title>${long}<p>y`], ['', `<!--${'x'.repeat(70_000)}--><head></head><p>y`],
 ];
 const encoded = (s: string, e: 'utf-8' | 'utf-16le' | 'utf-16be') => {
   const body = Buffer.from(s, e === 'utf-8' ? 'utf8' : 'utf16le'); if (e === 'utf-16be') body.swap16();
@@ -59,6 +73,40 @@ test('injection bytes match the full-parse result on every corpus case and encod
   for (const source of corpus) assert.deepEqual(injectReaderAgent(Buffer.from(source, 'latin1')), injectOld(Buffer.from(source, 'latin1')), source);
   for (const e of ['utf-8', 'utf-16le', 'utf-16be'] as const) {
     for (const source of [corpus[0], corpus[1], corpus[6], corpus[12]]) assert.deepEqual(injectReaderAgent(encoded(source, e)), injectOld(encoded(source, e)), `${e} ${source}`);
+  }
+});
+
+test('a head that goes on beyond the window gets the tag at its start, or after the last CSP meta of the author', () => {
+  for (const [before, after] of fallback) {
+    for (const e of ['latin1', 'utf-8', 'utf-16le', 'utf-16be'] as const) {
+      const bytes = e === 'latin1' ? Buffer.from(before + after, e) : encoded(before + after, e);
+      const { offset } = readerAgentInsertion(bytes);
+      assert.equal(offset, e === 'latin1' ? before.length : encoded(before, e).length, `${e} ${before}`);
+    }
+  }
+});
+
+test('a page received in any chunks gets the bytes of the page read whole', async () => {
+  const cut = async (bytes: Buffer, size: number) => {
+    const out: Uint8Array[] = [];
+    const source = (async function* () { for (let at = 0; at < bytes.length; at += size) yield bytes.subarray(at, at + size); })();
+    for await (const chunk of insertedBody(source, readerAgentInsertion)) out.push(chunk);
+    return Buffer.concat(out);
+  };
+  const sources = [...corpus.filter((source) => source.length < 1000), 'x', fallback[2].join('')];
+  for (const source of sources) {
+    for (const bytes of [Buffer.from(source, 'latin1'), encoded(source, 'utf-8'), encoded(source, 'utf-16le'), encoded(source, 'utf-16be')]) {
+      const expected = injectReaderAgent(bytes);
+      // One byte, seven bytes, and a chunk that ends where the tag goes.
+      for (const size of [1, 7, Math.max(1, readerAgentInsertion(bytes).offset)]) assert.deepEqual(await cut(bytes, size), expected, source.slice(0, 80));
+    }
+  }
+  // A character cut by the end of the window, at each of its bytes.
+  for (const e of ['utf-8', 'utf-16le', 'utf-16be'] as const) {
+    for (let shift = 0; shift < 4; shift++) {
+      const bytes = encoded(`<head><title>${'x'.repeat(shift)}</title></head>${'\u{1f600}'.repeat(20_000)}`, e);
+      assert.deepEqual(await cut(bytes, 64 * 1024), injectOld(bytes), `${e} ${shift}`);
+    }
   }
 });
 
