@@ -520,28 +520,47 @@ Preprod only. Its manifests are not in this repository: they come with Remote's 
 
 ## Line C: close, after the 12 hours of step 2
 
-Not if the old Pages is the one in use. First, `kubectl -n "$NEW_NS" get ingressroute pages-site pages-content` lists both.
+First, the last proof that the new Pages is the one in use:
 
 ```bash
-# stp-apps
-kubectl -n "$OLD_NS" delete "deployment/$OLD" "service/$OLD" networkpolicy/pages-egress networkpolicy/pages-traefik-ingress
-echo 'DROP DATABASE pages_return' | old_sql postgres
+new_in_use && check_home "$NEW_NS" pages on remote && public_mode
+```
+
+Expected: every check `yes`, then `401`. **Otherwise: stop, delete nothing**, and report.
+
+Then stp-apps:
+
+```bash
+new_in_use && kubectl -n "$OLD_NS" delete "deployment/$OLD" "service/$OLD" networkpolicy/pages-egress networkpolicy/pages-traefik-ingress &&
+  echo 'DROP DATABASE pages_return' | old_sql postgres
 { echo '\set remove yes'; cat "$SENTROPIC/packages/remote/deploy/k8s/copy/source-reader.sql"; } | old_sql "$OLD_DB"
-kubectl -n "$NEW_NS" delete job/pages-data-copy secret/pages-copy-source secret/pages-copy-return --ignore-not-found
+drop_job; kubectl delete -k "$copy/forward" --ignore-not-found
+kubectl -n "$NEW_NS" delete secret/pages-copy-source secret/pages-copy-return --ignore-not-found
 kubectl -n "$OLD_NS" delete secret/pages-return-db
-# k8s
+```
+
+Then k8s:
+
+```bash
+TIER=preprod                         # or: prod
+case $TIER in preprod) OLD_NS=sentropic-preprod OLD=pages;; prod) OLD_NS=sentropic OLD=pages-static;; esac
 kubectl -n "$OLD_NS" delete networkpolicy allow-pages-data-copy-to-postgres
 kubectl -n "$OLD_NS" delete "ingress/$OLD" ingressroute/pages-content middleware/pages-content-permissions
-# stp-apps, the proof
+```
+
+Then stp-apps, the proof:
+
+```bash
 echo "SELECT 'left ' || count(*) FROM (SELECT datname FROM pg_database WHERE datname = 'pages_return'
   UNION ALL SELECT rolname FROM pg_roles WHERE rolname = 'pages_copy_reader') AS found" | old_sql postgres
-count_left 'temporary Secrets' secret/pages-copy-source secret/pages-copy-return; count_left 'copy Jobs' job/pages-data-copy
+count_left 'temporary Secrets' secret/pages-copy-source secret/pages-copy-return
+count_left 'copy Jobs' job/pages-data-copy; count_left 'copy network rules' networkpolicy/pages-data-copy
 kubectl -n "$OLD_NS" get "deployment/$OLD" secret/pages-return-db networkpolicy/allow-pages-data-copy-to-postgres
 public_mode
 ```
 
 Expected: each object `deleted`, `DROP DATABASE`, `source reader: removed`; then `left 0`, `temporary Secrets 0`,
-`copy Jobs 0`, three `not found`, and `401`.
+`copy Jobs 0`, `copy network rules 0`, three `not found`, and `401`.
 Otherwise: a "not found" is fine; anything else is reported, and nothing is at risk.
 **Keep the old database `$OLD_DB`** until the owner decides to delete it.
 
