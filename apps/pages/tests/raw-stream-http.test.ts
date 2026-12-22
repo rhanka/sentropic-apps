@@ -135,3 +135,48 @@ test('a damaged file cuts the connection and leaves one line, without address or
   assert.equal(res.complete, false);
   assert.deepEqual(server.lines, ['Pages download cut: a stored file does not match its digest']);
 });
+
+test('the inactivity guard cuts a reader who takes nothing, closes S3 and logs nothing', async (t) => {
+  const f = rawFixture([html(32 * MiB)]);
+  const server = await listen(t, f, 300);
+  const res = await server.open();
+  await until(() => server.left() === 1 && f.counts.open === 0, 'S3 stays open for a reader who takes nothing');
+  assert.deepEqual(server.lines, []);
+  res.destroy();
+});
+
+test('with the production S3 connections, a slow reader gets the whole page', async (t) => {
+  const page = html(32 * MiB);
+  const s3 = await httpS3(t, [page], 300);
+  const server = await listen(t, rawFixture([page], { blobs: s3.blobs }), 1500);
+  const res = await server.open();
+  // Three times the requestTimeout of the client without reading S3.
+  await wait(900);
+  assert.equal(s3.counts.open, 1);
+  const hash = createHash('sha256');
+  let length = 0;
+  for await (const chunk of res) {
+    hash.update(chunk);
+    // One mebibyte each 60 ms: steady progress for longer than the guard.
+    if (Math.floor((length + chunk.length) / MiB) > Math.floor(length / MiB)) await wait(60);
+    length += chunk.length;
+  }
+  assert.deepEqual([res.complete, hash.digest('hex')], [true, tagged(page.bytes)]);
+  await until(() => s3.counts.open === 0, 'S3 stays open after a complete download');
+});
+
+test('with the production S3 connections, a silent S3 is cut and its connection freed', async (t) => {
+  const page = html(8 * MiB);
+  const s3 = await httpS3(t, [page], 300);
+  const server = await listen(t, rawFixture([page], { blobs: s3.blobs }), 300);
+  s3.hooks.stopAt = MiB;
+  const res = await server.open();
+  const closed = new Promise((resolve) => { res.once('close', resolve); });
+  res.resume();
+  await closed;
+  assert.equal(res.complete, false);
+  await until(() => s3.counts.open === 0, 'the connection of a silent S3 stays open');
+  assert.deepEqual(server.lines, ['Pages download cut: S3 sent nothing for too long']);
+  s3.hooks.silent = true;
+  assert.equal((await server.open()).statusCode, 503, 'S3 never answers');
+});
