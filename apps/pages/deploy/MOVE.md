@@ -29,11 +29,14 @@ SENTROPIC=~/src/sentropic            # checkout of sentropic, at the merge of th
 WORK=$(mktemp -d)
 TIER=preprod                         # or: prod
 OWNER_GO=''                          # prod only: date and hour of the owner's GO
+# Today's program with the upload fix #132. On 21/12 both old pods ran sha256:e360a791...: they keep it.
 IMAGE_PAGES=sha256:845cb586b10e9eca55031ad3c7cee00f88756a756bb44b576e5c614c9f8e2f7a
 IMAGE_JOINT=                         # line 2 only: the digest returned by the image build
 case $TIER in
-  preprod) OLD_NS=sentropic-preprod OLD=pages        SITE=preprod.pages.sent-tech.ca OLD_DB=pages_rehearsal OLD_ROLE=pages_rehearsal;;
-  prod)    OLD_NS=sentropic         OLD=pages-static SITE=pages.sent-tech.ca         OLD_DB=pages           OLD_ROLE=pages_app;;
+  preprod) OLD_NS=sentropic-preprod OLD=pages        SITE=preprod.pages.sent-tech.ca OLD_DB=pages_rehearsal OLD_ROLE=pages_rehearsal
+           OLD_OPEN=PAGES_ARTIFACTS-;;     # the ConfigMap gives the mode: opening removes the added variable
+  prod)    OLD_NS=sentropic         OLD=pages-static SITE=pages.sent-tech.ca         OLD_DB=pages           OLD_ROLE=pages_app
+           OLD_OPEN=PAGES_ARTIFACTS=on;;   # the Deployment sets the mode itself: opening writes its value again
 esac
 if [ "$TIER" = prod ] && [ -z "$OWNER_GO" ]; then
   TIER=no-owner-go OLD_NS=no-owner-go OLD=no-owner-go; echo 'STOP: production needs the GO of the owner'; fi
@@ -47,10 +50,16 @@ public_mode() { curl -sS -m 10 -X POST -d '' -H "Origin: https://$SITE" -H 'Sec-
 set_mode() { kubectl -n "$1" set env "deployment/$2" "PAGES_ARTIFACTS=$3" &&
   kubectl -n "$1" rollout status "deployment/$2" --timeout=180s &&
   kubectl -n "$1" exec "deployment/$2" -c pages -- node -p process.env.PAGES_ARTIFACTS; }
-# Exact undo of the freeze of the old Pages: removes the added variable, so the mode comes from its ConfigMap again (0.4).
-open_old() { kubectl -n "$OLD_NS" set env "deployment/$OLD" PAGES_ARTIFACTS- &&
+# Exact undo of the freeze of the old Pages: the Deployment is again as before 1a (checked in 0.4).
+open_old() { kubectl -n "$OLD_NS" set env "deployment/$OLD" "$OLD_OPEN" &&
   kubectl -n "$OLD_NS" rollout status "deployment/$OLD" --timeout=180s &&
   kubectl -n "$OLD_NS" exec "deployment/$OLD" -c pages -- node -p process.env.PAGES_ARTIFACTS; }
+# Compares the settings of the new ConfigMap, public in Git, with what the old pod really uses.
+same_settings() { local new; new=$(kubectl kustomize "$APPS/apps/pages/deploy/k8s/overlays/remote-$TIER" |
+    sed -n 's/^  \([A-Z][A-Z0-9_]*\): /\1=/p' | tr -d '"' | sort) && [ -n "$new" ] &&
+  diff <(echo "$new") <(kubectl -n "$OLD_NS" exec "deployment/$OLD" -c pages -- node -p \
+    'process.argv.slice(1).map((name) => name + "=" + process.env[name]).join("\n")' $(cut -d= -f1 <<< "$new") | sort) &&
+  echo 'settings: same'; }
 # Checks from inside a Pages pod: check_home <namespace> <deployment> <mode> <database>
 check_home() { kubectl -n "$1" exec -i "deployment/$2" -c pages -- node --input-type=module - "$3" "$4" \
   < "$APPS/apps/pages/deploy/check-home.mjs"; }
@@ -76,7 +85,7 @@ old_sql() { kubectl -n "$OLD_NS" exec -i postgres-0 -- psql -X -tA -U app -d "$1
 # Removes the copied data from the new database. Refuses while a pod or a route could use it.
 drop_copy() { local used; used=$(kubectl -n "$NEW_NS" get deployment/pages ingressroute/pages-site --ignore-not-found -o name) || return 1
   [ -z "$used" ] || { echo "STOP: still in place: $used"; return 1; }
-  echo 'DROP SCHEMA artifacts, artifact_host, pages_app, cluster_mesh, cluster_mesh_outbox CASCADE' | new_sql; }
+  echo 'DROP SCHEMA artifacts, artifact_host, pages_app, cluster_mesh, cluster_mesh_outbox CASCADE' | new_sql; echo "$left_sql" | new_sql; }   # its last two lines end with 0
 # Counts what a copy leaves in the new namespace. An unanswered question prints UNKNOWN, never 0.
 left_sql="SELECT 'schemas ' || count(*) FROM pg_namespace WHERE nspname IN ('artifacts', 'artifact_host', 'pages_app', 'cluster_mesh', 'cluster_mesh_outbox')
   UNION ALL SELECT 'objects owned by pages_migration ' || count(*) FROM pg_shdepend
@@ -95,14 +104,19 @@ signed_out="SELECT format('UPDATE pages_app.reader_sessions SET revoked_at = %L 
 
 ## Line 0. Everything is in place (stp-apps)
 
-**0.1** The right cluster, and room in the namespace.
+**0.1** The right cluster, room in the namespace, and an empty database with its two logins.
 
 ```bash
 kubectl config current-context; kubectl -n "$NEW_NS" get resourcequota
+kubectl -n "$NEW_NS" get statefulset/remote-postgres cronjob/remote-pgbackup
+echo "SELECT 'logins ' || count(*) FROM pg_roles WHERE rolname IN ('pages_migration', 'pages_runtime')" | new_sql
+echo "$left_sql" | new_sql
 ```
 
-Expected: the OVH cluster; `limits.cpu` 2 and `limits.memory` 2Gi, with 700m and 1Gi free.
-Otherwise: stop. Nothing has changed yet.
+Expected: the OVH cluster; `limits.cpu` 2 and `limits.memory` 2Gi, with 700m and 1Gi free;
+`remote-postgres` 1/1 and the backup CronJob; `logins 2`; `schemas 0`; `objects owned by pages_migration 0`.
+Otherwise: stop. Nothing has changed yet. In production this database **did not exist on 21/12**: it is deployed first,
+then `pages-roles.sql` is applied (sentropic, `packages/remote/deploy/k8s/db` and `copy`).
 
 **0.2** The Secrets exist, by name, and `pages-db` holds its three keys.
 
@@ -117,6 +131,8 @@ Expected: nine names; then `DATABASE_URL`, `PAGES_V0_IMPORT_COMPLETION_ID`, `PAG
 `DATABASE_URL`, `PAGES_SESSION_DATABASE_URL` (both to database `pages_return`, role `$OLD_ROLE`).
 The copy Job refuses any other address than `remote-postgres.$NEW_NS.svc/remote`, `postgres.$OLD_NS.svc/$OLD_DB` and
 `postgres.$OLD_NS.svc/pages_return`, or an address with options: write exactly these in the Secrets.
+In both tiers the old Deployment holds the two `PAGES_V0_IMPORT_*` values as literals: copy the same values into
+`pages-db`. The check `import record` proves them in 0b and 1c. `pages-comments` holds the same key as in `$OLD_NS`.
 Otherwise: create what is missing. The two `-tls` Secrets come from k8s.
 
 **0.3** The return database exists and is empty.
@@ -135,18 +151,23 @@ If the count is not 0, stop: someone used this database.
 
 ```bash
 kubectl -n "$OLD_NS" exec "deployment/$OLD" -c pages -- node -p process.env.PAGES_ARTIFACTS
-kubectl -n "$OLD_NS" get "deployment/$OLD" -o jsonpath='{.spec.template.spec.containers[0].env[*].name}{"\n"}'
+kubectl -n "$OLD_NS" get "deployment/$OLD" -o jsonpath='{.spec.template.spec.containers[0].env[*].name}{"\nmode: "}{.spec.template.spec.containers[0].env[?(@.name=="PAGES_ARTIFACTS")].value}{"\n"}'
+same_settings
 public_mode; check_home "$OLD_NS" "$OLD" on "$OLD_DB"
 ```
 
-Expected: `on`; variable names **without** `PAGES_ARTIFACTS`; `{"code":"unauthorized"} 401`; every line `yes`.
-If `PAGES_ARTIFACTS` is in that list, the Deployment sets it itself: replace `PAGES_ARTIFACTS-` by `PAGES_ARTIFACTS=on` in `open_old`.
+Expected: `on`; the names `DATABASE_URL`, `PAGES_SESSION_DATABASE_URL`, `PAGES_V0_IMPORT_DIGEST`,
+`PAGES_V0_IMPORT_COMPLETION_ID`, `COMMENTS_CURSOR_KEY`, in any order, and in production also `PAGES_ARTIFACTS` and
+`PAGES_MAX_PAGES_PER_USER`; `mode:` alone in preprod, `mode: on` in production; `settings: same`;
+`{"code":"unauthorized"} 401`; every line `yes`.
+If `mode:` differs, correct `OLD_OPEN` before 1a. If another name is listed, or `same_settings` shows a line, stop: the new
+pod would lose that setting. It is corrected in the overlay of the new home, by a pull request.
 Otherwise: stop and correct `OLD_DB` or the check that says `no`. Users see no change.
 
 ## Line 0b. Production only: test copy, Pages stays open (stp-apps)
 
 ```bash
-date; run_copy forward; date
+date -u; run_copy forward; date -u
 [[ $state == *Complete* ]] && start_pages "remote-$TIER" readonly "$IMAGE_PAGES" && check_home "$NEW_NS" pages readonly remote
 stop_pages && drop_copy
 kubectl -n "$NEW_NS" delete job pages-data-copy --ignore-not-found --wait=true
@@ -155,8 +176,9 @@ kubectl -n "$NEW_NS" get cronjob remote-pgbackup -o jsonpath='{.status.lastSched
 ```
 
 Expected: `result: EQUAL`, `copy kept`, `RESULT: Complete`; the image digest and `readonly`, then
-`successfully rolled out`; every check `yes`; `DROP SCHEMA`; then **six lines that all end with 0**; then a backup time earlier than the first `date`
-(or nothing), so no backup holds the test copy. Write down both times: they give the length of 1b.
+`successfully rolled out`; every check `yes`; `DROP SCHEMA`; then **six lines that all end with 0**; then a backup time earlier than the first date
+(both in UTC), or nothing: no backup holds the test copy. If it is later, k8s deletes that one backup
+and says so. Write down both times: they give the length of 1b.
 Otherwise: run the last four commands again, alone, then report to the conductor. Step 1 does not start. Users see no change.
 Use `forward`, not `prod/test`: `test` removes the copy before the pod can read it.
 
@@ -370,8 +392,11 @@ Otherwise: a "not found" is fine; anything else is reported, and nothing is at r
 
 A closed list; `tests/remote-home-manifests.test.ts` refuses anything else, in both modes and both tiers.
 
+The list compares the manifests in Git. Line 0.4 compares the pods that really run.
+
 - Namespace, database address (Secret `pages-db`), network rules, port name `pages`, `enableServiceLinks: false`.
 - Old-format Secrets `pages-s3-writer` and `pages-s3-reader` left out: mode `on` never reads them.
-- Secret `pages-comments` is required: without its key the program turns comments off without an error.
+- Secret `pages-comments` is named and required: the live pods use it, Git did not say so, and without its key the program turns comments off without an error.
 - Production only: the Deployment is named and labelled `pages`, not `pages-static`, because the network rules of the new namespace admit `pages`.
+- Image: the one with the upload fix #132. A way back returns to the older image of the old pod, without that fix.
 - Line 2 only: image, `JOINT_FUNCTIONS=pages`, port 8081, health on 9091, 500m and 700Mi.
