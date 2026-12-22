@@ -142,3 +142,80 @@ Expected: `RESULT: Complete` and a report with zero difference; the image digest
 Otherwise: run the last command alone, then report to the conductor. Step 1 does not start. Users see no change.
 Use `forward`, not `prod/test`: `test` removes the copy before the pod can read it.
 
+## Step 1: Pages moves, with today's program
+
+**1a. Freeze** (stp-apps). Pages is cut for some seconds, then read-only. In preprod this is 07:30, in production 18:30.
+
+```bash
+date; set_mode "$OLD_NS" "$OLD" readonly; public_mode
+```
+
+Expected: `readonly`; `{"code":"pages_read_only"} 503`. Pages can still be read, after a new sign-in.
+Otherwise: `open_old`, check `public_mode` says 401, then report. Nothing is lost.
+
+**1b. Copy** (stp-apps).
+
+```bash
+date; run_copy forward; date
+```
+
+Expected: `RESULT: Complete`, zero difference for every table.
+Otherwise (way back, nothing is lost): `open_old`, then `drop_copy`, then report with the log.
+If `drop_copy` says that a schema does not exist, the Job already cleaned up.
+
+**1c. New pod, without any route** (stp-apps).
+
+```bash
+start_pages "remote-$TIER" on "$IMAGE_PAGES" && check_home "$NEW_NS" pages on remote
+```
+
+Expected: the digest of `IMAGE_PAGES` and `"on"`; `successfully rolled out`; every check `yes`.
+Otherwise (way back, nothing is lost): `stop_pages`, then as 1b.
+
+**1d. Route switch.** First, stp-apps repeats the sign-outs made during the freeze, and warns k8s:
+
+```bash
+echo "$signed_out" | old_sql "$OLD_DB" | new_sql
+```
+
+Expected: only `UPDATE 0` or `UPDATE 1` lines, or nothing. Otherwise: run it again once, then go back as 1c.
+
+Then **k8s**, at the signal of stp-apps, in a checkout of sentropic-apps:
+
+```bash
+kubectl apply -f "$APPS/apps/pages/deploy/k8s/routes/remote-$TIER/routes.yaml"
+```
+
+Expected: one Middleware and two IngressRoutes `created`. Then stp-apps:
+
+```bash
+for _ in $(seq 6); do public_mode; sleep 5; done
+curl -sS -m 10 -o /dev/null -w '%{http_code}\n' "http://$SITE/"
+curl -sS -m 10 -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' "https://$SITE/"
+```
+
+Expected: `401` within 30 seconds, and it stays: the new Pages answers. Then `301` or `308`; then `200 0`.
+Then go through the nine points of the acceptance list. **Comments are part of it.**
+
+Otherwise, **if `401` was never seen** (nobody reached the new Pages, nothing is lost), in this order:
+
+```bash
+kubectl -n "$NEW_NS" delete ingressroute pages-site pages-content     # k8s
+stop_pages && open_old; public_mode               # stp-apps; expected: 401
+drop_copy                                                             # stp-apps, once Pages is open again
+```
+
+**If `401` was seen**, somebody may have published: use line W.
+
+**1e. Backup of the new home** (stp-apps). Not between 21:10 and 21:50.
+
+```bash
+kubectl -n "$NEW_NS" create job --from=cronjob/remote-pgbackup pages-home-backup
+kubectl -n "$NEW_NS" wait --for=condition=complete job/pages-home-backup --timeout=900s
+kubectl -n "$NEW_NS" logs job/pages-home-backup --all-containers --tail=60
+```
+
+Expected: `condition met`; a dump with at least as many tables in its manifest as the copy report.
+Then `kubectl -n "$NEW_NS" delete job pages-home-backup`, to free its pod.
+Otherwise: report. Pages stays open, and the old database is still a full copy as of 1a.
+
