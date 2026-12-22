@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { createReadStream } from 'node:fs';
+import { createReadStream, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
@@ -175,6 +175,17 @@ test('a copied database answers yes everywhere, and a damaged one is refused', {
   const { rows: [table] } = await pool.query(`SELECT tablename FROM pg_tables WHERE schemaname = 'cluster_mesh' ORDER BY tablename LIMIT 1`);
   await pool.query(`ALTER TABLE cluster_mesh.${table.tablename} ADD COLUMN damaged integer`);
   assert.equal((await answers(env, { database: name }))['comments tables'], 'no (refused or not reachable)');
+  // The SQL of the runbook, on the same structure.
+  const runbook = readFileSync(new URL('../deploy/MOVE.md', import.meta.url), 'utf8');
+  const sql = (variable: string) => new RegExp(`^${variable}="([^"]+)"`, 'm').exec(runbook)![1];
+  const left = async () => (await pool.query({ text: sql('left_sql'), rowMode: 'array' })).rows.flat();
+  assert.deepEqual(await left(), ['schemas 5', 'objects owned by pages_migration 0']);
+  await pool.query(`INSERT INTO pages_app.reader_sessions (storage_scope_id, session_id, principal_id, expires_at, revoked_at)
+    VALUES ('pages-preprod', repeat('a', 64), 'reader', now() + interval '1 hour', now())`);
+  const [[repeat]] = (await pool.query({ text: sql('signed_out'), rowMode: 'array' })).rows;
+  await pool.query('UPDATE pages_app.reader_sessions SET revoked_at = NULL');
+  assert.equal((await pool.query(repeat)).rowCount, 1);
+  assert.equal((await pool.query(repeat)).rowCount, 0);
   await pool.query('DELETE FROM pages_app.v0_import_completions');
   assert.equal((await answers(env, { database: name }))['import record'], 'no (no matching record)');
 });
