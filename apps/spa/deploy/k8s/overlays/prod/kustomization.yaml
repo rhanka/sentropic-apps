@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Created by the k8s platform team (see deploy/requests/spa.md), not by this
+# overlay.
+namespace: sentropic-apps-spa-prod
+resources:
+  - ../../base
+  - ingress.yaml
+  - network-policy.yaml

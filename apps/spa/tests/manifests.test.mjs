@@ -1,0 +1,185 @@
+// Render and contract test for apps/spa/deploy/k8s/overlays/prod.
+// Run by `make test-spa` (render through the pinned kustomize image, then
+// this file through the pinned node image). Also asserts the nginx rules
+// carry every section-2 requirement in their production form: the
+// container test rewrites the S3 host, scheme and resolver, so this file
+// pins the values that only production uses.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+const { parseAllDocuments } = createRequire(join(homedir(), 'repo-lint/package.json'))('yaml');
+const WEB_DIGEST =
+  'ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70';
+
+function rendered() {
+  const dir = process.env.SPA_RENDERED_MANIFESTS;
+  assert.ok(dir, 'SPA_RENDERED_MANIFESTS must point at the render directory');
+  const yaml = readFileSync(join(dir, 'prod.yaml'), 'utf8');
+  return parseAllDocuments(yaml).map((doc) => {
+    assert.deepEqual(doc.errors, []);
+    return doc.toJS();
+  });
+}
+function find(docs, kind, name) {
+  const doc = docs.find((entry) => entry.kind === kind && (!name || entry.metadata.name === name));
+  assert.ok(doc, `missing ${kind} ${name ?? ''}`);
+  return doc;
+}
+
+test('rendered workload: one hardened pod on the pinned base/web digest', () => {
+  const docs = rendered();
+  for (const doc of docs) assert.equal(doc.metadata.namespace, 'sentropic-apps-spa-prod', doc.kind);
+
+  const deploy = find(docs, 'Deployment', 'spa');
+  assert.equal(deploy.spec.replicas, 1);
+  assert.deepEqual(deploy.spec.strategy, {
+    type: 'RollingUpdate',
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 },
+  });
+  const pod = deploy.spec.template.spec;
+  assert.equal(pod.automountServiceAccountToken, false);
+  assert.equal(pod.securityContext.runAsNonRoot, true);
+  assert.equal(pod.securityContext.runAsUser, 65532);
+  assert.equal(pod.containers.length, 1);
+  const container = pod.containers[0];
+  assert.equal(container.image, WEB_DIGEST);
+  assert.equal(container.securityContext.readOnlyRootFilesystem, true);
+  assert.equal(container.securityContext.allowPrivilegeEscalation, false);
+  assert.deepEqual(container.securityContext.capabilities.drop, ['ALL']);
+  assert.deepEqual(container.resources.requests, { cpu: '10m', memory: '32Mi' });
+  assert.equal(container.ports[0].containerPort, 8080);
+
+  // Probes stay local: /healthz on the default server, never an S3 path.
+  for (const probe of [container.livenessProbe, container.readinessProbe]) {
+    assert.equal(probe.httpGet.path, '/healthz');
+    assert.equal(probe.httpGet.port, 'http');
+  }
+
+  const mounts = Object.fromEntries(container.volumeMounts.map((m) => [m.name, m]));
+  assert.equal(mounts['nginx-conf'].mountPath, '/etc/nginx/conf.d');
+  assert.equal(mounts['nginx-conf'].readOnly, true);
+  assert.equal(mounts.tmp.mountPath, '/tmp');
+  const volumes = Object.fromEntries(pod.volumes.map((v) => [v.name, v]));
+  assert.equal(volumes.tmp.emptyDir.sizeLimit, '256Mi');
+  assert.match(volumes['nginx-conf'].configMap.name, /^spa-nginx-/);
+
+  const service = find(docs, 'Service', 'spa');
+  assert.equal(service.spec.ports[0].port, 80);
+  assert.equal(service.spec.ports[0].targetPort, 'http');
+});
+
+test('ConfigMap carries the three nginx files', () => {
+  const docs = rendered();
+  const configMap = docs.find((doc) => doc.kind === 'ConfigMap' && /^spa-nginx-/.test(doc.metadata.name));
+  assert.ok(configMap, 'generated ConfigMap present');
+  assert.deepEqual(Object.keys(configMap.data).sort(), ['00-main.conf', 'proxy.inc', 'spa.conf']);
+});
+
+test('Ingress asks cert-manager for games.sent-tech.ca', () => {
+  const ingress = find(rendered(), 'Ingress', 'spa');
+  assert.equal(ingress.metadata.annotations['cert-manager.io/cluster-issuer'], 'letsencrypt-prod');
+  assert.equal(ingress.spec.ingressClassName, 'traefik');
+  assert.equal(ingress.spec.rules[0].host, 'games.sent-tech.ca');
+  assert.deepEqual(ingress.spec.tls, [{ hosts: ['games.sent-tech.ca'], secretName: 'spa-games-tls' }]);
+  assert.deepEqual(ingress.spec.rules[0].http.paths[0].backend.service, {
+    name: 'spa',
+    port: { name: 'http' },
+  });
+});
+
+test('NetworkPolicy: Traefik in, DNS and HTTPS out, nothing else', () => {
+  const policy = find(rendered(), 'NetworkPolicy', 'spa');
+  assert.deepEqual(policy.spec.policyTypes, ['Ingress', 'Egress']);
+  const [ingress] = policy.spec.ingress;
+  assert.equal(
+    ingress.from[0].namespaceSelector.matchLabels['kubernetes.io/metadata.name'],
+    'traefik',
+  );
+  assert.deepEqual(ingress.ports, [{ protocol: 'TCP', port: 8080 }]);
+  assert.equal(policy.spec.egress.length, 2);
+  const [dns, https] = policy.spec.egress;
+  assert.deepEqual(
+    dns.ports.map((entry) => `${entry.protocol}/${entry.port}`).sort(),
+    ['TCP/53', 'UDP/53'],
+  );
+  const cidrs = https.to.map((entry) => entry.ipBlock.cidr).sort();
+  assert.deepEqual(cidrs, ['2607:5300:205:700::1/128', '54.39.60.208/32']);
+  assert.deepEqual(https.ports, [{ protocol: 'TCP', port: 443 }]);
+});
+
+test('nginx rules carry the production contract', () => {
+  const read = (name) => readFileSync(join('apps/spa/nginx', name), 'utf8');
+  const main = read('00-main.conf');
+  const spa = read('spa.conf');
+  const proxy = read('proxy.inc');
+  const all = main + spa + proxy;
+
+  // S3 endpoint, bucket, app prefix and host (design sections 2 and 6).
+  // Anonymous reads need the bucket host (virtual-hosted style): the
+  // path form answers 400 "Not S3 request" (measured 22/12), so
+  // proxy_pass, Host and proxy_ssl_name must name the same bucket host.
+  const upstreamHost = (pattern, label) => {
+    const match = proxy.match(pattern);
+    assert.ok(match, `${label} present in proxy.inc`);
+    return match[1].trim();
+  };
+  const passHost = upstreamHost(/proxy_pass https:\/\/([^/\s;]+)\//, 'proxy_pass host');
+  const headerHost = upstreamHost(/proxy_set_header Host ([^;\s]+);/, 'Host header');
+  const sslHost = upstreamHost(/proxy_ssl_name ([^;\s]+);/, 'proxy_ssl_name host');
+  assert.equal(passHost, 'sentropic-apps-spa.s3.bhs.io.cloud.ovh.net');
+  assert.equal(headerHost, passHost, 'Host header names the proxy_pass host');
+  assert.equal(sslHost, passHost, 'proxy_ssl_name names the proxy_pass host');
+  assert.match(proxy, /proxy_pass https:\/\/sentropic-apps-spa\.s3\.bhs\.io\.cloud\.ovh\.net\/\$spa_prefix\$spa_upstream_path;/);
+  assert.doesNotMatch(proxy, /proxy_pass https:\/\/[^;\s]*\/sentropic-apps-spa\//, 'no bucket in the proxy_pass path');
+  assert.match(main, /games\.sent-tech\.ca\s+stp-games\/live;/);
+  assert.match(spa, /server_name games\.sent-tech\.ca;/);
+
+  // TLS verification on, with the CA bundle of the base/web image.
+  assert.match(proxy, /proxy_ssl_verify on;/);
+  assert.match(proxy, /proxy_ssl_trusted_certificate \/etc\/ssl\/certs\/ca-certificates\.crt;/);
+  assert.match(proxy, /proxy_ssl_server_name on;/);
+
+  // Runtime re-resolution through the cluster DNS.
+  assert.match(proxy, /resolver kube-dns\.kube-system\.svc\.cluster\.local valid=10s ipv6=off;/);
+
+  // Cache sizing and stale-if-error behaviour.
+  assert.match(main, /proxy_cache_path \/tmp\/spa-cache .*max_size=256m inactive=30d/s);
+  assert.match(proxy, /proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;/);
+  assert.match(proxy, /proxy_cache_revalidate on;/);
+  // S3 cache headers must not decide nginx caching; visitor conditionals are not forwarded (B4/I1).
+  assert.match(proxy, /proxy_ignore_headers Cache-Control Expires Vary Set-Cookie X-Accel-Expires;/);
+  assert.match(proxy, /proxy_hide_header Cache-Control;/);
+  assert.doesNotMatch(proxy, /proxy_set_header If-(None-Match|Modified-Since)/);
+
+  // No visitor data to S3, access log off everywhere, methods restricted.
+  for (const header of ['Cookie', 'Authorization', 'Referer', 'X-Forwarded-For', 'X-Real-IP']) {
+    assert.match(proxy, new RegExp(`proxy_set_header ${header} "";`), header);
+  }
+  assert.doesNotMatch(all, /access_log (?!off)/);
+  assert.match(spa, /if \(\$request_method !~ \^\(GET\|HEAD\)\$\)/);
+  assert.match(spa, /if \(\$uri !~ "\^\//);
+  assert.match(spa, /A-Za-z0-9\._~@\/-.*\\z/);
+
+  // Fallback, real 404, cache headers, security headers, gzip.
+  assert.match(main, /default\s+\/index\.html;/);
+  assert.match(spa, /error_page 400 403 404 416 =404 @spa_not_found;/);
+  assert.match(spa, /error_page 500 502 503 504 =503 @spa_unavailable;/);
+  assert.match(spa, /location @spa_unavailable \{/);
+  assert.match(main, /gzip on;/);
+  assert.match(main, /gzip_types .*text\/javascript/);
+  assert.match(spa, /Strict-Transport-Security "max-age=31536000"/);
+  assert.doesNotMatch(spa, /Strict-Transport-Security[^"]*includeSubDomains/);
+  assert.match(spa, /Content-Security-Policy-Report-Only/);
+  assert.doesNotMatch(spa, /add_header Content-Security-Policy "/);
+  assert.match(spa, /Cache-Control "public, max-age=31536000, immutable"/);
+  assert.match(spa, /add_header Cache-Control "no-cache";/);
+  assert.doesNotMatch(spa, /add_header Cache-Control[^;]*always;/);
+
+  // Unknown host answers 404 from the default server.
+  assert.match(spa, /listen 8080 default_server;/);
+  assert.match(spa, /location = \/healthz \{/);
+});
