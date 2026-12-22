@@ -295,8 +295,8 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       const page = await select(selector, subjectId);
       if (!page || !(await evaluateGate(page.artifactId, subjectId)).allowed) return;
       // The cache is consulted only after select() and the consent gate, and
-      // the gate runs again before the icon is returned: a hit can never
-      // serve a caller who lost access. Immutable releases key the cache.
+      // both run again before the icon is returned: neither a hit nor the load
+      // of another caller can serve one who lost access. Immutable releases key the cache.
       const icon = await iconCache.resolve(`${page.artifactId}\0${page.releaseId}`, async () => {
         const cookie = `${GRANT_COOKIE_NAME}=${grants.issue({ subjectId, artifactId: page.artifactId, releaseId: page.releaseId })}`;
         // The same handler, grant, live ACL and manifest checks as a page. The
@@ -319,7 +319,9 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
             viaRaw(path, `bytes=${start}-${endInclusive}`),
         }, { id: page.artifactId, releaseId: page.releaseId }, page.targetOrigin);
       });
-      if ((await evaluateGate(page.artifactId, subjectId)).allowed) return icon;
+      const still = await select(selector, subjectId);
+      if (still?.artifactId === page.artifactId && still.releaseId === page.releaseId &&
+          (await evaluateGate(page.artifactId, subjectId)).allowed) return icon;
     },
     async raw(selector: string, request: ContentRequest, token: string, signal?: AbortSignal) {
       let claims;

@@ -729,12 +729,17 @@ export function createSiteRouter(options: SiteOptions) {
   }
 
   async function favicon(route: Route, actor: SiteActor, { hasConsent, reader }: LegacySite) {
-    const { page } = await requireReadablePage(query(route).get('pageId'), actor);
-    // Readable-page and consent checks run before the cache on every request.
+    const requestedId = query(route).get('pageId');
+    const { page } = await requireReadablePage(requestedId, actor);
+    // Readable-page and consent checks run before the cache on every request, and again after it:
+    // the icon may have come from a load that lasted.
     const icon = await hasConsent(page, actor) &&
       await iconCache.resolve(`${page.id}\0${page.releaseId}`,
         () => publishedIcon(reader, page, shell.rawOrigin(page.id)));
-    if (!icon) return await shell.render('/favicon.ico') ?? notFound();
+    const still = icon ? (await requireReadablePage(requestedId, actor)).page : undefined;
+    if (!icon || still?.releaseId !== page.releaseId || !await hasConsent(still, actor)) {
+      return await shell.render('/favicon.ico') ?? notFound();
+    }
     return new Response(icon.bytes, { headers: {
       'Content-Type': icon.type,
       'Content-Security-Policy': "default-src 'none'; sandbox",
