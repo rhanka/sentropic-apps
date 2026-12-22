@@ -20,7 +20,20 @@ export const viewer: SiteActor = { iss: 'https://idp.example.test', sub: 'viewer
   name: 'viewer', exp: 4_000_000_000, emailVerified: true, admin: false };
 const scope = 'pages-preprod';
 const secret = Buffer.alloc(32, 7);
-const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+export const tag = '<script defer src="/_reader/agent.js"></script>';
+const top = '<!doctype html><head><title>t</title>';
+export const html = (size: number, sent?: (bytes: Buffer) => Buffer): StoredFile => {
+  const bytes = Buffer.alloc(size, '<p>published text</p>\n');
+  bytes.write(`${top}</head><body>`);
+  return { path: 'index.html', mimeType: 'text/html', bytes, sent: sent?.(bytes) };
+};
+export const sha256 = (...parts: Uint8Array[]) => {
+  const hash = createHash('sha256');
+  for (const part of parts) hash.update(part);
+  return hash.digest('hex');
+};
+export const tagged = (bytes: Buffer) => sha256(bytes.subarray(0, top.length), Buffer.from(tag), bytes.subarray(top.length));
 
 /** One file as the body a fake reader returns. */
 export const streamOf = (bytes: Uint8Array) => (async function* () { yield bytes; })();
@@ -34,9 +47,9 @@ export type StoredFile = { path: string; mimeType: string; bytes: Buffer;
  * turn, bodies still open. The package's own S3 adapter reads through it.
  */
 export function countingS3(files: StoredFile[]) {
-  const objects = new Map(files.map((file) => [digest(file.bytes), file]));
+  const objects = new Map(files.map((file) => [sha256(file.bytes), file]));
   const counts = { open: 0, opened: 0, taken: 0, maxTurn: 0, ranges: [] as (string | undefined)[] };
-  const hooks: { onOpen?: () => void; onTake?: () => void; fail?: Error; gate?: Promise<void>; stall?: boolean } = {};
+  const hooks: { onOpen?: () => void; onTake?: () => void; fail?: Error; failRead?: Error; gate?: Promise<void>; stall?: boolean } = {};
   let turn = 0;
   const take = (bytes: number) => {
     if (!turn) setImmediate(() => { turn = 0; });
@@ -60,6 +73,7 @@ export function countingS3(files: StoredFile[]) {
       highWaterMark: 64 * KiB,
       read() {
         if (hooks.stall) return;
+        if (hooks.failRead) { this.destroy(hooks.failRead); return; }
         const part = slice.subarray(at, at + 64 * KiB);
         at += part.length;
         if (!part.length) { this.push(null); return; }
@@ -82,17 +96,22 @@ export function countingS3(files: StoredFile[]) {
 }
 
 /** The real raw router and v1 reader over a counted S3, with fake rights a test can withdraw. */
-export function rawFixture(files: StoredFile[], commentsEnabled = true) {
+export function rawFixture(files: StoredFile[], { commentsEnabled = true, idleMs, blobs }:
+  { commentsEnabled?: boolean; idleMs?: number; blobs?: ReturnType<typeof createS3BlobStore> } = {}) {
   const s3 = countingS3(files);
   const principal = principalOf(viewer);
   const consented = new Set([principal]);
+  const queries: string[] = [];
   let wholeReads = 0;
   const manifest = JSON.stringify({ files: files.map(({ path, mimeType, bytes }) =>
-    ({ path, mimeType, digest: digest(bytes), size: bytes.length })) });
+    ({ path, mimeType, digest: sha256(bytes), size: bytes.length })) });
   const release = { artifactId, releaseId, manifest, createdAt: '2026-12-01T00:00:00.000Z' };
+  let current = release;
   const acl: ArtifactAcl = { ownerId: 'owner', storageScopeId: scope, isPublic: false, withdrawn: false,
     accessMode: 'restricted', grants: [{ principalId: principal, grant: 'read' }] };
+  const state = { artifact: 'active', release: 'ready' };
   const pool = { async query(sql: string, params: unknown[]) {
+    queries.push(sql);
     const id = params?.[1];
     if (!sql.includes('reader_consents') || typeof id !== 'string' || !consented.has(id)) return { rows: [], rowCount: 0 };
     return { rows: [{ consent_id: 'consent-1', storage_scope_id: scope, reader_account_id: id, artifact_id: artifactId,
@@ -104,24 +123,26 @@ export function rawFixture(files: StoredFile[], commentsEnabled = true) {
     content: {
       acls: { getArtifactAcl: async () => acl },
       publication: {
-        getCurrent: async (id: string) => id === artifactId ? release : undefined,
+        getCurrent: async (id: string) => id === artifactId ? current : undefined,
         getRelease: async (id: string) => id === releaseId ? release : undefined,
       },
       lifecycle: {
-        stateOf: async () => 'active', getReleaseState: async () => 'ready',
+        stateOf: async () => state.artifact, getReleaseState: async () => state.release,
         canRead: (_key: unknown, rights: ArtifactAcl, id: string, action: AccessAction,
           approved: (principalId: string) => boolean, policy?: SharingPolicyContext) =>
           evaluateAccess(rights, id, action, approved, policy),
       },
-      blobs: { ...s3.blobs, getBlob: (key: string) => { wholeReads += 1; return s3.blobs.getBlob(key); } },
+      blobs: { ...(blobs ?? s3.blobs), getBlob: (key: string) => { wholeReads += 1; return s3.blobs.getBlob(key); } },
     },
   } as never, site, secret);
-  const router = createRawRouter(site, { artifactReader: reader, commentsEnabled });
+  const router = createRawRouter(site, { artifactReader: reader, commentsEnabled, idleMs });
   const cookie = `__Host-artifacts_grant=${createHmacGrantSigner({ secret }).issue({ subjectId: principal, artifactId, releaseId })}`;
   const route = (req: IncomingMessage, path: string) =>
     router({ req, target: path, path, origin }, artifactId).catch(errorFor);
   return {
-    ...s3, reader, route, cookie, wholeReads: () => wholeReads, withdraw: () => consented.delete(principal),
+    ...s3, reader, route, cookie, queries, wholeReads: () => wholeReads, withdraw: () => consented.delete(principal),
+    unshare: () => { acl.grants = []; }, takeDown: () => { state.artifact = 'withdrawn'; },
+    republish: (id = 'd0000000-0000-4000-8000-000000000002') => { current = { ...release, releaseId: id }; },
     get(path: string, { method = 'GET', range }: { method?: string; range?: string } = {}) {
       const req = new IncomingMessage(new Socket());
       req.method = method;
