@@ -5,12 +5,12 @@ import { createShell, pageIdPattern } from '../shell/svelte/host.ts';
 import { createOidcSession } from './adapters/oidc.ts';
 import { assertSafeId, createPageStore, createS3ClientsFromEnv, type FetchFn, releasePrefix } from './adapters/s3.ts';
 import { createPageAccess } from './adapters/sharing-s3.ts';
-import { createZipReader } from './adapters/zip.ts';
+import { createZipReader, ZIP_LIMITS } from './adapters/zip.ts';
 import { createV0CommentsAuthority } from './comments-authority-v0.ts';
 import { openPagesComments, pagesCommentsConfigured } from './comments/comments.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
-import { consentKey, createRawRouter, createSiteRouter, errorFor, permissionsPolicy, rawCsp, RequestError } from './router.ts';
+import { consentKey, createRawRouter, createSiteRouter, drainBody, errorFor, permissionsPolicy, rawCsp, RequestError } from './router.ts';
 import { artifactStorageEnv, openPagesArtifacts, pagesArtifactsMode, policyRevision } from './v1/artifacts.ts';
 import { createArtifactCommentsAuthority } from './v1/comments-authority.ts';
 import { approvedV0Import } from './v1/cutover.ts';
@@ -194,6 +194,11 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
       }
     } catch (error) {
       result = errorFor(error);
+    }
+    // Every publish refusal (origin, session, directory, quota, storage) is decided
+    // before the body is read. A 413 is about the body itself and still cuts it.
+    if (isSite && path === '/upload/publish' && req.method === 'POST' && result.status !== 413) {
+      await drainBody(req, ZIP_LIMITS.maxRequestBytes);
     }
     // Only log a fixed origin label and status. URLs, headers and upstream error strings may contain credentials.
     if (result.status >= 500) log(`Pages ${rawId ? 'raw' : 'site'} request failed (${result.status})`);
