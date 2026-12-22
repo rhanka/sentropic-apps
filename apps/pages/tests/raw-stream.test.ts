@@ -93,3 +93,66 @@ test('a damaged object never gives a complete answer', async () => {
     assert.equal(f.counts.open, 0, name);
   }
 });
+
+test('a right withdrawn while S3 opens answers 404 and closes S3 unread', async () => {
+  const f = rawFixture([html(MiB)]);
+  f.hooks.onOpen = f.withdraw;
+  assert.equal((await f.get('/index.html')).status, 404);
+  assert.deepEqual([f.counts.opened, f.counts.open], [1, 0]);
+  assert.ok(f.counts.taken <= 64 * KiB, `${f.counts.taken} bytes taken after a refusal`);
+});
+
+test('a right withdrawn during a download cuts it at the next check', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const f = rawFixture([html(8 * MiB)]);
+  let sent = 0;
+  const received = await read(await f.get('/index.html'), (bytes) => {
+    sent += bytes;
+    if (sent === bytes) f.withdraw();
+    // The clock reaches the next check once a mebibyte has left.
+    if (sent >= MiB && sent - bytes < MiB) t.mock.timers.tick(30_000);
+  });
+  assert.equal(received.complete, false);
+  assert.ok(received.length >= MiB && received.length <= MiB + 256 * KiB, `${received.length} bytes sent`);
+  assert.equal(f.counts.open, 0);
+});
+
+test('an S3 failure answers 503, a missing object 404, and neither leaves a body open', async () => {
+  const file = html(MiB);
+  const f = rawFixture([file]);
+  f.hooks.fail = Object.assign(new Error('storage detail'), { name: 'TimeoutError' });
+  const failed = await f.get('/index.html');
+  assert.deepEqual([failed.status, await failed.json()], [503, { code: 'storage_unavailable' }]);
+  f.hooks.fail = Object.assign(new Error('missing'), { name: 'NoSuchKey' });
+  assert.equal((await f.get('/index.html')).status, 404);
+  assert.equal((await f.get('/absent.html')).status, 404);
+  assert.equal(f.counts.open, 0);
+});
+
+test('HEAD reads no byte and keeps the headers of the page', async () => {
+  const f = rawFixture([html(MiB)]);
+  const head = await f.get('/index.html', { method: 'HEAD' });
+  const page = await f.get('/index.html');
+  assert.deepEqual([head.status, [...head.headers]], [200, [...page.headers]]);
+  assert.equal(head.headers.get('content-length'), null);
+  await page.body!.cancel();
+  assert.equal(f.counts.open, 0);
+  assert.ok(f.counts.taken <= 128 * KiB, `${f.counts.taken} bytes taken for two answers without a read`);
+});
+
+test('a range of a page goes to S3 as a range and carries no tag', async () => {
+  const file = html(8 * MiB);
+  const f = rawFixture([file]);
+  const response = await f.get('/index.html', { range: 'bytes=100-300' });
+  assert.deepEqual([response.status, response.headers.get('content-range')], [206, `bytes 100-300/${8 * MiB}`]);
+  assert.equal((await read(response)).digest, sha256(file.bytes.subarray(100, 301)));
+  assert.deepEqual([f.counts.ranges, f.counts.taken], [['bytes=100-300'], 201]);
+});
+
+test('a file that is not a page keeps its bytes and its length', async () => {
+  const f = rawFixture([{ path: 'data.json', mimeType: 'application/json', bytes: Buffer.alloc(2 * MiB, '[]') }]);
+  const response = await f.get('/data.json');
+  assert.equal(response.headers.get('content-length'), String(2 * MiB));
+  assert.equal((await read(response)).digest, sha256(Buffer.alloc(2 * MiB, '[]')));
+  assert.equal(f.wholeReads(), 0);
+});
