@@ -154,6 +154,21 @@ test('a conditional request can answer 304', async () => {
   assert.equal(res.body.length, 0);
 });
 
+test('conditional request on an empty cache never stores an empty 304 (B4)', async () => {
+  const etag = (await fake({
+    path: '/__test__/etag?key=sentropic-apps-spa/stp-games/live/assets/conditional-abc.js',
+  })).body.toString();
+  assert.ok(etag.startsWith('"'), 'fake S3 etag known');
+  const first = await spa({
+    path: '/assets/conditional-abc.js',
+    headers: { 'if-none-match': etag },
+  });
+  assert.ok([200, 304].includes(first.status), `first status ${first.status}`);
+  const second = await spa({ path: '/assets/conditional-abc.js' });
+  assert.equal(second.status, 200);
+  assert.match(second.body.toString(), /conditional asset payload/);
+});
+
 test('a file replaced in S3 is seen within the cache delay', { timeout: 60000 }, async () => {
   const before = await spa({ path: '/index.html' });
   assert.match(before.body.toString(), /games v1/);
@@ -198,15 +213,25 @@ test('crafted links cannot choose the S3 answer and never reach S3 (B3)', async 
 test('when S3 stops, cached files stay served and uncached ones fail clean', { timeout: 60000 }, async () => {
   const cached = await spa({ path: '/assets/visitor-check.js' });
   assert.equal(cached.status, 200);
+  const indexBefore = await spa({ path: '/index.html' });
+  assert.equal(indexBefore.status, 200);
   const down = await fake({ method: 'POST', path: '/__test__/down?mode=down' });
   assert.equal(down.status, 200);
   try {
     const stale = await spa({ path: '/assets/visitor-check.js' });
     assert.equal(stale.status, 200);
     assert.equal(stale.body.toString(), cached.body.toString());
+    // index.html carries S3 Cache-Control: no-cache; nginx must still keep its copy (I1/I9).
+    const indexStale = await spa({ path: '/index.html' });
+    assert.equal(indexStale.status, 200);
+    assert.equal(indexStale.body.toString(), indexBefore.body.toString());
     const uncached = await spa({ path: '/assets/never-seen-999.js' });
     assert.ok([502, 503, 504].includes(uncached.status), `uncached status ${uncached.status}`);
     assert.notEqual(uncached.status, 404);
+    // No S3 error body, and no long cache header on the error answer (I3/I5).
+    assert.doesNotMatch(uncached.body.toString(), /AccessDenied|<Error>/);
+    assert.match(uncached.body.toString(), /503/);
+    assert.doesNotMatch(uncached.headers['cache-control'] ?? '', /immutable|max-age=31536000/);
   } finally {
     await fake({ method: 'POST', path: '/__test__/down?mode=up' });
   }

@@ -3,6 +3,8 @@
 // key answers 403 (what OVHcloud S3 returns for a missing public object),
 // ETag/Last-Modified are honoured with 304, and every request is recorded
 // so the test can prove that nothing about the visitor reaches S3.
+// Content-Types and Cache-Control mirror publish.mjs exactly (assets/
+// immutable for a year, everything else no-cache), on 304 answers too.
 // Test-only control paths under /__test__/ mutate the store or simulate
 // S3 stopping; they never pass through nginx.
 import { createServer } from 'node:http';
@@ -10,21 +12,25 @@ import { createServer } from 'node:http';
 const port = Number(process.env.FAKE_S3_PORT ?? 9000);
 
 const objects = new Map();
+const cacheControlForKey = (key) => key.includes('/live/assets/')
+  ? 'public, max-age=31536000, immutable' : 'no-cache';
 function seed(key, body, type) {
   objects.set(key, {
     body: Buffer.from(body),
     type,
+    cacheControl: cacheControlForKey(key),
     etag: `"${Buffer.byteLength(body)}-${key}"`,
     modified: 'Wed, 21 Dec 2026 00:00:00 GMT',
   });
 }
 const longJs = 'console.log("sentropic-apps-spa");\n'.repeat(64);
-seed('sentropic-apps-spa/stp-games/live/index.html', '<h1>games v1</h1>\n', 'text/html');
-seed('sentropic-apps-spa/stp-games/live/sw.js', '/* games sw v1 */\n', 'application/javascript');
+seed('sentropic-apps-spa/stp-games/live/index.html', '<h1>games v1</h1>\n', 'text/html; charset=utf-8');
+seed('sentropic-apps-spa/stp-games/live/sw.js', '/* games sw v1 */\n', 'text/javascript; charset=utf-8');
 seed('sentropic-apps-spa/stp-games/live/manifest.webmanifest', '{"name":"games","display":"standalone"}\n', 'application/manifest+json');
-seed('sentropic-apps-spa/stp-games/live/assets/app-abc123.js', longJs, 'application/javascript');
-seed('sentropic-apps-spa/stp-games/live/assets/style-xyz.css', 'body { color: #111; }\n'.repeat(64), 'text/css');
-seed('sentropic-apps-spa/stp-games/live/assets/visitor-check.js', 'visitor check payload\n'.repeat(8), 'application/javascript');
+seed('sentropic-apps-spa/stp-games/live/assets/app-abc123.js', longJs, 'text/javascript; charset=utf-8');
+seed('sentropic-apps-spa/stp-games/live/assets/style-xyz.css', 'body { color: #111; }\n'.repeat(64), 'text/css; charset=utf-8');
+seed('sentropic-apps-spa/stp-games/live/assets/visitor-check.js', 'visitor check payload\n'.repeat(8), 'text/javascript; charset=utf-8');
+seed('sentropic-apps-spa/stp-games/live/assets/conditional-abc.js', 'conditional asset payload\n'.repeat(8), 'text/javascript; charset=utf-8');
 seed('sentropic-apps-spa/stp-games/live/icon-192.png', '\x89PNG\r\n\x1a\nfake-icon', 'image/png');
 
 let down = false;
@@ -38,6 +44,12 @@ const server = createServer((req, res) => {
       res.end(JSON.stringify(lastRequest));
       return;
     }
+    if (url.pathname === '/__test__/etag' && req.method === 'GET') {
+      const object = objects.get(url.searchParams.get('key'));
+      res.writeHead(object ? 200 : 404, { 'content-type': 'text/plain' });
+      res.end(object ? object.etag : 'nf\n');
+      return;
+    }
     if (url.pathname === '/__test__/put' && req.method === 'PUT') {
       const key = url.searchParams.get('key');
       const chunks = [];
@@ -46,7 +58,8 @@ const server = createServer((req, res) => {
         const body = Buffer.concat(chunks);
         objects.set(key, {
           body,
-          type: 'text/html',
+          type: 'text/html; charset=utf-8',
+          cacheControl: cacheControlForKey(key),
           etag: `"${body.length}-${key}-r${Date.now()}"`,
           modified: new Date().toUTCString(),
         });
@@ -86,12 +99,13 @@ const server = createServer((req, res) => {
     return;
   }
   if (req.headers['if-none-match'] === object.etag) {
-    res.writeHead(304, { etag: object.etag, 'last-modified': object.modified });
+    res.writeHead(304, { etag: object.etag, 'cache-control': object.cacheControl, 'last-modified': object.modified });
     res.end();
     return;
   }
   res.writeHead(200, {
     'content-type': object.type,
+    'cache-control': object.cacheControl,
     etag: object.etag,
     'last-modified': object.modified,
     'content-length': object.body.length,

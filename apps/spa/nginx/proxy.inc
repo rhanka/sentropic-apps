@@ -29,9 +29,10 @@ proxy_ssl_name s3.bhs.io.cloud.ovh.net;
 
 # Nothing about the visitor reaches S3: no cookie, credential, referrer,
 # address or forwarded header, and no query string (the proxy_pass URI
-# above replaces the request URI, so $request_uri is never sent). The
-# conditional headers are the one exception: they carry no identity and
-# let S3 answer 304.
+# above replaces the request URI, so $request_uri is never sent). Visitor
+# conditional headers are not forwarded either: nginx sends its own for
+# revalidation and answers the visitor's condition from its cached copy.
+# Forwarding them would let S3 answer an empty 304 that nginx could store.
 proxy_set_header Cookie "";
 proxy_set_header Authorization "";
 proxy_set_header Referer "";
@@ -41,12 +42,17 @@ proxy_set_header X-Forwarded-Host "";
 proxy_set_header X-Forwarded-Proto "";
 proxy_set_header X-Real-IP "";
 proxy_set_header Forwarded "";
-proxy_set_header If-None-Match $http_if_none_match;
-proxy_set_header If-Modified-Since $http_if_modified_since;
 
 # Cache keyed by public host and object path only. Entries stay usable as
 # stale answers when S3 stops replying; a 403 or 404 from S3 is never
 # cached and never served stale (it becomes a real 404 in spa.conf).
+# S3 Cache-Control must not decide nginx caching: entry points carry
+# no-cache on S3, yet nginx keeps its copy (10s freshness in spa.conf,
+# stale-if-error below) so the site survives an S3 stop. The visitor
+# still gets the Cache-Control of spa.conf, never the S3 one.
+proxy_ignore_headers Cache-Control Expires Vary Set-Cookie X-Accel-Expires;
+proxy_hide_header Cache-Control;
+
 proxy_cache spa;
 proxy_cache_key $host$spa_upstream_path;
 proxy_cache_methods GET HEAD;

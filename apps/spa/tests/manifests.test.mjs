@@ -132,9 +132,13 @@ test('nginx rules carry the production contract', () => {
   assert.match(proxy, /resolver kube-dns\.kube-system\.svc\.cluster\.local valid=10s ipv6=off;/);
 
   // Cache sizing and stale-if-error behaviour.
-  assert.match(main, /proxy_cache_path \/tmp\/spa-cache .*max_size=256m/s);
+  assert.match(main, /proxy_cache_path \/tmp\/spa-cache .*max_size=256m inactive=30d/s);
   assert.match(proxy, /proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;/);
   assert.match(proxy, /proxy_cache_revalidate on;/);
+  // S3 cache headers must not decide nginx caching; visitor conditionals are not forwarded (B4/I1).
+  assert.match(proxy, /proxy_ignore_headers Cache-Control Expires Vary Set-Cookie X-Accel-Expires;/);
+  assert.match(proxy, /proxy_hide_header Cache-Control;/);
+  assert.doesNotMatch(proxy, /proxy_set_header If-(None-Match|Modified-Since)/);
 
   // No visitor data to S3, access log off everywhere, methods restricted.
   for (const header of ['Cookie', 'Authorization', 'Referer', 'X-Forwarded-For', 'X-Real-IP']) {
@@ -147,14 +151,18 @@ test('nginx rules carry the production contract', () => {
 
   // Fallback, real 404, cache headers, security headers, gzip.
   assert.match(main, /default\s+\/index\.html;/);
-  assert.match(spa, /error_page 403 404 =404 @spa_not_found;/);
+  assert.match(spa, /error_page 400 403 404 416 =404 @spa_not_found;/);
+  assert.match(spa, /error_page 500 502 503 504 =503 @spa_unavailable;/);
+  assert.match(spa, /location @spa_unavailable \{/);
   assert.match(main, /gzip on;/);
+  assert.match(main, /gzip_types .*text\/javascript/);
   assert.match(spa, /Strict-Transport-Security "max-age=31536000"/);
   assert.doesNotMatch(spa, /Strict-Transport-Security[^"]*includeSubDomains/);
   assert.match(spa, /Content-Security-Policy-Report-Only/);
   assert.doesNotMatch(spa, /add_header Content-Security-Policy "/);
   assert.match(spa, /Cache-Control "public, max-age=31536000, immutable"/);
-  assert.match(spa, /add_header Cache-Control "no-cache" always;/);
+  assert.match(spa, /add_header Cache-Control "no-cache";/);
+  assert.doesNotMatch(spa, /add_header Cache-Control[^;]*always;/);
 
   // Unknown host answers 404 from the default server.
   assert.match(spa, /listen 8080 default_server;/);
