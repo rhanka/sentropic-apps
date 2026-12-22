@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import {
   IMAGE_REPOSITORY,
   PLACEHOLDER_DIGEST,
+  readJointTiers,
   splitRelease,
   validateDigest,
   validateV1ExpiresAt,
@@ -413,6 +414,84 @@ test('splitRelease supports prod tier with valid bound and rejects unexpected pr
     () => splitRelease(makeActivationRender({ imageDigest: testDigest }), testDigest, { now: fixedNow }),
     /Unexpected Deployment\/remote image/,
   );
+});
+
+// --- 3b. Pages in the same pod: joint renders of rhanka/sentropic (5 tests) ---
+
+/** The render of `joint-<tier>`: Remote alone, plus the settings of Pages and its two objects. */
+function makeJointRender(tier: 'preprod' | 'prod' = 'preprod', change = (text: string) => text): string {
+  const namespace = `sentropic-apps-remote-${tier}`;
+  const site = tier === 'preprod' ? 'preprod.pages.sent-tech.ca' : 'pages.sent-tech.ca';
+  const pod = makeActivationRender({ tier }).trimEnd().replace(
+    '              value: postgres',
+    '              value: postgres\n            - name: JOINT_FUNCTIONS\n              value: pages,remote',
+  ) + '\n            - configMapRef:\n                name: pages-v0-dfh5hgt45f\n            - secretRef:\n                name: pages-db';
+  return change([
+    pod,
+    `apiVersion: v1\ndata:\n  PAGES_ARTIFACTS: "on"\n  PUBLIC_URL: https://${site}\nkind: ConfigMap\nmetadata:\n  name: pages-v0-dfh5hgt45f\n  namespace: ${namespace}`,
+    `apiVersion: v1\nkind: Service\nmetadata:\n  name: pages\n  namespace: ${namespace}\nspec:\n  ports:\n  - port: 8081\n    targetPort: pages\n  selector:\n    app.kubernetes.io/name: remote`,
+  ].join('\n---\n') + '\n');
+}
+const splitJoint = (render: string, options = {}) =>
+  splitRelease(render, testDigest, { now: fixedNow, joint: true, ...options });
+
+test('splitRelease accepts the joint render, by name, and leaves the migration as it is', () => {
+  const result = splitJoint(makeJointRender());
+  assert.deepEqual(result.functions, ['pages', 'remote']);
+  assert.deepEqual(result.rolloutMembers, ['NetworkPolicy/remote', 'ConfigMap/remote-config-abc123def4',
+    'ConfigMap/pages-v0-dfh5hgt45f', 'Service/remote', 'Service/pages', 'Deployment/remote']);
+  assert.equal(parseYamlDocs(result.rolloutYaml).length, 6);
+  assert.ok(result.rolloutYaml.includes(`image: ${IMAGE_REPOSITORY}@${testDigest}`));
+  const alone = splitRelease(makeActivationRender(), testDigest, { now: fixedNow });
+  assert.deepEqual(alone.functions, ['remote']);
+  assert.equal(result.migrationYaml, alone.migrationYaml);
+  assert.deepEqual(splitJoint(makeJointRender('prod'), { tier: 'prod' }).functions, ['pages', 'remote']);
+});
+
+test('splitRelease accepts nothing looser than the joint render', () => {
+  const refused: [string, string | RegExp, string, RegExp][] = [
+    ['a third ConfigMap reference', '            - secretRef:', '            - configMapRef:\n                name: other-abc123\n            - secretRef:', /ConfigMap references/],
+    ['another second ConfigMap', /pages-v0-dfh5hgt45f/g, 'pages-v1-dfh5hgt45f', /ConfigMap references/],
+    ['one function', 'value: pages,remote', 'value: remote', /JOINT_FUNCTIONS/],
+    ['no function list', '            - name: JOINT_FUNCTIONS\n              value: pages,remote\n', '', /JOINT_FUNCTIONS/],
+    ['a Service for another pod', '    app.kubernetes.io/name: remote', '    app.kubernetes.io/name: pages', /Service\/pages/],
+    ['the site of another tier', 'https://preprod.pages', 'https://pages', /PUBLIC_URL/],
+    ['no Service', '  name: pages\n', '  name: pages-other\n', /Missing required resource Service\/pages/],
+  ];
+  for (const [label, from, to, message] of refused) {
+    const render = makeJointRender('preprod', (text) => text.replace(from, to));
+    assert.notEqual(render, makeJointRender(), label);
+    assert.throws(() => splitJoint(render), message, label);
+  }
+  const extra = '---\napiVersion: v1\nkind: Service\nmetadata:\n  name: other\n  namespace: sentropic-apps-remote-preprod\n';
+  assert.throws(() => splitJoint(makeJointRender() + extra), /Unexpected objects/);
+});
+
+test('splitRelease refuses Remote alone while Pages shares the pod, except to separate them', () => {
+  assert.throws(() => splitJoint(makeActivationRender()), /would take Pages out of the pod/);
+  const result = splitJoint(makeActivationRender(), { separate: true });
+  assert.deepEqual(result.functions, ['remote']);
+  assert.deepEqual(result.rolloutMembers.length, 4);
+  // The option is for the way back alone.
+  assert.throws(() => splitJoint(makeJointRender(), { separate: true }), /--separate/);
+  assert.throws(() => splitRelease(makeActivationRender(), testDigest, { now: fixedNow, separate: true }), /--separate/);
+});
+
+test('splitRelease refuses the joint render in a tier that is not declared', () => {
+  assert.throws(() => splitRelease(makeJointRender(), testDigest, { now: fixedNow }), /apps\/remote\/JOINT_TIERS/);
+  assert.throws(
+    () => splitRelease(makeActivationRender().replace('value: postgres', 'value: postgres\n            - name: JOINT_FUNCTIONS\n              value: remote'),
+      testDigest, { now: fixedNow }), /JOINT_FUNCTIONS/);
+});
+
+test('readJointTiers reads one known tier per line', () => {
+  assert.deepEqual([...readJointTiers('# comment\n\n')], []);
+  assert.deepEqual([...readJointTiers('# comment\npreprod\n')], ['preprod']);
+  for (const bad of ['staging\n', 'preprod prod\n', 'preprod\npreprod\n']) {
+    assert.throws(() => readJointTiers(bad), /JOINT_TIERS/, bad);
+  }
+  // The committed file is readable; line 3 of apps/pages/deploy/MOVE.md declares preprod.
+  readJointTiers(readFileSync(new URL('../JOINT_TIERS', import.meta.url), 'utf8'));
 });
 
 // --- 4. REMOTE_V1_EXPIRES_AT validation tests (2 tests) ---
