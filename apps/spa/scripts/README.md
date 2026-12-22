@@ -8,7 +8,7 @@ files. It never deletes anything and never changes Kubernetes or Git.
 ```sh
 export SPA_S3_ENDPOINT=... SPA_S3_REGION=... SPA_S3_BUCKET=...
 export SPA_S3_ACCESS_KEY_ID=... SPA_S3_SECRET_ACCESS_KEY=...  # from .env, never commit
-node apps/spa/scripts/publish.mjs stp-games <sha256-of-dist.tar.gz>
+node apps/spa/scripts/publish.mjs stp-games <sha256-of-stp-games-<version>.tar.gz>
 node apps/spa/scripts/publish.mjs stp-games <sha256> --dry-run   # checks only, writes nothing
 node apps/spa/scripts/publish.mjs stp-games <sha256> --resolve 51.79.100.177  # before DNS exists
 ```
@@ -19,26 +19,51 @@ node apps/spa/scripts/publish.mjs stp-games <sha256> --resolve 51.79.100.177  # 
 
 1. Reads the app, its folder and its host from `../sites.json` (never from
    the archive). Unknown fields or duplicate folder/host are refused.
-2. Downloads the attestation from the GitHub API
-   (`repos/<repository>/attestations/sha256:<digest>`) and the release
-   archive, then recomputes the archive SHA-256 itself.
+   `sites.json` carries a strict archive name pattern
+   (`archivePattern`, anchored, e.g.
+   `^stp-games-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz$`); the version is the
+   captured group.
+2. Lists the GitHub releases and finds the release asset whose name
+   matches the pattern **and** whose API-published SHA-256 digest is the
+   digest given on the command line. Zero matches fall through to the
+   S3 way back (step 6); several matches are refused. The signed JSON
+   manifest (`stp-games-<version>.manifest.json`: version, commit, and
+   the path, size, SHA-256 and cache class of each file) must stand
+   beside the archive in the same release. The archive SHA-256 is then
+   recomputed after the download and compared with the given digest.
 3. Runs `cosign verify-blob-attestation --bundle bundle.json
    --type slsaprovenance1 --certificate-identity <identity>
-   --certificate-oidc-issuer <issuer> dist.tar.gz` as an argument array.
-   A missing cosign or a refusal stops everything before any write.
-4. Reads the tar.gz in memory with a strict reader: no absolute or
-   outside path, no link or device, no hidden file, `index.html` present,
-   closed list of file types, size and count limits from `sites.json`.
-5. Refuses a published `assets/` name that returns with other content;
+   --certificate-oidc-issuer <issuer> <file>` as an argument array, once
+   for the archive and once for the manifest, with the same identity and
+   issuer. The publisher workflow signs both subjects with
+   `actions/attest` 4.2.2 and no custom predicate, which writes SLSA
+   provenance v1. A bundle whose predicate type is readable and is not
+   `https://slsa.dev/provenance/v1` is refused before cosign runs; any
+   other predicate type is therefore refused, not just fails cosign. A
+   missing cosign or a refusal stops everything before any write.
+4. Checks the manifest against the archive: its version must equal the
+   version in the archive name, and its file list, sizes and SHA-256
+   values must match the tar contents exactly in both directions. Any
+   mismatch refuses the publication before anything is written. The
+   manifest cache class is information only: `Cache-Control` always
+   follows this command's own path rules, never the manifest.
+5. Reads the tar.gz in memory with a strict reader. The publisher packs
+   with GNU tar `--format=ustar`; ustar, GNU (longname `L` entries) and
+   pax archives are accepted. In pax headers only the `path`, `size` and
+   `mtime` records are honoured; any other record, a global pax header,
+   or a malformed record is refused. No absolute or outside path, no
+   link or device, no hidden file, `index.html` present, closed list of
+   file types, size and count limits from `sites.json`.
+6. Refuses a published `assets/` name that returns with other content;
    identical content is skipped. Then takes a short lock object
    (`<folder>/publish.lock.json`, 10 minutes): a second publication of
-   the same app is refused while the lock is fresh. The lock is
-   best-effort over S3, so do not run two operators at once either.
-6. Writes private `releases/<digest>/` (archive, bundle), then public
-   `live/` one object at a time: `assets/`, icons, manifest,
-   `index.html`, `sw.js` last. `live/` objects are `public-read` with
-   their Content-Type and Cache-Control; `releases/` stays private.
-7. Reads every live file back through the public address (with
+   the same app is refused while the lock is fresh.
+7. Writes private `releases/<digest>/` (the archive, the manifest and
+   both signature bundles), then public `live/` one object at a time:
+   `assets/`, icons, manifest, `index.html`, `sw.js` last. `live/`
+   objects are `public-read` with their Content-Type and Cache-Control;
+   `releases/` stays private.
+8. Reads every live file back through the public address (with
    `--resolve <ip>` the TLS name is kept) and compares SHA-256. A
    mismatch exits non-zero. It then stores a private receipt
    (`releases/<digest>/receipt.json`): app, digest, previous digest,
@@ -47,14 +72,32 @@ node apps/spa/scripts/publish.mjs stp-games <sha256> --resolve 51.79.100.177  # 
 Interrupting the command before `index.html` leaves the old version
 served; installed copies also refuse a mixed set and retry later.
 
+## Concurrency: the lock does not guarantee exclusion
+
+S3 offers no compare-and-swap and no conditional put on this provider,
+so the lock in step 6 is **advisory only**. Two operators publishing at
+the same time can both pass the fresh-lock check (both read before
+either writes, or one overwrites the other's token) and interleave
+their writes in `live/`, mixing two versions. That cannot be prevented
+from here: run one publication per app at a time.
+
+What the command does instead is detect it: it re-reads the lock token
+before writing `live/` and again after the read-back, before writing
+the success receipt. If the token is no longer its own — including a
+competitor who finished and released the lock first — it exits
+non-zero and says `live/` may mix two versions. A non-zero exit after
+such a detection means: republish a single digest, alone, to be sure
+of the state of `live/`.
+
 ## Way back
 
 ```sh
 node apps/spa/scripts/publish.mjs stp-games <older-sha256>
 ```
 
-When the GitHub release is gone, the archive and bundle are read from
-`releases/<digest>/` in S3; the origin check runs again either way.
+When the GitHub release is gone, the archive, the manifest and both
+signature bundles are read from `releases/<digest>/` in S3; both
+origin checks run again either way.
 
 Adding an app is one `sites.json` entry (plus its Ingress and DNS record,
 outside this command).
