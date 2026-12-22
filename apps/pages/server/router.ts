@@ -135,6 +135,7 @@ export function errorFor(cause: unknown): Response {
     if (cause.retryAfter !== undefined) response.headers.set('Retry-After', String(cause.retryAfter));
     return response;
   }
+  if (cause instanceof DownloadError && cause.storage) return errorResponse(503, 'storage_unavailable');
   if (cause instanceof Error && 'code' in cause && typeof cause.code === 'string') {
     const status = storeErrors.get(cause.code);
     if (status) return errorResponse(status, cause.code);
@@ -337,8 +338,15 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
     if (artifactReader) {
       if (document(route)) return new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } });
       const token = readCookie(route.req, grantCookie);
+      // A client who leaves while its request waits for a place gives it up at once.
+      const gone = new AbortController();
+      const leave = () => gone.abort();
+      const { socket } = route.req;
+      if (socket.destroyed) leave();
+      socket.once('close', leave);
       const result = await artifactReader.raw(id, { method, host: new URL(route.origin).host, path: route.path,
-        cookie: `${grantCookie}=${token}`, range: route.req.headers.range, accept: route.req.headers.accept }, token);
+        cookie: `${grantCookie}=${token}`, range: route.req.headers.range, accept: route.req.headers.accept }, token, gone.signal)
+        .finally(() => socket.off('close', leave));
       if (!result) return notFound();
       let { stream } = result;
       try {
@@ -360,7 +368,6 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
         return Response.json(result.body, { status: result.status, headers });
       } catch (error) {
         await stream?.cancel?.();
-        if (error instanceof DownloadError && error.storage) throw new RequestError(503, 'storage_unavailable');
         throw error;
       }
     }

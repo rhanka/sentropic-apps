@@ -17,7 +17,8 @@ import { noncePattern } from '../reader-grant.ts';
 import { pageIdPattern } from '../../shell/svelte/host.ts';
 import { createIconCache, maxIconBytes, publishedIcon } from '../favicon.ts';
 import { RequestError } from '../router.ts';
-import { type Body, createDownloadSlots, pacedBody, permittedBody, readBody, releasingBody } from '../stream.ts';
+import { type Body, createDownloadPlaces, type DownloadLimits, pacedBody, permittedBody, readBody, releasingBody,
+  SMALL_FILE_BYTES } from '../stream.ts';
 import { GRANT_COOKIE_NAME } from '@sentropic/artifacts/content/headers';
 import { approvedImportQuery, type ImportApproval } from './cutover.ts';
 import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing.ts';
@@ -60,6 +61,8 @@ export type PagesReaderOptions = PagesSharingOptions & {
     blobs: Required<Pick<ContentHandlerDeps['blobs'], 'openBlobBody'>>;
   };
   profileDigest: string;
+  /** Lowers the limits of the open downloads in tests. */
+  downloads?: DownloadLimits;
 };
 
 export function createPagesReader(options: PagesReaderOptions, site: string, secret: Uint8Array, sessionPool = options.pool) {
@@ -208,7 +211,8 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
         } } });
     return { ...await handler.handle(request), failed: failure !== undefined };
   }
-  const takeSlot = createDownloadSlots();
+  // Every S3 read of this reader takes a place first: files, HEAD and icons.
+  const takePlace = createDownloadPlaces(options.downloads);
   const iconCache = createIconCache();
 
   return {
@@ -299,12 +303,14 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
         // first bytes of index.html carry no digest check (impossible without
         // reading the file); an icon file is read whole and verified.
         const viaRaw = async (path: string, range?: string) => {
+          const place = await takePlace();
+          if (!place) return null;
           const result = await open({ method: 'GET', host: new URL(page.targetOrigin).host,
             path: '/' + path.split('/').map(encodeURIComponent).join('/'), cookie,
-            ...(range === undefined ? {} : { range }) });
-          if (!result.stream) return null;
+            ...(range === undefined ? {} : { range }) }).catch((error) => { place.release(); throw error; });
+          if (!result.stream) { place.release(); return null; }
           // Too long, damaged or stalled: the default icon is shown, and nothing is cached.
-          const bytes = await readBody(result.stream, maxIconBytes).catch(() => null);
+          const bytes = await readBody(releasingBody(result.stream, place.release), maxIconBytes).catch(() => null);
           return bytes && { bytes, contentType: result.headers['content-type'] };
         };
         return publishedIcon({
@@ -315,7 +321,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       });
       if ((await evaluateGate(page.artifactId, subjectId)).allowed) return icon;
     },
-    async raw(selector: string, request: ContentRequest, token: string) {
+    async raw(selector: string, request: ContentRequest, token: string, signal?: AbortSignal) {
       let claims;
       try { claims = grants.verify(token); } catch { return; }
       const permitted = async () => {
@@ -329,21 +335,32 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       const entitled = async () => await content.lifecycle.getReleaseState(releaseId) === 'ready' &&
         !!await readable(artifactId, subjectId) && (await evaluateGate(artifactId, subjectId)).allowed;
       if (!await permitted()) return;
-      const release = request.method === 'HEAD' ? () => undefined : takeSlot();
-      if (!release) throw new RequestError(503, 'too_many_downloads', 5);
+      const place = await takePlace(signal);
+      if (!place) {
+        if (signal?.aborted) return;
+        throw new RequestError(503, 'too_many_downloads', 5);
+      }
       let body: Body | undefined;
       let handedOver = false;
       try {
+        if (place.waited && !await permitted()) return;
         const result = await open(request);
-        body = result.stream && releasingBody(permittedBody(result.stream, entitled), release);
+        body = result.stream && releasingBody(result.stream, place.release);
+        let failure: unknown;
+        if (body && Number(result.headers['content-length']) <= SMALL_FILE_BYTES) {
+          // Read whole and verified: S3 is closed and the place is free before the rights are checked again.
+          const bytes = await readBody(body, SMALL_FILE_BYTES).catch((error) => { failure = error; });
+          body = (async function* () { if (bytes?.byteLength) yield bytes; })();
+        }
         if (!await permitted()) return;
         if (result.failed) throw new RequestError(503, 'storage_unavailable');
+        if (failure) throw failure;
         handedOver = body !== undefined;
-        return { ...result, stream: body };
+        return { ...result, stream: body && permittedBody(body, entitled) };
       } finally {
         if (!handedOver) {
           await body?.cancel?.();
-          release();
+          place.release();
         }
       }
     },

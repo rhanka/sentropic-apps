@@ -12,11 +12,14 @@ export type Body = NonNullable<ContentResponse['stream']>;
 export type Insertion = { offset: number; bytes: Uint8Array };
 
 const RIGHTS_CHECK_MS = 30_000;
-const IDLE_MS = 60_000;
+// Node sees a slow reader progress only when the system takes more bytes, and the
+// system buffers about 4.7 MiB for a reader who takes none (measured in CI). A reader
+// that empties them in 300 s, 4,736 KiB / 300 s = about 16 KiB/s, is never cut.
+const IDLE_MS = 300_000;
+const FIRST_CHUNK_MS = 60_000;
 const SMALL_READ_MS = 10_000;
-// Each download holds one S3 connection. The reader client has 50: ten are left
-// for the reads that hold none for long, HEAD and icons.
-const MAX_DOWNLOADS = 40;
+/** A file up to this size leaves S3 whole before it is sent: a slow reader of it holds no S3 connection. */
+export const SMALL_FILE_BYTES = 256 * 1024;
 
 /** The answer whose body `pipeBody` sends chunk by chunk. */
 export class StreamedResponse extends Response {}
@@ -88,15 +91,46 @@ export function permittedBody(source: Body, permitted: () => Promise<boolean>): 
   return through(source, chunks());
 }
 
-/** Counts the downloads of this process. Each call takes a slot and returns its release, or nothing when none is left. */
-export function createDownloadSlots(max = MAX_DOWNLOADS) {
+export type DownloadLimits = { max?: number; queue?: number; waitMs?: number };
+/** `waited` tells the caller that time has passed since its last check of the rights. */
+export type DownloadPlace = { release(): void; waited: boolean };
+
+/**
+ * One place for each S3 body open in this process. The reader client has 50 connections and there are
+ * 40 places, so a request waits here, in the order of arrival, and never in the pool of the client.
+ * A full page asks for 120 files: 1,000 requests can wait. The answer is empty when the queue is full,
+ * after `waitMs`, or as soon as `signal` tells that the client has left.
+ */
+export function createDownloadPlaces({ max = 40, queue = 1000, waitMs = 10_000 }: DownloadLimits = {}) {
   let used = 0;
-  return () => {
-    if (used >= max) return;
+  // A set keeps the order of arrival, and a request in the middle leaves it at no cost.
+  const waiting = new Set<() => void>();
+  const place = (waited: boolean): DownloadPlace => {
     used += 1;
-    let taken = true;
-    return () => { if (taken) { taken = false; used -= 1; } };
+    let held = true;
+    return { waited, release() {
+      if (!held) return;
+      held = false;
+      used -= 1;
+      for (const next of waiting) return next();
+    } };
   };
+  return (signal?: AbortSignal) => new Promise<DownloadPlace | undefined>((resolve) => {
+    if (signal?.aborted) return resolve(undefined);
+    if (used < max) return resolve(place(false));
+    if (waiting.size >= queue) return resolve(undefined);
+    const settle = (result?: DownloadPlace) => {
+      waiting.delete(next);
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', leave);
+      resolve(result);
+    };
+    const next = () => settle(place(true));
+    const leave = () => settle();
+    const timer = setTimeout(leave, waitMs);
+    signal?.addEventListener('abort', leave);
+    waiting.add(next);
+  });
 }
 
 /** Calls `release` once the source has ended, failed or been cancelled. */
@@ -149,7 +183,7 @@ function inactivityGuard(ms: number, cut: () => void) {
 }
 
 /** Obtains the first chunk before the answer has a status, so that a failure there still has one. */
-export async function primedBody(source: Body, idleMs = IDLE_MS): Promise<Body> {
+export async function primedBody(source: Body, idleMs = FIRST_CHUNK_MS): Promise<Body> {
   const iterator = source[Symbol.asyncIterator]();
   let cut!: () => void;
   const stalled = new Promise<never>((_, reject) => { cut = () => reject(silent()); });
@@ -203,6 +237,8 @@ export async function readBody(source: Body, limit: number, withinMs = SMALL_REA
     }
     if (stalled) throw silent();
     return Buffer.concat(chunks, length);
+  } catch (error) {
+    throw stalled ? silent() : error;
   } finally {
     clearTimeout(timer);
     await source.cancel?.();
@@ -210,7 +246,7 @@ export async function readBody(source: Body, limit: number, withinMs = SMALL_REA
 }
 
 /**
- * Sends a body at the speed of the reader. A reader who leaves, or 60 s without
+ * Sends a body at the speed of the reader. A reader who leaves, or 300 s without
  * a byte on either side, closes the body. An error of the body is thrown: the
  * caller cuts the connection, so the reader never takes a part for the whole.
  */
