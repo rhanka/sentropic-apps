@@ -65,12 +65,12 @@ start_pages() { [[ $3 =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'STOP: no image dige
   grep -E ' image: |PAGES_ARTIFACTS:' "$WORK/$1-$2.yaml" &&
   stop_pages && kubectl apply -f "$WORK/$1-$2.yaml" &&
   kubectl -n "$NEW_NS" rollout status deployment/pages --timeout=180s; }
-# Runs one copy and shows its report: run_copy <forward|return>
-run_copy() { local state=; kubectl -n "$NEW_NS" delete job pages-data-copy --ignore-not-found --wait=true &&
+# Runs one copy, shows its report and keeps it in $WORK: run_copy <forward|return>
+run_copy() { state=; kubectl -n "$NEW_NS" delete job pages-data-copy --ignore-not-found --wait=true &&
   kubectl apply -k "$copy/$1" && for _ in $(seq 200); do
     state=$(kubectl -n "$NEW_NS" get job pages-data-copy -o jsonpath='{.status.conditions[*].type}')
     case $state in *Complete*|*Failed*) break;; esac; sleep 5; done
-  kubectl -n "$NEW_NS" logs job/pages-data-copy --all-containers --tail=200; echo "RESULT: ${state:-not finished}"; }
+  kubectl -n "$NEW_NS" logs job/pages-data-copy --tail=-1 | tee "$WORK/copy-$1-$(date +%H%M%S).log"; echo "RESULT: ${state:-not finished}"; [[ $state == *Complete* ]]; }
 new_sql() { kubectl -n "$NEW_NS" exec -i remote-postgres-0 -- sh -ec 'psql -X -tA -U "$POSTGRES_USER" -d remote -v ON_ERROR_STOP=1 -1 -f -'; }
 old_sql() { kubectl -n "$OLD_NS" exec -i postgres-0 -- psql -X -tA -U app -d "$1" -v ON_ERROR_STOP=1; }
 # Removes the copied data from the new database. Refuses while a pod or a route could use it.
@@ -104,16 +104,19 @@ kubectl -n "$OLD_NS" get secret pages-return-db -o go-template='{{range $name, $
 
 Expected: nine names; then `DATABASE_URL`, `PAGES_V0_IMPORT_COMPLETION_ID`, `PAGES_V0_IMPORT_DIGEST`; then
 `DATABASE_URL`, `PAGES_SESSION_DATABASE_URL` (both to database `pages_return`, role `$OLD_ROLE`).
+The copy Job refuses any other address than `remote-postgres.$NEW_NS.svc/remote`, `postgres.$OLD_NS.svc/$OLD_DB` and
+`postgres.$OLD_NS.svc/pages_return`, or an address with options: write exactly these in the Secrets.
 Otherwise: create what is missing. The two `-tls` Secrets come from k8s.
 
 **0.3** The return database exists and is empty.
 
 ```bash
 echo "CREATE DATABASE pages_return OWNER $OLD_ROLE" | old_sql postgres
+echo "REVOKE ALL ON DATABASE pages_return FROM public" | old_sql postgres
 echo "SELECT count(*) FROM pg_namespace WHERE nspname IN ('artifacts','artifact_host','pages_app','cluster_mesh','cluster_mesh_outbox')" | old_sql pages_return
 ```
 
-Expected: `CREATE DATABASE` (or "already exists"), then `0`.
+Expected: `CREATE DATABASE` (or "already exists"), `REVOKE`, then `0`.
 Otherwise: if the role does not exist, correct `OLD_ROLE` from the owner shown by `echo '\l' | old_sql postgres`.
 If the count is not 0, stop: someone used this database.
 
@@ -133,11 +136,11 @@ Otherwise: stop and correct `OLD_DB` or the check that says `no`. Users see no c
 
 ```bash
 date; run_copy forward; date
-start_pages "remote-$TIER" readonly "$IMAGE_PAGES" && check_home "$NEW_NS" pages readonly remote
+[[ $state == *Complete* ]] && start_pages "remote-$TIER" readonly "$IMAGE_PAGES" && check_home "$NEW_NS" pages readonly remote
 stop_pages && drop_copy
 ```
 
-Expected: `RESULT: Complete` and a report with zero difference; the image digest and `readonly`, then
+Expected: `result: EQUAL`, `copy kept`, `RESULT: Complete`; the image digest and `readonly`, then
 `successfully rolled out`; every check `yes`; `DROP SCHEMA`. Write down both times: they give the length of 1b.
 Otherwise: run the last command alone, then report to the conductor. Step 1 does not start. Users see no change.
 Use `forward`, not `prod/test`: `test` removes the copy before the pod can read it.
@@ -159,9 +162,9 @@ Otherwise: `open_old`, check `public_mode` says 401, then report. Nothing is los
 date; run_copy forward; date
 ```
 
-Expected: `RESULT: Complete`, zero difference for every table.
-Otherwise (way back, nothing is lost): `open_old`, then `drop_copy`, then report with the log.
-If `drop_copy` says that a schema does not exist, the Job already cleaned up.
+Expected: `result: EQUAL` with the number of tables, rows and sequences, `copy kept`, then `RESULT: Complete`.
+Otherwise (way back, nothing is lost): `open_old`, then report with the log.
+The Job removes its own copy ("the target keeps nothing of this run"). Only if it says `THE COPY MAY REMAIN`: `drop_copy`.
 
 **1c. New pod, without any route** (stp-apps).
 
@@ -170,7 +173,7 @@ start_pages "remote-$TIER" on "$IMAGE_PAGES" && check_home "$NEW_NS" pages on re
 ```
 
 Expected: the digest of `IMAGE_PAGES` and `"on"`; `successfully rolled out`; every check `yes`.
-Otherwise (way back, nothing is lost): `stop_pages`, then as 1b.
+Otherwise (way back, nothing is lost): `stop_pages`, then `open_old`, then `drop_copy`.
 
 **1d. Route switch.** First, stp-apps repeats the sign-outs made during the freeze, and warns k8s:
 
@@ -210,6 +213,7 @@ drop_copy                                                             # stp-apps
 **1e. Backup of the new home** (stp-apps). Not between 21:10 and 21:50.
 
 ```bash
+kubectl -n "$NEW_NS" delete job pages-data-copy --ignore-not-found   # frees its pod; the report is in $WORK
 kubectl -n "$NEW_NS" create job --from=cronjob/remote-pgbackup pages-home-backup
 kubectl -n "$NEW_NS" wait --for=condition=complete job/pages-home-backup --timeout=900s
 kubectl -n "$NEW_NS" logs job/pages-home-backup --all-containers --tail=60
@@ -232,7 +236,7 @@ date; set_mode "$NEW_NS" pages readonly; public_mode
 run_copy return
 ```
 
-Expected: `readonly`, `503`, then `RESULT: Complete` with zero difference.
+Expected: `readonly`, `503`, then `result: EQUAL` and `RESULT: Complete`.
 Otherwise: if the new pod does not start, run `kubectl -n "$NEW_NS" scale deployment/pages --replicas=0`, then the copy.
 If the copy fails, Pages is still in place: `set_mode "$NEW_NS" pages on`, and call the conductor.
 **Do not reopen the old Pages on its old database**: it stopped at 1a, and what was published since would disappear.
@@ -274,9 +278,10 @@ drop_copy                                        # after W4; then lines 1b to 1e
 kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=0
 echo 'DROP DATABASE pages_return' | old_sql postgres
 echo "CREATE DATABASE pages_return OWNER $OLD_ROLE" | old_sql postgres
+echo "REVOKE ALL ON DATABASE pages_return FROM public" | old_sql postgres
 ```
 
-Expected: the results of 1b to 1e, then `scaled`, `DROP DATABASE`, `CREATE DATABASE`: a return is possible again.
+Expected: the results of 1b to 1e, then `scaled`, `DROP DATABASE`, `CREATE DATABASE`, `REVOKE`: a return is possible again.
 From here, W2 starts with `kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=1`.
 
 ## Line 2: the joint program (stp-apps)
@@ -291,7 +296,7 @@ kubectl -n "$NEW_NS" exec deployment/pages -c pages -- node -e \
 check_home "$NEW_NS" pages on remote; public_mode
 ```
 
-Expected: the digest of `IMAGE_JOINT`; `successfully rolled out`; Pages `serving`, no restart, Remote absent;
+Expected: the digest of `IMAGE_JOINT`; `successfully rolled out`; `pages` alone in the list, state `serving`, no restart;
 every check `yes`; `401`. Then the acceptance list. A pod that is ready is not proof: read `/functions`.
 Otherwise (about one minute, nothing is lost: same database, same files, same routes):
 
