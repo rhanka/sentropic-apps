@@ -22,6 +22,9 @@ const scope = 'pages-preprod';
 const secret = Buffer.alloc(32, 7);
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
+/** One file as the body a fake reader returns. */
+export const streamOf = (bytes: Uint8Array) => (async function* () { yield bytes; })();
+
 export type StoredFile = { path: string; mimeType: string; bytes: Buffer;
   /** What S3 really sends under the length and the digest of `bytes`. */
   sent?: Buffer };

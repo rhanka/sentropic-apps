@@ -25,30 +25,25 @@ const manifest = JSON.stringify({ files: [
   { path: 'index.html', mimeType: 'text/html', digest: digest(index), size: index.length },
   { path: 'favicon.svg', mimeType: 'image/svg+xml', digest: digest(svg), size: svg.length },
 ] });
+const createdAt = '2026-12-01T00:00:00.000Z';
 
 function fixture() {
   const blobs = new Map([[digest(index), index], [digest(svg), svg]]);
   const reads = { indexWhole: 0, iconWhole: 0, rangeBytes: 0, rangeCalls: 0 };
   let gate: Promise<void> | undefined;
   const blobStore = {
-    async getBlob(key: string) {
-      const bytes = blobs.get(key.slice(-64));
-      if (!bytes) return undefined;
-      if (bytes === index) reads.indexWhole += bytes.length; else reads.iconWhole++;
-      return bytes;
-    },
-    async getBlobRange(key: string, start: number, endInclusive: number) {
-      const bytes = blobs.get(key.slice(-64));
-      if (!bytes) return undefined;
-      reads.rangeCalls++;
+    async openBlobBody(key: string, range?: { start: number; endInclusive: number }) {
+      const bytes = blobs.get(key.slice(-64))!;
+      if (range) reads.rangeCalls++;
+      else if (bytes === index) reads.indexWhole++;
+      else reads.iconWhole++;
       if (gate) await gate;
-      const slice = bytes.subarray(start, endInclusive + 1);
-      reads.rangeBytes += slice.length;
-      return Buffer.from(slice);
+      const part = range ? bytes.subarray(range.start, range.endInclusive + 1) : bytes;
+      return { byteLength: bytes.length, cancel: async () => undefined, stream: (async function* () {
+        if (range) reads.rangeBytes += part.length;
+        yield part;
+      })() };
     },
-    async putBlob() { throw new Error('read-only'); },
-    async deleteBlob() { throw new Error('read-only'); },
-    async listKeys() { throw new Error('read-only'); },
   };
   const acl: ArtifactAcl = { ownerId: principalOf(owner), storageScopeId: scope, isPublic: false,
     withdrawn: false, accessMode: 'restricted', grants: [{ principalId: principalOf(viewer), grant: 'read' }] };
@@ -78,8 +73,8 @@ function fixture() {
       acls: { getArtifactAcl: async () => acl, putArtifactAcl: async () => undefined,
         listArtifactIds: async () => [artifactId] },
       publication: {
-        getCurrent: async (id: string) => id === artifactId ? { releaseId, manifest } : undefined,
-        getRelease: async (id: string) => id === releaseId ? { artifactId, releaseId, manifest } : undefined,
+        getCurrent: async (id: string) => id === artifactId ? { releaseId, manifest, createdAt } : undefined,
+        getRelease: async (id: string) => id === releaseId ? { artifactId, releaseId, manifest, createdAt } : undefined,
       } as never,
       lifecycle: {
         stateOf: async () => 'active',
