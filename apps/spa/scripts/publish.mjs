@@ -425,11 +425,12 @@ async function readPublic(fetchFn, url, host, resolveIp) {
     return Buffer.from(await res.arrayBuffer());
   }
   return new Promise((resolve, reject) => {
-    const agent = new HttpsAgent({ servername: host, lookup: (_h, _o, cb) => cb(null, resolveIp, 4) });
+    const agent = new HttpsAgent({ servername: host, lookup: (_h, o, cb) => (o?.all ? cb(null, [{ address: resolveIp, family: 4 }]) : cb(null, resolveIp, 4)) });
     const req = httpsGet(url, { agent, servername: host, headers: { host } }, (res) => {
       if (res.statusCode !== 200) { res.resume(); reject(new Error(`read-back GET ${url}: HTTP ${res.statusCode}`)); return; }
       const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => resolve(Buffer.concat(chunks)));
     });
+    req.setTimeout(15000, () => req.destroy(new Error('read-back timeout')));
     req.on('error', reject);
   });
 }

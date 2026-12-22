@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -421,4 +422,32 @@ test('an archive made with this machine tar and the release workflow options is 
     assert.deepEqual(parsed.map((f) => f.path).sort(), Object.keys(files).sort());
     assert.equal(parsed.find((f) => f.path === 'index.html').bytes.toString(), '<html>v</html>');
   }
+});
+
+test('--resolve read-back: real CLI flag, lookup honours Node all:true', async (t) => {
+  const ssl = spawnSync('openssl', ['version'], { encoding: 'utf8' });
+  if (ssl.status !== 0) return t.skip('openssl not available');
+  const { fx, cosignBin, digest, dir } = await setup(t, goodFiles());
+  const keyPath = join(dir, 'key.pem'), certPath = join(dir, 'cert.pem');
+  const gen = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyPath,
+    '-out', certPath, '-days', '1', '-subj', '/CN=games.sent-tech.ca',
+    '-addext', 'subjectAltName=DNS:games.sent-tech.ca'], { encoding: 'utf8' });
+  assert.equal(gen.status, 0, gen.stderr);
+  const tlsServer = createHttpsServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, (req, res) => {
+    const obj = fx.objects.get(`stp-games/live${decodeURIComponent(new URL(req.url, 'http://x').pathname)}`);
+    if (!obj) { res.writeHead(404); return res.end('nf'); }
+    res.writeHead(200); res.end(obj.body);
+  });
+  t.after(() => { tlsServer.closeAllConnections?.(); tlsServer.close(); });
+  await new Promise((r) => tlsServer.listen(0, '127.0.0.1', r));
+  const port = tlsServer.address().port;
+  const env = { ...process.env, COSIGN_BIN: cosignBin, NODE_TLS_REJECT_UNAUTHORIZED: '0',
+    SPA_S3_ENDPOINT: fx.s3Url, SPA_S3_REGION: 'test-region', SPA_S3_BUCKET: 'bucket',
+    SPA_S3_ACCESS_KEY_ID: 'test-access-key', SPA_S3_SECRET_ACCESS_KEY: SECRET };
+  const pub = join(here, '..', 'scripts', 'publish.mjs');
+  const result = spawnSync(process.execPath, [pub, 'stp-games', digest,
+    '--github-api-url', fx.ghUrl, '--public-base-url', `https://games.sent-tech.ca:${port}`,
+    '--resolve', '127.0.0.1'], { env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).ok, true);
 });
