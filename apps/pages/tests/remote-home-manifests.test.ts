@@ -284,7 +284,7 @@ test('a sign-out that cannot be repeated is reported, as with bash', { skip }, (
 });
 
 test('opening the old Pages undoes its freeze exactly', { skip }, () => {
-  assert.match(operator('preprod', {}, 'open_old').calls, /^-n sentropic-preprod set env deployment\/pages PAGES_ARTIFACTS-\n/);
+  assert.match(operator('preprod', {}, 'open_old').calls, /^-n sentropic-preprod set env deployment\/pages PAGES_ARTIFACTS=on\n/);
   assert.match(operator('prod', prepared, 'open_old').calls, /^-n sentropic set env deployment\/pages-static PAGES_ARTIFACTS=on\n/);
 });
 
