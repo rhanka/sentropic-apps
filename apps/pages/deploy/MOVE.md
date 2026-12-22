@@ -18,7 +18,7 @@ Four rules hold from line 1a to line C:
 | --- | --- | --- |
 | Line 0 (checks) and line 0b (test copy, removed right after) | **approved on 21/12**: "Oui, tout préparer" | `PREP_GO` |
 | Line 1a and after, for **step 1 only**, with its way back (line W) | **approved on 22/12 at 09:22, on conditions**: see below | `SWITCH_GO` and `BACKUP` |
-| Step 2 (line 2), and line C after it | **not approved** | none: `SWITCH_GO` does not stop them, so do not run them |
+| Step 2 (line 2), and line C after it | **not approved** | `IMAGE_JOINT` stays empty: line 2 then starts nothing. `SWITCH_GO` alone does not stop them, so do not run them |
 
 The conditions of the answer of 22/12:
 
@@ -45,7 +45,7 @@ SENTROPIC=~/src/sentropic            # the same, for sentropic: checkout at the 
 WORK=$(mktemp -d)
 TIER=preprod                         # or: prod
 PREP_GO=''                           # prod, lines 0 and 0b: date and hour of the owner's answer
-SWITCH_GO=''                         # prod, from line 1a: date and hour of the owner's GO for the switch
+SWITCH_GO=''                         # prod, from line 1a: the value given by the conductor at about 17:30, nothing else
 BACKUP=''                            # prod, from line 1a: time and size of the backup that was read back (0.5)
 # The program of step 1, set here only: main at cc852058, with #132 and #137. The old production Pages is due to run this
 # same image before the switch, so the switch changes the place, not the program.
@@ -299,6 +299,7 @@ check that loads the pod which serves the visitors, for some seconds.
 kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD"
 kubectl -n "$OLD_NS" exec "deployment/$OLD" -c pages -- node -p process.env.PAGES_ARTIFACTS
 kubectl -n "$OLD_NS" get "deployment/$OLD" -o jsonpath='{.spec.template.spec.containers[0].env[*].name}{"\nmode: "}{.spec.template.spec.containers[0].env[?(@.name=="PAGES_ARTIFACTS")].value}{"\n"}'
+kubectl -n "$OLD_NS" get "deployment/$OLD" -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
 old_database; same_settings
 public_mode; check_home "$OLD_NS" "$OLD" on "$OLD_DB"
 kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD"
@@ -306,7 +307,8 @@ kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD"
 
 Expected: `on`; the names `DATABASE_URL`, `PAGES_SESSION_DATABASE_URL`, `PAGES_V0_IMPORT_DIGEST`,
 `PAGES_V0_IMPORT_COMPLETION_ID`, `COMMENTS_CURSOR_KEY`, `PAGES_ARTIFACTS`, in any order, and in production also
-`PAGES_MAX_PAGES_PER_USER`; `mode: on` in both tiers; the two database variables, both from
+`PAGES_MAX_PAGES_PER_USER`; `mode: on` in both tiers; in production the image of `IMAGE_PAGES` (another one: stop, the conductor
+decides which image the switch uses); the two database variables, both from
 `pages-pg-rehearsal` in preprod and `pages-pg-app` in production; `settings: same`; `{"code":"unauthorized"} 401`;
 every line `yes`; the same pod, with the same number of restarts, before and after.
 If `mode:` differs, correct `OLD_OPEN` before 1a. If another name is listed, or `same_settings` shows a line, stop: the new
@@ -379,8 +381,8 @@ Not provable from here: the server's own write-ahead log may keep traces until P
 
 ## Step 1: Pages moves, with today's program
 
-**In production, the second gate is here.** Without the owner's GO for the switch, this line is the end. With it:
-`SWITCH_GO='<date and hour>'` and `BACKUP='<0.5>'`, then `switch_go && echo open` must print `open`.
+**In production, the second gate is here.** Without the value that the conductor gives at about 17:30, this line is the end. The
+date in the STOP table is not that value. With it: `SWITCH_GO='<value of the conductor>'` and `BACKUP='<0.5>'`, then `switch_go && echo open` must print `open`.
 
 **1a. Freeze** (stp-apps). **Only when k8s has answered live, less than 5 minutes before, that it is ready to apply the routes.**
 In the rehearsal, 19 of the 24 read-only minutes were spent waiting for the routes. Pages is cut for some seconds, then read-only. In preprod this is 07:30, in production 18:30.
@@ -437,7 +439,7 @@ conductor: the default folder is on another branch.
 ```bash
 APPS=~/src/sentropic-apps            # set the path given by the conductor: checkout at the commit given by the conductor
 TIER=preprod                         # or: prod
-SWITCH_GO=''                         # prod only: date and hour of the owner's GO, given by the conductor
+SWITCH_GO=''                         # prod only: the value given by the conductor, nothing else
 if [ "$TIER" = prod ] && [ -z "$SWITCH_GO" ]; then echo 'STOP: no GO for the production switch'
 else kubectl apply -f "$APPS/apps/pages/deploy/k8s/routes/remote-$TIER/routes.yaml"; fi
 ```
@@ -571,7 +573,7 @@ Pages is not the one in use, because `pages_return` would then be the live datab
 
 ## Line 2: the joint program (stp-apps)
 
-Preprod on Tuesday, production on Wednesday at 10:00, only if step 1 stayed healthy. Pages is cut for less than a minute.
+Preprod first. **In production, not approved yet**: only after the owner's own GO for step 2, and if step 1 stayed healthy. Pages is cut for less than a minute.
 
 ```bash
 IMAGE_JOINT=sha256:...                           # paste the digest returned by the image build
