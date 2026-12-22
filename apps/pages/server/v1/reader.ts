@@ -17,7 +17,7 @@ import { noncePattern } from '../reader-grant.ts';
 import { pageIdPattern } from '../../shell/svelte/host.ts';
 import { createIconCache, maxIconBytes, publishedIcon } from '../favicon.ts';
 import { RequestError } from '../router.ts';
-import { pacedBody, permittedBody, readBody } from '../stream.ts';
+import { type Body, createDownloadSlots, pacedBody, permittedBody, readBody, releasingBody } from '../stream.ts';
 import { GRANT_COOKIE_NAME } from '@sentropic/artifacts/content/headers';
 import { approvedImportQuery, type ImportApproval } from './cutover.ts';
 import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing.ts';
@@ -189,7 +189,6 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
    */
   async function open(request: ContentRequest) {
     let failure: unknown;
-    let blobKey: string | undefined;
     const handler = createContentHandler({ ...content, baseDomain, grants, tickets, isApprovedAccount: approved,
       // Pages publishes no pinned release: every read is the package's bounded streamed read. A pinned
       // release would answer 404 without a request to S3.
@@ -200,7 +199,6 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
         async openBlobBody(key, range) {
           try {
             const opened = await content.blobs.openBlobBody(key, range);
-            blobKey = key;
             // A range cannot be checked against the digest of the whole file, only its length can.
             return pacedBody(opened, range ? undefined : key.slice(key.lastIndexOf('/') + 1));
           } catch (error) {
@@ -208,8 +206,9 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
             throw error;
           }
         } } });
-    return { ...await handler.handle(request), blobKey, failed: failure !== undefined };
+    return { ...await handler.handle(request), failed: failure !== undefined };
   }
+  const takeSlot = createDownloadSlots();
   const iconCache = createIconCache();
 
   return {
@@ -324,21 +323,29 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
         return page?.artifactId === claims.artifactId && page.releaseId === claims.releaseId &&
           (await evaluateGate(page.artifactId, claims.subjectId)).allowed;
       };
-      if (!await permitted()) return;
-      const result = await open(request);
-      let allowed = false;
-      try {
-        allowed = await permitted();
-      } finally {
-        if (!allowed) await result.stream?.cancel?.();
-      }
-      if (!allowed) return;
-      if (result.failed) throw new RequestError(503, 'storage_unavailable');
-      // A download under way outlives a new release, as before, but not the right to read this one.
+      // During a download: the live right of the claims verified above. The grant, valid for 55 s, and the
+      // session are not checked again; a new release does not cut the download of this one. All as before.
       const { artifactId, releaseId = '', subjectId } = claims;
       const entitled = async () => await content.lifecycle.getReleaseState(releaseId) === 'ready' &&
         !!await readable(artifactId, subjectId) && (await evaluateGate(artifactId, subjectId)).allowed;
-      return { ...result, stream: result.stream && permittedBody(result.stream, entitled) };
+      if (!await permitted()) return;
+      const release = request.method === 'HEAD' ? () => undefined : takeSlot();
+      if (!release) throw new RequestError(503, 'too_many_downloads', 5);
+      let body: Body | undefined;
+      let handedOver = false;
+      try {
+        const result = await open(request);
+        body = result.stream && releasingBody(permittedBody(result.stream, entitled), release);
+        if (!await permitted()) return;
+        if (result.failed) throw new RequestError(503, 'storage_unavailable');
+        handedOver = body !== undefined;
+        return { ...result, stream: body };
+      } finally {
+        if (!handedOver) {
+          await body?.cancel?.();
+          release();
+        }
+      }
     },
   };
 }

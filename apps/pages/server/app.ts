@@ -18,7 +18,7 @@ import { createPagesMcpAuth } from './v1/mcp-auth.ts';
 import { createPagesModeration } from './v1/moderation.ts';
 import { createPagesReader, revokeReaderSession } from './v1/reader.ts';
 import { createPagesSharing } from './v1/sharing.ts';
-import { pipeBody, StreamedResponse } from './stream.ts';
+import { DownloadError, pipeBody, StreamedResponse } from './stream.ts';
 
 type AppOptions = {
   env?: Record<string, string | undefined>;
@@ -50,6 +50,9 @@ function limit(name: string, value: string | undefined, fallback: number) {
   if (!Number.isSafeInteger(number) || number < 1) throw new Error(`${name} must be a positive integer`);
   return number;
 }
+
+/** The log line of a failure: the fixed text of a download that was cut, otherwise `line`. */
+export const failureLine = (error: unknown, line: string) => error instanceof DownloadError ? error.message : line;
 
 export async function send(req: IncomingMessage, res: ServerResponse, response: Response, idleMs?: number) {
   const streamed = response instanceof StreamedResponse ? response.body : null;
@@ -192,6 +195,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
     if (rawId || isSite) res.setHeader('Content-Security-Policy', rawId ? rawCsp(site) : shell.csp(isPage ? path.slice(3) : undefined));
 
     let result: Response;
+    let failure: unknown;
     try {
       if ((!rawId && !isSite) || !target.startsWith('/') || target.startsWith('//') || /[\\#\u0000-\u0020\u007f]/u.test(target)) {
         result = Response.json({ code: 'not_found' }, { status: 404 });
@@ -204,6 +208,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         result = await siteRoute({ req, target, path, origin: site });
       }
     } catch (error) {
+      failure = error;
       result = errorFor(error);
     }
     // Every publish refusal (origin, session, directory, quota, storage) is decided
@@ -212,14 +217,14 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
     const publishLimit = isSite && req.method === 'POST' ? publishBodyLimit(path) : undefined;
     if (publishLimit !== undefined && result.status !== 413) await drainBody(req, publishLimit);
     // Only log a fixed origin label and status. URLs, headers and upstream error strings may contain credentials.
-    if (result.status >= 500) log(`Pages ${rawId ? 'raw' : 'site'} request failed (${result.status})`);
+    if (result.status >= 500) log(failureLine(failure, `Pages ${rawId ? 'raw' : 'site'} request failed (${result.status})`));
     await send(req, res, result);
   }
 
   const requests = new Set<Promise<void>>();
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
-    const request = handle(req, res).catch(() => {
-      log('Pages response failed');
+    const request = handle(req, res).catch((error) => {
+      log(failureLine(error, 'Pages response failed'));
       res.destroy();
     }).finally(() => { requests.delete(request); });
     requests.add(request);

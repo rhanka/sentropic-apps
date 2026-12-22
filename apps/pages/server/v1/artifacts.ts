@@ -101,6 +101,17 @@ export function pagesBrowserUploadEnabled(value: string | undefined, limits?: Pa
   return value === 'on' && pagesBrowserUploadCapable(limits);
 }
 
+/**
+ * The connections of the S3 client that serves published files. `requestTimeout` ends when S3 answers with
+ * its headers (@smithy/node-http-handler 4.14.2), so it never cuts a body that waits for a slow reader. A
+ * `socketTimeout` would: it stays off, and the inactivity guard of the download (stream.ts) closes the
+ * connection. 50 connections is the default of the SDK, written down for the download limit of stream.ts.
+ */
+export const readerRequestHandler = (requestTimeout = 5000) => ({
+  connectionTimeout: 3000, requestTimeout, throwOnRequestTimeout: true, socketTimeout: 0,
+  httpAgent: { maxSockets: 50 }, httpsAgent: { maxSockets: 50 },
+});
+
 export function openPagesArtifacts(env: Record<string, string | undefined>, log: (message: string) => void = console.error) {
   const mode = pagesArtifactsMode(env.PAGES_ARTIFACTS);
   if (mode === 'off' || mode === 'legacy') return;
@@ -135,14 +146,11 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   const bucket = required(artifactStorageEnv.bucket);
   const writerCredentials = { accessKeyId: required(artifactStorageEnv.writerKey), secretAccessKey: required(artifactStorageEnv.writerSecret) };
   const readerCredentials = { accessKeyId: required(artifactStorageEnv.readerKey), secretAccessKey: required(artifactStorageEnv.readerSecret) };
-  // Each open download holds one S3 connection. The SDK's own default, written down: a read that
-  // finds none waits at most connectionTimeout for each of the SDK's attempts, then answers 503.
-  const agent = { maxSockets: 50 };
   const s3Config = { endpoint, region, forcePathStyle: true,
-    requestHandler: { connectionTimeout: 3000, requestTimeout: 5000, throwOnRequestTimeout: true, httpAgent: agent, httpsAgent: agent },
+    requestHandler: { connectionTimeout: 3000, requestTimeout: 5000, throwOnRequestTimeout: true },
     requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED' } as const;
   const writer = new S3Client({ ...s3Config, credentials: writerCredentials });
-  const reader = new S3Client({ ...s3Config, credentials: readerCredentials });
+  const reader = new S3Client({ ...s3Config, requestHandler: readerRequestHandler(), credentials: readerCredentials });
   const blobs = createS3BlobStore({ client: writer, bucket });
   const rawBlobs = createS3BlobStore({ client: reader, bucket });
   const staging = createS3StagingStore({ client: writer, bucket });

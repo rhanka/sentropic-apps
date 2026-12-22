@@ -17,7 +17,7 @@ import {
 import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
 import { createIconCache, publishedIcon } from './favicon.ts';
 import { MAX_PREFIX, parseHeadPrefix } from './head-prefix.ts';
-import { type Insertion, insertedBody, StreamedResponse, webBody } from './stream.ts';
+import { DownloadError, type Insertion, insertedBody, primedBody, StreamedResponse, webBody } from './stream.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 import type { McpAuth } from '@sentropic/mcp-auth';
@@ -112,11 +112,14 @@ type ReaderNote = { pageId?: string; requestedReleaseId?: string; seenReleaseId?
 export class RequestError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfter: number | undefined;
 
-  constructor(status: number, code: string) {
+  /** `retryAfter`, in seconds, tells the client when a refusal under load can be retried. */
+  constructor(status: number, code: string, retryAfter?: number) {
     super(code);
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -127,7 +130,11 @@ const storeErrors = new Map<string, number>([
 ]);
 
 export function errorFor(cause: unknown): Response {
-  if (cause instanceof RequestError) return errorResponse(cause.status, cause.code);
+  if (cause instanceof RequestError) {
+    const response = errorResponse(cause.status, cause.code);
+    if (cause.retryAfter !== undefined) response.headers.set('Retry-After', String(cause.retryAfter));
+    return response;
+  }
   if (cause instanceof Error && 'code' in cause && typeof cause.code === 'string') {
     const status = storeErrors.get(cause.code);
     if (status) return errorResponse(status, cause.code);
@@ -227,7 +234,11 @@ function releaseMime(segments: string[]) {
   return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
 }
 
-/** Where the agent tag goes in a page, from its first bytes: the parser never sees more than MAX_PREFIX of them. */
+/**
+ * Where the agent tag goes in a page, from its first bytes: the parser never sees more than MAX_PREFIX of them.
+ * At the end of the head; when the head goes on beyond the window, right after its start, or after the last
+ * Content-Security-Policy meta of the author, which applies to the agent as it does at the end of the head.
+ */
 export function readerAgentInsertion(bytes: Buffer): Insertion {
   const prefix = bytes.subarray(0, 3).toString('hex');
   const utf16 = prefix.startsWith('fffe') ? 'utf-16le' : prefix.startsWith('feff') ? 'utf-16be' : undefined;
@@ -238,25 +249,18 @@ export function readerAgentInsertion(bytes: Buffer): Insertion {
   const { childNodes } = parseHeadPrefix(html);
   const root = childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'html');
   const head = root?.childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'head');
+  const body = root?.childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'body');
+  const headGoesOn = bytes.length >= MAX_PREFIX && !body?.sourceCodeLocation && !body?.childNodes.length;
+  const policy = headGoesOn ? head?.childNodes.filter(defaultTreeAdapter.isElementNode).findLast((node) =>
+    node.tagName === 'meta' && node.attrs.some(({ name, value }) =>
+      name === 'http-equiv' && value.trim().toLowerCase() === 'content-security-policy')) : undefined;
   const doctype = childNodes.find(defaultTreeAdapter.isDocumentTypeNode);
-  const position = head?.sourceCodeLocation?.endTag?.startOffset ?? head?.sourceCodeLocation?.startTag?.endOffset ??
+  const position = head?.sourceCodeLocation?.endTag?.startOffset ?? policy?.sourceCodeLocation?.endOffset ?? head?.sourceCodeLocation?.startTag?.endOffset ??
     root?.sourceCodeLocation?.startTag?.endOffset ?? doctype?.sourceCodeLocation?.endOffset ?? 0;
   const offset = bom + position * (utf16 ? 2 : 1);
   const tag = Buffer.from(`<script defer src="${readerAgentPath}"></script>`, utf16 ? 'utf16le' : 'ascii');
   if (utf16 === 'utf-16be') tag.swap16();
   return { offset, bytes: tag };
-}
-
-/** Insertions already located, by blob key: a key names its bytes, so an entry never becomes stale. */
-function createInsertionCache(maxEntries = 1024) {
-  const insertions = new Map<string, Insertion>();
-  return {
-    get: (key: string) => insertions.get(key),
-    set(key: string, insertion: Insertion) {
-      if (insertions.size >= maxEntries) insertions.delete(insertions.keys().next().value!);
-      insertions.set(key, insertion);
-    },
-  };
 }
 
 type LegacyRaw = { reader: ReleaseReaderPort; verifier: ReaderGrantVerifier; access: PageAccessPort;
@@ -265,7 +269,8 @@ type RawOptions = {
   artifactReader: Pick<ReturnType<typeof createPagesReader>, 'redeem' | 'raw' | 'grantAge'>;
 } | LegacyRaw;
 
-export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean; log?: (message: string) => void }) {
+export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean; log?: (message: string) => void;
+  /** Shortens the wait for the first byte of S3 in tests. */ idleMs?: number }) {
   const artifactReader = 'artifactReader' in options ? options.artifactReader : undefined;
   const legacy = 'reader' in options ? options : undefined;
   const rawMode = artifactReader ? 'v1' : 'legacy';
@@ -294,7 +299,6 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
   const serviceWorker = ({ req }: Route) => req.headersDistinct['service-worker'] !== undefined ||
     (req.headersDistinct['sec-fetch-dest'] ?? []).some((value) =>
       value.split(',').some((item) => item.trim().toLowerCase() === 'serviceworker'));
-  const insertions = createInsertionCache();
   const active = (id: string, grantId: string | null) => grantId === null || legacy?.access.hasReaderGrant(id, grantId);
 
   async function activate(route: Route, id: string, note: ReaderNote) {
@@ -343,17 +347,20 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
           headers.delete('X-Frame-Options');
           headers.set('Content-Security-Policy', rawCsp(site));
           if (agent && result.status === 200) {
+            // The stored length no longer holds: the answer is chunked.
             headers.delete('Content-Length');
-            const { blobKey } = result;
-            if (stream) stream = insertedBody(stream, blobKey === undefined ? undefined : insertions.get(blobKey),
-              readerAgentInsertion, (insertion) => { if (blobKey !== undefined) insertions.set(blobKey, insertion); });
+            if (stream) stream = insertedBody(stream, readerAgentInsertion);
           }
         }
-        if (stream) return new StreamedResponse(webBody(stream), { status: result.status, headers });
+        if (stream) {
+          stream = await primedBody(stream, options.idleMs);
+          return new StreamedResponse(webBody(stream), { status: result.status, headers });
+        }
         if (method === 'HEAD') return new Response(null, { status: result.status, headers });
         return Response.json(result.body, { status: result.status, headers });
       } catch (error) {
         await stream?.cancel?.();
+        if (error instanceof DownloadError && error.storage) throw new RequestError(503, 'storage_unavailable');
         throw error;
       }
     }
