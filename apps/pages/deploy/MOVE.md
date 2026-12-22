@@ -82,40 +82,67 @@ same_settings() { kubectl kustomize "$APPS/apps/pages/deploy/k8s/overlays/remote
 check_home() { kubectl -n "$1" exec -i "deployment/$2" -c pages -- node --input-type=module - "$3" "$4" \
   < "$APPS/apps/pages/deploy/check-home.mjs"; }
 
-stop_pages() { kubectl -n "$NEW_NS" delete deployment pages --ignore-not-found --wait=true &&
+# The new routes: how many of the two exist?
+routes() { local found; found=$(kubectl -n "$NEW_NS" get ingressroute pages-site pages-content --ignore-not-found -o name) &&
+  printf '%s' "$found" | awk 'END { print NR }'; }
+no_route() { [ "$(routes)" = 0 ] || { echo 'STOP: a new route exists, or the question was not answered'; return 1; }; }
+both_routes() { [ "$(routes)" = 2 ] || { echo 'STOP: the two new routes are not both there'; return 1; }; }
+remove_pod() { kubectl -n "$NEW_NS" delete deployment pages --ignore-not-found --wait=true &&
   { kubectl -n "$NEW_NS" wait --for=delete pod -l app.kubernetes.io/name=pages --timeout=60s || true; } &&
-  test -z "$(kubectl -n "$NEW_NS" get pod -l app.kubernetes.io/name=pages -o name)"; }
-# Replaces the new pod: start_pages <overlay> <on|readonly> <image digest>
-start_pages() { [[ $3 =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'STOP: no image digest'; return 1; }
-  rm -rf -- "$WORK/k8s"; cp -R "$APPS/apps/pages/deploy/k8s" "$WORK/k8s" &&
+  test -z "$(kubectl -n "$NEW_NS" get pod -l app.kubernetes.io/name=pages -o name || echo unknown)"; }
+# Removes the new pod. Refuses while a route leads to it.
+stop_pages() { no_route && remove_pod; }
+# Replaces the new pod, after the server accepted the new one: start_pages <overlay> <on|readonly> <image digest>
+start_pages() { echo "$3" | grep -qE '^sha256:[0-9a-f]{64}$' || { echo 'STOP: no image digest'; return 1; }
+  [ "$2" != on ] || switch_go || return 1
+  rm -rf -- "${WORK:?}/k8s"; cp -R "$APPS/apps/pages/deploy/k8s" "$WORK/k8s" &&
   sed -i "s/PAGES_ARTIFACTS=.*/PAGES_ARTIFACTS=$2/" "$WORK/k8s/overlays/remote-$TIER/kustomization.yaml" &&
   kubectl kustomize "$WORK/k8s/overlays/$1" | sed "s/sha256:0\{64\}/$3/" > "$WORK/$1-$2.yaml" &&
   grep -E ' image: |PAGES_ARTIFACTS:' "$WORK/$1-$2.yaml" &&
-  stop_pages && kubectl apply -f "$WORK/$1-$2.yaml" &&
+  kubectl apply --dry-run=server -f "$WORK/$1-$2.yaml" > "$WORK/dry-run" &&
+  remove_pod && kubectl apply -f "$WORK/$1-$2.yaml" &&
   kubectl -n "$NEW_NS" rollout status deployment/pages --timeout=180s; }
-# Runs one copy, shows its report and keeps it in $WORK: run_copy <forward|return>
-run_copy() { state=; kubectl -n "$NEW_NS" delete job pages-data-copy --ignore-not-found --wait=true &&
-  kubectl apply -k "$copy/$1" && for _ in $(seq 200); do
+
+# Deletes the copy Job with its pod, whose volume holds a whole dump of the data.
+drop_job() { kubectl -n "$NEW_NS" delete job pages-data-copy --ignore-not-found --cascade=foreground --wait=true; }
+# Runs one copy and shows the pod every minute. Keeps the report in $WORK, never the dump: run_copy <forward|return>
+run_copy() { state=''; report=$WORK/copy-$1-$(date +%H%M%S).log
+  drop_job && kubectl apply -k "$copy/$1" || return 1
+  for i in $(seq 200); do
     state=$(kubectl -n "$NEW_NS" get job pages-data-copy -o jsonpath='{.status.conditions[*].type}')
-    case $state in *Complete*|*Failed*) break;; esac; sleep 5; done
-  kubectl -n "$NEW_NS" logs job/pages-data-copy --tail=-1 | tee "$WORK/copy-$1-$(date +%H%M%S).log"; echo "RESULT: ${state:-not finished}"; [[ $state == *Complete* ]]; }
+    case $state in *Complete*|*Failed*) break;; esac
+    [ $((i % 12)) != 0 ] || kubectl -n "$NEW_NS" get pod -l app.kubernetes.io/name=pages-data-copy --no-headers
+    sleep 5; done
+  kubectl -n "$NEW_NS" logs job/pages-data-copy --tail=-1 | tee "$report"; echo "RESULT: ${state:-not finished}"
+  case $state in *Complete*) ;; *) return 1;; esac
+  grep -q 'result: EQUAL' "$report" && drop_job; }
 new_sql() { kubectl -n "$NEW_NS" exec -i remote-postgres-0 -- sh -ec 'psql -X -tA -U "$POSTGRES_USER" -d remote -v ON_ERROR_STOP=1 -1 -f -'; }
 old_sql() { kubectl -n "$OLD_NS" exec -i postgres-0 -- psql -X -tA -U app -d "$1" -v ON_ERROR_STOP=1; }
-# Removes the copied data from the new database. Refuses while a pod or a route could use it.
-drop_copy() { local used; used=$(kubectl -n "$NEW_NS" get deployment/pages ingressroute/pages-site --ignore-not-found -o name) || return 1
-  [ -z "$used" ] || { echo "STOP: still in place: $used"; return 1; }
-  echo 'DROP SCHEMA artifacts, artifact_host, pages_app, cluster_mesh, cluster_mesh_outbox CASCADE' | new_sql; echo "$left_sql" | new_sql; }   # its last two lines end with 0
+
 # Counts what a copy leaves in the new namespace. An unanswered question prints UNKNOWN, never 0.
 left_sql="SELECT 'schemas ' || count(*) FROM pg_namespace WHERE nspname IN ('artifacts', 'artifact_host', 'pages_app', 'cluster_mesh', 'cluster_mesh_outbox')
   UNION ALL SELECT 'objects owned by pages_migration ' || count(*) FROM pg_shdepend
   WHERE refclassid = 'pg_authid'::regclass AND refobjid = to_regrole('pages_migration') AND deptype = 'o' AND classid <> 'pg_default_acl'::regclass"
-count_left() { local names; names=$(kubectl -n "$NEW_NS" get "${@:2}" --ignore-not-found -o name) || { echo "$1 UNKNOWN"; return 1; }
-  echo "$1 $(grep -c . <<< "$names")"; }
-nothing_left() { echo "$left_sql" | new_sql || echo 'database UNKNOWN'
-  count_left 'Pages Deployments' deployment/pages
-  count_left 'copy Jobs' job/pages-data-copy
-  count_left 'Pages and copy pods' pod -l 'app.kubernetes.io/name in (pages, pages-data-copy)'
-  count_left 'volumes other than the database' pvc --field-selector metadata.name!=data-remote-postgres-0; }
+count_left() { local what=$1 names; shift
+  names=$(kubectl -n "$NEW_NS" get "$@" --ignore-not-found -o name) || { echo "$what UNKNOWN"; return 1; }
+  echo "$what $(printf '%s' "$names" | awk 'END { print NR }')"; }
+nothing_left() { local left; left=$(echo "$left_sql" | new_sql || echo 'database UNKNOWN'
+    count_left 'Pages Deployments' deployment/pages
+    count_left 'copy Jobs' job/pages-data-copy
+    count_left 'Pages and copy pods' pod -l 'app.kubernetes.io/name in (pages, pages-data-copy)'
+    count_left 'copy network rules' networkpolicy/pages-data-copy
+    count_left 'volumes other than the database' pvc --field-selector metadata.name!=data-remote-postgres-0)
+  echo "$left"
+  if [ "$(echo "$left" | grep -c ' 0$')" = 7 ] && [ "$(echo "$left" | grep -c .)" = 7 ]
+  then echo 'copy removed: yes'; else echo 'copy removed: NO'; return 1; fi; }
+# Removes everything a copy left, then proves it. Safe to repeat, also in a new terminal. Refuses while Pages could use it.
+drop_copy() { no_route || return 1
+  [ -z "$(kubectl -n "$NEW_NS" get deployment/pages --ignore-not-found -o name || echo unknown)" ] ||
+    { echo 'STOP: run stop_pages first'; return 1; }
+  drop_job; kubectl delete -k "$copy/forward" --ignore-not-found --wait=true
+  echo 'DROP SCHEMA IF EXISTS artifacts, artifact_host, pages_app, cluster_mesh, cluster_mesh_outbox CASCADE' | new_sql
+  nothing_left; }
+
 # Prints the statements that repeat, on the other side, the sign-outs already made on this one.
 signed_out="SELECT format('UPDATE pages_app.reader_sessions SET revoked_at = %L WHERE storage_scope_id = %L AND session_id = %L AND revoked_at IS NULL;',
   revoked_at, storage_scope_id, session_id) FROM pages_app.reader_sessions WHERE revoked_at IS NOT NULL AND expires_at > now()"
