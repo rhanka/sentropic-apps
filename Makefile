@@ -52,6 +52,11 @@ test-qualify: MOUNT_MODE := ,readonly
 test-qualify: check-env
 	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --test scripts/qualify/test/*.test.mjs'
 
+.PHONY: test-spa-publish
+test-spa-publish: MOUNT_MODE := ,readonly
+test-spa-publish: check-env
+	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --test apps/spa/tests/*.test.mjs'
+
 test-repo-policy: MOUNT_MODE := ,readonly
 test-repo-policy: check-env
 	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --disable-warning=ExperimentalWarning --test -- tools/tests/pipeline.test.ts tools/tests/workflow-contract.test.ts'

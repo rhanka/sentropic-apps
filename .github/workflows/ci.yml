@@ -44,6 +44,7 @@ jobs:
                 apps/pages/*) pages=true ;;
                 apps/lms/*) lms=true ;;
                 apps/sentropic-legacy/*) sentropic_legacy=true ;;
+                apps/spa/*) wave0=true ;;
               esac
               case "$path" in
                 apps/pages/*|.github/workflows/ci.yml|Makefile|.dockerignore) pages_image=true ;;
@@ -83,6 +84,7 @@ jobs:
           make lint typecheck build test ENV=test-wave0
           make test-qualify ENV=test-wave0
           make test-repo-policy ENV=test-wave0
+          make test-spa-publish ENV=test-wave0
           make test-pages-manifests ENV=test-pages
       - name: App checks
         if: matrix.scope != 'wave0' && matrix.scope != 'sentropic-legacy' && matrix.scope != 'remote'
