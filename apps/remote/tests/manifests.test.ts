@@ -212,7 +212,7 @@ for (const overlay of [
   { name: 'preprod', namespace: 'sentropic-apps-remote-preprod', profile: 'qualification' },
   { name: 'prod', namespace: 'sentropic-apps-remote-prod', profile: 'production' },
 ] as const) {
-  test(`${overlay.name} overlay renders with expected namespace, profile, and 3 SQL files`, {
+  test(`${overlay.name} overlay renders with expected namespace, profile, and 4 SQL files`, {
     skip: !renderDir && 'Run make test-remote-manifests to supply Kustomize output',
   }, () => {
     assert.ok(renderDir);
@@ -231,8 +231,8 @@ for (const overlay of [
     assert.ok(sqlCm?.data, 'missing generated remote-sql ConfigMap');
     assert.deepEqual(
       Object.keys(sqlCm.data).sort(),
-      ['audit-schema.sql', 'enrollment.sql', 'step-up-schema.sql'],
-      'remote-sql must include all three reviewed SQL files',
+      ['audit-schema.sql', 'enrollment.sql', 'identity-tenancy.sql', 'step-up-schema.sql'],
+      'remote-sql must include all four reviewed SQL files',
     );
     const deploy = docs.find((d) => d.kind === 'Deployment' && d.metadata.name === 'remote');
     assert.ok(deploy, 'missing Deployment/remote');

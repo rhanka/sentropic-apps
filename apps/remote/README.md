@@ -2,7 +2,7 @@
 
 `apps/remote` is **deploy-only**. The Remote application is implemented in `rhanka/sentropic` (`packages/remote`) and built and published by `rhanka/sentropic` CI as `ghcr.io/rhanka/sentropic-apps-remote@sha256:<digest>`.
 
-This directory mirrors the upstream deployment artifacts verbatim from the commit pinned in [`SENTROPIC_REF`](./SENTROPIC_REF) (`790290b3be3743e1bfc3ac2f599d8feb51c21fe0`).
+This directory mirrors the upstream deployment artifacts verbatim from the commit pinned in [`SENTROPIC_REF`](./SENTROPIC_REF) (`24a4c1ac2efd2d63173d5fa2d1da51b9638a19aa`).
 
 ## Mirrored Layout
 
@@ -11,7 +11,7 @@ From `rhanka/sentropic@SENTROPIC_REF`:
 - `deploy/k8s/base/` — Deployment, Service, NetworkPolicies (`remote` and `remote-migration`), `Job/remote-migration`, `kustomization.yaml`
 - `deploy/k8s/overlays/preprod/` — preprod overlay (`REMOTE_CLUSTER_PROFILE=qualification`, `REMOTE_UTC_ERROR_BOUND_MS=100`)
 - `deploy/k8s/overlays/prod/` — prod overlay (`REMOTE_CLUSTER_PROFILE=production`, `REMOTE_UTC_ERROR_BOUND_MS` intentionally unset until NTP is verified)
-- `deploy/sql/` — `step-up-schema.sql`, `audit-schema.sql`, `enrollment.sql`, and their `configMapGenerator` `kustomization.yaml`
+- `deploy/sql/` — `step-up-schema.sql`, `audit-schema.sql`, `enrollment.sql`, `identity-tenancy.sql`, and their `configMapGenerator` `kustomization.yaml`
 - `scripts/render-activation.sh` — activation overlay renderer (keeps relative paths so it runs directly from `apps/remote/`)
 
 **Intentionally NOT mirrored:** `deploy/k8s/db/`. `remote-postgres` already exists in preprod and is managed outside these manifests.
