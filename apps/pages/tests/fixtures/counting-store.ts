@@ -35,6 +35,10 @@ export const sha256 = (...parts: Uint8Array[]) => {
 };
 export const tagged = (bytes: Buffer) => sha256(bytes.subarray(0, top.length), Buffer.from(tag), bytes.subarray(top.length));
 
+/** A page of 120 files, the limit of a release. */
+export const manyFiles = () => [html(4 * KiB), ...Array.from({ length: 119 }, (_, i): StoredFile =>
+  ({ path: `${i}.json`, mimeType: 'application/json', bytes: Buffer.from(`[${i}]`) }))];
+
 /** One file as the body a fake reader returns. */
 export const streamOf = (bytes: Uint8Array) => (async function* () { yield bytes; })();
 
@@ -48,7 +52,7 @@ export type StoredFile = { path: string; mimeType: string; bytes: Buffer;
  */
 export function countingS3(files: StoredFile[]) {
   const objects = new Map(files.map((file) => [sha256(file.bytes), file]));
-  const counts = { open: 0, opened: 0, taken: 0, maxTurn: 0, ranges: [] as (string | undefined)[] };
+  const counts = { open: 0, peak: 0, opened: 0, taken: 0, maxTurn: 0, ranges: [] as (string | undefined)[] };
   const hooks: { onOpen?: () => void; onTake?: () => void; fail?: Error; failRead?: Error; gate?: Promise<void>; stall?: boolean } = {};
   let turn = 0;
   const take = (bytes: number) => {
@@ -83,6 +87,7 @@ export function countingS3(files: StoredFile[]) {
       destroy(error, done) { counts.open -= 1; done(error); },
     });
     counts.open += 1;
+    counts.peak = Math.max(counts.peak, counts.open);
     counts.opened += 1;
     hooks.onOpen?.();
     return {
@@ -96,8 +101,9 @@ export function countingS3(files: StoredFile[]) {
 }
 
 /** The real raw router and v1 reader over a counted S3, with fake rights a test can withdraw. */
-export function rawFixture(files: StoredFile[], { commentsEnabled = true, idleMs, blobs }:
-  { commentsEnabled?: boolean; idleMs?: number; blobs?: ReturnType<typeof createS3BlobStore> } = {}) {
+export function rawFixture(files: StoredFile[], { commentsEnabled = true, idleMs, blobs, downloads }:
+  { commentsEnabled?: boolean; idleMs?: number; blobs?: ReturnType<typeof createS3BlobStore>;
+    downloads?: { max?: number; queue?: number; waitMs?: number } } = {}) {
   const s3 = countingS3(files);
   const principal = principalOf(viewer);
   const consented = new Set([principal]);
@@ -119,7 +125,7 @@ export function rawFixture(files: StoredFile[], { commentsEnabled = true, idleMs
       revoked_at: null, revoked_by: null }], rowCount: 1 };
   } };
   const reader = createPagesReader({
-    pool, storageScopeId: scope, approved: async () => true, policyRevision: async () => 'test-policy', profileDigest: 'test-profile',
+    downloads, pool, storageScopeId: scope, approved: async () => true, policyRevision: async () => 'test-policy', profileDigest: 'test-profile',
     content: {
       acls: { getArtifactAcl: async () => acl },
       publication: {
@@ -141,10 +147,11 @@ export function rawFixture(files: StoredFile[], { commentsEnabled = true, idleMs
     router({ req, target: path, path, origin }, artifactId).catch(errorFor);
   return {
     ...s3, reader, route, cookie, queries, wholeReads: () => wholeReads, withdraw: () => consented.delete(principal),
+    restore: () => consented.add(principal),
     unshare: () => { acl.grants = []; }, takeDown: () => { state.artifact = 'withdrawn'; },
     republish: (id = 'd0000000-0000-4000-8000-000000000002') => { current = { ...release, releaseId: id }; },
-    get(path: string, { method = 'GET', range }: { method?: string; range?: string } = {}) {
-      const req = new IncomingMessage(new Socket());
+    get(path: string, { method = 'GET', range, socket = new Socket() }: { method?: string; range?: string; socket?: Socket } = {}) {
+      const req = new IncomingMessage(socket);
       req.method = method;
       req.headers = { cookie, ...(range && { range }) };
       req.headersDistinct = { 'sec-fetch-dest': ['iframe'] };

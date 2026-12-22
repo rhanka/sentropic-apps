@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { html, KiB, MiB, rawFixture, releaseId, sha256, tagged, type StoredFile } from './fixtures/counting-store.ts';
+import { html, KiB, MiB, rawFixture, releaseId, sha256, tagged } from './fixtures/counting-store.ts';
 
 const damage = (bytes: Buffer) => { const copy = Buffer.from(bytes); copy[copy.length - 1] ^= 1; return copy; };
 const settle = async (turns = 20) => { for (let i = 0; i < turns; i++) await new Promise(setImmediate); };
@@ -122,29 +122,6 @@ test('a download outlives its grant, the session and a new release, as before', 
   assert.equal((await f.get('/index.html')).status, 404, 'the expired grant opens nothing');
 });
 
-test('41 slow downloads: the last is refused before S3, and every way out frees a place', async () => {
-  const f = rawFixture([html(MiB)]);
-  const held = await Promise.all(Array.from({ length: 40 }, () => f.get('/index.html')));
-  assert.ok(held.every(({ status }) => status === 200));
-  const refused = await f.get('/index.html');
-  assert.deepEqual([refused.status, refused.headers.get('retry-after'), await refused.json()],
-    [503, '5', { code: 'too_many_downloads' }]);
-  assert.equal(f.counts.opened, 40, 'S3 was opened for a refused download');
-  assert.equal((await f.get('/index.html', { method: 'HEAD' })).status, 200);
-  await held.pop()!.body!.cancel();
-  assert.equal((await read(held.pop()!)).complete, true);
-  for (let i = 0; i < 45; i++) {
-    f.hooks.fail = i % 3 ? undefined : new Error('storage');
-    f.hooks.failRead = i % 3 === 1 ? new Error('storage') : undefined;
-    assert.equal((await f.get('/index.html', i % 3 === 2 ? { range: 'bytes=9000000-' } : {})).status, i % 3 === 2 ? 416 : 503);
-  }
-  f.hooks.failRead = undefined;
-  const last = await Promise.all([f.get('/index.html'), f.get('/index.html')]);
-  assert.deepEqual(last.map(({ status }) => status), [200, 200]);
-  await Promise.all([...held, ...last].map(({ body }) => body!.cancel()));
-  assert.equal(f.counts.open, 0);
-});
-
 test('an S3 failure answers 503, a missing object 404, and neither leaves a body open', async () => {
   const file = html(MiB);
   const f = rawFixture([file]);
@@ -223,19 +200,4 @@ test('a file that is not a page keeps its bytes and its length', async () => {
   assert.equal(response.headers.get('content-length'), String(2 * MiB));
   assert.equal((await read(response)).digest, sha256(Buffer.alloc(2 * MiB, '[]')));
   assert.equal(f.wholeReads(), 0);
-});
-
-test('a page that loads its 119 small files at once: the count of refusals is measured', async (t) => {
-  // 120 files is the limit of a release, and HTTP/2 lets a browser ask for them all at once.
-  const files = Array.from({ length: 119 }, (_, i): StoredFile =>
-    ({ path: `${i}.json`, mimeType: 'application/json', bytes: Buffer.from(`[${i}]`) }));
-  const f = rawFixture(files);
-  const statuses = await Promise.all(files.map(async ({ path }) => {
-    const response = await f.get(`/${path}`);
-    await response.arrayBuffer();
-    return response.status;
-  }));
-  t.diagnostic(`${statuses.filter((status) => status === 503).length} of 119 files refused with 503`);
-  assert.ok(statuses.every((status) => status === 200 || status === 503));
-  assert.equal(f.counts.open, 0);
 });
