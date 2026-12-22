@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { test } from 'node:test';
+import { once } from 'node:events';
+import { createServer, request, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { test, type TestContext } from 'node:test';
+import { send } from '../server/app.ts';
 import { KiB, MiB, rawFixture, type StoredFile } from './fixtures/counting-store.ts';
 
 const tag = '<script defer src="/_reader/agent.js"></script>';
@@ -155,4 +159,96 @@ test('a file that is not a page keeps its bytes and its length', async () => {
   assert.equal(response.headers.get('content-length'), String(2 * MiB));
   assert.equal((await read(response)).digest, sha256(Buffer.alloc(2 * MiB, '[]')));
   assert.equal(f.wholeReads(), 0);
+});
+
+/** The same reader behind a real HTTP server and the server's own `send`. */
+async function listen(t: TestContext, f: ReturnType<typeof rawFixture>, idleMs?: number) {
+  const failures: string[] = [];
+  let left = 0;
+  const server = createServer((req, res) => {
+    res.once('close', () => { if (!res.writableFinished) left += 1; });
+    f.route(req, req.url!).then((response) => send(req, res, response, idleMs))
+      .catch((error) => { failures.push(String(error)); res.destroy(); });
+  });
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await once(server.listen(0, '127.0.0.1'), 'listening');
+  const { port } = server.address() as AddressInfo;
+  const call = () => {
+    const req = request({ port, path: '/index.html', agent: false, headers: { cookie: f.cookie, 'sec-fetch-dest': 'iframe' } });
+    req.on('error', () => undefined).end();
+    return req;
+  };
+  const open = async () => {
+    const [res] = await once(call(), 'response') as [IncomingMessage];
+    return res.on('error', () => undefined);
+  };
+  return { call, open, failures, left: () => left };
+}
+
+async function until(done: () => boolean, what: string) {
+  for (let i = 0; i < 1000 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(done(), what);
+}
+
+test('a reader over HTTP gets the whole page; one who stops or leaves stops or closes S3', async (t) => {
+  const file = html(32 * MiB);
+  const f = rawFixture([file]);
+  const server = await listen(t, f);
+  const hash = createHash('sha256');
+  for await (const chunk of await server.open()) hash.update(chunk);
+  assert.equal(hash.digest('hex'), tagged(file.bytes));
+
+  const before = f.counts.taken;
+  const paused = await server.open();
+  let last = -1;
+  let same = 0;
+  // Nobody reads: the socket buffers of the system fill, then S3 is no longer read.
+  await until(() => {
+    same = f.counts.taken === last ? same + 1 : 0;
+    last = f.counts.taken;
+    return same === 40;
+  }, 'S3 is still read for a reader who reads nothing');
+  assert.ok(last - before < 24 * MiB, `${last - before} bytes taken for a reader who reads nothing`);
+  assert.equal(f.counts.open, 1);
+  paused.destroy();
+  await until(() => f.counts.open === 0, 'S3 stays open after the reader left');
+
+  for (let i = 0; i < 60; i++) {
+    const aborted = await server.open();
+    if (i % 2) await once(aborted, 'readable');
+    aborted.destroy();
+  }
+  await until(() => server.left() === 61 && f.counts.open === 0, `${f.counts.open} S3 bodies open after 60 aborted downloads`);
+  assert.deepEqual(server.failures, []);
+});
+
+test('a reader who leaves while S3 opens closes it unread', async (t) => {
+  const f = rawFixture([html(MiB)]);
+  const server = await listen(t, f);
+  let release!: () => void;
+  f.hooks.gate = new Promise((resolve) => { release = resolve; });
+  const req = server.call();
+  await until(() => f.counts.ranges.length === 1, 'S3 was not asked');
+  req.destroy();
+  await until(() => server.left() === 1, 'the server did not see the reader leave');
+  release();
+  await until(() => f.counts.opened === 1 && f.counts.open === 0, 'S3 stays open for a reader who left');
+  assert.deepEqual([f.counts.taken, server.failures], [0, []]);
+});
+
+test('a damaged file and a silent S3 cut the connection', async (t) => {
+  const damaged = rawFixture([html(MiB, (bytes) => bytes.subarray(0, bytes.length - 1))]);
+  const server = await listen(t, damaged);
+  const res = await server.open();
+  res.resume();
+  await once(res, 'close');
+  assert.equal(res.complete, false);
+  assert.equal(server.failures.length, 1);
+  assert.doesNotMatch(server.failures[0], /https?:|index\.html|viewer|[0-9a-f]{8}-/);
+
+  const silent = rawFixture([html(MiB)]);
+  silent.hooks.stall = true;
+  const stalled = (await listen(t, silent, 50)).call();
+  await once(stalled, 'close');
+  await until(() => silent.counts.open === 0, 'a silent S3 body stays open');
 });
