@@ -198,15 +198,24 @@ test('a page of 120 files opened by two readers at once gets every file through 
 
     // The count to run on a real database before the first deployment.
     const count = async () => (await db.query(readFileSync(new URL('../deploy/unservable-releases.sql', import.meta.url), 'utf8'))).rows;
-    assert.deepEqual(await count(), [{ releases: 1, without_size: 0, without_date: 0, pinned: 0 }]);
+    assert.deepEqual(await count(), [{ releases: 1, without_files: 0, without_valid_size: 0, without_date: 0, pinned: 0 }]);
     const file = { path: 'index.html', digest: '0'.repeat(64) };
-    for (const [manifest, createdAt] of [
-      [{ files: [file, { ...file, size: 1 }] }, '2026-01-01T00:00:00Z'],
-      [{ files: [{ ...file, size: 1 }] }, 'infinity'],
-      [{ publicationMode: 'pinned', files: [{ ...file, size: 1 }] }, '2026-01-01T00:00:00Z'],
+    const day = '2026-01-01T00:00:00Z';
+    for (const [manifest, createdAt, state] of [
+      [{ files: [file, { ...file, size: 1 }] }, day, 'ready'],
+      [{ files: [{ ...file, size: '1' }] }, day, 'ready'],
+      [{ files: [{ ...file, size: -1 }] }, day, 'ready'],
+      [{ files: [{ ...file, size: 1.5 }] }, day, 'ready'],
+      [{ files: { 'index.html': file } }, day, 'ready'],
+      [{}, day, 'ready'],
+      [{ files: [{ ...file, size: 1 }] }, 'infinity', 'ready'],
+      [{ publicationMode: 'pinned', files: [{ ...file, size: 1 }] }, day, 'ready'],
+      // No reader can reach these two: they are not counted at all.
+      [{ files: [file] }, day, 'retired'],
+      [{ files: [file] }, day, 'purged'],
     ] as const) {
-      await db.query(`INSERT INTO artifacts.releases (id, artifact_id, manifest_digest, manifest, created_at)
-        VALUES ($1, $2, 'test', $3, $4)`, [randomUUID(), artifactId, JSON.stringify(manifest), createdAt]);
+      await db.query(`INSERT INTO artifacts.releases (id, artifact_id, manifest_digest, manifest, created_at, state)
+        VALUES ($1, $2, 'test', $3, $4, $5)`, [randomUUID(), artifactId, JSON.stringify(manifest), createdAt, state]);
     }
-    assert.deepEqual(await count(), [{ releases: 4, without_size: 1, without_date: 1, pinned: 1 }]);
+    assert.deepEqual(await count(), [{ releases: 9, without_files: 2, without_valid_size: 4, without_date: 1, pinned: 1 }]);
   });
