@@ -7,7 +7,7 @@
       "repository": "rhanka/stp-games",
       "workflowIdentity": "https://github.com/rhanka/stp-games/.github/workflows/release.yml@refs/heads/main",
       "oidcIssuer": "https://token.actions.githubusercontent.com",
-      "archiveName": "dist.tar.gz",
+      "archivePattern": "^stp-games-([0-9]+\\.[0-9]+\\.[0-9]+)\\.tar\\.gz$",
       "maxArchiveBytes": 104857600,
       "maxTotalBytes": 52428800,
       "maxFiles": 2000

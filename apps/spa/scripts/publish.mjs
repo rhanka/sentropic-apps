@@ -21,7 +21,8 @@ export const CONTENT_TYPES = {
   '.ogg': 'audio/ogg', '.wav': 'audio/wav', '.xml': 'application/xml',
 };
 const SITE_FIELDS = new Set(['app', 'folder', 'host', 'repository', 'workflowIdentity',
-  'oidcIssuer', 'archiveName', 'maxArchiveBytes', 'maxTotalBytes', 'maxFiles']);
+  'oidcIssuer', 'archiveName', 'archivePattern', 'maxArchiveBytes', 'maxTotalBytes', 'maxFiles']);
+export const SLSA_PREDICATE_TYPE = 'https://slsa.dev/provenance/v1';
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 const rfc3986 = (v) => encodeURIComponent(v).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 const fail = (msg) => { throw new Error(msg); };
@@ -34,14 +35,23 @@ export function validateSites(data) {
   for (const s of data.sites) {
     if (!s || typeof s !== 'object' || Array.isArray(s)) fail('sites.json: each site must be an object');
     for (const k of Object.keys(s)) if (!SITE_FIELDS.has(k)) fail(`sites.json: unknown field ${k}`);
-    for (const k of SITE_FIELDS) if (!(k in s)) fail(`sites.json: missing field ${k}`);
+    for (const k of ['app', 'folder', 'host', 'repository', 'workflowIdentity', 'oidcIssuer',
+      'maxArchiveBytes', 'maxTotalBytes', 'maxFiles']) if (!(k in s)) fail(`sites.json: missing field ${k}`);
+    if (!('archivePattern' in s) && !('archiveName' in s)) fail('sites.json: missing field archivePattern');
     if (!/^[a-z0-9][a-z0-9-]*$/.test(s.app)) fail(`sites.json: bad app ${s.app}`);
     if (!/^[a-z0-9][a-z0-9-]*$/.test(s.folder)) fail(`sites.json: bad folder ${s.folder}`);
     if (!/^[a-z0-9.-]+$/.test(s.host) || s.host.includes('..')) fail(`sites.json: bad host ${s.host}`);
     if (!/^[\w.-]+\/[\w.-]+$/.test(s.repository)) fail(`sites.json: bad repository ${s.repository}`);
-    for (const k of ['workflowIdentity', 'oidcIssuer', 'archiveName'])
+    for (const k of ['workflowIdentity', 'oidcIssuer'])
       if (typeof s[k] !== 'string' || !s[k]) fail(`sites.json: bad ${k}`);
-    if (!s.archiveName.endsWith('.tar.gz')) fail('sites.json: archiveName must end with .tar.gz');
+    if ('archiveName' in s && (typeof s.archiveName !== 'string' || !s.archiveName.endsWith('.tar.gz') || s.archiveName.includes('/')))
+      fail('sites.json: archiveName must be a plain .tar.gz file name');
+    if ('archivePattern' in s) {
+      const p = s.archivePattern;
+      if (typeof p !== 'string' || !p.startsWith('^') || !p.endsWith('$') || !p.endsWith('\\.tar\\.gz$'))
+        fail('sites.json: bad archivePattern (anchored, ending in \\.tar\\.gz$, required)');
+      try { new RegExp(p); } catch { fail('sites.json: bad archivePattern (not a valid RegExp)'); }
+    }
     for (const k of ['maxArchiveBytes', 'maxTotalBytes', 'maxFiles'])
       if (!Number.isSafeInteger(s[k]) || s[k] <= 0) fail(`sites.json: bad ${k}`);
     if (s.maxTotalBytes > s.maxArchiveBytes * 10) fail('sites.json: maxTotalBytes implausible');
@@ -63,6 +73,81 @@ export function normalizeDigest(input) {
   return d;
 }
 
+const escapeRegExp = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function archiveRegex(site) {
+  if (site.archivePattern) {
+    try { return new RegExp(site.archivePattern); } catch { fail('sites.json: bad archivePattern'); }
+  }
+  if (site.archiveName) return new RegExp(`^${escapeRegExp(site.archiveName)}$`);
+  fail('sites.json: archivePattern is required');
+}
+export function archiveVersion(name, site) {
+  const m = archiveRegex(site).exec(name ?? '');
+  if (!m) fail(`archive name refused (does not match the site pattern): ${name}`);
+  if (m[1]) return m[1];
+  const base = name.slice(0, -'.tar.gz'.length);
+  const version = base.slice(base.lastIndexOf('-') + 1);
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) fail(`cannot read a version from the archive name: ${name}`);
+  return version;
+}
+export const manifestNameFor = (archiveName) => archiveName.replace(/\.tar\.gz$/, '.manifest.json');
+
+/** Strict shape of the publisher manifest (version, commit, per-file size/SHA-256/cache class). */
+export function parseManifest(data) {
+  let m = data;
+  if (Buffer.isBuffer(m) || m instanceof Uint8Array) {
+    try { m = JSON.parse(Buffer.from(m).toString('utf8')); } catch { fail('manifest: not valid JSON'); }
+  }
+  if (!m || typeof m !== 'object' || Array.isArray(m)) fail('manifest: top level must be an object');
+  for (const k of Object.keys(m)) if (!['version', 'commit', 'files'].includes(k)) fail(`manifest: unknown field ${k}`);
+  if (typeof m.version !== 'string' || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(m.version)) fail('manifest: bad version');
+  if (typeof m.commit !== 'string' || !m.commit) fail('manifest: bad commit');
+  if (!Array.isArray(m.files)) fail('manifest: files must be an array');
+  const seen = new Set();
+  for (const f of m.files) {
+    if (!f || typeof f !== 'object' || Array.isArray(f)) fail('manifest: each file must be an object');
+    for (const k of Object.keys(f)) if (!['path', 'size', 'sha256', 'cache'].includes(k)) fail(`manifest: unknown file field ${k}`);
+    for (const k of ['path', 'size', 'sha256', 'cache']) if (!(k in f)) fail(`manifest: file missing ${k}`);
+    validateEntryPath(f.path, false);
+    const clean = f.path.replace(/^\.\//, '');
+    if (seen.has(clean)) fail(`manifest: duplicate path ${clean}`);
+    seen.add(clean);
+    if (!Number.isSafeInteger(f.size) || f.size < 0) fail(`manifest: bad size for ${f.path}`);
+    if (!/^[a-f0-9]{64}$/.test(f.sha256 ?? '')) fail(`manifest: bad sha256 for ${f.path}`);
+    if (!['immutable', 'no-cache'].includes(f.cache)) fail(`manifest: bad cache class for ${f.path}`);
+  }
+  return m;
+}
+
+/** The manifest file list and hashes must match the tar contents exactly, in both directions. */
+export function checkManifestAgainstFiles(manifest, files) {
+  const byPath = new Map(files.map((f) => [f.path, f]));
+  for (const mf of manifest.files) {
+    const clean = mf.path.replace(/^\.\//, '');
+    const tf = byPath.get(clean);
+    if (!tf) fail(`manifest: file not in the archive: ${clean}`);
+    if (tf.size !== mf.size || tf.sha256 !== mf.sha256) fail(`manifest: size or SHA-256 mismatch for ${clean}`);
+    byPath.delete(clean);
+  }
+  if (byPath.size) fail(`manifest: archive file missing from the manifest: ${[...byPath.keys()][0]}`);
+}
+
+/** Predicate type and subjects when the Sigstore bundle carries a DSSE envelope; null when not readable. */
+export function bundleInfo(bundle) {
+  let payload = bundle?.dsseEnvelope?.payload ?? bundle?.predicateType ?? null;
+  let type = null, subjects = null;
+  if (typeof bundle?.predicateType === 'string') type = bundle.predicateType;
+  if (typeof payload === 'string') {
+    try {
+      const statement = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
+      if (typeof statement?.predicateType === 'string') type = statement.predicateType;
+      if (Array.isArray(statement?.subject)) subjects = statement.subject;
+    } catch { /* unreadable: cosign --type still decides */ }
+  }
+  return { predicateType: type, subjects };
+}
+export const bundlePredicateType = (bundle) => bundleInfo(bundle).predicateType;
+
 function parseOctal(buf, off, len) {
   const raw = buf.subarray(off, off + len).toString('utf8');
   if (raw.charCodeAt(0) & 0x80) fail('tar: base-256 sizes are refused');
@@ -73,6 +158,44 @@ function parseOctal(buf, off, len) {
 }
 const cstr = (buf, off, len) => buf.subarray(off, off + len).toString('utf8').replace(/\0.*$/s, '');
 
+const PAX_ALLOWED = new Set(['path', 'size', 'mtime']);
+function parsePaxRecords(data) {
+  const records = new Map();
+  let off = 0;
+  while (off < data.length) {
+    const space = data.indexOf(0x20, off);
+    if (space < 0) fail('tar: malformed pax record');
+    const lenText = data.subarray(off, space).toString('ascii');
+    if (!/^[0-9]+$/.test(lenText)) fail('tar: malformed pax record length');
+    const len = Number(lenText);
+    if (!Number.isSafeInteger(len) || len < (space - off) + 2 || off + len > data.length || data[off + len - 1] !== 0x0a)
+      fail('tar: malformed pax record');
+    const body = data.subarray(space + 1, off + len - 1);
+    const eq = body.indexOf(0x3d);
+    if (eq <= 0) fail('tar: malformed pax record');
+    const key = body.subarray(0, eq).toString('utf8');
+    if (!PAX_ALLOWED.has(key)) fail(`tar: pax record refused (${key})`);
+    if (records.has(key)) fail(`tar: duplicate pax record (${key})`);
+    const raw = body.subarray(eq + 1);
+    let value;
+    if (key === 'path') {
+      try { value = new TextDecoder('utf-8', { fatal: true }).decode(raw); } catch { fail('tar: pax path is not valid UTF-8'); }
+      if (!value) fail('tar: empty pax path');
+    } else if (key === 'size') {
+      value = raw.toString('ascii');
+      if (!/^[0-9]+$/.test(value)) fail('tar: bad pax size');
+      value = Number(value);
+      if (!Number.isSafeInteger(value)) fail('tar: bad pax size');
+    } else {
+      value = raw.toString('ascii');
+      if (!/^[0-9]+(\.[0-9]+)?$/.test(value)) fail('tar: bad pax mtime');
+    }
+    records.set(key, value);
+    off += len;
+  }
+  return records;
+}
+
 export function parseTarGzip(archive, site) {
   if (archive.length > site.maxArchiveBytes) fail(`archive too large: ${archive.length} > ${site.maxArchiveBytes}`);
   let tar;
@@ -81,27 +204,50 @@ export function parseTarGzip(archive, site) {
   } catch { fail('archive: gunzip failed or decompressed size exceeds the limit'); }
   const files = new Map();
   let total = 0, off = 0, seenEnd = false;
+  let pendingPax = new Map(), pendingLongName = null;
   while (off + 512 <= tar.length) {
     const h = tar.subarray(off, off + 512);
     if (h.every((b) => b === 0)) { seenEnd = true; break; }
     const stored = parseOctal(h, 148, 8);
     let sum = 0; for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 32 : h[i];
     if (sum !== stored) fail('tar: header checksum mismatch');
-    const magic = cstr(h, 257, 6);
-    if (!magic.startsWith('ustar')) fail('tar: only ustar archives are accepted');
-    const size = parseOctal(h, 124, 12);
+    // ustar (POSIX) and GNU tar oldgnu magic both start with "ustar"; pax headers carry the same magic.
+    if (h.subarray(257, 262).toString('utf8') !== 'ustar' || (h[262] !== 0 && h[262] !== 32))
+      fail('tar: only ustar, GNU or pax archives are accepted');
+    const headerSize = parseOctal(h, 124, 12);
     const type = String.fromCharCode(h[156]);
     const prefix = cstr(h, 345, 155);
     let name = cstr(h, 0, 100);
     if (prefix) name = `${prefix}/${name}`;
     off += 512;
+    const isMeta = type === 'x' || type === 'L';
+    const size = !isMeta && pendingPax.has('size') ? pendingPax.get('size') : headerSize;
     const data = tar.subarray(off, off + size);
     if (data.length < size) fail('tar: truncated file data');
     off += Math.ceil(size / 512) * 512;
-    if (type === '5') { validateEntryPath(name, true); continue; }
-    if (type !== '0' && type !== '\0') fail(`tar: entry type refused (${name})`);
-    validateEntryPath(name, false);
-    const clean = name.replace(/^\.\//, '');
+    if (type === 'x') {
+      for (const [k, v] of parsePaxRecords(data)) {
+        if (pendingPax.has(k)) fail(`tar: duplicate pax record (${k})`);
+        pendingPax.set(k, v);
+      }
+      continue;
+    }
+    if (type === 'X') fail('tar: global pax header refused');
+    if (type === 'L') {
+      if (pendingLongName !== null) fail('tar: duplicate GNU longname');
+      const end = data.indexOf(0);
+      if (end < 0) fail('tar: malformed GNU longname');
+      try { pendingLongName = new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, end)); }
+      catch { fail('tar: GNU longname is not valid UTF-8'); }
+      continue;
+    }
+    if (type === 'K') fail('tar: GNU long link refused');
+    const effectiveName = pendingPax.get('path') ?? pendingLongName ?? name;
+    pendingPax = new Map(); pendingLongName = null;
+    if (type === '5') { validateEntryPath(effectiveName, true); continue; }
+    if (type !== '0' && type !== '\0') fail(`tar: entry type refused (${effectiveName})`);
+    validateEntryPath(effectiveName, false);
+    const clean = effectiveName.replace(/^\.\//, '');
     if (files.has(clean)) fail(`tar: duplicate path ${clean}`);
     const dot = clean.lastIndexOf('.');
     const ext = dot > clean.lastIndexOf('/') ? clean.slice(dot).toLowerCase() : '';
@@ -113,6 +259,7 @@ export function parseTarGzip(archive, site) {
     files.set(clean, { path: clean, bytes: Buffer.from(data), contentType, sha256: sha256(data), size });
   }
   if (!seenEnd) fail('tar: missing end blocks');
+  if (pendingPax.size || pendingLongName !== null) fail('tar: pax or GNU longname without a following entry');
   if (!files.has('index.html')) fail('tar: index.html is missing');
   return [...files.values()];
 }
@@ -156,15 +303,22 @@ function runCosign(bin, args) {
   return r;
 }
 
-export function verifyOrigin({ site, archive, bundle, cosignBin, tmpDir }) {
+export function verifyOrigin({ site, archive, bytes, bundle, cosignBin, tmpDir, fileName, subjectDigest }) {
   const bin = cosignBin || process.env.COSIGN_BIN || 'cosign';
+  const data = bytes ?? archive;
+  const info = bundleInfo(bundle);
+  if (info.predicateType && info.predicateType !== SLSA_PREDICATE_TYPE)
+    fail(`cosign: attestation predicate type refused (${info.predicateType}, slsaprovenance1 required)`);
+  if (info.subjects?.length && subjectDigest &&
+    !info.subjects.some((s) => s?.digest?.sha256 === subjectDigest))
+    fail('cosign: attestation subject does not match the file');
   const ver = runCosign(bin, ['version']);
   if (ver.status !== 0) fail('cosign: version command failed');
   parseCosignVersion(ver.stdout + ver.stderr);
   const bundlePath = join(tmpDir, 'bundle.json');
-  const archivePath = join(tmpDir, site.archiveName);
+  const archivePath = join(tmpDir, fileName ?? site.archiveName ?? 'archive.tar.gz');
   writeFileSync(bundlePath, JSON.stringify(bundle));
-  writeFileSync(archivePath, archive);
+  writeFileSync(archivePath, data);
   const r = runCosign(bin, [
     'verify-blob-attestation', '--bundle', bundlePath, '--type', 'slsaprovenance1',
     '--certificate-identity', site.workflowIdentity,
@@ -291,33 +445,80 @@ export async function publishApp(opts) {
   try {
     s3 = opts.s3 ?? s3FromEnv(env, fetchFn);
     const api = (opts.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '');
-    const attestation = await fetchJson(fetchFn, `${api}/repos/${site.repository}/attestations/sha256:${digest}`);
-    let bundle = attestation ? bundleOf(attestation) : null;
-    let archive = null, origin = null;
+    const pattern = archiveRegex(site);
+    let archive = null, manifestBytes = null, archiveName = null, origin = null;
+    let archiveBundles = null, manifestBundles = null;
     const releases = await fetchJson(fetchFn, `${api}/repos/${site.repository}/releases?per_page=100`);
+    const candidates = [];
     if (Array.isArray(releases)) {
       for (const rel of releases) for (const asset of rel.assets ?? []) {
-        if (asset.name === site.archiveName && (!asset.digest || asset.digest === `sha256:${digest}`)) {
-          archive = await fetchBytes(fetchFn, asset.url, { accept: 'application/octet-stream' });
-          origin = 'github-release'; break;
-        }
+        if (asset.digest === `sha256:${digest}` && pattern.test(asset.name ?? '')) candidates.push({ rel, asset });
       }
     }
-    if (!archive) { // Way back: the signed copy kept in S3.
-      archive = await s3.get(`${folder}/releases/${digest}/${site.archiveName}`);
-      origin = archive ? 's3-releases' : null;
-      if (archive && !bundle) {
-        const saved = await s3.get(`${folder}/releases/${digest}/bundle.json`);
-        if (saved) bundle = JSON.parse(saved.toString('utf8'));
+    if (candidates.length > 1) fail(`several release assets match digest ${digest}: refused`);
+    if (candidates.length === 1) {
+      const { rel, asset } = candidates[0];
+      archiveName = asset.name;
+      archive = await fetchBytes(fetchFn, asset.url, { accept: 'application/octet-stream' });
+      if (!archive) fail(`archive download failed for ${archiveName}`);
+      const manifestName = manifestNameFor(archiveName);
+      const manifests = (rel.assets ?? []).filter((a) => a.name === manifestName);
+      if (manifests.length !== 1) fail(`manifest ${manifestName} must stand beside the archive in the same release (found ${manifests.length})`);
+      manifestBytes = await fetchBytes(fetchFn, manifests[0].url, { accept: 'application/octet-stream' });
+      if (!manifestBytes) fail(`manifest download failed for ${manifestName}`);
+      origin = 'github-release';
+    } else { // Way back: the signed copy kept in S3.
+      const prefix = `${folder}/releases/${digest}/`;
+      const names = (await s3.list(prefix)).filter((k) => k.startsWith(prefix) && !k.slice(prefix.length).includes('/'))
+        .map((k) => k.slice(prefix.length));
+      const saved = names.filter((n) => pattern.test(n));
+      if (saved.length > 1) fail(`several archives in S3 releases for digest ${digest}: refused`);
+      if (saved.length === 1) {
+        archiveName = saved[0];
+        archive = await s3.get(`${prefix}${archiveName}`);
+        manifestBytes = await s3.get(`${prefix}${manifestNameFor(archiveName)}`);
+        if (!manifestBytes) fail(`manifest ${manifestNameFor(archiveName)} missing beside the archive in S3 releases`);
+        const b1 = await s3.get(`${prefix}bundle.json`);
+        const b2 = await s3.get(`${prefix}manifest.bundle.json`);
+        if (b1) archiveBundles = [JSON.parse(b1.toString('utf8'))];
+        if (b2) manifestBundles = [JSON.parse(b2.toString('utf8'))];
+        origin = 's3-releases';
       }
     }
     if (!archive) fail(`archive not found on GitHub or in S3 releases for digest ${digest}`);
-    if (!bundle) fail('attestation not found on GitHub');
     if (archive.length > site.maxArchiveBytes) fail('archive too large');
     const actual = sha256(archive);
     if (actual !== digest) fail(`digest mismatch: expected ${digest}, got ${actual}`);
-    verifyOrigin({ site, archive, bundle, cosignBin: opts.cosignBin, tmpDir });
+    const manifestDigest = sha256(manifestBytes);
+    if (!archiveBundles || !manifestBundles) {
+      const bundlesFor = async (subject) => {
+        const data = await fetchJson(fetchFn, `${api}/repos/${site.repository}/attestations/sha256:${subject}`);
+        if (!data) return null;
+        const list = data.attestations ?? [data];
+        return list.map((e) => bundleOf(e));
+      };
+      archiveBundles ??= await bundlesFor(digest);
+      manifestBundles ??= await bundlesFor(manifestDigest);
+    }
+    if (!archiveBundles?.length) fail('attestation not found on GitHub for the archive');
+    if (!manifestBundles?.length) fail('attestation not found on GitHub for the manifest');
+    const verifyAny = (bundles, bytes, fileName, subjectDigest, label) => {
+      const usable = bundles.filter((b) => { const t = bundlePredicateType(b); return !t || t === SLSA_PREDICATE_TYPE; });
+      if (!usable.length) fail(`attestation predicate type refused for ${label} (slsaprovenance1 required)`);
+      let last = null;
+      for (const b of usable) {
+        try { verifyOrigin({ site, bytes, bundle: b, cosignBin: opts.cosignBin, tmpDir, fileName, subjectDigest }); return b; }
+        catch (e) { last = e; }
+      }
+      throw last;
+    };
+    const bundle = verifyAny(archiveBundles, archive, archiveName, digest, 'the archive');
+    const manifestBundle = verifyAny(manifestBundles, manifestBytes, manifestNameFor(archiveName), manifestDigest, 'the manifest');
+    const manifest = parseManifest(manifestBytes);
+    const version = archiveVersion(archiveName, site);
+    if (manifest.version !== version) fail(`manifest: version ${manifest.version} does not match the archive name ${archiveName} (${version})`);
     const files = parseTarGzip(archive, site).sort((x, y) => x.path.localeCompare(y.path));
+    checkManifestAgainstFiles(manifest, files);
     let previousDigest = opts.previousDigest ?? null;
     let previousDigestTime = '';
     if (!opts.dryRun) {
@@ -341,7 +542,7 @@ export async function publishApp(opts) {
       }
     }
     receipt = { app: site.app, digest, previousDigest: opts.previousDigest ?? previousDigest ?? null,
-      time: now().toISOString(), ok: false, origin,
+      time: now().toISOString(), ok: false, origin, archive: archiveName, version, manifest: manifestNameFor(archiveName),
       files: files.map((f) => ({ path: f.path, sha256: f.sha256, size: f.size, contentType: f.contentType,
         cacheControl: cacheControlFor(f.path), action: skipped.has(f.path) ? 'skipped-identical' : 'publish' })) };
     if (opts.dryRun) { receipt.ok = true; receipt.dryRun = true; return receipt; }
@@ -353,8 +554,19 @@ export async function publishApp(opts) {
     await s3.put(lockKey, Buffer.from(JSON.stringify({ token: lockToken, expiresAt: new Date(now().getTime() + 10 * 60 * 1000).toISOString() })), { contentType: 'application/json', cacheControl: 'no-store' });
     const confirm = await s3.get(lockKey);
     if (!confirm || JSON.parse(confirm.toString('utf8')).token !== lockToken) fail(`could not take the publication lock for ${site.app}`);
-    await s3.put(`${folder}/releases/${digest}/${site.archiveName}`, archive, { contentType: 'application/gzip', cacheControl: 'no-store' });
+    // S3 gives no compare-and-swap: this lock is advisory only (see README). Re-reading the
+    // token before the switch and again at the end detects a competing publication instead
+    // of silently mixing two versions in live/; it cannot prevent the interleaving itself.
+    const assertStillLocked = async (stage) => {
+      const cur = await s3.get(lockKey);
+      if (!cur || JSON.parse(cur.toString('utf8')).token !== lockToken)
+        fail(`concurrent publication detected ${stage} for ${site.app}: the lock is no longer ours, live/ may mix two versions; republish one digest at a time`);
+    };
+    await assertStillLocked('before writing live files');
+    await s3.put(`${folder}/releases/${digest}/${archiveName}`, archive, { contentType: 'application/gzip', cacheControl: 'no-store' });
+    await s3.put(`${folder}/releases/${digest}/${manifestNameFor(archiveName)}`, manifestBytes, { contentType: 'application/json', cacheControl: 'no-store' });
     await s3.put(`${folder}/releases/${digest}/bundle.json`, Buffer.from(JSON.stringify(bundle)), { contentType: 'application/json', cacheControl: 'no-store' });
+    await s3.put(`${folder}/releases/${digest}/manifest.bundle.json`, Buffer.from(JSON.stringify(manifestBundle)), { contentType: 'application/json', cacheControl: 'no-store' });
     const ordered = [...files].sort((x, y) => classify(x.path) - classify(y.path) || x.path.localeCompare(y.path));
     const written = [];
     for (const f of ordered) {
@@ -371,6 +583,7 @@ export async function publishApp(opts) {
         fail(`read-back mismatch for ${f.path}`);
       }
     }
+    await assertStillLocked('at the final read-back');
     receipt.ok = true;
     receipt.results = files.map((f) => ({ path: f.path, readBack: 'ok' }));
     await s3.put(`${folder}/releases/${digest}/receipt.json`, Buffer.from(JSON.stringify(receipt)), { contentType: 'application/json', cacheControl: 'no-store' });

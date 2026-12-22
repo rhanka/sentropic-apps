@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -41,11 +41,34 @@ const goodFiles = (over = {}) => [
   { name: 'icon-192.png', body: Buffer.from([137, 80, 78, 71]) },
   { name: 'assets/app-aaa.js', body: over.asset ?? 'asset-v1' },
 ];
+const VERSION = '1.2.3';
+const ARCHIVE_NAME = `stp-games-${VERSION}.tar.gz`;
+const MANIFEST_NAME = `stp-games-${VERSION}.manifest.json`;
+const COMMIT = '0123456789abcdef0123456789abcdef01234567';
 function site(over = {}) {
   return { app: 'stp-games', folder: 'stp-games', host: 'games.sent-tech.ca', repository: 'rhanka/stp-games',
     workflowIdentity: 'https://github.com/rhanka/stp-games/.github/workflows/release.yml@refs/heads/main',
-    oidcIssuer: 'https://token.actions.githubusercontent.com', archiveName: 'dist.tar.gz',
+    oidcIssuer: 'https://token.actions.githubusercontent.com',
+    archivePattern: '^stp-games-([0-9]+\\.[0-9]+\\.[0-9]+)\\.tar\\.gz$',
     maxArchiveBytes: 10 * 1024 * 1024, maxTotalBytes: 1024 * 1024, maxFiles: 100, ...over };
+}
+function manifestFor(entries, mutate) {
+  const files = entries.filter((e) => !e.type || e.type === '0').map((e) => {
+    const body = Buffer.isBuffer(e.body) ? e.body : Buffer.from(e.body ?? '');
+    return { path: e.name, size: body.length, sha256: sha(e.body ?? ''), cache: e.name.startsWith('assets/') ? 'immutable' : 'no-cache' };
+  }).sort((a, b) => a.path.localeCompare(b.path));
+  const m = { version: VERSION, commit: COMMIT, files };
+  if (mutate) mutate(m);
+  return Buffer.from(JSON.stringify(m, null, 2) + '\n');
+}
+function setRelease(fx, entries, mutate) {
+  fx.state.archive = tar(entries); fx.state.digest = sha(fx.state.archive);
+  fx.state.manifestBytes = manifestFor(entries, mutate);
+}
+function bundleFor(subjectDigest, predicateType = 'https://slsa.dev/provenance/v1') {
+  const payload = Buffer.from(JSON.stringify({ _type: 'https://in-toto.io/Statement/v1',
+    subject: [{ name: 'subject', digest: { sha256: subjectDigest } }], predicateType, predicate: {} })).toString('base64');
+  return { mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', dsseEnvelope: { payload, payloadType: 'application/vnd.in-toto+json', signatures: [{ sig: 'Zm9v' }] } };
 }
 
 function fakeCosign(dir, { failVerify = false } = {}) {
@@ -66,7 +89,8 @@ process.exit(${failVerify ? '1' : '0'});
 
 async function fakeServers() {
   const objects = new Map(); const puts = [];
-  const state = { archive: null, digest: null, releasesGone: false, failPut: null, corruptPublic: false };
+  const state = { archive: null, digest: null, manifestBytes: null, releasesGone: false, failPut: null,
+    corruptPublic: false, manifestMissing: false, duplicateAsset: false, predicateType: undefined, stealLockAt: null };
   const s3 = createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
     const key = decodeURIComponent(u.pathname.replace(/^\/bucket\/?/, ''));
@@ -75,7 +99,12 @@ async function fakeServers() {
       if (req.method === 'PUT') {
         if (state.failPut && key.includes(state.failPut)) { res.writeHead(500); return res.end('boom'); }
         puts.push({ key, headers: { ...req.headers } });
-        objects.set(key, { body, headers: { ...req.headers } }); res.writeHead(200); return res.end();
+        objects.set(key, { body, headers: { ...req.headers } });
+        if (state.stealLockAt && key.includes(state.stealLockAt)) {
+          state.stealLockAt = null;
+          objects.set('stp-games/publish.lock.json', { body: Buffer.from(JSON.stringify({ token: 'competitor', expiresAt: '2999-01-01T00:00:00.000Z' })), headers: {} });
+        }
+        res.writeHead(200); return res.end();
       }
       if (req.method === 'GET' && u.searchParams.has('prefix')) {
         const prefix = u.searchParams.get('prefix');
@@ -94,10 +123,22 @@ async function fakeServers() {
   const gh = createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
     const json = (o, code = 200) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
-    if (u.pathname.includes('/attestations/')) return state.digest ? json({ attestations: [{ attestation: { fake: true } }] }) : json({}, 404);
-    if (u.pathname.endsWith('/releases')) return state.releasesGone ? json([]) :
-      json([{ assets: [{ name: 'dist.tar.gz', url: `http://127.0.0.1:${gh.address().port}/asset`, digest: `sha256:${state.digest}` }] }]);
+    if (u.pathname.includes('/attestations/')) {
+      const d = u.pathname.split('sha256:')[1];
+      const known = d && (d === state.digest || (state.manifestBytes && d === sha(state.manifestBytes)));
+      return known ? json({ attestations: [{ attestation: bundleFor(d, state.predicateType) }] }) : json({}, 404);
+    }
+    if (u.pathname.endsWith('/releases')) {
+      if (state.releasesGone) return json([]);
+      const base = `http://127.0.0.1:${gh.address().port}`;
+      const assets = [{ name: ARCHIVE_NAME, url: `${base}/asset`, digest: `sha256:${state.digest}` }];
+      if (!state.manifestMissing) assets.push({ name: MANIFEST_NAME, url: `${base}/manifestAsset`, digest: `sha256:${state.manifestBytes ? sha(state.manifestBytes) : '0'.repeat(64)}` });
+      const rels = [{ assets }];
+      if (state.duplicateAsset) rels.push({ assets: [{ name: ARCHIVE_NAME, url: `${base}/asset`, digest: `sha256:${state.digest}` }] });
+      return json(rels);
+    }
     if (u.pathname === '/asset') { res.writeHead(200); return res.end(state.archive); }
+    if (u.pathname === '/manifestAsset') { res.writeHead(200); return res.end(state.manifestBytes); }
     json({}, 404);
   });
   await Promise.all([new Promise((r) => s3.listen(0, '127.0.0.1', r)), new Promise((r) => gh.listen(0, '127.0.0.1', r))]);
@@ -111,10 +152,10 @@ function optsFor(fx, cosignBin, over = {}) {
     env: { SPA_S3_ENDPOINT: fx.s3Url, SPA_S3_REGION: 'test-region', SPA_S3_BUCKET: 'bucket',
       SPA_S3_ACCESS_KEY_ID: 'test-access-key', SPA_S3_SECRET_ACCESS_KEY: SECRET }, ...over };
 }
-async function setup(t, archiveEntries, { failVerify = false } = {}) {
+async function setup(t, archiveEntries, { failVerify = false, manifestMutate } = {}) {
   const fx = await fakeServers(); t.after(() => fx.close());
   const dir = mkdtempSync(join(tmpdir(), 'spa-test-'));
-  const archive = tar(archiveEntries); fx.state.archive = archive; fx.state.digest = sha(archive);
+  setRelease(fx, archiveEntries, manifestMutate);
   return { fx, cosignBin: fakeCosign(dir, { failVerify }), digest: fx.state.digest, dir };
 }
 const keyBody = (fx, k) => fx.objects.get(k)?.body?.toString();
@@ -122,6 +163,9 @@ const keyBody = (fx, k) => fx.objects.get(k)?.body?.toString();
 test('sites.json: strict validation, duplicates refused', () => {
   const sites = loadSites(join(here, '..', 'sites.json'));
   assert.equal(sites[0].host, 'games.sent-tech.ca');
+  assert.match(sites[0].archivePattern, /^\^/); assert.match(ARCHIVE_NAME, new RegExp(sites[0].archivePattern));
+  assert.throws(() => validateSites({ sites: [site({ archivePattern: 'stp-games-.*\\.tar\\.gz' })] }), /archivePattern/);
+  assert.throws(() => validateSites({ sites: [site({ archivePattern: '^((?!x).)*$' })] }), /archivePattern|RegExp|pattern/);
   assert.throws(() => validateSites({ sites: [{ ...site(), extra: 1 }] }), /unknown field/);
   assert.throws(() => validateSites({ sites: [site(), site()] }), /duplicate/);
   assert.throws(() => validateSites({ sites: [site(), { ...site(), app: 'x2', folder: 'x2', host: 'games.sent-tech.ca' }] }), /duplicate host/);
@@ -144,7 +188,10 @@ test('happy path: write order, ACLs, cache, receipt, no secret', async (t) => {
   assert.equal(receipt.ok, true); assert.equal(receipt.digest, digest); assert.equal(receipt.previousDigest, null);
   const keys = fx.puts.map((p) => p.key);
   const idx = (frag) => keys.findIndex((k) => k.includes(frag));
-  assert.ok(idx(`releases/${digest}/dist.tar.gz`) < idx('live/assets/'));
+  assert.ok(idx(`releases/${digest}/${ARCHIVE_NAME}`) < idx('live/assets/'));
+  assert.ok(idx(`releases/${digest}/${MANIFEST_NAME}`) < idx('live/assets/'));
+  assert.ok(fx.objects.has(`stp-games/releases/${digest}/bundle.json`));
+  assert.ok(fx.objects.has(`stp-games/releases/${digest}/manifest.bundle.json`));
   assert.ok(idx('live/assets/') < idx('live/icon-192.png'));
   assert.ok(idx('live/icon-192.png') < idx('live/manifest.webmanifest'));
   assert.ok(idx('live/manifest.webmanifest') < idx('live/index.html'));
@@ -177,14 +224,12 @@ test('dry-run writes nothing', async (t) => {
 test('changed assets/ name stops before the switch; identical asset is skipped', async (t) => {
   const v1 = await setup(t, goodFiles()); const { fx, cosignBin } = v1;
   await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
-  const arc2 = tar(goodFiles({ index: '<html>v2</html>', asset: 'asset-v2-changed' }));
-  fx.state.archive = arc2; fx.state.digest = sha(arc2);
+  setRelease(fx, goodFiles({ index: '<html>v2</html>', asset: 'asset-v2-changed' }));
   const before = fx.puts.length;
   await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest })), /already published/);
   assert.equal(fx.puts.length, before);
   assert.equal(keyBody(fx, 'stp-games/live/index.html'), '<html>v1</html>');
-  const arc3 = tar(goodFiles({ index: '<html>v3</html>' })); // same asset content
-  fx.state.archive = arc3; fx.state.digest = sha(arc3);
+  setRelease(fx, goodFiles({ index: '<html>v3</html>' })); // same asset content
   const r = await publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest }));
   assert.equal(r.files.find((f) => f.path === 'assets/app-aaa.js').action, 'skipped-identical');
   assert.equal(r.previousDigest, v1.digest);
@@ -194,8 +239,8 @@ test('changed assets/ name stops before the switch; identical asset is skipped',
 test('interruption before index.html leaves the old version served', async (t) => {
   const v1 = await setup(t, goodFiles()); const { fx, cosignBin } = v1;
   await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
-  const arc2 = tar(goodFiles({ index: '<html>v2</html>', sw: 'sw-v2', asset: 'asset-v2' }));
-  fx.state.archive = arc2; fx.state.digest = sha(arc2); fx.state.failPut = 'live/index.html';
+  setRelease(fx, goodFiles({ index: '<html>v2</html>', sw: 'sw-v2', asset: 'asset-v2' }));
+  fx.state.failPut = 'live/index.html';
   await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest })));
   assert.equal(keyBody(fx, 'stp-games/live/index.html'), '<html>v1</html>');
   assert.equal(keyBody(fx, 'stp-games/live/sw.js'), 'sw-v1');
@@ -204,8 +249,7 @@ test('interruption before index.html leaves the old version served', async (t) =
 test('way back: older digest from S3 releases when the GitHub release is gone', async (t) => {
   const v1 = await setup(t, goodFiles()); const { fx, cosignBin } = v1;
   await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
-  const arc2 = tar(goodFiles({ index: '<html>v2</html>' }));
-  fx.state.archive = arc2; fx.state.digest = sha(arc2);
+  setRelease(fx, goodFiles({ index: '<html>v2</html>' }));
   await publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest }));
   fx.state.releasesGone = true; fx.state.digest = v1.digest;
   const r = await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
@@ -241,7 +285,124 @@ test('CLI wiring with fake cosign executable; secrets absent from output and arg
   const bad = await run(['unknown-app', digest, '--github-api-url', fx.ghUrl]);
   assert.notEqual(bad.status, 0);
   fx.state.corruptPublic = true;
-  const arc = tar(goodFiles({ index: '<html>x</html>' })); fx.state.archive = arc; fx.state.digest = sha(arc);
+  setRelease(fx, goodFiles({ index: '<html>x</html>' }));
   const mm = await run(['stp-games', fx.state.digest, '--github-api-url', fx.ghUrl, '--public-base-url', `${fx.s3Url}/bucket/stp-games/live`]);
   assert.notEqual(mm.status, 0);
+});
+
+test('several release assets with the given digest: refused before writes', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  fx.state.duplicateAsset = true;
+  await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest })), /several/);
+  assert.equal(fx.puts.length, 0);
+});
+
+test('manifest beside the archive is required; missing manifest refused before writes', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  fx.state.manifestMissing = true;
+  await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest })), /manifest/);
+  assert.equal(fx.puts.length, 0);
+});
+
+test('manifest must match the archive exactly (both directions) and the name version', async (t) => {
+  const cases = [
+    ['wrong version', (m) => { m.version = '9.9.9'; }],
+    ['file missing from manifest', (m) => { m.files = m.files.filter((f) => f.path !== 'sw.js'); }],
+    ['extra file in manifest', (m) => { m.files.push({ path: 'extra.js', size: 1, sha256: '0'.repeat(64), cache: 'no-cache' }); }],
+    ['hash mismatch', (m) => { m.files.find((f) => f.path === 'index.html').sha256 = '0'.repeat(64); }],
+    ['size mismatch', (m) => { m.files.find((f) => f.path === 'index.html').size += 1; }],
+  ];
+  for (const [label, mutate] of cases) {
+    const { fx, cosignBin, digest } = await setup(t, goodFiles(), { manifestMutate: mutate });
+    await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest })), /manifest/, label);
+    assert.equal(fx.puts.length, 0, label);
+  }
+});
+
+test('manifest cache class is information only: our rules decide the headers', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles(), { manifestMutate: (m) => {
+    for (const f of m.files) f.cache = f.cache === 'immutable' ? 'no-cache' : 'immutable';
+  } });
+  const r = await publishApp(optsFor(fx, cosignBin, { digest }));
+  assert.equal(r.ok, true);
+  assert.equal(fx.objects.get('stp-games/live/assets/app-aaa.js').headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.equal(fx.objects.get('stp-games/live/index.html').headers['cache-control'], 'no-cache');
+});
+
+test('a predicate type other than slsaprovenance1 is refused before writes', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  fx.state.predicateType = 'https://spdx.dev/Document';
+  await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest })), /predicate/);
+  assert.equal(fx.puts.length, 0);
+});
+
+test('a competitor taking the lock mid-publication is detected at the end (non-zero)', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  fx.state.stealLockAt = 'live/sw.js';
+  await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest })), /concurrent|lock/);
+});
+
+function paxRecord(key, value) {
+  const body = `${key}=${value}\n`;
+  let len = body.length + 2;
+  while (String(len).length + 1 + body.length !== len) len = String(len).length + 1 + body.length;
+  return `${len} ${body}`;
+}
+
+test('tar pax: path, size and mtime records are honoured', () => {
+  const longName = 'assets/' + 'n'.repeat(120) + '.js';
+  const body = 'pax-body';
+  const x = paxRecord('path', longName) + paxRecord('size', String(body.length)) + paxRecord('mtime', '1700000000.5');
+  const files = parseTarGzip(tar([
+    { name: 'PaxHeaders/x', type: 'x', body: x },
+    { name: longName.slice(0, 90), body },
+    ...goodFiles(),
+  ]), site());
+  assert.equal(files.find((f) => f.path === longName)?.bytes.toString(), body);
+});
+
+test('tar pax: any other record, and malformed records, are refused', () => {
+  for (const rec of ['comment=hello', 'atime=1700000000', 'GNU.sparse.major=1', 'SCHILY.xattr.user.a=b']) {
+    assert.throws(() => parseTarGzip(tar([
+      { name: 'PaxHeaders/x', type: 'x', body: paxRecord(...rec.split(/=(.*)/s).slice(0, 2)) },
+      { name: 'index.html', body: 'x' }, ...goodFiles(),
+    ]), site()), /pax/, rec);
+  }
+  assert.throws(() => parseTarGzip(tar([
+    { name: 'PaxHeaders/x', type: 'x', body: '99 path=index.html\n' },
+    { name: 'index.html', body: 'x' }, ...goodFiles(),
+  ]), site()), /pax/);
+});
+
+test('tar GNU longname entry is honoured', () => {
+  const longName = 'assets/' + 'g'.repeat(120) + '.js';
+  const files = parseTarGzip(tar([
+    { name: './@LongLink', type: 'L', body: longName + '\0' },
+    { name: longName.slice(0, 90), body: 'gnu-body' },
+    ...goodFiles(),
+  ]), site());
+  assert.equal(files.find((f) => f.path === longName)?.bytes.toString(), 'gnu-body');
+});
+
+test('an archive made with this machine tar and the release workflow options is accepted', (t) => {
+  const ver = spawnSync('tar', ['--version'], { encoding: 'utf8' });
+  if (ver.status !== 0 || !ver.stdout.includes('GNU tar')) return t.skip('GNU tar not available');
+  const dir = mkdtempSync(join(tmpdir(), 'spa-symtar-'));
+  const dist = join(dir, 'dist'); mkdirSync(join(dist, 'assets', 'd'.repeat(80)), { recursive: true });
+  const files = { 'index.html': '<html>v</html>', 'sw.js': 'sw', 'manifest.webmanifest': '{}', 'assets/app-A1b2C3d4.js': 'asset',
+    [`assets/${'d'.repeat(80)}/${'f'.repeat(80)}.js`]: 'deep' };
+  for (const [p, c] of Object.entries(files)) { mkdirSync(dirname(join(dist, p)), { recursive: true }); writeFileSync(join(dist, p), c); }
+  // Same options as scripts/release.mjs in rhanka/stp-games PR 33 (ustar).
+  // This machine's GNU tar adds atime/ctime records in pax mode, which the reader refuses by design.
+  for (const format of ['ustar']) {
+    const out = join(dir, `out-${format}.tar.gz`);
+    const r = spawnSync('tar', ['--create', `--file=${out}`, '--use-compress-program=gzip -n -9', `--directory=${dist}`,
+      `--format=${format}`, '--mtime=@1700000000', '--owner=0', '--group=0', '--numeric-owner', '--mode=644',
+      '--no-recursion', '--null', '--verbatim-files-from', '--files-from=-'],
+      { input: Object.keys(files).sort().map((p) => p + '\0').join(''), encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    const parsed = parseTarGzip(readFileSync(out), site());
+    assert.deepEqual(parsed.map((f) => f.path).sort(), Object.keys(files).sort());
+    assert.equal(parsed.find((f) => f.path === 'index.html').bytes.toString(), '<html>v</html>');
+  }
 });
