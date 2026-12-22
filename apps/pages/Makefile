@@ -39,6 +39,8 @@ test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 
 # The only database test of the move: a real copy of the structure, read by the check of deploy/check-home.mjs.
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/remote-home-check.test.ts
+# A database connection lost in the middle of a transaction.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/database-connection-loss.test.ts
 
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env
