@@ -110,8 +110,8 @@ export function countingS3(files: StoredFile[]) {
 }
 
 /** The real raw router and v1 reader over a counted S3, with fake rights a test can withdraw. */
-export function rawFixture(files: StoredFile[], { commentsEnabled = true, idleMs, blobs, downloads }:
-  { commentsEnabled?: boolean; idleMs?: number; blobs?: ReturnType<typeof createS3BlobStore>;
+export function rawFixture(files: StoredFile[], { commentsEnabled = true, sourceMs, blobs, downloads }:
+  { commentsEnabled?: boolean; sourceMs?: number; blobs?: ReturnType<typeof createS3BlobStore>;
     downloads?: { max?: number; perAccount?: number; queue?: number; waitMs?: number; heldBytes?: number } } = {}) {
   const s3 = countingS3(files);
   const principal = principalOf(viewer);
@@ -153,7 +153,7 @@ export function rawFixture(files: StoredFile[], { commentsEnabled = true, idleMs
       blobs: { ...(blobs ?? s3.blobs), getBlob: (key: string) => { wholeReads += 1; return s3.blobs.getBlob(key); } },
     },
   } as never, site, secret);
-  const router = createRawRouter(site, { artifactReader: reader, commentsEnabled, idleMs });
+  const router = createRawRouter(site, { artifactReader: reader, commentsEnabled, sourceMs });
   const cookieOf = (actor: SiteActor) =>
     `__Host-artifacts_grant=${createHmacGrantSigner({ secret }).issue({ subjectId: principalOf(actor), artifactId, releaseId })}`;
   const cookie = cookieOf(viewer);

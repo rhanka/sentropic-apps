@@ -17,7 +17,7 @@ import {
 import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
 import { createIconCache, publishedIcon } from './favicon.ts';
 import { MAX_PREFIX, parseHeadPrefix } from './head-prefix.ts';
-import { DownloadError, type Insertion, insertedBody, primedBody, StreamedResponse, webBody } from './stream.ts';
+import { type Body, DownloadError, type Insertion, insertedBody, primedBody, StreamedResponse, webBody } from './stream.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 import type { McpAuth } from '@sentropic/mcp-auth';
@@ -271,7 +271,7 @@ type RawOptions = {
 } | LegacyRaw;
 
 export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean; log?: (message: string) => void;
-  /** Shortens the wait for the first byte of S3 in tests. */ idleMs?: number }) {
+  /** Shortens the wait for the first byte of S3 in tests. */ sourceMs?: number }) {
   const artifactReader = 'artifactReader' in options ? options.artifactReader : undefined;
   const legacy = 'reader' in options ? options : undefined;
   const rawMode = artifactReader ? 'v1' : 'legacy';
@@ -338,18 +338,18 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
     if (artifactReader) {
       if (document(route)) return new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } });
       const token = readCookie(route.req, grantCookie);
-      // A client who leaves while its request waits for a place gives it up at once.
+      // A client who leaves before the answer starts gives up its place, and closes S3, at once.
       const gone = new AbortController();
       const leave = () => gone.abort();
       const { socket } = route.req;
       if (socket.destroyed) leave();
       socket.once('close', leave);
-      const result = await artifactReader.raw(id, { method, host: new URL(route.origin).host, path: route.path,
-        cookie: `${grantCookie}=${token}`, range: route.req.headers.range, accept: route.req.headers.accept }, token, gone.signal)
-        .finally(() => socket.off('close', leave));
-      if (!result) return notFound();
-      let { stream } = result;
+      let stream: Body | undefined;
       try {
+        const result = await artifactReader.raw(id, { method, host: new URL(route.origin).host, path: route.path,
+          cookie: `${grantCookie}=${token}`, range: route.req.headers.range, accept: route.req.headers.accept }, token, gone.signal);
+        if (!result) return notFound();
+        stream = result.stream;
         const headers = new Headers(result.headers);
         if (headers.get('Content-Type')?.split(';', 1)[0] === 'text/html') {
           headers.delete('X-Frame-Options');
@@ -361,7 +361,14 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
           }
         }
         if (stream) {
-          stream = await primedBody(stream, options.idleMs);
+          const primed = await primedBody(stream, gone.signal, options.sourceMs);
+          if (!primed) return notFound();
+          stream = primed;
+          // The last check, once everything before the first byte has been waited for.
+          if (!await result.permitted()) {
+            await stream.cancel?.();
+            return notFound();
+          }
           return new StreamedResponse(webBody(stream), { status: result.status, headers });
         }
         if (method === 'HEAD') return new Response(null, { status: result.status, headers });
@@ -369,6 +376,8 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
       } catch (error) {
         await stream?.cancel?.();
         throw error;
+      } finally {
+        socket.off('close', leave);
       }
     }
     if (!legacy || (!legacy.readOnly && method !== 'GET')) return notFound();

@@ -136,7 +136,7 @@ test('an S3 failure answers 503, a missing object 404, and neither leaves a body
 
 test('a failure before the first byte still has a status, and the next opening works', async () => {
   const file = html(MiB);
-  const f = rawFixture([file], { idleMs: 300 });
+  const f = rawFixture([file], { sourceMs: 300 });
   f.hooks.failRead = new Error('storage detail');
   assert.equal((await f.get('/index.html')).status, 503);
   f.hooks.failRead = undefined;

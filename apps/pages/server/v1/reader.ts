@@ -324,6 +324,10 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
           (await evaluateGate(page.artifactId, subjectId)).allowed) return icon;
     },
     async raw(selector: string, request: ContentRequest, token: string, signal?: AbortSignal) {
+    /**
+     * Opens one published file. With a `stream`, the caller obtains the first chunk it will send, then
+     * asks `permitted`, and only then gives the answer a status: S3 may have taken long to send it.
+     */
       let claims;
       try { claims = grants.verify(token); } catch { return; }
       const permitted = async () => {
@@ -358,7 +362,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
         if (result.failed) throw new RequestError(503, 'storage_unavailable');
         if (failure) throw failure;
         handedOver = body !== undefined;
-        return { ...result, stream: body && permittedBody(body, entitled) };
+        return { ...result, stream: body && permittedBody(body, entitled), permitted };
       } finally {
         if (!handedOver) {
           await body?.cancel?.();

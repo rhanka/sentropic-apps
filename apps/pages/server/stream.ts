@@ -107,6 +107,7 @@ export function createDownloadPlaces({ max = 40, perAccount = 10, queue = 1000, 
   let used = 0;
   // A set keeps the order of arrival, and a request in the middle leaves it at no cost.
   const heldBy = new Map<string, number>();
+  // A set keeps the order of arrival, and a request in the middle leaves it at no cost.
   const mayTake = (account: string) => used < max && (heldBy.get(account) ?? 0) < perAccount;
   const waiting = new Set<{ account: string; take: () => void }>();
   const place = (account: string, waited: boolean): DownloadPlace => {
@@ -142,6 +143,29 @@ export function createDownloadPlaces({ max = 40, perAccount = 10, queue = 1000, 
     waiting.add(next);
   });
 }
+/**
+ * The files read whole and not yet handed to the system, all readers together: 64 MiB, which is 256
+ * files of the largest size. With 40 longer downloads of 256 KiB each, the process holds 74 MiB of
+ * published bytes at most. The answer is empty when `bytes` do not fit, else it gives them back.
+ */
+export function createByteBudget(max = 64 * 1024 * 1024) {
+  let used = 0;
+  return (bytes: number) => {
+    if (used + bytes > max) return;
+    used += bytes;
+    let held = true;
+    return () => {
+      if (held) used -= bytes;
+      held = false;
+    };
+  };
+}
+
+/** A file already read, as a body. */
+export async function* wholeBody(bytes: Uint8Array): AsyncGenerator<Uint8Array> {
+  if (bytes.byteLength) yield bytes;
+}
+
 
 /** Calls `release` once the source has ended, failed or been cancelled. */
 export function releasingBody(source: Body, release: () => void): Body {
@@ -186,22 +210,22 @@ export function insertedBody(source: Body, locate: (start: Buffer) => Insertion)
   return through(source, chunks());
 }
 
-/** Calls `cut` after `ms` without `progress`. Every exit calls `stop`. */
-function inactivityGuard(ms: number, cut: () => void) {
-  const timer = setTimeout(cut, ms);
-  return { progress: () => { timer.refresh(); }, stop: () => clearTimeout(timer) };
-}
-
-/** Obtains the first chunk before the answer has a status, so that a failure there still has one. */
-export async function primedBody(source: Body, idleMs = SOURCE_MS): Promise<Body> {
+/**
+ * Obtains the first chunk before the answer has a status, so that a failure there still has one.
+ * The answer is empty, and the source closed, as soon as `signal` tells that the client has left.
+ */
+export async function primedBody(source: Body, signal?: AbortSignal, sourceMs = SOURCE_MS): Promise<Body | undefined> {
   const iterator = source[Symbol.asyncIterator]();
   let cut!: () => void;
   const stalled = new Promise<never>((_, reject) => { cut = () => reject(silent()); });
-  const guard = inactivityGuard(idleMs, cut);
+  const timer = setTimeout(cut, sourceMs);
+  signal?.addEventListener('abort', cut);
+  if (signal?.aborted) cut();
   let first: IteratorResult<Uint8Array>;
   try {
     first = await Promise.race([iterator.next(), stalled]);
   } catch (error) {
+    if (signal?.aborted) return;
     await source.cancel?.();
     throw error;
   } finally {
