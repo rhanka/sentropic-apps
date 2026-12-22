@@ -200,6 +200,27 @@ the owner's answer of 21/12 covers them all, except the routes.
 | Joint image, for line 2 | k8s | K1, 4 | its digest |
 | Someone who can apply and remove the routes within minutes | k8s | K1, 5 and 6 | a name and hours |
 
+## If an operator session stops
+
+The sessions of stp-apps and k8s share one weekly model quota, low on 22/12. **In production, line 1a does not start unless** both
+sessions are expected to last until the end of the 12-hour way back, or a stand-in accepted by the owner is ready.
+
+A stand-in is ready when it has, before 1a: the checkouts of the settings block at the same commits, the same cluster context,
+the same values in its own terminal, and line 0.4 passed. It runs nothing else until the conductor gives it the line. Only
+one session acts at a time: the conductor first checks that the stopped session has no command running.
+
+stp-apps sends the conductor one message at the start and one at the end of each line, with the time. The stand-in trusts what it
+reads, not the messages: `public_mode`, the routes of `$NEW_NS`, and the mode and image of both Pages.
+
+| Where it stopped | What visitors have | What the stand-in does |
+| --- | --- | --- |
+| Before 1a | the old Pages, open | nothing: the switch is postponed |
+| From 1a to the routes of 1d | the old Pages, read-only | the way back of the line reached; nothing is lost. Not the end of the switch |
+| Routes applied, `401` seen | the new Pages, open | the rest of 1d, then 1e. If a check fails, line W |
+| Routes applied, `401` never seen | the old Pages, read-only | the "Otherwise" of 1d |
+| Line W, before W3 | the new Pages, read-only | `abandon_return`, unless the new Pages is what failed: then go on with W |
+| Line W, after W3 | the old Pages on `pages_return` | W4. Never step 1 again |
+
 ## Line 0. Everything is in place (stp-apps)
 
 **0.1** The right cluster, room in the namespace, and an empty database with its two logins.
