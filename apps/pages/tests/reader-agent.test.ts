@@ -30,7 +30,8 @@ function raw(commentsEnabled: boolean) {
       async raw(_id, input, grant) {
         const file = files.get(input.path.slice(1));
         return grant === 'test-grant' && file ? {
-          status: 200, stream: streamOf(file.bytes), failed: false, headers: { 'Content-Type': file.contentType },
+          status: 200, stream: streamOf(file.bytes), permitted: async () => true, failed: false,
+          headers: { 'Content-Type': file.contentType },
         } : undefined;
       },
     },

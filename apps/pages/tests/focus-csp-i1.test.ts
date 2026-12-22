@@ -97,7 +97,7 @@ test('legacy router serves html as text/html without charset', async () => {
   assert.equal(res.headers.get('content-type'), 'text/html');
 });
 test('v1 router preserves utf-8 charset for real excerpt', async () => {
-  const route = createRawRouter('https://site.example.test', { commentsEnabled: true, artifactReader: { grantAge: 55, redeem: async () => undefined, raw: async () => ({ status: 200, stream: streamOf(REAL), failed: false, headers: { 'Content-Type': 'text/html; charset=utf-8' } }) } });
+  const route = createRawRouter('https://site.example.test', { commentsEnabled: true, artifactReader: { grantAge: 55, redeem: async () => undefined, raw: async () => ({ status: 200, stream: streamOf(REAL), permitted: async () => true, failed: false, headers: { 'Content-Type': 'text/html; charset=utf-8' } }) } });
   const req = new IncomingMessage(new Socket()); req.method = 'GET'; req.headers = { cookie: '__Host-artifacts_grant=test-grant' }; req.headersDistinct = { 'sec-fetch-dest': ['iframe'] };
   const res = await route({ req, target: '/index.html', path: '/index.html', origin: 'https://page.example.test' }, 'page');
   assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8');
