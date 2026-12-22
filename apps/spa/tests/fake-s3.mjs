@@ -3,6 +3,12 @@
 // key answers 403 (what OVHcloud S3 returns for a missing public object),
 // ETag/Last-Modified are honoured with 304, and every request is recorded
 // so the test can prove that nothing about the visitor reaches S3.
+// Like the real OVH storage (measured 22/12), an anonymous object request
+// must use the bucket host (virtual-hosted style): the bucket is taken
+// from the Host header, and a Host that is not the bucket host or a path
+// starting with the bucket name answers 400 "Not S3 request". The test
+// nginx copy keeps the real bucket Host (see `make test-spa`), so the
+// old path-style form fails here exactly as it fails in production.
 // Content-Types and Cache-Control mirror publish.mjs exactly (assets/
 // immutable for a year, everything else no-cache), on 304 answers too.
 // Test-only control paths under /__test__/ mutate the store or simulate
@@ -23,15 +29,19 @@ function seed(key, body, type) {
     modified: 'Wed, 21 Dec 2026 00:00:00 GMT',
   });
 }
+const BUCKET = 'sentropic-apps-spa';
+const BUCKET_HOST = `${BUCKET}.s3.bhs.io.cloud.ovh.net`;
+// Keys are object keys only: with the bucket taken from the Host, the
+// request path never carries the bucket name.
 const longJs = 'console.log("sentropic-apps-spa");\n'.repeat(64);
-seed('sentropic-apps-spa/stp-games/live/index.html', '<h1>games v1</h1>\n', 'text/html; charset=utf-8');
-seed('sentropic-apps-spa/stp-games/live/sw.js', '/* games sw v1 */\n', 'text/javascript; charset=utf-8');
-seed('sentropic-apps-spa/stp-games/live/manifest.webmanifest', '{"name":"games","display":"standalone"}\n', 'application/manifest+json');
-seed('sentropic-apps-spa/stp-games/live/assets/app-abc123.js', longJs, 'text/javascript; charset=utf-8');
-seed('sentropic-apps-spa/stp-games/live/assets/style-xyz.css', 'body { color: #111; }\n'.repeat(64), 'text/css; charset=utf-8');
-seed('sentropic-apps-spa/stp-games/live/assets/visitor-check.js', 'visitor check payload\n'.repeat(8), 'text/javascript; charset=utf-8');
-seed('sentropic-apps-spa/stp-games/live/assets/conditional-abc.js', 'conditional asset payload\n'.repeat(8), 'text/javascript; charset=utf-8');
-seed('sentropic-apps-spa/stp-games/live/icon-192.png', '\x89PNG\r\n\x1a\nfake-icon', 'image/png');
+seed('stp-games/live/index.html', '<h1>games v1</h1>\n', 'text/html; charset=utf-8');
+seed('stp-games/live/sw.js', '/* games sw v1 */\n', 'text/javascript; charset=utf-8');
+seed('stp-games/live/manifest.webmanifest', '{"name":"games","display":"standalone"}\n', 'application/manifest+json');
+seed('stp-games/live/assets/app-abc123.js', longJs, 'text/javascript; charset=utf-8');
+seed('stp-games/live/assets/style-xyz.css', 'body { color: #111; }\n'.repeat(64), 'text/css; charset=utf-8');
+seed('stp-games/live/assets/visitor-check.js', 'visitor check payload\n'.repeat(8), 'text/javascript; charset=utf-8');
+seed('stp-games/live/assets/conditional-abc.js', 'conditional asset payload\n'.repeat(8), 'text/javascript; charset=utf-8');
+seed('stp-games/live/icon-192.png', '\x89PNG\r\n\x1a\nfake-icon', 'image/png');
 
 let down = false;
 let lastRequest = null;
@@ -89,6 +99,24 @@ const server = createServer((req, res) => {
     // S3 stopped: reset the connection so nginx sees an upstream error,
     // never a 403/404 answer it could turn into a wrong 404.
     req.socket.destroy();
+    return;
+  }
+
+  // Anonymous reads must come through the bucket host: take the bucket
+  // from the Host header, and refuse the path-style form (bucket in the
+  // path, endpoint in the Host) with 400 "Not S3 request", like OVH.
+  const host = (req.headers.host ?? '').split(':')[0].toLowerCase();
+  const bucketSuffix = '.s3.bhs.io.cloud.ovh.net';
+  const bucket = host.length > bucketSuffix.length && host.endsWith(bucketSuffix)
+    ? host.slice(0, -bucketSuffix.length)
+    : null;
+  if (!req.headers.authorization
+    && (bucket !== BUCKET
+      || host !== BUCKET_HOST
+      || url.pathname === `/${BUCKET}`
+      || url.pathname.startsWith(`/${BUCKET}/`))) {
+    res.writeHead(400, { 'content-type': 'application/xml' });
+    res.end('<Error><Code>BadRequest</Code><Message>Not S3 request</Message></Error>\n');
     return;
   }
 

@@ -52,6 +52,7 @@ team, then sentropic-apps applies `apps/spa/deploy/k8s/overlays/prod`.
   `SPA_S3_ACCESS_KEY_ID`, `SPA_S3_SECRET_ACCESS_KEY`. No value is
   committed, and no key is issued to the pods: the nginx pod reads public
   objects anonymously.
+- Anonymous reads need the bucket-host form `https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net/<key>`; the path form `https://s3.bhs.io.cloud.ovh.net/sentropic-apps-spa/<key>` answers 400 "Not S3 request" (measured 22/12).
 - Renewal: the key is rotated every 90 days; the receipt gives the renewal
   date; from the second key on, it also confirms that the old one is revoked.
 

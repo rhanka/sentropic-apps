@@ -12,7 +12,7 @@ git -C $R fetch origin main && git -C $R worktree add --detach $R/.tmp/wt-spa-pr
 export H=games.sent-tech.ca IP=51.79.100.177
 export D=7daf3d33097d4fed7870de38e4be01898bc43f3b41c1aa13e51e0376547a85a9          # stp-games 0.1.0
 export COSIGN_BIN=/home/antoinefa/src/base-images/.bin/cosign
-export S3=https://s3.bhs.io.cloud.ovh.net/sentropic-apps-spa
+export S3=https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net
 K="kubectl --kubeconfig=<stp-apps kubeconfig> -n sentropic-apps-spa-prod"
 PUB="node --env-file=/home/antoinefa/src/sentropic-apps/.env apps/spa/scripts/publish.mjs stp-games $D"
 OUT=$(mktemp -d)
@@ -32,7 +32,7 @@ $K rollout status deploy/spa --timeout=120s && $K logs deploy/spa --tail=20
 $K wait --for=condition=Ready certificate/spa-games-tls --timeout=180s
 curl -sS --resolve $H:443:$IP -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://$H/      # 404 0: S3 answers, no file yet
 # 503 means that the pod does not reach S3. First compare the address with network-policy.yaml (54.39.60.208), then read the reason:
-#   dig +short A s3.bhs.io.cloud.ovh.net
+#   dig +short A sentropic-apps-spa.s3.bhs.io.cloud.ovh.net
 #   sed 's|error_log /dev/stderr crit|error_log /dev/stderr error|' $OUT/spa.yaml | $K apply -f - && $K rollout restart deploy/spa && $K rollout status deploy/spa --timeout=120s
 #   (same curl), then: $K logs deploy/spa --tail=20
 # Afterwards: $K apply -f $OUT/spa.yaml && $K rollout restart deploy/spa

@@ -132,7 +132,8 @@ test('nothing about the visitor reaches S3', async () => {
   assert.equal(res.status, 200);
   const last = JSON.parse((await fake({ path: '/__test__/last' })).body.toString());
   assert.equal(last.method, 'GET');
-  assert.equal(last.path, '/sentropic-apps-spa/stp-games/live/assets/visitor-check.js');
+  assert.equal(last.path, '/stp-games/live/assets/visitor-check.js');
+  assert.equal(last.headers.host, 'sentropic-apps-spa.s3.bhs.io.cloud.ovh.net');
   assert.equal(last.query, '');
   assert.equal(last.headers.cookie, undefined);
   assert.equal(last.headers.authorization, undefined);
@@ -156,7 +157,7 @@ test('a conditional request can answer 304', async () => {
 
 test('conditional request on an empty cache never stores an empty 304 (B4)', async () => {
   const etag = (await fake({
-    path: '/__test__/etag?key=sentropic-apps-spa/stp-games/live/assets/conditional-abc.js',
+    path: '/__test__/etag?key=stp-games/live/assets/conditional-abc.js',
   })).body.toString();
   assert.ok(etag.startsWith('"'), 'fake S3 etag known');
   const first = await spa({
@@ -174,7 +175,7 @@ test('a file replaced in S3 is seen within the cache delay', { timeout: 60000 },
   assert.match(before.body.toString(), /games v1/);
   const put = await fake({
     method: 'PUT',
-    path: '/__test__/put?key=sentropic-apps-spa/stp-games/live/index.html',
+    path: '/__test__/put?key=stp-games/live/index.html',
     body: Buffer.from('<h1>games v2</h1>\n'),
   });
   assert.equal(put.status, 200);

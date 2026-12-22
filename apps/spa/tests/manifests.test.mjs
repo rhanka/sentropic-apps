@@ -119,7 +119,22 @@ test('nginx rules carry the production contract', () => {
   const all = main + spa + proxy;
 
   // S3 endpoint, bucket, app prefix and host (design sections 2 and 6).
-  assert.match(proxy, /proxy_pass https:\/\/s3\.bhs\.io\.cloud\.ovh\.net\/sentropic-apps-spa\//);
+  // Anonymous reads need the bucket host (virtual-hosted style): the
+  // path form answers 400 "Not S3 request" (measured 22/12), so
+  // proxy_pass, Host and proxy_ssl_name must name the same bucket host.
+  const upstreamHost = (pattern, label) => {
+    const match = proxy.match(pattern);
+    assert.ok(match, `${label} present in proxy.inc`);
+    return match[1].trim();
+  };
+  const passHost = upstreamHost(/proxy_pass https:\/\/([^/\s;]+)\//, 'proxy_pass host');
+  const headerHost = upstreamHost(/proxy_set_header Host ([^;\s]+);/, 'Host header');
+  const sslHost = upstreamHost(/proxy_ssl_name ([^;\s]+);/, 'proxy_ssl_name host');
+  assert.equal(passHost, 'sentropic-apps-spa.s3.bhs.io.cloud.ovh.net');
+  assert.equal(headerHost, passHost, 'Host header names the proxy_pass host');
+  assert.equal(sslHost, passHost, 'proxy_ssl_name names the proxy_pass host');
+  assert.match(proxy, /proxy_pass https:\/\/sentropic-apps-spa\.s3\.bhs\.io\.cloud\.ovh\.net\/\$spa_prefix\$spa_upstream_path;/);
+  assert.doesNotMatch(proxy, /proxy_pass https:\/\/[^;\s]*\/sentropic-apps-spa\//, 'no bucket in the proxy_pass path');
   assert.match(main, /games\.sent-tech\.ca\s+stp-games\/live;/);
   assert.match(spa, /server_name games\.sent-tech\.ca;/);
 

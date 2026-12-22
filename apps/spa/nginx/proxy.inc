@@ -15,17 +15,21 @@ proxy_connect_timeout 5s;
 proxy_send_timeout 10s;
 proxy_read_timeout 10s;
 
-# Public-read objects on the BHS endpoint of the sentropic-apps-spa bucket.
+# Public-read objects, read anonymously through the bucket host
+# (virtual-hosted style): https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net/<key>.
+# The path form (https://s3.bhs.io.cloud.ovh.net/sentropic-apps-spa/<key>)
+# answers 400 "Not S3 request" to anonymous reads (measured 22/12), so
+# proxy_pass, Host and proxy_ssl_name all name the same bucket host.
 # TLS is verified against the CA bundle shipped in the base/web image
 # (ca-certificates-bundle, SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 # in images/web/apko.yaml of rhanka/base-images).
-proxy_pass https://s3.bhs.io.cloud.ovh.net/sentropic-apps-spa/$spa_prefix$spa_upstream_path;
-proxy_set_header Host s3.bhs.io.cloud.ovh.net;
+proxy_pass https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net/$spa_prefix$spa_upstream_path;
+proxy_set_header Host sentropic-apps-spa.s3.bhs.io.cloud.ovh.net;
 proxy_ssl_verify on;
 proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
 proxy_ssl_verify_depth 3;
 proxy_ssl_server_name on;
-proxy_ssl_name s3.bhs.io.cloud.ovh.net;
+proxy_ssl_name sentropic-apps-spa.s3.bhs.io.cloud.ovh.net;
 
 # Nothing about the visitor reaches S3: no cookie, credential, referrer,
 # address or forwarded header, and no query string (the proxy_pass URI

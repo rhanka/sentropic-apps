@@ -375,8 +375,10 @@ $(PAGES_V0_IMPORT_TARGETS):
 # SPA hosting (apps/spa): the real base/web image, read-only, in front of a
 # fake S3 (apps/spa/tests/fake-s3.mjs), plus the prod overlay render test.
 # Container part runs in CI only. The test nginx copy rewrites exactly the
-# production-only values: TLS lines are dropped, the S3 endpoint becomes
-# http://fake-s3:9000 and the cluster resolver becomes the Docker resolver;
+# production-only values: TLS lines are dropped, the proxy_pass endpoint
+# becomes http://fake-s3:9000 and the cluster resolver becomes the Docker
+# resolver; the Host header keeps the real bucket host, which the fake S3
+# checks (it refuses path-style anonymous reads with 400, like OVH).
 # apps/spa/tests/manifests.test.mjs pins the production form of every line.
 SPA_WEB_IMAGE := ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70
 .PHONY: test-spa
@@ -389,9 +391,10 @@ test-spa: check-env
 	mkdir -p .tmp/spa-test/nginx .tmp/spa-test/render; \
 	cp apps/spa/nginx/00-main.conf apps/spa/nginx/spa.conf apps/spa/nginx/proxy.inc .tmp/spa-test/nginx/; \
 	sed -i -e '/proxy_ssl_/d' -e 's|kube-dns\.kube-system\.svc\.cluster\.local|127.0.0.11|' \
-		-e 's|https://s3\.bhs\.io\.cloud\.ovh\.net|http://fake-s3:9000|' \
-		-e 's|s3\.bhs\.io\.cloud\.ovh\.net|fake-s3|g' .tmp/spa-test/nginx/00-main.conf .tmp/spa-test/nginx/spa.conf .tmp/spa-test/nginx/proxy.inc; \
-	grep -q 'proxy_pass http://fake-s3:9000/sentropic-apps-spa/' .tmp/spa-test/nginx/proxy.inc; \
+		-e 's|https://sentropic-apps-spa\.s3\.bhs\.io\.cloud\.ovh\.net|http://fake-s3:9000|' \
+		.tmp/spa-test/nginx/00-main.conf .tmp/spa-test/nginx/spa.conf .tmp/spa-test/nginx/proxy.inc; \
+	grep -qF 'proxy_pass http://fake-s3:9000/$$spa_prefix$$spa_upstream_path;' .tmp/spa-test/nginx/proxy.inc; \
+	grep -qF 'proxy_set_header Host sentropic-apps-spa.s3.bhs.io.cloud.ovh.net;' .tmp/spa-test/nginx/proxy.inc; \
 	$(RUN_KUSTOMIZE) apps/spa/deploy/k8s/overlays/prod > .tmp/spa-test/render/prod.yaml; \
 	docker network create "$$net" >/dev/null; \
 	docker run -d --name "$$fake_c" --network "$$net" --network-alias=fake-s3 --hostname fake-s3 \
