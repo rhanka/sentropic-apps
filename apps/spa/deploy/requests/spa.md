@@ -45,14 +45,15 @@ team, then sentropic-apps applies `apps/spa/deploy/k8s/overlays/prod`.
 - S3 key on bucket `sentropic-apps-spa` only: ListBucket on the bucket;
   GetObject, PutObject, PutObjectAcl on its objects; no deletion. Without
   ListBucket a missing file answers 403 and the command stops.
-- Written by k8s in `/home/antoinefa/src/sentropic-apps/.env`, never
-  displayed: `SPA_S3_ENDPOINT=https://s3.bhs.io.cloud.ovh.net`,
+- Added by k8s to `/home/antoinefa/src/sentropic-apps/.env` (append these
+  five lines, keep the others, mode 600), never displayed:
+  `SPA_S3_ENDPOINT=https://s3.bhs.io.cloud.ovh.net`,
   `SPA_S3_REGION=bhs`, `SPA_S3_BUCKET=sentropic-apps-spa`,
   `SPA_S3_ACCESS_KEY_ID`, `SPA_S3_SECRET_ACCESS_KEY`. No value is
   committed, and no key is issued to the pods: the nginx pod reads public
   objects anonymously.
-- Renewal: the key is rotated every 90 days; the receipt must confirm the
-  renewal date and that the old key is revoked.
+- Renewal: the key is rotated every 90 days; the receipt gives the renewal
+  date; from the second key on, it also confirms that the old one is revoked.
 
 ## Receipt
 

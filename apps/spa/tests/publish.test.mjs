@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -188,7 +188,7 @@ test('tar content checks: outside, absolute, link, hidden, bomb, unknown type', 
   assert.throws(() => parseTarGzip(tar([{ name: 'big.js', body: Buffer.alloc(5000, 65) }, ...goodFiles()]), s), /size|limit|gunzip/);
   assert.throws(() => parseTarGzip(tar([{ name: 'x.exe', body: 'x' }, ...goodFiles()]), site()), /refused/);
   // Same character rule as the nginx server (B3): a file the edge would refuse must not be publishable.
-  for (const bad of ['assets/bad name.js', 'assets/x?y.js', 'assets/x#y.js', 'assets/x%20y.js', 'assets/x\ty.js', 'assets/café.js']) {
+  for (const bad of ['assets/bad name.js', 'assets/x?y.js', 'assets/x#y.js', 'assets/x%20y.js', 'assets/x\ty.js', 'assets/café.js', 'assets/x+y.js']) {
     assert.throws(() => parseTarGzip(tar([{ name: bad, body: 'x' }, ...goodFiles()]), site()), /bad segment/, bad);
   }
   assert.throws(() => parseTarGzip(tar([{ name: 'sw.js', body: 'x' }]), site()), /index\.html/);
@@ -436,29 +436,20 @@ test('an archive made with this machine tar and the release workflow options is 
   }
 });
 
-test('--resolve read-back: real CLI flag, lookup honours Node all:true', async (t) => {
+test('--resolve: the command connects to the given address and keeps the TLS name', async (t) => {
   const { fx, cosignBin, digest } = await setup(t, goodFiles());
-  // Disposable self-signed fixture (tls-test.*.txt hold PEM text for
-  // games.sent-tech.ca; .txt so the *.pem gitignore does not swallow it):
-  // the CI node image is Alpine and may have no openssl binary.
-  const tlsServer = createHttpsServer({
-    key: readFileSync(join(here, 'tls-test.key.txt')),
-    cert: readFileSync(join(here, 'tls-test.cert.txt')),
-  }, (req, res) => {
-    const obj = fx.objects.get(`stp-games/live${decodeURIComponent(new URL(req.url, 'http://x').pathname)}`);
-    if (!obj) { res.writeHead(404); return res.end('nf'); }
-    res.writeHead(200); res.end(obj.body);
-  });
-  t.after(() => { tlsServer.closeAllConnections?.(); tlsServer.close(); });
-  await new Promise((r) => tlsServer.listen(0, '127.0.0.1', r));
-  const port = tlsServer.address().port;
-  const env = { ...process.env, COSIGN_BIN: cosignBin, NODE_TLS_REJECT_UNAUTHORIZED: '0',
-    SPA_S3_ENDPOINT: fx.s3Url, SPA_S3_REGION: 'test-region', SPA_S3_BUCKET: 'bucket',
-    SPA_S3_ACCESS_KEY_ID: 'test-access-key', SPA_S3_SECRET_ACCESS_KEY: SECRET };
-  const pub = join(here, '..', 'scripts', 'publish.mjs');
-  const result = spawnSync(process.execPath, [pub, 'stp-games', digest,
-    '--github-api-url', fx.ghUrl, '--public-base-url', `https://games.sent-tech.ca:${port}`,
-    '--resolve', '127.0.0.1'], { env, encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(JSON.parse(result.stdout).ok, true);
+  let hello = null;                                  // first bytes of the handshake: no certificate, no key
+  const server = createNetServer((s) => { s.on('error', () => {}); s.once('data', (d) => { hello ??= d; s.destroy(); }); });
+  t.after(() => server.close());
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const env = { ...process.env, COSIGN_BIN: cosignBin, SPA_S3_ENDPOINT: fx.s3Url, SPA_S3_REGION: 'test-region',
+    SPA_S3_BUCKET: 'bucket', SPA_S3_ACCESS_KEY_ID: 'test-access-key', SPA_S3_SECRET_ACCESS_KEY: SECRET };
+  // spawn, never spawnSync: the fake servers live in this process.
+  const child = spawn(process.execPath, [join(here, '..', 'scripts', 'publish.mjs'), 'stp-games', digest,
+    '--github-api-url', fx.ghUrl, '--public-base-url', `https://games.sent-tech.ca:${server.address().port}`,
+    '--resolve', '127.0.0.1'], { env });
+  let stderr = ''; child.stderr.on('data', (c) => { stderr += c; });
+  const status = await new Promise((r) => child.on('close', r));
+  assert.ok(hello?.includes('games.sent-tech.ca'), `no handshake received: ${stderr}`);
+  assert.equal(status, 1);                           // the server cuts the connection on purpose
 });

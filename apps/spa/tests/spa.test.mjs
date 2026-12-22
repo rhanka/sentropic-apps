@@ -222,6 +222,7 @@ test('when S3 stops, cached files stay served and uncached ones fail clean', { t
     assert.equal(stale.status, 200);
     assert.equal(stale.body.toString(), cached.body.toString());
     // index.html carries S3 Cache-Control: no-cache; nginx must still keep its copy (I1/I9).
+    await new Promise((r) => setTimeout(r, 11000));   // past its 10s freshness, still served stale
     const indexStale = await spa({ path: '/index.html' });
     assert.equal(indexStale.status, 200);
     assert.equal(indexStale.body.toString(), indexBefore.body.toString());

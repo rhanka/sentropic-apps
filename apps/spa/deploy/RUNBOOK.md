@@ -1,13 +1,14 @@
 # Runbook for stp-apps — first SPA publication, tonight
 
-Conditions: B1 to B5 corrected and merged, CI green on `main`; receipt of
+Conditions: pull request 141 merged and CI green on `main`; receipt of
 k8s; Pages checks closed; the owner's direct confirmation in the stp-apps
 session (PLAN.md:159). `deploy.yml` does not know this app, so the apply
 is done by hand. Do not open games.sent-tech.ca on any device before
 step 6: a "does not exist" answer can stay for 30 minutes.
 
 ```sh
-set -o pipefail; cd /home/antoinefa/src/sentropic-apps && git switch main && git pull --ff-only
+set -o pipefail; R=/home/antoinefa/src/sentropic-apps      # shared clone: never switch its branch
+git -C $R fetch origin main && git -C $R worktree add --detach $R/.tmp/wt-spa-prod origin/main && cd $R/.tmp/wt-spa-prod && git log --oneline -1
 export H=games.sent-tech.ca IP=51.79.100.177
 export D=7daf3d33097d4fed7870de38e4be01898bc43f3b41c1aa13e51e0376547a85a9          # stp-games 0.1.0
 export COSIGN_BIN=/home/antoinefa/src/base-images/.bin/cosign
@@ -29,16 +30,23 @@ $K rollout status deploy/spa --timeout=120s && $K logs deploy/spa --tail=20
 
 # 3. Certificate. After 180 s: $K describe certificate,certificaterequest,order and tell k8s. Do not delete and retry in a loop.
 $K wait --for=condition=Ready certificate/spa-games-tls --timeout=180s
-curl -sS --resolve $H:443:$IP -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://$H/      # 404 0 (no file yet)
+curl -sS --resolve $H:443:$IP -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://$H/      # 404 0: S3 answers, no file yet
+# 503 means that the pod does not reach S3. First compare the address with network-policy.yaml (54.39.60.208), then read the reason:
+#   dig +short A s3.bhs.io.cloud.ovh.net
+#   sed 's|error_log /dev/stderr crit|error_log /dev/stderr error|' $OUT/spa.yaml | $K apply -f - && $K rollout restart deploy/spa && $K rollout status deploy/spa --timeout=120s
+#   (same curl), then: $K logs deploy/spa --tail=20
+# Afterwards: $K apply -f $OUT/spa.yaml && $K rollout restart deploy/spa
 
 # 4. First publication. Way back: run the same line again; if "holds the lock", wait 10 minutes.
 $PUB --dry-run | grep -E '"(ok|version|origin)"'                                                    # true, 0.1.0, github-release
 $PUB --resolve $IP | tee $OUT/receipt.json | grep -E '"ok"'                                         # true
+# "archive not found on GitHub": GitHub may be refusing (60 anonymous requests an hour per address). See: curl -s https://api.github.com/rate_limit
 
 # 5. Checks on the final address. Way back: correct, then steps 2 or 4 again. Nobody sees it yet.
 A=assets/index-Bif-ZsAN.js; C="curl -sS --resolve $H:443:$IP"
 curl -sS -o /dev/null -w '%{http_code}\n' "$S3/?list-type=2"                                        # 403
 curl -sS -o /dev/null -w '%{http_code}\n' "$S3/stp-games/releases/$D/stp-games-0.1.0.tar.gz"         # 403
+curl -sS -o /dev/null -D - -H 'Accept-Encoding: gzip' "$S3/stp-games/live/$A" | grep -iE 'content-encoding|set-cookie'      # nothing
 $K rollout restart deploy/spa && $K rollout status deploy/spa --timeout=120s; E=$(curl -sSI "$S3/stp-games/live/$A" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'); $C -o /dev/null -w '%{http_code}\n' -H "If-None-Match: $E" https://$H/$A; $C -o /dev/null -w '%{http_code} %{size_download}\n' https://$H/$A    # 304, then 200 54898
 $C -o /dev/null -w '%{http_code}\n' "https://$H/assets/x%20HTTP/1.1%0d%0aHost:%20example.com%0d%0a%0d%0a"      # 404
 $C -o /dev/null -D - -H 'Accept-Encoding: gzip' https://$H/$A | grep -i content-encoding             # gzip
@@ -51,6 +59,7 @@ $C -o /dev/null -D - https://$H/ | grep -iE 'cache-control|strict-transport|nosn
 # 7. After the record.
 dig +short @west.ns.cloudflare.com $H                                                                # 51.79.100.177
 curl -sS -o /dev/null -w '%{http_code}\n' https://$H/                                                # 200
+cd $R && git worktree remove .tmp/wt-spa-prod
 ```
 
 Then, on a phone: open, play, install, cut the network, open again. Only

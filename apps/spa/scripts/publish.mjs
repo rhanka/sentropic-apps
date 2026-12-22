@@ -271,7 +271,7 @@ function validateEntryPath(name, isDir) {
   const clean = name.replace(/^\.\//, '').replace(/\/$/, '');
   if (!clean) fail('tar: empty path');
   // Same characters as the nginx rule in spa.conf: every published file must be servable.
-  if (!/^[A-Za-z0-9._~@+\/-]+$/.test(clean)) fail(`tar: bad segment (${name})`);
+  if (!/^[A-Za-z0-9._~@\/-]+$/.test(clean)) fail(`tar: bad segment (${name})`);
   for (const seg of clean.split('/')) {
     if (seg === '' || seg === '..') fail(`tar: path outside the folder (${name})`);
     if (seg === '.') fail(`tar: dot segment refused (${name})`);
@@ -455,8 +455,8 @@ export async function publishApp(opts) {
     let archive = null, manifestBytes = null, archiveName = null, origin = null;
     let archiveBundles = null, manifestBundles = null;
     // GitHub can refuse (rate limit) or fail: fall through to the signed S3 copy.
-    let releases = null;
-    try { releases = await fetchJson(fetchFn, `${api}/repos/${site.repository}/releases?per_page=100`); } catch { releases = null; }
+    let releases = null, githubError = null;
+    try { releases = await fetchJson(fetchFn, `${api}/repos/${site.repository}/releases?per_page=100`); } catch (e) { githubError = e; }
     const candidates = [];
     if (Array.isArray(releases)) {
       for (const rel of releases) for (const asset of rel.assets ?? []) {
@@ -493,7 +493,7 @@ export async function publishApp(opts) {
         origin = 's3-releases';
       }
     }
-    if (!archive) fail(`archive not found on GitHub or in S3 releases for digest ${digest}`);
+    if (!archive) fail(`archive not found on GitHub or in S3 releases for digest ${digest}${githubError ? ` (${githubError.message})` : ''}`);
     if (archive.length > site.maxArchiveBytes) fail('archive too large');
     const actual = sha256(archive);
     if (actual !== digest) fail(`digest mismatch: expected ${digest}, got ${actual}`);
@@ -586,12 +586,13 @@ export async function publishApp(opts) {
     // Entry points outside assets/ may still be served stale by the edge
     // cache for a few seconds after the switch: retry those for up to
     // 30s. Immutable assets are checked once.
-    const readBackDeadline = Date.now() + (opts.readBackTimeoutMs ?? 30000);
+    let readBackDeadline = null;
     const retryDelay = opts.readBackRetryMs ?? 1000;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     for (const f of files) {
       const url = `${publicBase}/${f.path.split('/').map(rfc3986).join('/')}`;
       const retryable = !f.path.startsWith('assets/');
+      if (retryable && readBackDeadline === null) readBackDeadline = Date.now() + (opts.readBackTimeoutMs ?? 30000);
       let body = null;
       for (;;) {
         try { body = await readPublic(fetchFn, url, site.host, opts.resolveIp); }

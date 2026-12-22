@@ -42,6 +42,7 @@ proxy_set_header X-Forwarded-Host "";
 proxy_set_header X-Forwarded-Proto "";
 proxy_set_header X-Real-IP "";
 proxy_set_header Forwarded "";
+proxy_set_header Accept-Encoding "";
 
 # Cache keyed by public host and object path only. Entries stay usable as
 # stale answers when S3 stops replying; a 403 or 404 from S3 is never
@@ -52,6 +53,7 @@ proxy_set_header Forwarded "";
 # still gets the Cache-Control of spa.conf, never the S3 one.
 proxy_ignore_headers Cache-Control Expires Vary Set-Cookie X-Accel-Expires;
 proxy_hide_header Cache-Control;
+proxy_hide_header Set-Cookie;
 
 proxy_cache spa;
 proxy_cache_key $host$spa_upstream_path;
