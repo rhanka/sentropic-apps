@@ -40,7 +40,7 @@ async function listen(t: TestContext, f: Fixture, idleMs?: number) {
 
 /** The production connections of the reader client against a local S3 that sends `files` at the speed it is read. */
 async function httpS3(t: TestContext, files: StoredFile[], requestTimeout: number) {
-  const hooks: { silent?: boolean; stopAt?: number; latencyMs?: number } = {};
+  const hooks: { silent?: boolean; stopAt?: number; gate?: Promise<void> } = {};
   const counts = { opened: 0, open: 0, peak: 0 };
   const server = createServer(async (req, res) => {
     if (hooks.silent) return;
@@ -49,7 +49,7 @@ async function httpS3(t: TestContext, files: StoredFile[], requestTimeout: numbe
     counts.open += 1;
     counts.peak = Math.max(counts.peak, counts.open);
     res.once('close', () => { counts.open -= 1; });
-    if (hooks.latencyMs) await wait(hooks.latencyMs);
+    await hooks.gate;
     res.writeHead(200, { 'Content-Length': file.bytes.length });
     let at = 0;
     new Readable({ read() {
@@ -186,13 +186,18 @@ test('with the production S3 connections, a silent S3 is cut and its connection 
 test('with the production S3 connections, a page of 120 files opened twice at once gets every file', async (t) => {
   const files = manyFiles();
   const s3 = await httpS3(t, files, 5000);
-  // As long as a real S3 can take to answer: without it, each file is read before the next one is asked for.
-  s3.hooks.latencyMs = 50;
+  let answer!: () => void;
+  s3.hooks.gate = new Promise((resolve) => { answer = resolve; });
   const server = await listen(t, rawFixture(files, { blobs: s3.blobs, commentsEnabled: false }));
-  const whole = await Promise.all([...files, ...files].map(async ({ path, bytes }) => {
+  const answers = [...files, ...files].map(async ({ path, bytes }) => {
     const res = await server.open(`/${path}`);
     return res.statusCode === 200 && bytes.equals(Buffer.concat(await res.toArray()));
-  }));
+  });
+  // S3 answers nobody until the places are taken and the other requests have come.
+  await until(() => s3.counts.open === 40, 'fewer than 40 files are asked from S3 at once');
+  await wait(200);
+  answer();
+  const whole = await Promise.all(answers);
   t.diagnostic(`${whole.filter((ok) => !ok).length} of 240 files missing, ${s3.counts.peak} S3 connections in use at most`);
   assert.ok(whole.every(Boolean));
   assert.equal(s3.counts.peak, 40, 'the places, not the pool of 50, are the limit');
