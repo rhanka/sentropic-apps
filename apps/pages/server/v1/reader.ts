@@ -303,7 +303,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
         // first bytes of index.html carry no digest check (impossible without
         // reading the file); an icon file is read whole and verified.
         const viaRaw = async (path: string, range?: string) => {
-          const place = await takePlace();
+          const place = await takePlace(subjectId);
           if (!place) return null;
           const result = await open({ method: 'GET', host: new URL(page.targetOrigin).host,
             path: '/' + path.split('/').map(encodeURIComponent).join('/'), cookie,
@@ -335,7 +335,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       const entitled = async () => await content.lifecycle.getReleaseState(releaseId) === 'ready' &&
         !!await readable(artifactId, subjectId) && (await evaluateGate(artifactId, subjectId)).allowed;
       if (!await permitted()) return;
-      const place = await takePlace(signal);
+      const place = await takePlace(subjectId, signal);
       if (!place) {
         if (signal?.aborted) return;
         throw new RequestError(503, 'too_many_downloads', 5);

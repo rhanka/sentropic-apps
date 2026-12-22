@@ -91,33 +91,42 @@ export function permittedBody(source: Body, permitted: () => Promise<boolean>): 
   return through(source, chunks());
 }
 
-export type DownloadLimits = { max?: number; queue?: number; waitMs?: number };
+export type DownloadLimits = { max?: number; perAccount?: number; queue?: number; waitMs?: number; heldBytes?: number };
 /** `waited` tells the caller that time has passed since its last check of the rights. */
 export type DownloadPlace = { release(): void; waited: boolean };
 
 /**
  * One place for each S3 body open in this process. The reader client has 50 connections and there are
- * 40 places, so a request waits here, in the order of arrival, and never in the pool of the client.
+ * 40 places, so a request waits here and never in the pool of the client. An account takes 10 places
+ * at most: a place goes to the first request, in the order of arrival, whose account may take it.
  * A full page asks for 120 files: 1,000 requests can wait. The answer is empty when the queue is full,
  * after `waitMs`, or as soon as `signal` tells that the client has left.
  */
-export function createDownloadPlaces({ max = 40, queue = 1000, waitMs = 10_000 }: DownloadLimits = {}) {
+export function createDownloadPlaces({ max = 40, perAccount = 10, queue = 1000, waitMs = 10_000 }: DownloadLimits = {}) {
   let used = 0;
   // A set keeps the order of arrival, and a request in the middle leaves it at no cost.
-  const waiting = new Set<() => void>();
-  const place = (waited: boolean): DownloadPlace => {
+  const heldBy = new Map<string, number>();
+  const mayTake = (account: string) => used < max && (heldBy.get(account) ?? 0) < perAccount;
+  const waiting = new Set<{ account: string; take: () => void }>();
+  const place = (account: string, waited: boolean): DownloadPlace => {
     used += 1;
     let held = true;
+    heldBy.set(account, (heldBy.get(account) ?? 0) + 1);
     return { waited, release() {
       if (!held) return;
       held = false;
       used -= 1;
-      for (const next of waiting) return next();
+      const left = heldBy.get(account)! - 1;
+      if (left) heldBy.set(account, left);
+      else heldBy.delete(account);
+      // One place came back, so at most one request can take one.
+      for (const next of waiting) if (mayTake(next.account)) return next.take();
     } };
   };
-  return (signal?: AbortSignal) => new Promise<DownloadPlace | undefined>((resolve) => {
+  return (account: string, signal?: AbortSignal) => new Promise<DownloadPlace | undefined>((resolve) => {
     if (signal?.aborted) return resolve(undefined);
-    if (used < max) return resolve(place(false));
+    // No request that could take this place waits for it: it would have taken it on the last release.
+    if (mayTake(account)) return resolve(place(account, false));
     if (waiting.size >= queue) return resolve(undefined);
     const settle = (result?: DownloadPlace) => {
       waiting.delete(next);
@@ -125,7 +134,7 @@ export function createDownloadPlaces({ max = 40, queue = 1000, waitMs = 10_000 }
       signal?.removeEventListener('abort', leave);
       resolve(result);
     };
-    const next = () => settle(place(true));
+    const next = { account, take: () => settle(place(account, true)) };
     const leave = () => settle();
     const timer = setTimeout(leave, waitMs);
     signal?.addEventListener('abort', leave);
