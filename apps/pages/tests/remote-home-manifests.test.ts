@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { tiers, uuid } from './fixtures/manifests/v0-contract.ts';
 
 const { parseAllDocuments } = createRequire(join(homedir(), 'repo-lint/package.json'))('yaml');
@@ -169,7 +171,7 @@ test('the new files hold no Secret and no credential', () => {
 
 test('the runbook stops production first, prints no secret and names existing files', () => {
   const runbook = readFileSync(new URL('MOVE.md', deploy), 'utf8');
-  const stop = runbook.indexOf('## STOP: production is not approved');
+  const stop = runbook.indexOf('## STOP: the production switch is not approved');
   assert.ok(stop > 0 && stop < runbook.indexOf('```bash'));
   const commands = [...runbook.matchAll(/```bash\n(.*?)```/gs)].map(([, block]) => block).join('\n');
   assert.doesNotMatch(commands, /rollout undo|get secret[^\n]*-o (?:yaml|json\b|jsonpath)|base64|describe secret|printenv/);
@@ -179,4 +181,92 @@ test('the runbook stops production first, prints no secret and names existing fi
   for (const [, path] of commands.matchAll(/\$APPS\/apps\/pages\/deploy\/([\w./$-]+)/g)) {
     for (const { tier } of homes) assert.ok(existsSync(new URL(path.replace('$TIER', tier), deploy)), path);
   }
+});
+
+// The functions of the runbook, run by a real shell. `kubectl` only records what it is asked and
+// answers from $ANSWERS, a shell `case` body; it prints the overlays rendered by the test target.
+const bench = mkdtempSync(join(tmpdir(), 'move-'));
+after(() => { rmSync(bench, { recursive: true, force: true }); });
+writeFileSync(join(bench, 'kubectl'), `#!/bin/sh
+echo "$*" >> "$CALLS"
+case "$*" in
+  kustomize*) name=\${2##*/}; mode=$(sed -n 's/.*PAGES_ARTIFACTS=//p' "$2/../\${name%-joint}/kustomization.yaml")
+    exec cat "$PAGES_RENDERED_MANIFESTS/$name-$mode.yaml";;
+  *" exec -i "*) cat >> "$CALLS";;
+esac
+eval "case \\"\\$*\\" in $ANSWERS *) ;; esac"
+`);
+writeFileSync(join(bench, 'sleep'), '#!/bin/sh\n');
+for (const name of ['kubectl', 'sleep']) chmodSync(join(bench, name), 0o755);
+
+type Gates = { PREP_GO?: string; SWITCH_GO?: string; BACKUP?: string };
+function operator(tier: string, gates: Gates, line: string, answers = '') {
+  const calls = join(bench, 'calls');
+  writeFileSync(calls, '');
+  let settings = /## Settings of the terminal.*?```bash\n(.*?)```/s.exec(readFileSync(new URL('MOVE.md', deploy), 'utf8'))![1];
+  const set = (name: string, value: string) => {
+    const line = new RegExp(`^${name}=.*$`, 'm');
+    assert.match(settings, line);
+    settings = settings.replace(line, () => `${name}='${value}'`);
+  };
+  set('APPS', fileURLToPath(new URL('../../..', deploy)));
+  set('SENTROPIC', '/sentropic');
+  for (const [name, value] of Object.entries({ TIER: tier, ...gates })) set(name, value);
+  const { status, stdout, stderr } = spawnSync('sh', ['-c', `${settings}\n${line}`], { encoding: 'utf8',
+    env: { ...process.env, PATH: `${bench}:${process.env.PATH}`, TMPDIR: bench, CALLS: calls, ANSWERS: answers } });
+  return { status, out: stdout + stderr, calls: readFileSync(calls, 'utf8') };
+}
+const prepared = { PREP_GO: 'today' };
+const approved = { ...prepared, SWITCH_GO: 'today', BACKUP: 'read back' };
+const image = 'sha256:845cb586b10e9eca55031ad3c7cee00f88756a756bb44b576e5c614c9f8e2f7a';
+
+test('production needs one answer for the preparation and another for the switch', { skip }, () => {
+  const freeze = 'set_mode "$OLD_NS" "$OLD" readonly';
+  const closed = operator('prod', {}, `${freeze}; run_copy forward; stop_pages; drop_copy; open_old`);
+  assert.match(closed.out, /STOP: fill PREP_GO/);
+  assert.doesNotMatch(closed.calls, /sentropic-apps-remote-prod|overlays\/prod|-n sentropic /);
+
+  for (const gates of [prepared, { ...prepared, SWITCH_GO: 'today' }, { ...prepared, BACKUP: 'read back' }]) {
+    for (const line of [freeze, 'start_pages remote-prod on "$IMAGE_PAGES"', 'start_pages remote-prod-joint on "$IMAGE_PAGES"']) {
+      const refused = operator('prod', gates, line);
+      assert.equal(refused.status, 1);
+      assert.match(refused.out, /STOP: no GO for the production switch/);
+      assert.equal(refused.calls, '');
+    }
+  }
+  const frozen = operator('prod', approved, freeze);
+  assert.equal(frozen.status, 0);
+  assert.match(frozen.calls, /^-n sentropic set env deployment\/pages-static PAGES_ARTIFACTS=readonly\n/);
+  assert.equal(operator('preprod', {}, freeze).status, 0);
+
+  // The k8s operator pastes the route block alone.
+  const block = /```bash\n([^`]*kubectl apply -f [^`]*routes\.yaml[^`]*)```/.exec(readFileSync(new URL('MOVE.md', deploy), 'utf8'))![1];
+  const route = operator('prod', {}, block.replace('TIER=preprod', 'TIER=prod'));
+  assert.match(route.out, /STOP: no GO for the production switch/);
+  assert.equal(route.calls, '');
+});
+
+test('opening the old Pages undoes its freeze exactly', { skip }, () => {
+  assert.match(operator('preprod', {}, 'open_old').calls, /^-n sentropic-preprod set env deployment\/pages PAGES_ARTIFACTS-\n/);
+  assert.match(operator('prod', prepared, 'open_old').calls, /^-n sentropic set env deployment\/pages-static PAGES_ARTIFACTS=on\n/);
+});
+
+test('a new pod is checked by the server before the present one is removed', { skip }, () => {
+  for (const { tier, namespace } of homes) {
+    for (const [overlay, mode] of [[`remote-${tier}`, 'readonly'], [`remote-${tier}`, 'on'], [`remote-${tier}-joint`, 'on']]) {
+      const run = operator(tier, approved, `start_pages ${overlay} ${mode} "$IMAGE_PAGES" && cat "$WORK/${overlay}-${mode}.yaml"`);
+      assert.equal(run.status, 0, run.out);
+      assert.ok(run.out.includes(`@${image}`));
+      assert.doesNotMatch(run.out, /sha256:0{64}/);
+      assert.match(run.out, new RegExp(`PAGES_ARTIFACTS: "?${mode}"?\n`));
+      const [render, check, remove] = run.calls.split('\n');
+      assert.match(render, /^kustomize /);
+      assert.match(check, /^apply --dry-run=server /);
+      assert.equal(remove, `-n ${namespace} delete deployment pages --ignore-not-found --wait=true`);
+    }
+  }
+  const refused = operator('preprod', {}, 'start_pages remote-preprod on "$IMAGE_PAGES"', '*dry-run*) exit 1;;');
+  assert.equal(refused.status, 1);
+  assert.doesNotMatch(refused.calls, /delete/);
+  assert.equal(operator('preprod', {}, 'start_pages remote-preprod on ""').calls, '');
 });
