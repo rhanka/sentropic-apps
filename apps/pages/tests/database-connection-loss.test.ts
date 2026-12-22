@@ -46,12 +46,15 @@ async function survivesLoss(pool: pg.Pool) {
 }
 
 test('no pool of the server stops the process when a borrowed connection is lost', live, async (t) => {
+  // Last opened, first closed. A hook of its own for each would run in the other order.
+  const stops: (() => Promise<unknown>)[] = [];
+  t.after(async () => { for (const stop of stops.reverse()) await stop(); });
   const url = new URL(databaseUrl!);
   const admin = new pg.Pool({ connectionString: url.href });
-  t.after(() => admin.end());
+  stops.push(() => admin.end());
   const name = 'loss_' + randomUUID().replaceAll('-', '');
   await admin.query(`CREATE DATABASE ${name}`);
-  t.after(() => admin.query(`DROP DATABASE ${name} WITH (FORCE)`));
+  stops.push(() => admin.query(`DROP DATABASE ${name} WITH (FORCE)`));
   url.pathname = '/' + name;
   const setup = new pg.Pool({ connectionString: url.href });
   const importEnv = await importEmptyPreprod(setup).finally(() => setup.end());
@@ -68,9 +71,9 @@ test('no pool of the server stops the process when a borrowed connection is lost
     PAGES_V1_S3_WRITER_SECRET_KEY: 'writer-signing-test-value', PAGES_V1_S3_READER_SECRET_KEY: 'reader-signing-test-value',
     SESSION_ENCRYPTION_KEY: '01'.repeat(32), READER_TICKET_HMAC_KEY: '02'.repeat(32),
   } });
-  t.after(async () => { server.close(); server.closeAllConnections(); await once(server, 'close'); });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
+  stops.push(async () => { const closed = once(server, 'close'); server.close(); server.closeAllConnections(); await closed; });
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const call = client(address.port);
