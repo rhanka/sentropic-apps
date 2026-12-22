@@ -17,6 +17,7 @@ const actor = (sub: string): SiteActor => ({
 });
 const owner = actor('owner');
 const viewer = actor('viewer');
+const second = actor('second');
 const stranger = actor('stranger');
 const svg = Buffer.from('<svg/>');
 const index = Buffer.from(`<head><link rel="icon" href="/favicon.svg"></head><body>${'x'.repeat(3 * 1024 * 1024)}</body>`);
@@ -46,8 +47,8 @@ function fixture() {
     },
   };
   const acl: ArtifactAcl = { ownerId: principalOf(owner), storageScopeId: scope, isPublic: false,
-    withdrawn: false, accessMode: 'restricted', grants: [{ principalId: principalOf(viewer), grant: 'read' }] };
-  const consented = new Set([principalOf(viewer)]);
+    withdrawn: false, accessMode: 'restricted', grants: [viewer, second].map((reader) => ({ principalId: principalOf(reader), grant: 'read' })) };
+  const consented = new Set([principalOf(viewer), principalOf(second)]);
   const pool = {
     async query(sql: string, params: unknown[]) {
       const readerId = params?.[1];
@@ -86,7 +87,7 @@ function fixture() {
       blobs: blobStore,
     },
   } as never, site, Buffer.alloc(32, 7));
-  return { reader, reads, consented, setGate: (promise: Promise<void> | undefined) => { gate = promise; } };
+  return { reader, reads, consented, acl, setGate: (promise: Promise<void> | undefined) => { gate = promise; } };
 }
 
 const expected = { type: 'image/svg+xml', bytes: svg };
@@ -127,4 +128,17 @@ test('two simultaneous favicon requests for one release read index.html once', a
   assert.deepEqual(await second, expected);
   assert.equal(reads.rangeCalls, 1);
   assert.equal(reads.indexWhole, 0);
+});
+
+test('a reader who loses the page while another one loads the icon does not get it', async () => {
+  const { reader, reads, acl, setGate } = fixture();
+  let release!: () => void;
+  setGate(new Promise<void>((resolve) => { release = resolve; }));
+  const first = reader.favicon(artifactId, viewer);
+  const joined = reader.favicon(artifactId, second);
+  for (let i = 0; i < 50; i++) await new Promise(setImmediate);
+  assert.equal(reads.rangeCalls, 1);
+  acl.grants = [{ principalId: principalOf(viewer), grant: 'read' }];
+  release();
+  assert.deepEqual([await first, await joined], [expected, undefined]);
 });
