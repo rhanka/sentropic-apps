@@ -54,7 +54,7 @@ function limit(name: string, value: string | undefined, fallback: number) {
 /** The log line of a failure: the fixed text of a download that was cut, otherwise `line`. */
 export const failureLine = (error: unknown, line: string) => error instanceof DownloadError ? error.message : line;
 
-export async function send(req: IncomingMessage, res: ServerResponse, response: Response, idleMs?: number) {
+export async function send(req: IncomingMessage, res: ServerResponse, response: Response, idleMs?: number, sourceMs?: number) {
   const streamed = response instanceof StreamedResponse ? response.body : null;
   const bytes = response.body && !streamed ? Buffer.from(await response.arrayBuffer()) : undefined;
   try {
@@ -69,7 +69,7 @@ export async function send(req: IncomingMessage, res: ServerResponse, response: 
     await streamed?.cancel();
     throw error;
   }
-  if (streamed) await pipeBody(res, streamed, idleMs);
+  if (streamed) await pipeBody(res, streamed, idleMs, sourceMs);
   else res.end(bytes);
 }
 

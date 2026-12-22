@@ -16,7 +16,8 @@ const RIGHTS_CHECK_MS = 30_000;
 // system buffers about 4.7 MiB for a reader who takes none (measured in CI). A reader
 // that empties them in 300 s, 4,736 KiB / 300 s = about 16 KiB/s, is never cut.
 const IDLE_MS = 300_000;
-const FIRST_CHUNK_MS = 60_000;
+/** S3 without a byte for this long is a failure, before the answer as during it. */
+const SOURCE_MS = 60_000;
 const SMALL_READ_MS = 10_000;
 /** A file up to this size leaves S3 whole before it is sent: a slow reader of it holds no S3 connection. */
 export const SMALL_FILE_BYTES = 256 * 1024;
@@ -192,7 +193,7 @@ function inactivityGuard(ms: number, cut: () => void) {
 }
 
 /** Obtains the first chunk before the answer has a status, so that a failure there still has one. */
-export async function primedBody(source: Body, idleMs = FIRST_CHUNK_MS): Promise<Body> {
+export async function primedBody(source: Body, idleMs = SOURCE_MS): Promise<Body> {
   const iterator = source[Symbol.asyncIterator]();
   let cut!: () => void;
   const stalled = new Promise<never>((_, reject) => { cut = () => reject(silent()); });
@@ -204,7 +205,8 @@ export async function primedBody(source: Body, idleMs = FIRST_CHUNK_MS): Promise
     await source.cancel?.();
     throw error;
   } finally {
-    guard.stop();
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cut);
   }
   async function* chunks() {
     if (first.done) return;
@@ -232,12 +234,18 @@ export function webBody(source: Body): ReadableStream<Uint8Array> {
   }, { highWaterMark: 0 });
 }
 
-/** Reads a small file, or its first bytes. Longer than `limit` or slower than `withinMs`: an error. */
-export async function readBody(source: Body, limit: number, withinMs = SMALL_READ_MS) {
+/** Reads a small file, or its first bytes. Longer than `limit`, slower than 10 s or a client who left: an error. */
+export async function readBody(source: Body, limit: number, signal?: AbortSignal) {
   const chunks: Uint8Array[] = [];
   let length = 0;
   let stalled = false;
-  const timer = setTimeout(() => { stalled = true; void source.cancel?.(); }, withinMs);
+  const cut = () => {
+    stalled = true;
+    void source.cancel?.().catch(() => undefined);
+  };
+  const timer = setTimeout(cut, SMALL_READ_MS);
+  signal?.addEventListener('abort', cut);
+  if (signal?.aborted) cut();
   try {
     for await (const chunk of source) {
       length += chunk.byteLength;
@@ -255,24 +263,15 @@ export async function readBody(source: Body, limit: number, withinMs = SMALL_REA
 }
 
 /**
- * Sends a body at the speed of the reader. A reader who leaves, or 300 s without
- * a byte on either side, closes the body. An error of the body is thrown: the
- * caller cuts the connection, so the reader never takes a part for the whole.
+ * Sends a body at the speed of the reader, one chunk at a time. A reader who leaves or takes nothing
+ * for 300 s, or S3 silent for 60 s, closes the body. An error of the body is thrown: the caller cuts
+ * the connection, so the reader never takes a part for the whole.
  */
-export async function pipeBody(res: ServerResponse, body: ReadableStream<Uint8Array>, idleMs = IDLE_MS) {
+export async function pipeBody(res: ServerResponse, body: ReadableStream<Uint8Array>, idleMs = IDLE_MS, sourceMs = SOURCE_MS) {
   const reader = body.getReader();
-  let reading = false;
-  let stalled = false;
-  const leave = () => {
-    guard.stop();
-    void reader.cancel().catch(() => undefined);
-  };
-  const guard = inactivityGuard(idleMs, () => {
-    stalled = reading;
-    leave();
-    res.destroy();
-  });
+  const leave = () => { void reader.cancel().catch(() => undefined); };
   if (res.destroyed) return leave();
+    signal?.removeEventListener('abort', cut);
   // Also emitted once a complete answer has left: the guard covers its last bytes.
   res.once('close', leave);
   for (;;) {

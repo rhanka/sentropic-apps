@@ -20,7 +20,7 @@ async function listen(t: TestContext, f: Fixture, { idleMs, sourceMs }: { idleMs
   let left = 0;
   const server = createServer((req, res) => {
     res.once('close', () => { if (!res.writableFinished) left += 1; });
-    f.route(req, req.url!).then((response) => Reflect.apply(send, undefined, [req, res, response, idleMs, sourceMs]))
+    f.route(req, req.url!).then((response) => send(req, res, response, idleMs, sourceMs))
       .catch((error) => { lines.push(failureLine(error, 'Pages response failed')); res.destroy(); });
   });
   t.after(() => { server.close(); server.closeAllConnections(); });
