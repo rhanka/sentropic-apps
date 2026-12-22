@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { request, type OutgoingHttpHeaders } from 'node:http';
-import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { createPagesServer } from '../server/app.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
-import { client, sameOrigin, signIn, site } from './fixtures/v0/server-http.ts';
+import { client, sameOrigin, signIn, site, streamPublish } from './fixtures/v0/server-http.ts';
 
 const rawBase = 'preprod.pages.sent-tech.ca';
 
@@ -37,45 +35,6 @@ async function start(t: TestContext) {
   return { call: client(address.port), idp, port: address.port };
 }
 
-// Stream a large HTML body slowly enough that a refusal answered before the
-// body is read closes the socket mid-upload (the production ERR_FAILED).
-// The promise rejects unless every chunk was written before the answer.
-async function streamPublish(port: number, headers: OutgoingHttpHeaders, chunks: Buffer[]) {
-  const req = request({
-    hostname: '127.0.0.1', port, path: '/upload/publish?title=Large', method: 'POST', agent: false,
-    headers: { Host: rawBase, 'Content-Type': 'text/html', ...headers },
-  });
-  req.setTimeout(10_000, () => req.destroy(new Error('large publish timed out')));
-  const response = new Promise<{ status: number; body: string }>((resolve, reject) => {
-    req.on('response', (res) => {
-      res.setEncoding('utf8');
-      let body = '';
-      res.on('data', (chunk) => { body += chunk; });
-      res.on('error', reject);
-      res.on('end', () => resolve({ status: res.statusCode!, body }));
-    });
-    req.on('error', reject);
-  });
-  let written = false;
-  const writer = (async () => {
-    try {
-      for (const chunk of chunks) {
-        if (req.destroyed) return;
-        if (!req.write(chunk)) await once(req, 'drain');
-        await delay(30);
-      }
-      req.end();
-      written = true;
-    } catch {
-      // Writing to a socket the server closed early: `written` stays false.
-    }
-  })();
-  const result = await response;
-  await writer;
-  assert.ok(written, 'upload was cut before the whole body was sent');
-  return result;
-}
-
 test('should publish a large body for a verified session and refuse large bodies without cutting the upload', { timeout: 20_000 }, async (t) => {
   const { call, idp, port } = await start(t);
   const padding = Buffer.alloc(64 * 1024, 0x61);
@@ -104,4 +63,15 @@ test('should publish a large body for a verified session and refuse large bodies
   const forged = await streamPublish(port, crossOrigin, chunks);
   assert.equal(forged.status, 403);
   assert.deepEqual(JSON.parse(forged.body), { code: 'origin_forbidden' });
+
+  // Anonymous callers are refused before the server buffers anything for them:
+  // an over-limit length still reads as 401, and only a session learns the cap.
+  const anonymous = await streamPublish(port, sameOrigin(site), chunks);
+  assert.deepEqual([anonymous.status, JSON.parse(anonymous.body)], [401, { code: 'unauthorized' }]);
+  const oversized = (headers: Record<string, string>) => call('/upload/publish?title=Large', {
+    method: 'POST', headers: { ...sameOrigin(site), 'Content-Type': 'text/html', 'Content-Length': 64 * 1024 * 1024 + 1, ...headers },
+    body: [Buffer.alloc(1024)],
+  });
+  assert.equal((await oversized({})).status, 401);
+  assert.equal((await oversized({ Cookie: owner })).status, 413);
 });
