@@ -107,3 +107,64 @@ test('a right withdrawn in the queue opens nothing and gives the place back', as
   assert.equal(next.status, 200);
   await next.body!.cancel();
 });
+
+test('no way out keeps a place', async () => {
+  const damaged = { ...data('damaged.json', 4 * KiB), sent: Buffer.alloc(4 * KiB, '{}') };
+  const f = rawFixture([html(MiB), small, damaged], { downloads: { max: 2, waitMs: 300 } });
+  const { raw } = f.reader;
+  const status = async (path: string, options?: Parameters<typeof f.get>[1]) => {
+    const response = await f.get(path, options);
+    await response.body?.cancel();
+    return response.status;
+  };
+  for (let i = 0; i < 3; i++) {
+    for (const path of ['/index.html', '/small.json']) {
+      f.hooks.fail = new Error('storage');
+      assert.equal(await status(path), 503);
+      f.hooks.fail = Object.assign(new Error('missing'), { name: 'NoSuchKey' });
+      assert.equal(await status(path), 404);
+      f.hooks.fail = undefined;
+      f.hooks.failRead = new Error('storage');
+      assert.equal(await status(path), 503);
+      f.hooks.failRead = undefined;
+      f.hooks.onOpen = f.withdraw;
+      assert.equal(await status(path), 404);
+      f.hooks.onOpen = undefined;
+      f.restore();
+      f.reader.raw = async (...input) => {
+        const result = await raw(...input);
+        return result && { ...result, headers: { 'not a header': '' } };
+      };
+      assert.equal(await status(path), 500);
+      f.reader.raw = raw;
+      assert.equal(await status(path, { method: 'HEAD' }), 200);
+      assert.equal(await status(path, { range: 'bytes=9000000-' }), 416);
+    }
+    assert.equal(await status('/damaged.json'), 500);
+    assert.equal(await status('/absent.json'), 404);
+  }
+  const both = await Promise.all([f.get('/index.html'), f.get('/index.html')]);
+  assert.deepEqual(both.map((response) => response.status), [200, 200]);
+  await Promise.all(both.map(({ body }) => body!.cancel()));
+  assert.equal(f.counts.open, 0);
+});
+
+test('1,000 requests can wait; the memory of each is measured', async (t) => {
+  setFlagsFromString('--expose-gc');
+  const collect = runInNewContext('gc') as () => void;
+  const f = rawFixture([html(MiB), small], { downloads: { max: 1 } });
+  const held = await f.get('/index.html');
+  await settle();
+  collect();
+  const before = process.memoryUsage().heapUsed;
+  const waiting = Array.from({ length: 1000 }, () => f.get('/small.json'));
+  await settle(200);
+  collect();
+  const each = (process.memoryUsage().heapUsed - before) / 1000 / KiB;
+  t.diagnostic(`${each.toFixed(1)} KiB of heap for one waiting request, without its network connection`);
+  assert.equal((await f.get('/small.json')).status, 503, 'the queue has a bound');
+  assert.ok(each < 64, `${each} KiB for one waiting request`);
+  await held.body!.cancel();
+  assert.ok((await Promise.all(waiting)).every(({ status }) => status === 200));
+  assert.deepEqual([f.counts.peak, f.counts.open], [1, 0]);
+});
