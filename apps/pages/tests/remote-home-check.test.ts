@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { createReadStream } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import pg from 'pg';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const script = new URL('../deploy/check-home.mjs', import.meta.url);
@@ -118,4 +121,60 @@ test('each failing service is named and the others still answer', async (t) => {
   state.issuer = 'https://hidden.example.test';
   assert.equal((await answers(env, fakeClient()))['login service'], 'no (unexpected answer)');
   assert.equal(state.writes, 0);
+});
+
+test('the documented command reads the script from standard input', async (t) => {
+  const { env } = await services(t);
+  const run = async (...args: string[]) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-', ...args], { cwd: root, env });
+    let output = '';
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stderr.on('data', (chunk) => { output += chunk; });
+    createReadStream(script).pipe(child.stdin);
+    const [code] = await once(child, 'close');
+    return { code, output };
+  };
+  const failed = await run('on', 'remote');
+  assert.equal(failed.code, 1, failed.output);
+  assert.match(failed.output, /^settings: yes$/m);
+  assert.match(failed.output, /^database: no \(refused or not reachable\)$/m);
+  assert.match(failed.output, /^home: no$/m);
+  assert.doesNotMatch(failed.output, /hidden|at .*:\d+/);
+  assert.equal((await run('on')).code, 2);
+});
+
+const databaseUrl = process.env.DATABASE_URL;
+test('a copied database answers yes everywhere, and a damaged one is refused', { skip: !databaseUrl && 'Needs PostgreSQL' }, async (t) => {
+  const { importEmptyPreprod } = await import('./fixtures/v0/empty-import.ts');
+  const { applyCommentsMigrations } = await import('../server/comments/migrate.ts');
+  const { createCommentsPgDriver } = await import('../server/comments/driver.ts');
+  const name = 'pages_remote_home';
+  const admin = new pg.Pool({ connectionString: databaseUrl, max: 1 });
+  await admin.query(`DROP DATABASE IF EXISTS ${name}`);
+  await admin.query(`CREATE DATABASE ${name}`);
+  await admin.end();
+  const url = new URL(databaseUrl!);
+  url.pathname = '/' + name;
+  const pool = new pg.Pool({ connectionString: url.href, max: 2 });
+  t.after(() => pool.end());
+  const approval = await importEmptyPreprod(pool);
+  const comments = createCommentsPgDriver(url.href);
+  await applyCommentsMigrations(comments.driver).finally(() => comments.close());
+  const { env } = await services(t);
+  Object.assign(env, approval, { DATABASE_URL: url.href, PAGES_SESSION_DATABASE_URL: url.href });
+  assert.equal((await answers(env, { database: name }))['published file'], 'no (none found in the database)');
+
+  const [artifact, release] = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'];
+  await pool.query(`INSERT INTO artifacts.artifacts (id, storage_scope_id, owner_id, binding_name) VALUES ($1, 'pages-preprod', 'owner', 'page')`, [artifact]);
+  await pool.query(`INSERT INTO artifacts.releases (id, artifact_id, manifest_digest, manifest) VALUES ($1, $2, 'x', '{}')`, [release, artifact]);
+  await pool.query('INSERT INTO artifacts.artifact_current VALUES ($1, $2)', [artifact, release]);
+  await pool.query(`INSERT INTO artifacts.blobs (storage_scope_id, digest, size) VALUES ('pages-preprod', $1, $2)`, ['sha256:' + digest, bytes.length]);
+  await pool.query('INSERT INTO artifacts.blob_ref_holders (digest, holder) VALUES ($1, $2)', ['sha256:' + digest, release]);
+  assert.deepEqual(await answers(env, { database: name }), Object.fromEntries(names.map((key) => [key, 'yes'])));
+
+  const { rows: [table] } = await pool.query(`SELECT tablename FROM pg_tables WHERE schemaname = 'cluster_mesh' ORDER BY tablename LIMIT 1`);
+  await pool.query(`ALTER TABLE cluster_mesh.${table.tablename} ADD COLUMN damaged integer`);
+  assert.equal((await answers(env, { database: name }))['comments tables'], 'no (refused or not reachable)');
+  await pool.query('DELETE FROM pages_app.v0_import_completions');
+  assert.equal((await answers(env, { database: name }))['import record'], 'no (no matching record)');
 });

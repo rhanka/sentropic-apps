@@ -37,6 +37,9 @@ test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 		done; \
 	done;
 
+# The only database test of the move: a real copy of the structure, read by the check of deploy/check-home.mjs.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/remote-home-check.test.ts
+
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env
 	@cd "$(REPO_ROOT)" && docker build -f apps/pages/Dockerfile -t pages-ci .
