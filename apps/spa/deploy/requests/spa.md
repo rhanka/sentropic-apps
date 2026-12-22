@@ -14,11 +14,12 @@ team, then sentropic-apps applies `apps/spa/deploy/k8s/overlays/prod`.
 - Name: `sentropic-apps-spa-prod`. It belongs to the static hosting service,
   not to one app; do not rename apps into it. If a `stp-games` namespace
   already exists, leave it as is, nothing has to be undone.
-- ResourceQuota, on the model of the remote-prod tenant:
-  - requests: 100m CPU, 256Mi memory;
-  - limits: 500m CPU, 512Mi memory;
-  - maximum 4 pods; no volume claim is requested (the pod cache is a
-    256Mi `emptyDir` in memory).
+- ResourceQuota: requests 100m CPU / 256Mi; limits 500m CPU / 1Gi (two pods
+  of 512Mi during a replacement); 4 pods; no volume claim;
+  services.loadbalancers and services.nodeports 0.
+- RoleBinding `tenant-admin-stp-apps` as in
+  `tenants/sentropic-apps-remote-prod/00-namespace.yaml:119-132`. Without
+  it, stp-apps cannot apply.
 - The tenant baseline network policies apply (default-deny ingress): the
   Service of this repo admits the cluster Traefik only, and its egress
   policy admits kube-dns (53) and the OVH S3 addresses on 443 only. Names
@@ -29,9 +30,10 @@ team, then sentropic-apps applies `apps/spa/deploy/k8s/overlays/prod`.
 - Edge TLS: cert-manager ClusterIssuer `letsencrypt-prod` (DNS-01), one
   certificate Secret per host, referenced by name only in the Ingress:
   `spa-games-tls` for `games.sent-tech.ca`. Verify the production
-  certificate before functional acceptance. The DNS record itself
-  (`games` A 51.79.100.177, TTL 300) is created later, after the owner's
-  approval and the pre-opening checks on the final address.
+  certificate before functional acceptance.
+- Record `games` A 51.79.100.177, TTL 300, proxied=false: only after the
+  message "ready" of stp-apps, and after the owner's approval and the
+  pre-opening checks on the final address.
 
 ## Bucket
 
@@ -40,22 +42,22 @@ team, then sentropic-apps applies `apps/spa/deploy/k8s/overlays/prod`.
   `<app>/live/` are made public one by one (`public-read` ACL per object)
   by the publication command of sentropic-apps; `<app>/releases/` stays
   private.
-- One S3 key limited to this single bucket, with only the rights the
-  publication command needs: read, write, list, and set the ACL of an
-  object. No deletion right.
-- The key values live only in the `.env` of the sentropic-apps clone, under
-  the names `SPA_S3_ACCESS_KEY` and `SPA_S3_SECRET_KEY` (plus
-  `SPA_S3_ENDPOINT`, `SPA_S3_REGION` and `SPA_S3_BUCKET` for the endpoint
-  coordinates). No value is committed, and no key is issued to the pods:
-  the nginx pod reads public objects anonymously.
+- S3 key on bucket `sentropic-apps-spa` only: ListBucket on the bucket;
+  GetObject, PutObject, PutObjectAcl on its objects; no deletion. Without
+  ListBucket a missing file answers 403 and the command stops.
+- Written by k8s in `/home/antoinefa/src/sentropic-apps/.env`, never
+  displayed: `SPA_S3_ENDPOINT=https://s3.bhs.io.cloud.ovh.net`,
+  `SPA_S3_REGION=bhs`, `SPA_S3_BUCKET=sentropic-apps-spa`,
+  `SPA_S3_ACCESS_KEY_ID`, `SPA_S3_SECRET_ACCESS_KEY`. No value is
+  committed, and no key is issued to the pods: the nginx pod reads public
+  objects anonymously.
 - Renewal: the key is rotated every 90 days; the receipt must confirm the
   renewal date and that the old key is revoked.
 
 ## Receipt
 
-The platform receipt must confirm: the namespace and its quota values as
-above; the bucket name and BHS placement; that the bucket listing is
-private while a single `public-read` object is readable anonymously; the
-key rights (read, write, list, set ACL, no delete) scoped to the bucket
-alone; the 90-day renewal date; and the name of the issued TLS Secret once
-cert-manager has created it.
+The platform receipt must confirm: namespace and quota, RoleBinding,
+bucket (listing refused, one public-read test object readable, then
+removed), key rights and renewal date, address of
+`s3.bhs.io.cloud.ovh.net` seen from a pod. No TLS Secret (it exists only
+after stp-apps has applied the Ingress).

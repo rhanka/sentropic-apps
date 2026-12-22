@@ -15,6 +15,10 @@ node apps/spa/scripts/publish.mjs stp-games <sha256> --resolve 51.79.100.177  # 
 
 `cosign` (3.x) must be on PATH, or set `COSIGN_BIN`. No GitHub token is used.
 
+Start the release workflow **by hand on `main`** (workflow dispatch). A
+release started by pushing a tag is refused: its identity carries
+`refs/tags/...`, not `refs/heads/main`, so the origin check fails.
+
 ## What it does, in order
 
 1. Reads the app, its folder and its host from `../sites.json` (never from
