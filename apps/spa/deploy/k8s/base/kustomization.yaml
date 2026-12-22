@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deployment.yaml
+  - service.yaml
+# The nginx rules travel as a generated ConfigMap (name hash included, so a
+# rule change rolls a fresh pod). Mounted over /etc/nginx/conf.d, where the
+# base image nginx.conf includes conf.d/*.conf; proxy.inc is included by
+# absolute path from spa.conf.
+configMapGenerator:
+  - name: spa-nginx
+    files:
+      - ../../../nginx/00-main.conf
+      - ../../../nginx/spa.conf
+      - ../../../nginx/proxy.inc

@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spa
+  labels:
+    app.kubernetes.io/name: spa
+spec:
+  replicas: 1
+  # A new pod must be ready before the old one stops; the namespace quota
+  # (see deploy/requests/spa.md) leaves room for the surge pod.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spa
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spa
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: spa
+          # ghcr.io/rhanka/base/web, the digest rhanka/radar-immobilier (immo)
+          # runs in preprod and rhanka/base-images rollout.json lists as
+          # current.web. Bump both places together (Makefile SPA_WEB_IMAGE
+          # and apps/spa/tests/manifests.test.mjs pin the same digest).
+          image: ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 100m, memory: 512Mi }
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            # The only writable path: nginx pid, temp paths and the proxy
+            # cache (/tmp/spa-cache) all live under /tmp on this image.
+            - name: tmp
+              mountPath: /tmp
+          # Local probes only: /healthz on the default server never calls S3.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: healthz.spa.internal
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: healthz.spa.internal
+            initialDelaySeconds: 2
+            periodSeconds: 5
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: spa-nginx
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 256Mi
