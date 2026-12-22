@@ -401,7 +401,6 @@ drop_copy
 **1e. Backup of the new home** (stp-apps). Not between 21:10 and 21:50.
 
 ```bash
-kubectl -n "$NEW_NS" delete job pages-data-copy --ignore-not-found   # frees its pod; the report is in $WORK
 kubectl -n "$NEW_NS" create job --from=cronjob/remote-pgbackup pages-home-backup
 kubectl -n "$NEW_NS" wait --for=condition=complete job/pages-home-backup --timeout=900s
 kubectl -n "$NEW_NS" logs job/pages-home-backup --all-containers --tail=60
@@ -409,7 +408,7 @@ kubectl -n "$NEW_NS" logs job/pages-home-backup --all-containers --tail=60
 
 Expected: `condition met`; a dump with at least as many tables in its manifest as the copy report.
 Then `kubectl -n "$NEW_NS" delete job pages-home-backup`, to free its pod.
-Otherwise: report. Pages stays open, and the old database is still a full copy as of 1a.
+Otherwise: report. Pages stays open, and the old database still holds every page and comment as of 1a.
 
 ## Line W. Way back for 12 hours, keeping what was published
 
@@ -417,60 +416,81 @@ Decide without waiting for an answer if Pages is unavailable for 10 minutes, if 
 or if a page can be read by someone who should not read it. Pages is read-only for about as long as in step 1.
 This works the same way after step 2.
 
+**At any moment before W3, the way back can be abandoned**: visitors still reach the new Pages. `abandon_return` stops the
+old Pages, then opens the new one again; expected `on`, then `401`. Call the conductor. Before another way back, run
+`reset_return`, then W1 again.
+
 **W1** (stp-apps) Freeze the new Pages, then copy back into the empty database `pages_return`.
 
 ```bash
-date; set_mode "$NEW_NS" pages readonly; public_mode
+date; set_mode "$NEW_NS" pages readonly && watch_mode
 run_copy return
 ```
 
 Expected: `readonly`, `503`, then `result: EQUAL` and `RESULT: Complete`.
 Otherwise: if the new pod does not start, run `kubectl -n "$NEW_NS" scale deployment/pages --replicas=0`, then the copy.
-If the copy fails, Pages is still in place: `set_mode "$NEW_NS" pages on`, and call the conductor.
+If the copy lasts, look at its pod as in 1b. If the copy fails, `abandon_return`.
 **Do not reopen the old Pages on its old database**: it stopped at 1a, and what was published since would disappear.
 Only the owner may decide that.
 
 **W2** (stp-apps) Point the old Pages to the copy, still read-only, and check it before opening it.
 
 ```bash
-kubectl -n "$OLD_NS" set env "deployment/$OLD" --from=secret/pages-return-db
-kubectl -n "$OLD_NS" rollout status "deployment/$OLD" --timeout=180s
-check_home "$OLD_NS" "$OLD" readonly pages_return
-echo "$signed_out" | new_sql | old_sql pages_return
+point_old; check_home "$OLD_NS" "$OLD" readonly pages_return
+```
+
+Expected: `successfully rolled out`; `DATABASE_URL=pages-return-db` and `PAGES_SESSION_DATABASE_URL=pages-return-db`; every
+check `yes`. **Write in the report: "W2, form 1".**
+Otherwise, if one of the two variables names another Secret, or a check says `the two database settings differ` or
+`not the expected database`, use the form that does not depend on what the Deployment held before:
+
+```bash
+point_old_literally; check_home "$OLD_NS" "$OLD" readonly pages_return
+```
+
+Expected: the same. **Write in the report: "W2, form 2".** If a check still says `no`, correct Secret `pages-return-db` once
+and repeat this block; if it says `no` again, `abandon_return`. When every check says `yes`:
+
+```bash
+signouts_to_old
 open_old && check_home "$OLD_NS" "$OLD" on pages_return
 ```
 
-Expected: `successfully rolled out`; every check `yes`; `UPDATE` lines or nothing; `on`; every check `yes`.
-Otherwise: if a check says `no` before the last command, do not run it. Correct Secret `pages-return-db` and repeat W2.
+Expected: `UPDATE` lines or nothing; `on`; every check `yes`. Otherwise: `abandon_return`.
 
 **W3** (k8s) Remove the two new routes. The old ones never left.
 
 ```bash
-kubectl -n "$NEW_NS" delete ingressroute pages-site pages-content
+TIER=preprod                         # or: prod
+kubectl -n "sentropic-apps-remote-$TIER" delete ingressroute pages-site pages-content
 ```
 
-Expected: two `deleted`. Then stp-apps: `public_mode` says `401` (the old Pages is the only open one).
+Expected: two `deleted`. Then stp-apps: `watch_mode` says `401` (the old Pages is the only open one), then `signouts_to_old`
+once more, with only `UPDATE` lines or nothing.
 Otherwise: if it still says `503`, `kubectl -n "$NEW_NS" get ingressroute` must list neither route.
 
-**W4** (stp-apps) `stop_pages`. Keep the new database as it is, for the analysis.
+**W4** (stp-apps) `stop_pages; drop_job`. **No `drop_copy` in production**: keep the new database as it is, for the analysis.
 Point 3 of the acceptance list, published before W1, must be there with its comments.
 
 **After a return in production, do not run step 1 again.** The current data is in `pages_return`, and the copy
 Job only reads `$OLD_DB`. The conductor prepares the next attempt.
 
-**Preprod rehearsal only: switch again.** What was published after the first 1a is not copied again: that is the
-test page. Freeze with 1a, then:
+**Preprod rehearsal only: switch again.** What was published after the first 1a is not copied again: that is the test page.
+
+First, after W4:
 
 ```bash
-drop_copy                                        # after W4; then lines 1b to 1e, and last:
-kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=0
-echo 'DROP DATABASE pages_return' | old_sql postgres
-echo "CREATE DATABASE pages_return OWNER $OLD_ROLE" | old_sql postgres
-echo "REVOKE ALL ON DATABASE pages_return FROM public" | old_sql postgres
+drop_copy
 ```
 
-Expected: the results of 1b to 1e, then `scaled`, `DROP DATABASE`, `CREATE DATABASE`, `REVOKE`: a return is possible again.
-From here, W2 starts with `kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=1`.
+Expected: `copy removed: yes`. Now run 1a to 1e again. **Only when 1e is finished**:
+
+```bash
+reset_return
+```
+
+Expected: `scaled`, `DROP DATABASE`, `CREATE DATABASE`, `REVOKE`: a way back is possible again. It refuses if the new
+Pages is not the one in use, because `pages_return` would then be the live database.
 
 ## Line 2: the joint program (stp-apps)
 
