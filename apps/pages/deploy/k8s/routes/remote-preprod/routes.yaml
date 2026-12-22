@@ -1,0 +1,33 @@
+# Applied by the platform team only, at the signal of ../../../MOVE.md (line 1d).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata: { name: pages-content-permissions, namespace: sentropic-apps-remote-preprod }
+spec:
+  headers:
+    customResponseHeaders:
+      Permissions-Policy: publickey-credentials-get=(), publickey-credentials-create=()
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata: { name: pages-site, namespace: sentropic-apps-remote-preprod }
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: Host(`preprod.pages.sent-tech.ca`)
+      priority: 1000
+      services: [{ name: pages, port: 8081, passHostHeader: true }]
+  tls: { secretName: pages-site-tls }
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata: { name: pages-content, namespace: sentropic-apps-remote-preprod }
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: HostRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.preprod\.pages\.sent-tech\.ca$`)
+      priority: 1000
+      middlewares: [{ name: pages-content-permissions }]
+      services: [{ name: pages, port: 8081, passHostHeader: true }]
+  tls: { secretName: pages-content-tls }
