@@ -16,6 +16,7 @@ jobs:
     outputs:
       scopes: ${{ steps.paths.outputs.scopes }}
       pages-image: ${{ steps.paths.outputs.pages-image }}
+      spa: ${{ steps.paths.outputs.spa }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -35,7 +36,7 @@ jobs:
 
           paths=$(mktemp)
           trap 'rm -f "$paths"' EXIT
-          wave0=false remote=false pages=false lms=false sentropic_legacy=false pages_image=false
+          wave0=false remote=false pages=false lms=false sentropic_legacy=false pages_image=false spa=false
           if git diff --no-renames --name-only -z "$range" -- > "$paths"; then
             while IFS= read -r -d '' path; do
               case "$path" in
@@ -44,9 +45,11 @@ jobs:
                 apps/pages/*) pages=true ;;
                 apps/lms/*) lms=true ;;
                 apps/sentropic-legacy/*) sentropic_legacy=true ;;
+                apps/spa/*) spa=true ;;
               esac
               case "$path" in
                 apps/pages/*|.github/workflows/ci.yml|Makefile|.dockerignore) pages_image=true ;;
+                apps/spa/*|.github/workflows/ci.yml|Makefile) spa=true ;;
               esac
               case "$path" in
                 Makefile) sentropic_legacy=true remote=true ;;
@@ -54,7 +57,7 @@ jobs:
             done < "$paths"
           else
             # The previous revision can be absent on new branches or force pushes.
-            wave0=true remote=true pages=true lms=true sentropic_legacy=true pages_image=true
+            wave0=true remote=true pages=true lms=true sentropic_legacy=true pages_image=true spa=true
           fi
           scopes=$(jq -cn --argjson wave0 "$wave0" --argjson remote "$remote" --argjson pages "$pages" --argjson lms "$lms" --argjson sentropic_legacy "$sentropic_legacy" \
             '[if $wave0 then "wave0" else empty end,
@@ -62,7 +65,7 @@ jobs:
               if $pages then "pages" else empty end,
               if $lms then "lms" else empty end,
               if $sentropic_legacy then "sentropic-legacy" else empty end]')
-          printf 'scopes=%s\npages-image=%s\n' "$scopes" "$pages_image" >> "$GITHUB_OUTPUT"
+          printf 'scopes=%s\npages-image=%s\nspa=%s\n' "$scopes" "$pages_image" "$spa" >> "$GITHUB_OUTPUT"
 
   checks:
     name: Checks (${{ matrix.scope }})
@@ -169,6 +172,18 @@ jobs:
           name: ${{ matrix.scope }}-candidate-inputs
           path: candidate-inputs.json
           if-no-files-found: error
+
+  spa:
+    name: SPA hosting (real image + manifests)
+    needs: changes
+    if: needs.changes.outputs.spa == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test SPA hosting with the real image
+        run: make test-spa ENV=test-spa
 
   pages-image:
     name: Build and smoke-test Pages image

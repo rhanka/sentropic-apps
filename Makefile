@@ -366,3 +366,52 @@ pages-import-v0-dry-run pages-import-v0: TEST_ENV = --env DATABASE_URL --env PAG
 	--env PAGES_V0_EVIDENCE $(addprefix --env ,$(PAGES_V0_SOURCE_ENV)) $(TARGET_ENV)
 $(PAGES_V0_IMPORT_TARGETS):
 	@$(RUN_NODE) sh -ec 'cd apps/pages; npm ci >&2; exec node server/v1/import-v0/cli.ts "$$1"' sh "$(MIGRATION_MODE)"
+
+# SPA hosting (apps/spa): the real base/web image, read-only, in front of a
+# fake S3 (apps/spa/tests/fake-s3.mjs), plus the prod overlay render test.
+# Container part runs in CI only. The test nginx copy rewrites exactly the
+# production-only values: TLS lines are dropped, the S3 endpoint becomes
+# http://fake-s3:9000 and the cluster resolver becomes the Docker resolver;
+# apps/spa/tests/manifests.test.mjs pins the production form of every line.
+SPA_WEB_IMAGE := ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70
+.PHONY: test-spa
+test-spa: MOUNT_MODE := ,readonly
+test-spa: check-env
+	@set -e; cd "$(REPO_ROOT)"; \
+	net="sentropic-apps-$(ENV)-spa-net"; fake_c="sentropic-apps-$(ENV)-spa-fake-s3"; spa_c="sentropic-apps-$(ENV)-spa"; \
+	cleanup() { docker rm -f "$$fake_c" "$$spa_c" >/dev/null 2>&1 || true; docker network rm "$$net" >/dev/null 2>&1 || true; rm -rf -- .tmp/spa-test; }; \
+	trap cleanup EXIT; \
+	mkdir -p .tmp/spa-test/nginx .tmp/spa-test/render; \
+	cp apps/spa/nginx/00-main.conf apps/spa/nginx/spa.conf apps/spa/nginx/proxy.inc .tmp/spa-test/nginx/; \
+	sed -i -e '/proxy_ssl_/d' -e 's|kube-dns\.kube-system\.svc\.cluster\.local|127.0.0.11|' \
+		-e 's|https://s3\.bhs\.io\.cloud\.ovh\.net|http://fake-s3:9000|' \
+		-e 's|s3\.bhs\.io\.cloud\.ovh\.net|fake-s3|g' .tmp/spa-test/nginx/00-main.conf .tmp/spa-test/nginx/spa.conf .tmp/spa-test/nginx/proxy.inc; \
+	grep -q 'proxy_pass http://fake-s3:9000/sentropic-apps-spa/' .tmp/spa-test/nginx/proxy.inc; \
+	$(RUN_KUSTOMIZE) apps/spa/deploy/k8s/overlays/prod > .tmp/spa-test/render/prod.yaml; \
+	docker network create "$$net" >/dev/null; \
+	docker run -d --name "$$fake_c" --network "$$net" --network-alias=fake-s3 --hostname fake-s3 \
+		--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
+		--mount "type=bind,source=$(REPO_ROOT)/apps/spa/tests,target=/test,readonly" \
+		--env FAKE_S3_PORT=9000 "$(NODE_IMAGE)" node /test/fake-s3.mjs >/dev/null; \
+	docker run -d --name "$$spa_c" --network "$$net" --hostname spa \
+		--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
+		--read-only --tmpfs /tmp:size=256m,mode=1777 \
+		--mount "type=bind,source=$(REPO_ROOT)/.tmp/spa-test/nginx,target=/etc/nginx/conf.d,readonly" \
+		"$(SPA_WEB_IMAGE)" >/dev/null; \
+	ready=; for i in $$(seq 1 30); do \
+		if docker run --rm --network "$$net" \
+			--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
+			"$(NODE_IMAGE)" node -e 'require("http").get({hostname:"spa",port:8080,path:"/healthz",headers:{host:"healthz.internal"}},(res)=>process.exit(res.statusCode===200?0:1)).on("error",()=>process.exit(1))' >/dev/null 2>&1; then ready=1; break; fi; \
+		sleep 1; \
+	done; \
+	[ -n "$$ready" ] || { echo "spa container did not become ready" >&2; docker logs "$$spa_c" >&2 || true; exit 1; }; \
+	docker run --rm -i --network "$$net" \
+		--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
+		--env SPA_BASE=http://spa:8080 --env FAKE_S3_BASE=http://fake-s3:9000 \
+		--mount "type=bind,source=$(REPO_ROOT)/apps/spa/tests,target=/test,readonly" \
+		"$(NODE_IMAGE)" node --test /test/spa.test.mjs; \
+	docker logs "$$spa_c" > .tmp/spa-test/spa.log 2>&1 || true; \
+	if grep -E '"(GET|HEAD|POST|PUT|DELETE|OPTIONS) ' .tmp/spa-test/spa.log >/dev/null; then \
+		echo "spa access log is not empty" >&2; cat .tmp/spa-test/spa.log >&2; exit 1; \
+	fi; \
+	$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); SPA_RENDERED_MANIFESTS=/repo/.tmp/spa-test/render node --test apps/spa/tests/manifests.test.mjs'
