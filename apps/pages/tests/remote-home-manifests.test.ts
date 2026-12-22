@@ -219,7 +219,7 @@ function operator(tier: string, gates: Gates, line: string, answers = '') {
 }
 const prepared = { PREP_GO: 'today' };
 const approved = { ...prepared, SWITCH_GO: 'today', BACKUP: 'read back' };
-const image = 'sha256:845cb586b10e9eca55031ad3c7cee00f88756a756bb44b576e5c614c9f8e2f7a';
+const image = 'sha256:c86f72026bf45e57887abdd3f88cdc282fb65f785f5444d1dacb29dae1309d06';
 
 test('production needs one answer for the preparation and another for the switch', { skip }, () => {
   const freeze = 'set_mode "$OLD_NS" "$OLD" readonly';

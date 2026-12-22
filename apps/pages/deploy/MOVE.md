@@ -39,10 +39,11 @@ TIER=preprod                         # or: prod
 PREP_GO=''                           # prod, lines 0 and 0b: date and hour of the owner's answer
 SWITCH_GO=''                         # prod, from line 1a: date and hour of the owner's GO for the switch
 BACKUP=''                            # prod, from line 1a: time and size of the backup that was read back (0.5)
-# The program of step 1, set here only: 280d4632a, today's program with the upload fix #132.
-# If the owner refuses that fix, use the image of the old pods instead (a07337b9), and change nothing else:
+# The program of step 1, set here only: main at cc852058, with #132 and #137. The old production Pages is due to run this
+# same image before the switch, so the switch changes the place, not the program.
+# If the conductor says that this deployment did not happen, use the image of the old pods (a07337b9), and change nothing else:
 #   sha256:e360a79188ed62a4833d908b40a09dc2bcc28d1a0d245b43bd1dfcdc2e540e46
-IMAGE_PAGES=sha256:845cb586b10e9eca55031ad3c7cee00f88756a756bb44b576e5c614c9f8e2f7a
+IMAGE_PAGES=sha256:c86f72026bf45e57887abdd3f88cdc282fb65f785f5444d1dacb29dae1309d06
 IMAGE_JOINT=                         # line 2 only: the digest returned by the image build
 case $TIER in
   preprod) OLD_NS=sentropic-preprod OLD=pages        SITE=preprod.pages.sent-tech.ca OLD_DB=pages_rehearsal OLD_ROLE=pages_rehearsal
@@ -657,5 +658,5 @@ The list compares the manifests in Git. Line 0.4 compares the pods that really r
 - Old-format Secrets `pages-s3-writer` and `pages-s3-reader` left out: mode `on` never reads them.
 - Secret `pages-comments` is named and required: the live pods use it, Git did not say so, and without its key the program turns comments off without an error.
 - Production only: the Deployment is named and labelled `pages`, not `pages-static`, because the network rules of the new namespace admit `pages`.
-- Image: `IMAGE_PAGES`. With the upload fix #132, only `server/app.ts` and `server/router.ts` differ from the old pod: no migration, no setting. A way back returns to the program without that fix.
+- Image: none in production, if the old pod runs `IMAGE_PAGES` as planned: step 1 and the way back keep the same program. The settings block names the image to use if that deployment does not happen.
 - Line 2 only: image, `JOINT_FUNCTIONS=pages`, port 8081, health on 9091, 500m and 700Mi.
