@@ -10,7 +10,7 @@ import { S3Client } from '@aws-sdk/client-s3';
 import { createS3BlobStore } from '@sentropic/artifacts/adapters/s3';
 import { failureLine, send } from '../server/app.ts';
 import { readerRequestHandler } from '../server/v1/artifacts.ts';
-import { html, KiB, MiB, rawFixture, sha256, tagged, type StoredFile } from './fixtures/counting-store.ts';
+import { html, KiB, manyFiles, MiB, rawFixture, sha256, tagged, type StoredFile } from './fixtures/counting-store.ts';
 
 type Fixture = ReturnType<typeof rawFixture>;
 
@@ -41,12 +41,13 @@ async function listen(t: TestContext, f: Fixture, idleMs?: number) {
 /** The production connections of the reader client against a local S3 that sends `files` at the speed it is read. */
 async function httpS3(t: TestContext, files: StoredFile[], requestTimeout: number) {
   const hooks: { silent?: boolean; stopAt?: number } = {};
-  const counts = { opened: 0, open: 0 };
+  const counts = { opened: 0, open: 0, peak: 0 };
   const server = createServer((req, res) => {
     if (hooks.silent) return;
     const file = files.find(({ bytes }) => req.url!.includes(sha256(bytes)))!;
     counts.opened += 1;
     counts.open += 1;
+    counts.peak = Math.max(counts.peak, counts.open);
     res.once('close', () => { counts.open -= 1; });
     res.writeHead(200, { 'Content-Length': file.bytes.length });
     let at = 0;
@@ -179,4 +180,35 @@ test('with the production S3 connections, a silent S3 is cut and its connection 
   assert.deepEqual(server.lines, ['Pages download cut: S3 sent nothing for too long']);
   s3.hooks.silent = true;
   assert.equal((await server.open()).statusCode, 503, 'S3 never answers');
+});
+
+test('with the production S3 connections, a page of 120 files opened twice at once gets every file', async (t) => {
+  const files = manyFiles();
+  const s3 = await httpS3(t, files, 5000);
+  const server = await listen(t, rawFixture(files, { blobs: s3.blobs, commentsEnabled: false }));
+  const whole = await Promise.all([...files, ...files].map(async ({ path, bytes }) => {
+    const res = await server.open(`/${path}`);
+    return res.statusCode === 200 && bytes.equals(Buffer.concat(await res.toArray()));
+  }));
+  t.diagnostic(`${whole.filter((ok) => !ok).length} of 240 files missing, ${s3.counts.peak} S3 connections in use at most`);
+  assert.ok(whole.every(Boolean));
+  assert.ok(s3.counts.peak <= 40);
+});
+
+test('over HTTP, a client who leaves the queue frees it', async (t) => {
+  const f = rawFixture([html(32 * MiB)], { downloads: { max: 1, queue: 1 } });
+  const server = await listen(t, f);
+  const held = await server.open();
+  const gone = server.call();
+  await until(() => f.queries.length >= 3, 'the second request did not arrive');
+  await wait(50);
+  gone.destroy();
+  await until(() => server.left() === 1, 'the server did not see the client leave');
+  const next = once(server.call(), 'response') as Promise<[IncomingMessage]>;
+  await wait(50);
+  held.destroy();
+  const [served] = await next;
+  assert.deepEqual([served.statusCode, f.counts.opened], [200, 2]);
+  served.on('error', () => undefined).destroy();
+  await until(() => f.counts.open === 0, 'S3 stays open');
 });
