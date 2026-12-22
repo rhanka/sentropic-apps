@@ -1,0 +1,45 @@
+# The same pod with the joint program, Pages only. Going back is ../remote-prod.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../remote-prod
+patches:
+  - target: { kind: Deployment, name: pages }
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/image
+        value: ghcr.io/rhanka/sentropic-apps-remote@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      - op: replace
+        path: /spec/template/spec/containers/0/ports
+        value:
+          - { name: pages, containerPort: 8081 }
+          - { name: health, containerPort: 9091 }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: JOINT_FUNCTIONS, value: pages }
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: { cpu: 50m, memory: 128Mi }
+          limits: { cpu: 500m, memory: 700Mi }
+      - op: add
+        path: /spec/template/spec/containers/0/startupProbe
+        value:
+          httpGet: { path: /startupz, port: health }
+          periodSeconds: 2
+          timeoutSeconds: 3
+          failureThreshold: 30
+      - op: replace
+        path: /spec/template/spec/containers/0/readinessProbe
+        value:
+          httpGet: { path: /readyz, port: health }
+          periodSeconds: 5
+          timeoutSeconds: 2
+          failureThreshold: 2
+      - op: replace
+        path: /spec/template/spec/containers/0/livenessProbe
+        value:
+          httpGet: { path: /livez, port: health }
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3

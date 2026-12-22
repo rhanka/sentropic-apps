@@ -11,7 +11,7 @@ test-pages: TEST_PATTERN := *
 test-pages-dossiers: TEST_PATTERN := dossiers
 test-pages-frame: TEST_PATTERN := artifact-frame
 test-pages-frame: build-pages
-test-pages-manifests: TEST_FILES := apps/pages/tests/manifests.test.ts apps/pages/tests/v1-manifests.test.ts
+test-pages-manifests: TEST_FILES := apps/pages/tests/manifests.test.ts apps/pages/tests/v1-manifests.test.ts apps/pages/tests/remote-home-manifests.test.ts
 test-pages-manifests: TEST_ENV = --env PAGES_RENDERED_MANIFESTS="/repo/$$render_dir" --env PAGES_EGRESS_STRICT
 test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 	render_dir=$$(mktemp -d .tmp/pages-manifests.XXXXXX); trap 'rm -rf -- "$$render_dir"' EXIT; \
@@ -25,7 +25,20 @@ test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 				> "$$overlay/kustomization.yaml"; \
 			$(RUN_KUSTOMIZE) "$$overlay" > "$$render_dir/$$tier-$$mode.yaml"; \
 		done; \
+		for program in "" -joint; do \
+			$(RUN_KUSTOMIZE) "apps/pages/deploy/k8s/overlays/remote-$$tier$$program" > "$$render_dir/remote-$$tier$$program.yaml"; \
+		done; \
+		for mode in readonly on; do \
+			sed "s/PAGES_ARTIFACTS=.*/PAGES_ARTIFACTS=$$mode/" "apps/pages/deploy/k8s/overlays/remote-$$tier/kustomization.yaml" \
+				> "$$render_dir/runtime/overlays/remote-$$tier/kustomization.yaml"; \
+			for program in "" -joint; do \
+				$(RUN_KUSTOMIZE) "$$render_dir/runtime/overlays/remote-$$tier$$program" > "$$render_dir/remote-$$tier$$program-$$mode.yaml"; \
+			done; \
+		done; \
 	done;
+
+# The only database test of the move: a real copy of the structure, read by the check of deploy/check-home.mjs.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/remote-home-check.test.ts
 
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env
