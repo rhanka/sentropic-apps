@@ -84,7 +84,7 @@ test('no pool of the server stops the process when a borrowed connection is lost
   content.connect = async function (this: pg.Pool, callback?: unknown) {
     if (callback) return Reflect.apply(connect, this, [callback]);
     content.connect = connect;
-    const borrowed = await connect.call(this) as unknown as pg.PoolClient;
+    const borrowed = await (connect as () => Promise<pg.PoolClient>).call(this);
     const query = borrowed.query;
     borrowed.query = (async (...args: unknown[]) => {
       borrowed.query = query;
@@ -128,8 +128,9 @@ test('the comments driver replaces idle connections that the server ends', live,
   const url = new URL(databaseUrl!);
   const name = 'pages-comments-' + randomUUID();
   url.searchParams.set('application_name', name);
-  const logs: string[] = [];
-  const { driver, close } = createCommentsPgDriver(url.href, (message) => logs.push(message));
+  const errors = t.mock.method(console, 'error', () => undefined);
+  const logs = () => errors.mock.calls.map((call) => call.arguments as unknown[]);
+  const { driver, close } = createCommentsPgDriver(url.href);
   t.after(close);
   const admin = new pg.Pool({ connectionString: databaseUrl });
   t.after(() => admin.end());
@@ -141,8 +142,8 @@ test('the comments driver replaces idle connections that the server ends', live,
   assert.equal(await readOne(), 1);
   const { rowCount } = await admin.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1', [name]);
   assert.equal(rowCount, 2, 'main and control');
-  for (let i = 0; i < 100 && logs.length < 2; i += 1) await new Promise((resolve) => { setTimeout(resolve, 20); });
+  for (let i = 0; i < 100 && logs().length < 2; i += 1) await new Promise((resolve) => { setTimeout(resolve, 20); });
   // One line per connection: no address, credential or content.
-  assert.deepEqual(logs, Array(2).fill('Pages comments database connection failed'));
+  assert.deepEqual(logs(), Array(2).fill(['Pages comments database connection failed']));
   assert.equal(await readOne(), 1);
 });
