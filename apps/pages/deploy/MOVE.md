@@ -46,7 +46,7 @@ IMAGE_PAGES=sha256:845cb586b10e9eca55031ad3c7cee00f88756a756bb44b576e5c614c9f8e2
 IMAGE_JOINT=                         # line 2 only: the digest returned by the image build
 case $TIER in
   preprod) OLD_NS=sentropic-preprod OLD=pages        SITE=preprod.pages.sent-tech.ca OLD_DB=pages_rehearsal OLD_ROLE=pages_rehearsal
-           OLD_OPEN=PAGES_ARTIFACTS-;;     # the ConfigMap gives the mode: opening removes the added variable
+           OLD_OPEN=PAGES_ARTIFACTS=on;;   # as in production; without the variable, preprod opened in `legacy` (22/12)
   prod)    OLD_NS=sentropic         OLD=pages-static SITE=pages.sent-tech.ca         OLD_DB=pages           OLD_ROLE=pages_app
            OLD_OPEN=PAGES_ARTIFACTS=on;;   # the Deployment sets the mode itself: opening writes its value again
 esac
@@ -239,6 +239,9 @@ as `postgresql://<login>:<password>@<address>`:
 
 `$OLD_ROLE` is `pages_rehearsal` in preprod and `pages_app` in production. Whoever creates a Secret checks its login and its
 address at that moment: no command here can show them later. The first two are proven by 0b or 1b, the last two only by line W.
+**Before 1a in production, prove the last two**: open one read-only connection to `pages_return` as `$OLD_ROLE` with the password
+of each Secret, and write `return login: ok` in the report, never the value. Take the password from the Secret that the running
+pod reads (0.4 names it), not from a Secret with a likely name: in the rehearsal, `pages-rehearsal-db` held an old one and W1 failed.
 **A warning to keep.** `source-reader.sql` may print `source reader: pages_copy_reader also reads, through PUBLIC,`
 and table names. It is not a failure: every login already had that right, and the login still writes nothing. Copy the
 line in the report, or write `no warning`, and change no right on the live database.
@@ -271,8 +274,8 @@ kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD"
 ```
 
 Expected: `on`; the names `DATABASE_URL`, `PAGES_SESSION_DATABASE_URL`, `PAGES_V0_IMPORT_DIGEST`,
-`PAGES_V0_IMPORT_COMPLETION_ID`, `COMMENTS_CURSOR_KEY`, in any order, and in production also `PAGES_ARTIFACTS` and
-`PAGES_MAX_PAGES_PER_USER`; `mode:` alone in preprod, `mode: on` in production; the two database variables, both from
+`PAGES_V0_IMPORT_COMPLETION_ID`, `COMMENTS_CURSOR_KEY`, `PAGES_ARTIFACTS`, in any order, and in production also
+`PAGES_MAX_PAGES_PER_USER`; `mode: on` in both tiers; the two database variables, both from
 `pages-pg-rehearsal` in preprod and `pages-pg-app` in production; `settings: same`; `{"code":"unauthorized"} 401`;
 every line `yes`; the same pod, with the same number of restarts, before and after.
 If `mode:` differs, correct `OLD_OPEN` before 1a. If another name is listed, or `same_settings` shows a line, stop: the new
@@ -295,7 +298,7 @@ the log says `THE COPY MAY REMAIN`.
 | `the source holds objects that this copy cannot prove:` and a list | before the dump | the object is of a kind the proof does not describe, or, with `needs` or `names`, it uses something outside the five Pages schemas. Go back, and send the line to the conductor |
 | `the target is not empty` | before the dump | 0b and 1b: `drop_copy`, then run the line again. W1: `abandon_return`, then `reset_return` before another way back |
 | `difference: owner or rights on` and a list, then `the restore was rolled back` | after the dump, before anything is kept | another login has a right on the copy. Go back, and send the line to the conductor |
-| a line that starts with `note:`: a publication, a schema that is not copied, or other locales | even when the result is `EQUAL` | it differs from the expected output, so it stops the line. Go back, and send it to the conductor, who decides |
+| a line that starts with `note:`: a publication, a schema that is not copied, or other locales | even when the result is `EQUAL` | it differs from the expected output, so it stops the line. Go back, and send it to the conductor, who decides. **Accepted in W1 only**: `not copied` for `audit` (1 table), `cm_identity` (4) and `remote` (24), which belong to Remote and stay there; any other name or number stops the line |
 | `THE COPY MAY REMAIN` | at the end | 0b and 1b: `drop_copy` until it says `copy removed: yes`. W1: `abandon_return`, then `reset_return` |
 
 "Go back" is the "Otherwise" of the line you are in. **Never delete the object, change a right or edit the script to make
@@ -348,7 +351,8 @@ Not provable from here: the server's own write-ahead log may keep traces until P
 **In production, the second gate is here.** Without the owner's GO for the switch, this line is the end. With it:
 `SWITCH_GO='<date and hour>'` and `BACKUP='<0.5>'`, then `switch_go && echo open` must print `open`.
 
-**1a. Freeze** (stp-apps). Pages is cut for some seconds, then read-only. In preprod this is 07:30, in production 18:30.
+**1a. Freeze** (stp-apps). **Only when k8s has answered live, less than 5 minutes before, that it is ready to apply the routes.**
+In the rehearsal, 19 of the 24 read-only minutes were spent waiting for the routes. Pages is cut for some seconds, then read-only. In preprod this is 07:30, in production 18:30.
 
 ```bash
 date; set_mode "$OLD_NS" "$OLD" readonly && watch_mode
@@ -445,7 +449,8 @@ kubectl -n "$NEW_NS" wait --for=condition=complete job/pages-home-backup --timeo
 kubectl -n "$NEW_NS" logs job/pages-home-backup --all-containers --tail=60
 ```
 
-Expected: `condition met`; a dump with at least as many tables in its manifest as the copy report.
+Expected: `condition met`; a dump with at least as many tables in its manifest as the copy report. Count them in the dump
+(`pg_restore -l`, lines `TABLE DATA`): the `tables` number printed by the job is lower (25 for 87 in the rehearsal).
 Then `kubectl -n "$NEW_NS" delete job pages-home-backup`, to free its pod.
 Otherwise: report. Pages stays open, and the old database still holds every page and comment as of 1a.
 
