@@ -1,0 +1,48 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spa
+  labels:
+    app.kubernetes.io/name: spa
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: spa
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Traefik only, from its own namespace, to the container port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # 1. DNS: kube-dns only, both transports (runtime re-resolution of the
+    #    S3 host; see resolver in apps/spa/nginx/proxy.inc).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # 2. OVH object storage over HTTPS only:
+    #    s3.bhs.io.cloud.ovh.net:443. Addresses measured on 05/12 from
+    #    inside the Pages prod and preprod pods (a single A and a single
+    #    AAAA record); same values as apps/pages/deploy/k8s/overlays/prod/
+    #    egress.yaml. Re-measure before any change.
+    - to:
+        - ipBlock:
+            cidr: 54.39.60.208/32
+        - ipBlock:
+            cidr: 2607:5300:205:700::1/128
+      ports:
+        - protocol: TCP
+          port: 443
