@@ -20,7 +20,8 @@ function counted(total: number) {
 }
 
 async function listen(t: TestContext, answer: (req: IncomingMessage) => Response, idleMs?: number) {
-  const server = createServer((req, res) => { void send(req, res, answer(req), idleMs); });
+  // As in the server, the answer comes after the turn that received the request.
+  const server = createServer((req, res) => { setImmediate(() => { void send(req, res, answer(req), idleMs); }); });
   t.after(() => { server.close(); server.closeAllConnections(); });
   await once(server.listen(0, '127.0.0.1'), 'listening');
   const { port } = server.address() as AddressInfo;
