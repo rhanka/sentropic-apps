@@ -307,7 +307,7 @@ kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD"
 
 Expected: `on`; the names `DATABASE_URL`, `PAGES_SESSION_DATABASE_URL`, `PAGES_V0_IMPORT_DIGEST`,
 `PAGES_V0_IMPORT_COMPLETION_ID`, `COMMENTS_CURSOR_KEY`, `PAGES_ARTIFACTS`, in any order, and in production also
-`PAGES_MAX_PAGES_PER_USER`; `mode: on` in both tiers; in production the image of `IMAGE_PAGES` (another one: stop, the conductor
+`PAGES_MAX_PAGES_PER_USER` and `PAGES_COMMENTS` (both are in the ConfigMap of the new Pages); `mode: on` in both tiers; in production the image of `IMAGE_PAGES` (another one: stop, the conductor
 decides which image the switch uses); the two database variables, both from
 `pages-pg-rehearsal` in preprod and `pages-pg-app` in production; `settings: same`; `{"code":"unauthorized"} 401`;
 every line `yes`; the same pod, with the same number of restarts, before and after.
