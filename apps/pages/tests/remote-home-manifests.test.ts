@@ -270,3 +270,73 @@ test('a new pod is checked by the server before the present one is removed', { s
   assert.doesNotMatch(refused.calls, /delete/);
   assert.equal(operator('preprod', {}, 'start_pages remote-preprod on ""').calls, '');
 });
+
+test('a finished copy leaves no dump, a failed one stays readable', { skip }, () => {
+  const removed = /delete job pages-data-copy --ignore-not-found --cascade=foreground --wait=true/g;
+  const equal = '*conditions*) echo Complete;; *logs*) echo "result: EQUAL";;';
+  const done = operator('preprod', {}, 'run_copy forward', equal);
+  assert.equal(done.status, 0, done.out);
+  assert.equal(done.calls.match(removed)!.length, 2);
+  for (const answers of ['*conditions*) echo Failed;;', '*conditions*) echo Complete;;', '']) {
+    const failed = operator('preprod', {}, 'run_copy forward', answers);
+    assert.equal(failed.status, 1);
+    assert.equal(failed.calls.match(removed)!.length, 1);
+  }
+});
+
+const empty = '*"exec -i remote-postgres-0"*) printf "schemas 0\\nobjects owned by pages_migration 0\\n";;';
+test('the removal of a copy is proven, repeatable, and refused while Pages may use it', { skip }, () => {
+  const removed = operator('prod', prepared, 'stop_pages; drop_copy', empty);
+  assert.equal(removed.status, 0, removed.out);
+  assert.match(removed.out, /copy removed: yes\n$/);
+  assert.match(removed.calls, /DROP SCHEMA IF EXISTS artifacts, artifact_host, pages_app, cluster_mesh, cluster_mesh_outbox CASCADE/);
+  assert.match(removed.calls, /delete job pages-data-copy [^\n]*\n(?:.*\n)*delete -k \/sentropic\/.*\/copy\/overlays\/prod\/forward /);
+
+  for (const answers of [
+    '*"get job/pages-data-copy"*) echo job.batch/pages-data-copy;;' + empty,
+    '*"get pod -l app.kubernetes.io/name in"*) echo pod/pages-data-copy-x;;' + empty,
+    '*"get pvc"*) exit 1;;' + empty,
+    '*"exec -i remote-postgres-0"*) echo "schemas 5"; echo "objects owned by pages_migration 9";;',
+    '*"exec -i remote-postgres-0"*) exit 1;;',
+  ]) {
+    const left = operator('prod', prepared, 'drop_copy', answers);
+    assert.equal(left.status, 1, answers);
+    assert.match(left.out, /copy removed: NO\n$/);
+  }
+  for (const answers of ['*ingressroute*) echo ingressroute/pages-content;;', '*ingressroute*) exit 1;;',
+    '*"get deployment/pages"*) echo deployment/pages;;', '*"get deployment/pages"*) exit 1;;']) {
+    const refused = operator('prod', prepared, 'drop_copy', answers + empty);
+    assert.equal(refused.status, 1, answers);
+    assert.match(refused.out, /STOP: /);
+    assert.doesNotMatch(refused.calls, /delete|DROP/);
+  }
+  assert.doesNotMatch(operator('prod', prepared, 'stop_pages', '*ingressroute*) echo ingressroute/pages-site;;').calls, /delete/);
+});
+
+test('the way back has two forms, can be abandoned, and never drops the live data', { skip }, () => {
+  const old = '-n sentropic-preprod';
+  const both = '*ingressroute*) printf "a\\nb\\n";;';
+  const first = operator('preprod', {}, 'point_old', '*jsonpath*) echo DATABASE_URL=pages-return-db;;');
+  assert.equal(first.status, 0, first.out);
+  assert.ok(first.calls.startsWith(`${old} set env deployment/pages PAGES_ARTIFACTS=readonly\n` +
+    `${old} set env deployment/pages --from=secret/pages-return-db\n${old} scale deployment/pages --replicas=1\n`), first.calls);
+
+  const second = operator('preprod', {}, 'point_old_literally', '*jsonpath*) echo DATABASE_URL=pages-return-db;;');
+  assert.equal(second.status, 0, second.out);
+  const patch = JSON.parse(/--type=strategic -p (\{[\s\S]*?\}\]\}\}\}\})\n/.exec(second.calls)![1]);
+  assert.deepEqual(patch.spec.template.spec.containers, [{ name: 'pages', env: ['DATABASE_URL', 'PAGES_SESSION_DATABASE_URL'].map((name) =>
+    ({ name, value: null, valueFrom: { secretKeyRef: { name: 'pages-return-db', key: name, optional: null } } })) }]);
+
+  const abandoned = operator('preprod', {}, 'abandon_return', both);
+  const stopped = abandoned.calls.indexOf(`${old} scale deployment/pages --replicas=0`);
+  const reopened = abandoned.calls.indexOf('-n sentropic-apps-remote-preprod set env deployment/pages PAGES_ARTIFACTS=on');
+  assert.ok(stopped > 0 && reopened > stopped, abandoned.calls);
+  assert.doesNotMatch(operator('preprod', {}, 'abandon_return').calls, /set env|scale/);
+
+  assert.match(operator('preprod', {}, 'reset_return', both + '*process.env*) echo on;;').calls, /DROP DATABASE IF EXISTS pages_return/);
+  for (const answers of [both + '*process.env*) echo readonly;;', '*process.env*) echo on;;', both]) {
+    const refused = operator('preprod', {}, 'reset_return', answers);
+    assert.equal(refused.status, 1);
+    assert.doesNotMatch(refused.calls, /scale|DROP/);
+  }
+});
