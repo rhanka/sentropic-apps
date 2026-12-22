@@ -143,9 +143,39 @@ drop_copy() { no_route || return 1
   echo 'DROP SCHEMA IF EXISTS artifacts, artifact_host, pages_app, cluster_mesh, cluster_mesh_outbox CASCADE' | new_sql
   nothing_left; }
 
-# Prints the statements that repeat, on the other side, the sign-outs already made on this one.
+# Repeats, on the other side, the sign-outs already made on this one. Safe to repeat.
 signed_out="SELECT format('UPDATE pages_app.reader_sessions SET revoked_at = %L WHERE storage_scope_id = %L AND session_id = %L AND revoked_at IS NULL;',
   revoked_at, storage_scope_id, session_id) FROM pages_app.reader_sessions WHERE revoked_at IS NOT NULL AND expires_at > now()"
+signouts_to_new() { echo "$signed_out" | old_sql "$OLD_DB" | new_sql; }
+signouts_to_old() { echo "$signed_out" | new_sql | old_sql pages_return; }
+
+# Which Secrets give the old Pages its database? Names only.
+old_database() { kubectl -n "$OLD_NS" get "deployment/$OLD" -o \
+  jsonpath='{range .spec.template.spec.containers[?(@.name=="pages")].env[*]}{.name}{"="}{.valueFrom.secretKeyRef.name}{"\n"}{end}' |
+  grep DATABASE_URL=; }
+start_old() { kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=1 &&
+  kubectl -n "$OLD_NS" rollout status "deployment/$OLD" --timeout=180s && old_database; }
+stop_old() { kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=0 &&
+  { kubectl -n "$OLD_NS" wait --for=delete pod -l "app.kubernetes.io/name=$OLD" --timeout=60s || true; } &&
+  test -z "$(kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD" -o name || echo unknown)"; }
+# Points the old Pages to the returned data, read-only. Form 1: kubectl set env.
+point_old() { kubectl -n "$OLD_NS" set env "deployment/$OLD" PAGES_ARTIFACTS=readonly &&
+  kubectl -n "$OLD_NS" set env "deployment/$OLD" --from=secret/pages-return-db && start_old; }
+# Form 2: writes both variables literally, whatever gave them before.
+point_old_literally() { kubectl -n "$OLD_NS" set env "deployment/$OLD" PAGES_ARTIFACTS=readonly &&
+  kubectl -n "$OLD_NS" patch "deployment/$OLD" --type=strategic -p '{"spec":{"template":{"spec":{"containers":[{"name":"pages","env":[
+    {"name":"DATABASE_URL","value":null,"valueFrom":{"secretKeyRef":{"name":"pages-return-db","key":"DATABASE_URL","optional":null}}},
+    {"name":"PAGES_SESSION_DATABASE_URL","value":null,"valueFrom":{"secretKeyRef":{"name":"pages-return-db","key":"PAGES_SESSION_DATABASE_URL","optional":null}}}
+  ]}]}}}}' && start_old; }
+# Abandons a way back, at any moment before W3: visitors still reach the new Pages, which opens again.
+abandon_return() { both_routes && stop_old && set_mode "$NEW_NS" pages on && public_mode; }
+# Is the new Pages the one in use? Its two routes exist and it is open.
+new_in_use() { both_routes && [ "$(kubectl -n "$NEW_NS" exec deployment/pages -c pages -- node -p process.env.PAGES_ARTIFACTS)" = on ] ||
+  { echo 'STOP: the new Pages is not the one in use'; return 1; }; }
+# Empties pages_return, so that a way back is possible again. Refuses if the old Pages may be the one in use.
+reset_return() { new_in_use && stop_old && echo 'DROP DATABASE IF EXISTS pages_return WITH (FORCE)' | old_sql postgres &&
+  echo "CREATE DATABASE pages_return OWNER $OLD_ROLE" | old_sql postgres &&
+  echo 'REVOKE ALL ON DATABASE pages_return FROM public' | old_sql postgres; }
 ```
 
 ## Line 0. Everything is in place (stp-apps)
