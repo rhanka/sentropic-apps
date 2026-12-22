@@ -3,7 +3,7 @@ import { assetMime } from '../core/src/ports/profile.ts';
 import type { PageMetadata, ReleaseReaderPort } from './ports.ts';
 import { MAX_PREFIX, parseHeadPrefix } from './head-prefix.ts';
 
-export type PublishedIcon = { type: string; bytes: Buffer };
+export type PublishedIcon = { type: string; bytes: Buffer<ArrayBuffer> };
 
 const imageTypes = new Set(['image/png', 'image/svg+xml', 'image/x-icon', 'image/vnd.microsoft.icon']);
 
