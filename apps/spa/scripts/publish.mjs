@@ -324,7 +324,10 @@ export function verifyOrigin({ site, archive, bytes, bundle, cosignBin, tmpDir, 
     '--certificate-identity', site.workflowIdentity,
     '--certificate-oidc-issuer', site.oidcIssuer, archivePath,
   ]);
-  if (r.status !== 0) fail(`cosign: origin check refused the archive`);
+  if (r.status !== 0) {
+    const tail = String(r.stderr ?? '').trim().split('\n').filter(Boolean).at(-1) ?? '';
+    fail(`cosign: origin check refused the archive${tail ? `: ${tail}` : ''}`);
+  }
   return true;
 }
 
@@ -409,9 +412,9 @@ async function fetchBytes(fetchFn, url, headers = {}) {
   if (!res.ok) fail(`GET ${url}: HTTP ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
 }
-function bundleOf(data) {
-  const b = data?.attestations?.[0]?.attestation ?? data?.attestation ?? data;
-  if (!b || typeof b !== 'object') fail('GitHub: attestation bundle missing');
+function bundleOf(entry) {
+  const b = entry?.bundle;
+  if (!b?.dsseEnvelope) fail('GitHub: attestation bundle missing');
   return b;
 }
 
@@ -448,7 +451,9 @@ export async function publishApp(opts) {
     const pattern = archiveRegex(site);
     let archive = null, manifestBytes = null, archiveName = null, origin = null;
     let archiveBundles = null, manifestBundles = null;
-    const releases = await fetchJson(fetchFn, `${api}/repos/${site.repository}/releases?per_page=100`);
+    // GitHub can refuse (rate limit) or fail: fall through to the signed S3 copy.
+    let releases = null;
+    try { releases = await fetchJson(fetchFn, `${api}/repos/${site.repository}/releases?per_page=100`); } catch { releases = null; }
     const candidates = [];
     if (Array.isArray(releases)) {
       for (const rel of releases) for (const asset of rel.assets ?? []) {

@@ -79,6 +79,7 @@ const args = process.argv.slice(2);
 if (process.env.FAKE_COSIGN_LOG) fs.appendFileSync(process.env.FAKE_COSIGN_LOG, JSON.stringify(args) + '\\n');
 if (args[0] === 'version') { console.log('cosign v3.1.4'); process.exit(0); }
 if (args[0] !== 'verify-blob-attestation') process.exit(9);
+if (${failVerify ? 'true' : 'false'}) console.error('fake cosign: signature refused (test)');
 const need = ['--bundle', '--type', 'slsaprovenance1', '--certificate-identity', 'https://github.com/rhanka/stp-games/.github/workflows/release.yml@refs/heads/main', '--certificate-oidc-issuer', 'https://token.actions.githubusercontent.com'];
 for (const n of need) if (!args.join(' ').includes(n)) process.exit(8);
 process.exit(${failVerify ? '1' : '0'});
@@ -89,8 +90,8 @@ process.exit(${failVerify ? '1' : '0'});
 
 async function fakeServers() {
   const objects = new Map(); const puts = [];
-  const state = { archive: null, digest: null, manifestBytes: null, releasesGone: false, failPut: null,
-    corruptPublic: false, manifestMissing: false, duplicateAsset: false, predicateType: undefined, stealLockAt: null };
+  const state = { archive: null, digest: null, manifestBytes: null, releasesGone: false, releasesFail: false, failPut: null,
+    corruptPublic: false, staleIndexReads: 0, manifestMissing: false, duplicateAsset: false, predicateType: undefined, stealLockAt: null };
   const s3 = createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
     const key = decodeURIComponent(u.pathname.replace(/^\/bucket\/?/, ''));
@@ -115,6 +116,10 @@ async function fakeServers() {
       if (req.method === 'GET' && !req.headers.authorization && state.corruptPublic && key.startsWith('stp-games/live/')) {
         res.writeHead(200); return res.end('tampered');
       }
+      if (req.method === 'GET' && !req.headers.authorization && state.staleIndexReads > 0 && key === 'stp-games/live/index.html') {
+        state.staleIndexReads -= 1;
+        res.writeHead(200); return res.end('<html>stale</html>');
+      }
       const obj = objects.get(key);
       if (!obj) { res.writeHead(404); return res.end('nf'); }
       res.writeHead(200, { 'content-type': obj.headers['content-type'] ?? 'application/octet-stream' }); res.end(obj.body);
@@ -126,9 +131,11 @@ async function fakeServers() {
     if (u.pathname.includes('/attestations/')) {
       const d = u.pathname.split('sha256:')[1];
       const known = d && (d === state.digest || (state.manifestBytes && d === sha(state.manifestBytes)));
-      return known ? json({ attestations: [{ attestation: bundleFor(d, state.predicateType) }] }) : json({}, 404);
+      // Real GitHub shape: { repository_id, bundle_url, initiator, bundle }.
+      return known ? json({ attestations: [{ repository_id: 123456, bundle_url: 'https://example.invalid/bundle', initiator: 'user', bundle: bundleFor(d, state.predicateType) }] }) : json({}, 404);
     }
     if (u.pathname.endsWith('/releases')) {
+      if (state.releasesFail) return json({ message: 'API rate limit exceeded' }, 403);
       if (state.releasesGone) return json([]);
       const base = `http://127.0.0.1:${gh.address().port}`;
       const assets = [{ name: ARCHIVE_NAME, url: `${base}/asset`, digest: `sha256:${state.digest}` }];
@@ -209,7 +216,7 @@ test('unknown app, wrong digest, wrong origin, missing cosign: refused before wr
   await assert.rejects(publishApp(optsFor(fx, cosignBin, { app: 'nope', digest })), /unknown app/);
   await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest: '0'.repeat(64) })), /not found|attestation|mismatch/);
   const bad = await setup(t, goodFiles(), { failVerify: true });
-  await assert.rejects(publishApp(optsFor(bad.fx, bad.cosignBin, { digest: bad.digest })), /origin check/);
+  await assert.rejects(publishApp(optsFor(bad.fx, bad.cosignBin, { digest: bad.digest })), /origin check.*signature refused/);
   assert.equal(bad.fx.puts.length, 0);
   await assert.rejects(publishApp(optsFor(fx, '/nonexistent/cosign-x', { digest })), /cosign/);
   assert.equal(fx.puts.length, 0);
@@ -252,6 +259,15 @@ test('way back: older digest from S3 releases when the GitHub release is gone', 
   setRelease(fx, goodFiles({ index: '<html>v2</html>' }));
   await publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest }));
   fx.state.releasesGone = true; fx.state.digest = v1.digest;
+  const r = await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
+  assert.equal(r.ok, true); assert.equal(r.origin, 's3-releases');
+  assert.equal(keyBody(fx, 'stp-games/live/index.html'), '<html>v1</html>');
+});
+
+test('way back: GitHub releases failing (403) falls back to the signed S3 copy', async (t) => {
+  const v1 = await setup(t, goodFiles()); const { fx, cosignBin } = v1;
+  await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
+  fx.state.releasesFail = true;
   const r = await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
   assert.equal(r.ok, true); assert.equal(r.origin, 's3-releases');
   assert.equal(keyBody(fx, 'stp-games/live/index.html'), '<html>v1</html>');
