@@ -56,6 +56,7 @@ NEW_NS=sentropic-apps-remote-$TIER
 copy=$SENTROPIC/packages/remote/deploy/k8s/copy/overlays/$TIER
 
 # The second gate: nothing switches production without the owner's GO and a backup that was read back.
+# Every function that writes to the old Deployment asks it, except open_old, which only undoes the freeze.
 switch_go() { [ "$TIER" != prod ] || { [ -n "$SWITCH_GO" ] && [ -n "$BACKUP" ]; } ||
   { echo 'STOP: no GO for the production switch (SWITCH_GO), or no backup read back (BACKUP)'; return 1; }; }
 # Which Pages answers the public address? "503 pages_read_only": a frozen one. "401 unauthorized": an open one.
@@ -153,22 +154,27 @@ signouts_to_old() { echo "$signed_out" | new_sql | old_sql pages_return; }
 old_database() { kubectl -n "$OLD_NS" get "deployment/$OLD" -o \
   jsonpath='{range .spec.template.spec.containers[?(@.name=="pages")].env[*]}{.name}{"="}{.valueFrom.secretKeyRef.name}{"\n"}{end}' |
   grep DATABASE_URL=; }
-start_old() { kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=1 &&
+start_old() { switch_go || return 1
+  kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=1 &&
   kubectl -n "$OLD_NS" rollout status "deployment/$OLD" --timeout=180s && old_database; }
-stop_old() { kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=0 &&
+stop_old() { switch_go || return 1
+  kubectl -n "$OLD_NS" scale "deployment/$OLD" --replicas=0 &&
   { kubectl -n "$OLD_NS" wait --for=delete pod -l "app.kubernetes.io/name=$OLD" --timeout=60s || true; } &&
   test -z "$(kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD" -o name || echo unknown)"; }
 # Points the old Pages to the returned data, read-only. Form 1: kubectl set env.
-point_old() { kubectl -n "$OLD_NS" set env "deployment/$OLD" PAGES_ARTIFACTS=readonly &&
+point_old() { switch_go || return 1
+  kubectl -n "$OLD_NS" set env "deployment/$OLD" PAGES_ARTIFACTS=readonly &&
   kubectl -n "$OLD_NS" set env "deployment/$OLD" --from=secret/pages-return-db && start_old; }
 # Form 2: writes both variables literally, whatever gave them before.
-point_old_literally() { kubectl -n "$OLD_NS" set env "deployment/$OLD" PAGES_ARTIFACTS=readonly &&
+point_old_literally() { switch_go || return 1
+  kubectl -n "$OLD_NS" set env "deployment/$OLD" PAGES_ARTIFACTS=readonly &&
   kubectl -n "$OLD_NS" patch "deployment/$OLD" --type=strategic -p '{"spec":{"template":{"spec":{"containers":[{"name":"pages","env":[
     {"name":"DATABASE_URL","value":null,"valueFrom":{"secretKeyRef":{"name":"pages-return-db","key":"DATABASE_URL","optional":null}}},
     {"name":"PAGES_SESSION_DATABASE_URL","value":null,"valueFrom":{"secretKeyRef":{"name":"pages-return-db","key":"PAGES_SESSION_DATABASE_URL","optional":null}}}
   ]}]}}}}' && start_old; }
-# Abandons a way back, at any moment before W3: visitors still reach the new Pages, which opens again.
-abandon_return() { both_routes && stop_old && set_mode "$NEW_NS" pages on && public_mode; }
+# Abandons a way back, at any moment before W3: visitors still reach the new Pages, which starts and opens again.
+abandon_return() { both_routes && stop_old && kubectl -n "$NEW_NS" scale deployment/pages --replicas=1 &&
+  set_mode "$NEW_NS" pages on && public_mode; }
 # Is the new Pages the one in use? Its two routes exist and it is open.
 new_in_use() { both_routes && [ "$(kubectl -n "$NEW_NS" exec deployment/pages -c pages -- node -p process.env.PAGES_ARTIFACTS)" = on ] ||
   { echo 'STOP: the new Pages is not the one in use'; return 1; }; }
@@ -417,7 +423,8 @@ or if a page can be read by someone who should not read it. Pages is read-only f
 This works the same way after step 2.
 
 **At any moment before W3, the way back can be abandoned**: visitors still reach the new Pages. `abandon_return` stops the
-old Pages, then opens the new one again; expected `on`, then `401`. Call the conductor. Before another way back, run
+old Pages, then starts the new one if W1 stopped it, and opens it; expected `on`, then `401`. Call the conductor. If the
+new pod cannot start, there is nothing to return to: go on with the way back. Before another way back, run
 `reset_return`, then W1 again.
 
 **W1** (stp-apps) Freeze the new Pages, then copy back into the empty database `pages_return`.
@@ -531,21 +538,29 @@ Expected: every check `yes`, then `401`. **Otherwise: stop, delete nothing**, an
 Then stp-apps:
 
 ```bash
-new_in_use && kubectl -n "$OLD_NS" delete "deployment/$OLD" "service/$OLD" networkpolicy/pages-egress networkpolicy/pages-traefik-ingress &&
-  echo 'DROP DATABASE pages_return' | old_sql postgres
-{ echo '\set remove yes'; cat "$SENTROPIC/packages/remote/deploy/k8s/copy/source-reader.sql"; } | old_sql "$OLD_DB"
-drop_job; kubectl delete -k "$copy/forward" --ignore-not-found
-kubectl -n "$NEW_NS" delete secret/pages-copy-source secret/pages-copy-return --ignore-not-found
-kubectl -n "$OLD_NS" delete secret/pages-return-db
+if switch_go && new_in_use; then
+  kubectl -n "$OLD_NS" delete "deployment/$OLD" "service/$OLD" networkpolicy/pages-egress networkpolicy/pages-traefik-ingress
+  echo 'DROP DATABASE pages_return WITH (FORCE)' | old_sql postgres
+  { echo '\set remove yes'; cat "$SENTROPIC/packages/remote/deploy/k8s/copy/source-reader.sql"; } | old_sql "$OLD_DB"
+  drop_job; kubectl delete -k "$copy/forward" --ignore-not-found
+  kubectl -n "$NEW_NS" delete secret/pages-copy-source secret/pages-copy-return --ignore-not-found
+  kubectl -n "$OLD_NS" delete secret/pages-return-db
+fi
 ```
 
 Then k8s:
 
 ```bash
 TIER=preprod                         # or: prod
+SWITCH_GO=''                         # prod only: the same GO as in 1d
 case $TIER in preprod) OLD_NS=sentropic-preprod OLD=pages;; prod) OLD_NS=sentropic OLD=pages-static;; esac
-kubectl -n "$OLD_NS" delete networkpolicy allow-pages-data-copy-to-postgres
-kubectl -n "$OLD_NS" delete "ingress/$OLD" ingressroute/pages-content middleware/pages-content-permissions
+if [ "$TIER" = prod ] && [ -z "$SWITCH_GO" ]; then echo 'STOP: no GO for the production switch'
+elif [ "$(kubectl -n "sentropic-apps-remote-$TIER" get ingressroute pages-site pages-content -o name | wc -l)" -ne 2 ]
+then echo 'STOP: the two new routes are not both there, so the old ones may be in use'
+else
+  kubectl -n "$OLD_NS" delete networkpolicy allow-pages-data-copy-to-postgres
+  kubectl -n "$OLD_NS" delete "ingress/$OLD" ingressroute/pages-content middleware/pages-content-permissions
+fi
 ```
 
 Then stp-apps, the proof:
