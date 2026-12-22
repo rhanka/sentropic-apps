@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { html, KiB, MiB, rawFixture, releaseId, sha256, tagged } from './fixtures/counting-store.ts';
+import { html, KiB, MiB, rawFixture, releaseId, sha256, tag, tagged } from './fixtures/counting-store.ts';
 
 const damage = (bytes: Buffer) => { const copy = Buffer.from(bytes); copy[copy.length - 1] ^= 1; return copy; };
 const settle = async (turns = 20) => { for (let i = 0; i < turns; i++) await new Promise(setImmediate); };
@@ -200,4 +200,29 @@ test('a file that is not a page keeps its bytes and its length', async () => {
   assert.equal(response.headers.get('content-length'), String(2 * MiB));
   assert.equal((await read(response)).digest, sha256(Buffer.alloc(2 * MiB, '[]')));
   assert.equal(f.wholeReads(), 0);
+});
+
+test('a right withdrawn while the first chunk of S3 is awaited answers 404 and sends nothing', async () => {
+  for (const change of ['withdraw', 'unshare', 'takeDown', 'republish'] as const) {
+    const f = rawFixture([html(MiB)]);
+    let send!: () => void;
+    f.hooks.gateRead = new Promise((resolve) => { send = resolve; });
+    const answer = f.get('/index.html');
+    await settle(100);
+    assert.deepEqual([f.counts.open, f.counts.taken], [1, 0], change);
+    f[change]();
+    send();
+    const refused = await answer;
+    assert.deepEqual([refused.status, await refused.json(), f.counts.open], [404, { code: 'not_found' }, 0], change);
+  }
+});
+
+test('an empty page is its tag alone, and another empty file is empty', async () => {
+  const empty = Buffer.alloc(0);
+  const f = rawFixture([{ path: 'index.html', mimeType: 'text/html', bytes: empty }, { path: 'empty.txt', mimeType: 'text/plain', bytes: empty }]);
+  const page = await f.get('/index.html');
+  assert.deepEqual([page.status, page.headers.get('content-length'), await page.text()], [200, null, tag]);
+  const file = await f.get('/empty.txt');
+  assert.deepEqual([file.status, file.headers.get('content-length'), await file.text()], [200, '0', '']);
+  assert.equal(f.counts.open, 0);
 });

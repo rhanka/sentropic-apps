@@ -4,7 +4,7 @@ import { Socket } from 'node:net';
 import { test } from 'node:test';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { html, KiB, manyFiles, MiB, rawFixture, type StoredFile } from './fixtures/counting-store.ts';
+import { artifactId, html, KiB, manyFiles, MiB, other, rawFixture, type StoredFile, viewer } from './fixtures/counting-store.ts';
 
 const data = (path: string, size: number): StoredFile => ({ path, mimeType: 'application/json', bytes: Buffer.alloc(size, '[]') });
 const small = data('small.json', 4 * KiB);
@@ -25,7 +25,7 @@ test('a page of 120 files opened twice at once gets every file', async (t) => {
   }));
   t.diagnostic(`${answers.filter(({ status }) => status === 503).length} of 240 files refused with 503, ${f.counts.peak} S3 bodies open at most`);
   assert.ok(answers.every(({ status, whole }) => status === 200 && whole));
-  assert.ok(f.counts.peak <= 40);
+  assert.ok(f.counts.peak <= 10, 'one account takes more than its places');
   assert.equal(f.counts.open, 0);
 });
 
@@ -41,7 +41,7 @@ test('a file of at most 256 KiB frees its place before it is sent, a longer one 
 });
 
 test('40 stalled large downloads: a small file waits, then 503; it is served as soon as one of them leaves', async () => {
-  const f = rawFixture([html(MiB), small], { downloads: { waitMs: 200 } });
+  const f = rawFixture([html(MiB), small], { downloads: { perAccount: 40, waitMs: 200 } });
   const held = await Promise.all(Array.from({ length: 40 }, () => f.get('/index.html')));
   assert.ok(held.every(({ status }) => status === 200));
   const answer = f.get('/small.json');
@@ -167,4 +167,64 @@ test('1,000 requests can wait; the memory of each is measured', async (t) => {
   await held.body!.cancel();
   assert.ok((await Promise.all(waiting)).every(({ status }) => status === 200));
   assert.deepEqual([f.counts.peak, f.counts.open], [1, 0]);
+});
+
+test('one account holds at most 10 places, and the others are served meanwhile', async () => {
+  const f = rawFixture([html(MiB), small], { downloads: { waitMs: 200 } });
+  const held = await Promise.all(Array.from({ length: 10 }, () => f.get('/index.html')));
+  const eleventh = f.get('/small.json');
+  const fast = await f.get('/small.json', { as: other });
+  const theirs = await Promise.all(Array.from({ length: 10 }, () => f.get('/index.html', { as: other })));
+  assert.ok([...held, fast, ...theirs].every(({ status }) => status === 200));
+  assert.deepEqual([(await eleventh).status, f.counts.peak], [503, 20]);
+  await Promise.all([...held, ...theirs].map(({ body }) => body!.cancel()));
+  assert.equal(f.counts.open, 0);
+});
+
+test('a place goes to the first request whose account may take it', async () => {
+  const f = rawFixture([html(MiB)], { downloads: { max: 2, perAccount: 1 } });
+  const mine = await f.get('/index.html');
+  const mineNext = f.get('/index.html');
+  await settle();
+  const theirs = await f.get('/index.html', { as: other });
+  const theirsNext = f.get('/index.html', { as: other });
+  const seen = [mineNext, theirsNext].map(watch);
+  await settle();
+  assert.deepEqual(seen, [{}, {}]);
+  await theirs.body!.cancel();
+  await (await theirsNext).body!.cancel();
+  await settle();
+  assert.deepEqual(seen, [{}, { status: 200 }], 'the account that waits first still holds its place');
+  await mine.body!.cancel();
+  await (await mineNext).body!.cancel();
+  assert.deepEqual([f.counts.peak, f.counts.open], [2, 0]);
+});
+
+test('an icon read counts for the account that asks for it', async () => {
+  const page = { path: 'index.html', mimeType: 'text/html', bytes: Buffer.from('<head><link rel="icon" href="/i.svg"></head>') };
+  const icon = { path: 'i.svg', mimeType: 'image/svg+xml', bytes: Buffer.from('<svg/>') };
+  const f = rawFixture([page, icon, data('large.json', MiB)], { downloads: { max: 3, perAccount: 1, waitMs: 100 } });
+  const held = await f.get('/large.json');
+  assert.equal(await f.reader.favicon(artifactId, viewer), undefined);
+  assert.equal(f.counts.opened, 1);
+  assert.deepEqual(await f.reader.favicon(artifactId, other), { type: 'image/svg+xml', bytes: icon.bytes });
+  await held.body!.cancel();
+  assert.equal(f.counts.open, 0);
+});
+
+test('small answers nobody reads hold at most 64 MiB together', async () => {
+  const f = rawFixture([data('limit.json', 256 * KiB)]);
+  const open = (count: number) => Promise.all(Array.from({ length: count }, () => f.get('/limit.json')));
+  // Two openings of 120 files, each of the largest size read whole, and none read by its reader: 60 MiB.
+  const unread = await open(240);
+  assert.ok(unread.every(({ status }) => status === 200));
+  unread.push(...await open(16));
+  const refused = await f.get('/limit.json');
+  assert.deepEqual([refused.status, refused.headers.get('retry-after'), f.counts.open], [503, '5', 0]);
+  await unread.pop()!.body!.cancel();
+  await unread.pop()!.arrayBuffer();
+  const last = await open(3);
+  assert.deepEqual(last.map(({ status }) => status).sort(), [200, 200, 503]);
+  await Promise.all([...unread, ...last].map(({ body }) => body!.cancel()));
+  assert.equal((await f.get('/limit.json')).status, 200);
 });
