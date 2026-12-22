@@ -74,7 +74,7 @@ $(TEST_TARGETS): check-env
 			if [ ! -f "$$1" ]; then printf "%s: scaffold has no matching tests yet\n" "$$1"; exit 0; fi; \
 		fi; \
 		$(RUN_LINTER_DEPS); \
-		node --disable-warning=ExperimentalWarning --test -- "$$@"' sh "$(APP)" "$(TEST_FILES)"
+		node --disable-warning=ExperimentalWarning --test --test-concurrency=2 -- "$$@"' sh "$(APP)" "$(TEST_FILES)"
 
 $(MANIFEST_TARGETS): check-env
 	@set -e; cd "$(REPO_ROOT)"; directory="apps/$(APP)/deploy"; \

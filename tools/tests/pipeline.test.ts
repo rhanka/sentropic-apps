@@ -660,17 +660,135 @@ test('accepts -m as an alias of --memory and still rejects invalid -m values', (
   context.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, 'Makefile'), [
     `IMAGE := ${image}`,
+    'TEST_NODE_MEMORY ?= 2g',
     'run:',
-    '\tdocker run --rm -m 1g --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version',
+    '\tdocker run --rm -m 512m --memory-swap 512m --pids-limit 256 "$(IMAGE)" node --version',
+    '\tdocker run --rm -m1g --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version',
     '\tdocker run --rm -m=1g --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version',
+    '\tdocker run --rm -m$(TEST_NODE_MEMORY) --memory-swap $(TEST_NODE_MEMORY) --pids-limit 256 "$(IMAGE)" node --version',
     '\tdocker create --name ok -m 1g --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version',
+    '\tdocker create --name ok2 -m1g --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version',
     '\tdocker run --rm -m 0 --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version',
+    '\tdocker run --rm -m0 --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version',
+    '\tdocker run --rm -m $$UNKNOWN --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version',
+    '\tdocker run --rm -m$$UNKNOWN --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version',
+  ].join('\n'));
+  mkdirSync(join(root, 'scripts'), { recursive: true });
+  writeFileSync(join(root, 'scripts/shortmem.sh'), [
+    '#!/usr/bin/env bash',
+    `docker run --rm -m 512m --memory-swap 512m --pids-limit 256 ${image} node --version`,
+    `docker run --rm -m1g --memory-swap 1g --pids-limit 256 ${image} node --version`,
+    `docker run --rm -m 0 --memory-swap 1g --pids-limit 256 ${image} node --version`,
+    `docker run --rm -m $UNKNOWN --memory-swap 1g --pids-limit 256 ${image} node --version`,
   ].join('\n'));
 
   const result = lint(root);
   assert.equal(result.status, 1, result.stderr);
   const lines = result.stderr.trim().split('\n').sort();
   assert.deepEqual(lines, [
-    'Makefile:6: docker run must set --memory [container-limits]',
+    'Makefile:10: docker run must set --memory [container-limits]',
+    'Makefile:11: docker run must set --memory [container-limits]',
+    'Makefile:12: docker run must set --memory [container-limits]',
+    'Makefile:13: docker run must set --memory [container-limits]',
+    'scripts/shortmem.sh:4: docker run must set --memory [container-limits]',
+    'scripts/shortmem.sh:5: docker run must set --memory [container-limits]',
+  ]);
+});
+
+test('merges limits across layered compose files regardless of filename', (context) => {
+  function runCase(files: Record<string, string>, commands: string[]) {
+    const root = mkdtempSync(join(tmpdir(), 'pipeline-layered-'));
+    context.after(() => rmSync(root, { recursive: true, force: true }));
+    for (const [name, content] of Object.entries(files)) {
+      writeFileSync(join(root, name), content);
+    }
+    writeFileSync(join(root, 'Makefile'), ['target:', ...commands.map((cmd) => `\t${cmd}`)].join('\n'));
+    return lint(root);
+  }
+
+  const uncapped = ['services:', '  app:', '    environment:', '      FOO: bar'].join('\n');
+  const capped = [
+    'services:',
+    '  app:',
+    '    mem_limit: 1g',
+    '    memswap_limit: 1g',
+    '    pids_limit: 256',
+  ].join('\n');
+
+  // Limits in second file only (run and up).
+  for (const cmd of [
+    'docker compose -f base.yml -f overlay.yml run --rm app node --version',
+    'docker compose -f base.yml -f overlay.yml up -d app',
+  ]) {
+    const res = runCase({ 'base.yml': uncapped, 'overlay.yml': capped }, [cmd]);
+    assert.equal(res.status, 0, `${cmd}: ${res.stderr}`);
+  }
+
+  // Limits in first file only (run and up).
+  for (const cmd of [
+    'docker compose -f base.yml -f overlay.yml run --rm app node --version',
+    'docker compose -f base.yml -f overlay.yml up -d app',
+  ]) {
+    const res = runCase({ 'base.yml': capped, 'overlay.yml': uncapped }, [cmd]);
+    assert.equal(res.status, 0, `${cmd}: ${res.stderr}`);
+  }
+
+  // Single file with limits (run and up).
+  for (const cmd of [
+    'docker compose -f single.yml run --rm app node --version',
+    'docker compose -f single.yml up -d app',
+  ]) {
+    const res = runCase({ 'single.yml': capped }, [cmd]);
+    assert.equal(res.status, 0, `${cmd}: ${res.stderr}`);
+  }
+
+  // Limits in neither (run and up must both fail).
+  const neitherRun = runCase(
+    { 'base.yml': uncapped, 'overlay.yml': uncapped },
+    ['docker compose -f base.yml -f overlay.yml run --rm app node --version'],
+  );
+  assert.equal(neitherRun.status, 1, neitherRun.stderr);
+  assert.match(neitherRun.stderr, /^Makefile:2: docker compose run must set --memory, --memory-swap, --pids-limit \[container-limits\]$/m);
+
+  const neitherUp = runCase(
+    { 'base.yml': uncapped, 'overlay.yml': uncapped },
+    ['docker compose -f base.yml -f overlay.yml up -d app'],
+  );
+  assert.equal(neitherUp.status, 1, neitherUp.stderr);
+  assert.match(neitherUp.stderr, /^base\.yml:2: compose service "app" must set mem_limit, memswap_limit, pids_limit \[container-limits\]$/m);
+  assert.match(neitherUp.stderr, /^overlay\.yml:2: compose service "app" must set mem_limit, memswap_limit, pids_limit \[container-limits\]$/m);
+});
+
+test('lints docker run and docker create inside double-quoted backticks while ignoring single-quoted and escaped ones', (context) => {
+  const image = 'node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00';
+  const root = mkdtempSync(join(tmpdir(), 'pipeline-quoted-bt-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'Makefile'), [
+    `IMAGE := ${image}`,
+    'bad:',
+    '\tout="`docker run --rm $(IMAGE) node --version`"',
+    '\tid="`docker create --name bad "$(IMAGE)" node --version`"',
+    'ok:',
+    '\tout="`docker run --rm --memory 1g --memory-swap 1g --pids-limit 256 "$(IMAGE)" node --version`"',
+    '\tlit=\'`docker run --rm $(IMAGE) node --version`\'',
+  ].join('\n'));
+  mkdirSync(join(root, 'scripts'), { recursive: true });
+  writeFileSync(join(root, 'scripts/quoted-backticks.sh'), [
+    '#!/usr/bin/env bash',
+    `out="\`docker run --rm ${image} node --version\`"`,
+    `id="\`docker create --name bad "${image}" node --version\`"`,
+    `esc="\\\`docker run --rm ${image} node --version\\\`"`,
+    `lit='\`docker run --rm ${image} node --version\`'`,
+    `ok="\`docker run --rm --memory 1g --memory-swap 1g --pids-limit 256 "${image}" node --version\`"`,
+  ].join('\n'));
+
+  const result = lint(root);
+  assert.equal(result.status, 1, result.stderr);
+  const lines = result.stderr.trim().split('\n').sort();
+  assert.deepEqual(lines, [
+    'Makefile:3: docker run must set --memory, --memory-swap, --pids-limit [container-limits]',
+    'Makefile:4: docker create must set --memory, --memory-swap, --pids-limit [container-limits]',
+    'scripts/quoted-backticks.sh:2: docker run must set --memory, --memory-swap, --pids-limit [container-limits]',
+    'scripts/quoted-backticks.sh:3: docker create must set --memory, --memory-swap, --pids-limit [container-limits]',
   ]);
 });
