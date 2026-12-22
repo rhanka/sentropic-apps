@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { Agent, request, type IncomingMessage } from 'node:http';
 import { test, type TestContext } from 'node:test';
 import { createPagesServer } from '../server/app.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
@@ -32,7 +33,7 @@ async function start(t: TestContext) {
   }));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { call: client(address.port), idp, port: address.port };
+  return { call: client(address.port), idp, port: address.port, server };
 }
 
 test('should publish a large body for a verified session and refuse large bodies without cutting the upload', { timeout: 20_000 }, async (t) => {
@@ -74,4 +75,54 @@ test('should publish a large body for a verified session and refuse large bodies
   });
   assert.equal((await oversized({})).status, 401);
   assert.equal((await oversized({ Cookie: owner })).status, 413);
+});
+
+// An anonymous publish of undeclared length: the server only learns its size by draining it.
+const chunkedPublish = (port: number) => request({
+  hostname: '127.0.0.1', port, path: '/upload/publish?title=Large', method: 'POST', agent: false,
+  headers: { Host: rawBase, 'Content-Type': 'text/html', ...sameOrigin(site) },
+});
+
+test('should stop draining a chunked body at the limit and still answer the refusal', { timeout: 20_000 }, async (t) => {
+  const { port } = await start(t);
+  const req = chunkedPublish(port);
+  t.after(() => req.destroy());
+  const answered = once(req, 'response') as Promise<[IncomingMessage]>;
+  const mebibyte = Buffer.alloc(1024 * 1024, 0x61);
+  for (let sent = 0; sent < 64; sent++) if (!req.write(mebibyte)) await once(req, 'drain');
+  // One byte over the limit, and the body never ends: only the cutoff can answer.
+  req.write('a');
+  const [res] = await answered;
+  assert.equal(res.statusCode, 401);
+  assert.equal(res.headers.connection, 'close');
+  assert.deepEqual(JSON.parse(Buffer.concat(await res.toArray()).toString()), { code: 'unauthorized' });
+});
+
+test('should serve the next request after a client aborts a refused upload', { timeout: 20_000 }, async (t) => {
+  const { call, port, server } = await start(t);
+  const received = once(server, 'request') as Promise<[IncomingMessage]>;
+  const req = chunkedPublish(port);
+  req.on('error', () => undefined);
+  req.write(Buffer.alloc(64 * 1024, 0x61));
+  const [incoming] = await received;
+  // Not once(): it would reject on the abort error this test provokes.
+  const closed = new Promise((resolve) => { incoming.on('close', resolve); });
+  req.destroy();
+  await closed;
+  assert.equal(incoming.complete, false);
+  assert.equal((await call('/healthz')).status, 200);
+});
+
+test('should keep the connection usable after a drained refusal', { timeout: 20_000 }, async (t) => {
+  const { call, idp, port } = await start(t);
+  const owner = await signIn(call, (url) => idp.authorize(url, { claims: { sub: 'owner', email: 'owner@example.test' } }));
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const chunks = Array<Buffer>(8).fill(Buffer.alloc(64 * 1024, 0x61));
+  const refused = await streamPublish(port, sameOrigin(site), chunks, { agent });
+  assert.equal(refused.status, 401);
+  assert.notEqual(refused.headers.connection, 'close');
+  const published = await streamPublish(port, { ...sameOrigin(site), Cookie: owner }, chunks, { agent });
+  assert.equal(published.status, 201, published.body);
+  assert.equal(published.reusedSocket, true);
 });
