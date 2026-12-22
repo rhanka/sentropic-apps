@@ -1,0 +1,130 @@
+import { createHash } from 'node:crypto';
+import { IncomingMessage } from 'node:http';
+import { Socket } from 'node:net';
+import { Readable } from 'node:stream';
+import { createS3BlobStore } from '@sentropic/artifacts/adapters/s3';
+import { createHmacGrantSigner } from '@sentropic/artifacts/content/grants';
+import { evaluateAccess, type AccessAction, type ArtifactAcl, type SharingPolicyContext } from '@sentropic/artifacts/server/access';
+import type { SiteActor } from '../../server/ports.ts';
+import { createRawRouter, errorFor } from '../../server/router.ts';
+import { createPagesReader } from '../../server/v1/reader.ts';
+import { principalOf } from '../../server/v1/sharing.ts';
+
+export const KiB = 1024;
+export const MiB = 1024 * KiB;
+export const artifactId = 'c0000000-0000-4000-8000-000000000001';
+export const releaseId = 'd0000000-0000-4000-8000-000000000001';
+export const site = 'https://pages.example.test';
+export const origin = `https://${artifactId}.pages.example.test`;
+export const viewer: SiteActor = { iss: 'https://idp.example.test', sub: 'viewer', email: 'viewer@example.test',
+  name: 'viewer', exp: 4_000_000_000, emailVerified: true, admin: false };
+const scope = 'pages-preprod';
+const secret = Buffer.alloc(32, 7);
+const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+export type StoredFile = { path: string; mimeType: string; bytes: Buffer;
+  /** What S3 really sends under the length and the digest of `bytes`. */
+  sent?: Buffer };
+
+/**
+ * An S3 client that counts: bytes taken from it, bytes taken in one event-loop
+ * turn, bodies still open. The package's own S3 adapter reads through it.
+ */
+export function countingS3(files: StoredFile[]) {
+  const objects = new Map(files.map((file) => [digest(file.bytes), file]));
+  const counts = { open: 0, opened: 0, taken: 0, maxTurn: 0, ranges: [] as (string | undefined)[] };
+  const hooks: { onOpen?: () => void; onTake?: () => void; fail?: Error; gate?: Promise<void>; stall?: boolean } = {};
+  let turn = 0;
+  const take = (bytes: number) => {
+    if (!turn) setImmediate(() => { turn = 0; });
+    turn += bytes;
+    counts.taken += bytes;
+    counts.maxTurn = Math.max(counts.maxTurn, turn);
+    hooks.onTake?.();
+  };
+  const client = { async send({ input }: { input: { Key: string; Range?: string } }) {
+    counts.ranges.push(input.Range);
+    if (hooks.gate) await hooks.gate;
+    if (hooks.fail) throw hooks.fail;
+    const file = objects.get(input.Key.slice(-64));
+    if (!file) throw Object.assign(new Error('missing'), { name: 'NoSuchKey' });
+    const size = file.bytes.length;
+    const [start, end] = input.Range ? input.Range.slice('bytes='.length).split('-').map(Number) : [0, size - 1];
+    const source = file.sent ?? file.bytes;
+    const slice = input.Range ? source.subarray(start, end + 1) : source;
+    let at = 0;
+    const body = new Readable({
+      highWaterMark: 64 * KiB,
+      read() {
+        if (hooks.stall) return;
+        const part = slice.subarray(at, at + 64 * KiB);
+        at += part.length;
+        if (!part.length) { this.push(null); return; }
+        take(part.length);
+        this.push(part);
+      },
+      destroy(error, done) { counts.open -= 1; done(error); },
+    });
+    counts.open += 1;
+    counts.opened += 1;
+    hooks.onOpen?.();
+    return {
+      Body: Object.assign(body, { transformToByteArray: async () => Buffer.concat(await body.toArray()) }),
+      ContentLength: end - start + 1,
+      ...(input.Range && { ContentRange: `bytes ${start}-${end}/${size}` }),
+      $metadata: { httpStatusCode: input.Range ? 206 : 200 },
+    };
+  } };
+  return { counts, hooks, blobs: createS3BlobStore({ client: client as never, bucket: 'pages' }) };
+}
+
+/** The real raw router and v1 reader over a counted S3, with fake rights a test can withdraw. */
+export function rawFixture(files: StoredFile[], commentsEnabled = true) {
+  const s3 = countingS3(files);
+  const principal = principalOf(viewer);
+  const consented = new Set([principal]);
+  let wholeReads = 0;
+  const manifest = JSON.stringify({ files: files.map(({ path, mimeType, bytes }) =>
+    ({ path, mimeType, digest: digest(bytes), size: bytes.length })) });
+  const release = { artifactId, releaseId, manifest, createdAt: '2026-12-01T00:00:00.000Z' };
+  const acl: ArtifactAcl = { ownerId: 'owner', storageScopeId: scope, isPublic: false, withdrawn: false,
+    accessMode: 'restricted', grants: [{ principalId: principal, grant: 'read' }] };
+  const pool = { async query(sql: string, params: unknown[]) {
+    const id = params?.[1];
+    if (!sql.includes('reader_consents') || typeof id !== 'string' || !consented.has(id)) return { rows: [], rowCount: 0 };
+    return { rows: [{ consent_id: 'consent-1', storage_scope_id: scope, reader_account_id: id, artifact_id: artifactId,
+      scope_id: 'pages.read', scope_version: '1', granted_at: new Date(0), granted_via: 'reader_screen',
+      revoked_at: null, revoked_by: null }], rowCount: 1 };
+  } };
+  const reader = createPagesReader({
+    pool, storageScopeId: scope, approved: async () => true, policyRevision: async () => 'test-policy', profileDigest: 'test-profile',
+    content: {
+      acls: { getArtifactAcl: async () => acl },
+      publication: {
+        getCurrent: async (id: string) => id === artifactId ? release : undefined,
+        getRelease: async (id: string) => id === releaseId ? release : undefined,
+      },
+      lifecycle: {
+        stateOf: async () => 'active', getReleaseState: async () => 'ready',
+        canRead: (_key: unknown, rights: ArtifactAcl, id: string, action: AccessAction,
+          approved: (principalId: string) => boolean, policy?: SharingPolicyContext) =>
+          evaluateAccess(rights, id, action, approved, policy),
+      },
+      blobs: { ...s3.blobs, getBlob: (key: string) => { wholeReads += 1; return s3.blobs.getBlob(key); } },
+    },
+  } as never, site, secret);
+  const router = createRawRouter(site, { artifactReader: reader, commentsEnabled });
+  const cookie = `__Host-artifacts_grant=${createHmacGrantSigner({ secret }).issue({ subjectId: principal, artifactId, releaseId })}`;
+  const route = (req: IncomingMessage, path: string) =>
+    router({ req, target: path, path, origin }, artifactId).catch(errorFor);
+  return {
+    ...s3, reader, route, cookie, wholeReads: () => wholeReads, withdraw: () => consented.delete(principal),
+    get(path: string, { method = 'GET', range }: { method?: string; range?: string } = {}) {
+      const req = new IncomingMessage(new Socket());
+      req.method = method;
+      req.headers = { cookie, ...(range && { range }) };
+      req.headersDistinct = { 'sec-fetch-dest': ['iframe'] };
+      return route(req, path);
+    },
+  };
+}
