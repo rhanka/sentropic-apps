@@ -193,7 +193,7 @@ the owner's answer of 21/12 covers them all, except the routes.
 | --- | --- | --- | --- |
 | Backup of today's production database, read back | stp-apps | A1, 1.2 | time, size, number of tables read back |
 | Database unit `remote-postgres`: sentropic, `packages/remote/deploy/k8s/db`, overlay of the tier | stp-apps | A1, 2.1 | `remote-postgres` 1/1 |
-| Logins: `copy/pages-roles.sql` on the new database, `copy/source-reader.sql` on the old one; the command is at the top of each file | stp-apps | A1, 2.2 | the last line of each file |
+| Logins: `copy/pages-roles.sql` on the new database, `copy/source-reader.sql` on the old one; the command is at the top of each file | stp-apps | A1, 2.2 | the last line of each file, and the warning explained in 0.2 if it appears |
 | Secrets of 0.2 | stp-apps | A1, 2.3 | names only |
 | Network rules for `pages` and `pages-data-copy`, service account `pages-data-copy` | k8s | K1, 1 | applied, both namespaces |
 | Certificates `pages-site-tls` and `pages-content-tls` | k8s | K1, 2 | both `Ready` |
@@ -226,9 +226,22 @@ kubectl -n "$OLD_NS" get secret pages-return-db -o go-template='{{range $name, $
 ```
 
 Expected: nine names; then `DATABASE_URL`, `PAGES_V0_IMPORT_COMPLETION_ID`, `PAGES_V0_IMPORT_DIGEST`; then
-`DATABASE_URL`, `PAGES_SESSION_DATABASE_URL` (both to database `pages_return`, role `$OLD_ROLE`).
-The copy Job refuses any other address than `remote-postgres.$NEW_NS.svc/remote`, `postgres.$OLD_NS.svc/$OLD_DB` and
-`postgres.$OLD_NS.svc/pages_return`, or an address with options: write exactly these in the Secrets.
+`DATABASE_URL`, `PAGES_SESSION_DATABASE_URL`.
+The copy Job refuses any other login or address than these, and an address with options. Write exactly them,
+as `postgresql://<login>:<password>@<address>`:
+
+| Secret | Key | Login | Address |
+| --- | --- | --- | --- |
+| `pages-copy-source` | `SOURCE_DATABASE_URL` | `pages_copy_reader` | `postgres.$OLD_NS.svc/$OLD_DB` |
+| `pages-db` | `DATABASE_URL` | `pages_migration` | `remote-postgres.$NEW_NS.svc/remote` |
+| `pages-copy-return` | `TARGET_DATABASE_URL` | `$OLD_ROLE` | `postgres.$OLD_NS.svc/pages_return` |
+| `pages-return-db`, read by the old Pages in W2 | both keys | `$OLD_ROLE` | `postgres.$OLD_NS.svc/pages_return` |
+
+`$OLD_ROLE` is `pages_rehearsal` in preprod and `pages_app` in production. Whoever creates a Secret checks its login and its
+address at that moment: no command here can show them later. The first two are proven by 0b or 1b, the last two only by line W.
+**A warning to keep.** `source-reader.sql` may print `source reader: pages_copy_reader also reads, through PUBLIC,`
+and table names. It is not a failure: every login already had that right, and the login still writes nothing. Copy the
+line in the report, or write `no warning`, and change no right on the live database.
 In both tiers the old Deployment holds the two `PAGES_V0_IMPORT_*` values as literals: copy the same values into
 `pages-db`. The check `import record` proves them in 0b and 1c. `pages-comments` holds the same key as in `$OLD_NS`.
 Otherwise: create what is missing. The two `-tls` Secrets come from k8s.
@@ -270,6 +283,24 @@ Otherwise: stop and correct `OLD_DB` or the check that says `no`. If the pod res
 back in the report, then in `BACKUP`. Example: `BACKUP='21/12 22:05, 12 MB, 58 tables read back'`.
 Otherwise: stop. Line 1a refuses to start without it.
 
+**0.6** To read before the first copy: what the copy Job prints. This holds for 0b, 1b and W1.
+Every healthy copy prints, between the sequences and `result: EQUAL`, a line that starts with `not compared: object comments`
+and gives the limits of what was seen. It is expected. A refusal starts with `pages-data-copy: FAILED:`. Then the source is unchanged and the target keeps nothing of the run, unless
+the log says `THE COPY MAY REMAIN`.
+
+| The log says | When | What to do |
+| --- | --- | --- |
+| a name that starts with `EXPECTED_` or ends with `_DATABASE_URL` | before any connection | correct the Secret of 0.2 that the message names, once, then run the same line again |
+| `the source cannot be read` or `the target cannot be read` | before the dump | the line above it names the cause: a wrong password (correct the Secret as above) or no answer (a network rule: call k8s) |
+| `the source holds objects that this copy cannot prove:` and a list | before the dump | the object is of a kind the proof does not describe, or, with `needs` or `names`, it uses something outside the five Pages schemas. Go back, and send the line to the conductor |
+| `the target is not empty` | before the dump | 0b and 1b: `drop_copy`, then run the line again. W1: `abandon_return`, then `reset_return` before another way back |
+| `difference: owner or rights on` and a list, then `the restore was rolled back` | after the dump, before anything is kept | another login has a right on the copy. Go back, and send the line to the conductor |
+| a line that starts with `note:`: a publication, a schema that is not copied, or other locales | even when the result is `EQUAL` | it differs from the expected output, so it stops the line. Go back, and send it to the conductor, who decides |
+| `THE COPY MAY REMAIN` | at the end | 0b and 1b: `drop_copy` until it says `copy removed: yes`. W1: `abandon_return`, then `reset_return` |
+
+"Go back" is the "Otherwise" of the line you are in. **Never delete the object, change a right or edit the script to make
+the copy pass**: correcting it is a pull request in sentropic, tested before the next attempt.
+
 ## Line 0b. Production only: test copy, Pages stays open (stp-apps)
 
 Outside busy hours: the copy reads every row of the database that serves the visitors. It cannot write there or block a
@@ -288,11 +319,12 @@ stop_pages; drop_copy
 kubectl -n "$NEW_NS" get cronjob remote-pgbackup -o jsonpath='{.status.lastScheduleTime}{"\n"}'
 ```
 
-Expected: `result: EQUAL`, `copy kept`, `RESULT: Complete`; the image digest and `readonly`, then
+Expected: a line `not compared: object comments` and what follows it, `result: EQUAL`, `copy kept`, `RESULT: Complete`, and no
+line `note:` (a publication, for instance: 0.6); the image digest and `readonly`, then
 `successfully rolled out`; every check `yes`; then the seven lines that end with 0 and **`copy removed: yes`**; then a backup
 time earlier than the first date (both in UTC), or nothing: no backup holds the test copy. If it is later, k8s deletes
 that one backup and says so. Write down the duration of the copy: 1b takes the same.
-Otherwise: `stop_pages; drop_copy` again, until it says `copy removed: yes`, then report. Users see no change.
+Otherwise: read the cause in 0.6; `stop_pages; drop_copy` again, until it says `copy removed: yes`, then report. Users see no change.
 **If the terminal was lost**, paste the settings in a new one, then `stop_pages; drop_copy`. It works at any moment and
 can be repeated. Use `forward`, not `prod/test`: `test` removes the copy before the pod can read it.
 
@@ -334,7 +366,7 @@ Otherwise: `open_old`, check `public_mode` says 401, then report. Nothing is los
 date; run_copy forward; date
 ```
 
-Expected: `result: EQUAL` with the number of tables, rows and sequences, `copy kept`, then `RESULT: Complete`. In production,
+Expected: a line `not compared: object comments` and what follows it; `result: EQUAL` with the number of tables, rows and sequences, `copy kept`, then `RESULT: Complete`. In production,
 58 tables or more: the backup of 21/12 had 58.
 If it takes much longer than in 0b or in the rehearsal, look from a second terminal before deciding:
 
@@ -344,6 +376,7 @@ kubectl -n "$NEW_NS" describe pod -l app.kubernetes.io/name=pages-data-copy | se
 ```
 
 A Secret or a service account that is missing shows there, and will not repair itself: go back.
+If the Job refused, 0.6 gives the cause. A Secret can be corrected here, once; for any other cause, go back.
 Otherwise (way back, nothing is lost): Ctrl-C if it still runs, `open_old`, then `drop_copy`: `copy removed: yes`.
 
 **1c. New pod, without any route** (stp-apps).
@@ -434,9 +467,9 @@ date; set_mode "$NEW_NS" pages readonly && watch_mode
 run_copy return
 ```
 
-Expected: `readonly`, `503`, then `result: EQUAL` and `RESULT: Complete`.
+Expected: `readonly`, `503`, a line `not compared: object comments` and what follows it, then `result: EQUAL` and `RESULT: Complete`.
 Otherwise: if the new pod does not start, run `kubectl -n "$NEW_NS" scale deployment/pages --replicas=0`, then the copy.
-If the copy lasts, look at its pod as in 1b. If the copy fails, `abandon_return`.
+If the copy lasts, look at its pod as in 1b. If the copy fails, read the cause in 0.6, then `abandon_return`.
 **Do not reopen the old Pages on its old database**: it stopped at 1a, and what was published since would disappear.
 Only the owner may decide that.
 
@@ -521,11 +554,10 @@ start_pages "remote-$TIER" on "$IMAGE_PAGES" && check_home "$NEW_NS" pages on re
 
 **In production, Remote stays closed**: `curl -sS -o /dev/null -w '%{http_code}\n' https://remote.sent-tech.ca/` says `404`.
 
-## Line 3: both functions in one pod
-
-Preprod only. Its manifests are not in this repository: they come with Remote's joint overlays, in sentropic.
-
 ## Line C: close, after the 12 hours of step 2
+
+**In preprod, line C runs before line 3**: it reads the Deployment `pages`, which line 3 removes.
+**In production, there is no line 3**: step 2 keeps the Deployment `pages`, and line C runs as written, 12 hours after step 2.
 
 First, the last proof that the new Pages is the one in use:
 
@@ -578,6 +610,16 @@ Expected: each object `deleted`, `DROP DATABASE`, `source reader: removed`; then
 `copy Jobs 0`, `copy network rules 0`, three `not found`, and `401`.
 Otherwise: a "not found" is fine; anything else is reported, and nothing is at risk.
 **Keep the old database `$OLD_DB`** until the owner decides to delete it.
+
+## Line 3: both functions in one pod (stp-apps, preprod only)
+
+**Only when line C is finished in preprod**, and k8s has raised the quota. Never in production: it needs another decision of
+the owner. The commands, the expected results and the way back are in sentropic, at the merged commit of the joint image:
+`packages/remote/deploy/k8s/joint/README.md`. Start from this terminal, with its settings.
+
+After line 3 the pod `remote` holds both functions, so nothing above applies to preprod any more, and **every release
+or renewal of Remote there uses `joint-preprod`**: Remote alone would take Pages away. To repeat a line of this file in
+preprod, first go back to one function per pod with that README.
 
 ## What differs from today's pod
 
