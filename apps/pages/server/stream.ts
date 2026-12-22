@@ -14,46 +14,72 @@ export type Insertion = { offset: number; bytes: Uint8Array };
 const RIGHTS_CHECK_MS = 30_000;
 const IDLE_MS = 60_000;
 const SMALL_READ_MS = 10_000;
+// Each download holds one S3 connection. The reader client has 50: ten are left
+// for the reads that hold none for long, HEAD and icons.
+const MAX_DOWNLOADS = 40;
 
 /** The answer whose body `pipeBody` sends chunk by chunk. */
 export class StreamedResponse extends Response {}
 
-// A generator that never started skips its own cleanup, so every stage keeps
-// the `cancel` of the S3 body and never relies on `return()` alone.
+/** A download that cannot finish. The message is a fixed text, without address or user: it can be logged. */
+export class DownloadError extends Error {
+  /** True when S3 failed, false when the file or the right to read it is at fault. */
+  readonly storage: boolean;
+  constructor(message: string, storage: boolean, cause?: unknown) {
+    super(message, { cause });
+    this.storage = storage;
+  }
+}
+const silent = () => new DownloadError('Pages download cut: S3 sent nothing for too long', true);
+
+// A generator that never started skips its own cleanup, so every stage cancels
+// the S3 body first and never relies on `return()` alone.
 const through = (source: Body, chunks: AsyncGenerator<Uint8Array>): Body =>
-  Object.assign(chunks, { cancel: async () => { await source.cancel?.(); } });
+  Object.assign(chunks, { cancel: async () => {
+    await source.cancel?.();
+    void chunks.return(undefined).catch(() => undefined);
+  } });
 
 /**
  * One chunk per event-loop turn. With a digest, the last chunk is held back
  * until the whole file matches: a complete answer is always a verified one.
+ * A range has no digest to match and keeps the length checks of the package.
  */
 export function pacedBody(opened: OpenedBlobBody, digest?: string): OpenedBlobBody {
   let cancelled = false;
   async function* chunks() {
-    const hash = createHash('sha256');
+    const hash = digest === undefined ? undefined : createHash('sha256');
     let held: Uint8Array | undefined;
-    for await (const chunk of opened.stream) {
-      if (!chunk.byteLength) continue;
-      if (digest) hash.update(chunk);
-      if (held) yield held;
-      held = chunk;
-      await nextTurn();
+    try {
+      for await (const chunk of opened.stream) {
+        if (!chunk.byteLength) continue;
+        await nextTurn();
+        hash?.update(chunk);
+        if (held) yield held;
+        held = undefined;
+        if (hash) held = chunk;
+        else yield chunk;
+      }
+    } catch (error) {
+      throw new DownloadError('Pages download cut: S3 did not send the whole file', true, error);
     }
-    if (cancelled) return;
-    if (digest && hash.digest('hex') !== digest) throw new Error('Published file does not match its digest');
+    if (cancelled || !hash) return;
+    if (hash.digest('hex') !== digest) {
+      throw new DownloadError('Pages download cut: a stored file does not match its digest', false);
+    }
     if (held) yield held;
   }
   return { byteLength: opened.byteLength, stream: chunks(),
     cancel: () => { cancelled = true; return opened.cancel(); } };
 }
 
-/** Checks the right to read again during a long download, before the next chunk leaves. */
+/** Checks the live right to read again during a long download, before the next chunk leaves. */
 export function permittedBody(source: Body, permitted: () => Promise<boolean>): Body {
   async function* chunks() {
     let checked = Date.now();
     for await (const chunk of source) {
       if (Date.now() - checked >= RIGHTS_CHECK_MS) {
-        if (!await permitted()) throw new Error('The right to read was withdrawn');
+        if (!await permitted()) throw new DownloadError('Pages download cut: the right to read was withdrawn', false);
         checked = Date.now();
       }
       yield chunk;
@@ -62,15 +88,31 @@ export function permittedBody(source: Body, permitted: () => Promise<boolean>): 
   return through(source, chunks());
 }
 
-/**
- * Adds the reader agent to a page. `known` is the insertion of an earlier
- * opening; without it the first 64 KiB are held once to `locate` it. `verified`
- * receives it only after the last chunk, so a damaged file teaches nothing.
- */
-export function insertedBody(source: Body, known: Insertion | undefined,
-  locate: (start: Buffer) => Insertion, verified: (insertion: Insertion) => void): Body {
+/** Counts the downloads of this process. Each call takes a slot and returns its release, or nothing when none is left. */
+export function createDownloadSlots(max = MAX_DOWNLOADS) {
+  let used = 0;
+  return () => {
+    if (used >= max) return;
+    used += 1;
+    let taken = true;
+    return () => { if (taken) { taken = false; used -= 1; } };
+  };
+}
+
+/** Calls `release` once the source has ended, failed or been cancelled. */
+export function releasingBody(source: Body, release: () => void): Body {
   async function* chunks() {
-    let insertion = known;
+    try { yield* source; } finally { release(); }
+  }
+  const body = through(source, chunks());
+  const cancel = body.cancel;
+  return Object.assign(body, { cancel: async () => { try { await cancel?.(); } finally { release(); } } });
+}
+
+/** Adds the reader agent to a page: the first 64 KiB are held once to `locate` its place. */
+export function insertedBody(source: Body, locate: (start: Buffer) => Insertion): Body {
+  async function* chunks() {
+    let insertion: Insertion | undefined;
     let waiting: Uint8Array[] = [];
     let waitingBytes = 0;
     let seen = 0;
@@ -96,7 +138,35 @@ export function insertedBody(source: Body, known: Insertion | undefined,
     insertion ??= locate(Buffer.concat(waiting));
     for (const part of waiting) yield* place(part, insertion);
     if (!inserted) yield insertion.bytes;
-    if (!known) verified(insertion);
+  }
+  return through(source, chunks());
+}
+
+/** Calls `cut` after `ms` without `progress`. Every exit calls `stop`. */
+function inactivityGuard(ms: number, cut: () => void) {
+  const timer = setTimeout(cut, ms);
+  return { progress: () => { timer.refresh(); }, stop: () => clearTimeout(timer) };
+}
+
+/** Obtains the first chunk before the answer has a status, so that a failure there still has one. */
+export async function primedBody(source: Body, idleMs = IDLE_MS): Promise<Body> {
+  const iterator = source[Symbol.asyncIterator]();
+  let cut!: () => void;
+  const stalled = new Promise<never>((_, reject) => { cut = () => reject(silent()); });
+  const guard = inactivityGuard(idleMs, cut);
+  let first: IteratorResult<Uint8Array>;
+  try {
+    first = await Promise.race([iterator.next(), stalled]);
+  } catch (error) {
+    await source.cancel?.();
+    throw error;
+  } finally {
+    guard.stop();
+  }
+  async function* chunks() {
+    if (first.done) return;
+    yield first.value;
+    yield* { [Symbol.asyncIterator]: () => iterator };
   }
   return through(source, chunks());
 }
@@ -131,7 +201,7 @@ export async function readBody(source: Body, limit: number, withinMs = SMALL_REA
       if (length > limit) throw new Error('Published file is too long to be held');
       chunks.push(chunk);
     }
-    if (stalled) throw new Error('Published file stalled');
+    if (stalled) throw silent();
     return Buffer.concat(chunks, length);
   } finally {
     clearTimeout(timer);
@@ -146,16 +216,32 @@ export async function readBody(source: Body, limit: number, withinMs = SMALL_REA
  */
 export async function pipeBody(res: ServerResponse, body: ReadableStream<Uint8Array>, idleMs = IDLE_MS) {
   const reader = body.getReader();
-  const leave = () => { void reader.cancel().catch(() => undefined); };
+  let reading = false;
+  let stalled = false;
+  const leave = () => {
+    guard.stop();
+    void reader.cancel().catch(() => undefined);
+  };
+  const guard = inactivityGuard(idleMs, () => {
+    stalled = reading;
+    leave();
+    res.destroy();
+  });
   if (res.destroyed) return leave();
+  // Also emitted once a complete answer has left: the guard covers its last bytes.
   res.once('close', leave);
-  // Without a listener for it, Node destroys a socket that reaches this timeout.
-  res.setTimeout(idleMs);
   for (;;) {
+    reading = true;
     const { done, value } = await reader.read();
+    reading = false;
+    if (stalled) throw silent();
     if (res.destroyed) return;
     if (done) break;
-    if (!res.write(value)) await writable(res);
+    guard.progress();
+    if (res.write(value)) continue;
+    await writable(res);
+    if (res.destroyed) return;
+    guard.progress();
   }
   res.end();
 }
