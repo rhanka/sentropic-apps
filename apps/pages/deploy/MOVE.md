@@ -12,15 +12,23 @@ Four rules hold from line 1a to line C:
 - Never `kubectl rollout undo`, and never reapply `overlays/preprod` or `overlays/prod`: the live
   pod may read Secrets that Git does not name (`db.md`). The lines below change one variable instead.
 
-## STOP: production is not approved
+## STOP: the production switch is not approved
 
-The merge of this file is approved. **The production switch is not.** With `TIER=prod`, no line below may run, not even
-line 0, until the conductor relays the owner's GO for that line. Then write the GO's date and hour in `OWNER_GO` below.
-Without it, the settings name a tier and namespaces that do not exist, so every command fails.
+| In production | Owner's answer | Setting that opens it |
+| --- | --- | --- |
+| Line 0 (checks) and line 0b (test copy, removed right after) | **approved on 21/12**: "Oui, tout préparer" | `PREP_GO` |
+| Line 1a and everything after it | **not approved**: asked on 22/12 at about 13:00 | `SWITCH_GO` and `BACKUP` |
+
+- Fill `SWITCH_GO` only when the conductor relays the owner's GO for the switch, with its date and hour.
+- Without `PREP_GO`, the settings name namespaces that do not exist, so every command fails. Without `SWITCH_GO`, the
+  freeze, a new Pages in mode `on` and the routes are refused.
+- **The preprod rehearsal is the test of this procedure.** Production needs its report first: step 1, line W and step 1
+  again; the duration of each line; the proof that the copy was removed; and which form W2 needed.
 
 ## Settings of the terminal
 
-Every operator pastes this block first, in one terminal kept open to the end.
+Every operator of stp-apps pastes this block first, in one terminal kept open to the end. If the terminal is lost, paste
+it again with the same values: every line can be resumed from there.
 
 ```bash
 set -o pipefail; umask 077
@@ -28,7 +36,9 @@ APPS=~/src/sentropic-apps            # checkout of sentropic-apps, at the merged
 SENTROPIC=~/src/sentropic            # checkout of sentropic, at the merge of the copy Job
 WORK=$(mktemp -d)
 TIER=preprod                         # or: prod
-OWNER_GO=''                          # prod only: date and hour of the owner's GO
+PREP_GO=''                           # prod, lines 0 and 0b: date and hour of the owner's answer
+SWITCH_GO=''                         # prod, from line 1a: date and hour of the owner's GO for the switch
+BACKUP=''                            # prod, from line 1a: time and size of the backup that was read back (0.5)
 # The program of step 1, set here only: 280d4632a, today's program with the upload fix #132.
 # If the owner refuses that fix, use the image of the old pods instead (a07337b9), and change nothing else:
 #   sha256:e360a79188ed62a4833d908b40a09dc2bcc28d1a0d245b43bd1dfcdc2e540e46
@@ -40,16 +50,21 @@ case $TIER in
   prod)    OLD_NS=sentropic         OLD=pages-static SITE=pages.sent-tech.ca         OLD_DB=pages           OLD_ROLE=pages_app
            OLD_OPEN=PAGES_ARTIFACTS=on;;   # the Deployment sets the mode itself: opening writes its value again
 esac
-if [ "$TIER" = prod ] && [ -z "$OWNER_GO" ]; then
-  TIER=no-owner-go OLD_NS=no-owner-go OLD=no-owner-go; echo 'STOP: production needs the GO of the owner'; fi
+if [ "$TIER" = prod ] && [ -z "$PREP_GO" ]; then
+  TIER=no-prep-go OLD_NS=no-prep-go OLD=no-prep-go; echo 'STOP: fill PREP_GO, then paste this block again'; fi
 NEW_NS=sentropic-apps-remote-$TIER
 copy=$SENTROPIC/packages/remote/deploy/k8s/copy/overlays/$TIER
 
+# The second gate: nothing switches production without the owner's GO and a backup that was read back.
+switch_go() { [ "$TIER" != prod ] || { [ -n "$SWITCH_GO" ] && [ -n "$BACKUP" ]; } ||
+  { echo 'STOP: no GO for the production switch (SWITCH_GO), or no backup read back (BACKUP)'; return 1; }; }
 # Which Pages answers the public address? "503 pages_read_only": a frozen one. "401 unauthorized": an open one.
 public_mode() { curl -sS -m 10 -X POST -d '' -H "Origin: https://$SITE" -H 'Sec-Fetch-Site: same-origin' \
   -w ' %{http_code}\n' "https://$SITE/upload/publish"; }
+watch_mode() { for _ in $(seq 6); do public_mode; sleep 5; done; }
 # Mode of a Pages Deployment: set_mode <namespace> <deployment> <on|readonly>
-set_mode() { kubectl -n "$1" set env "deployment/$2" "PAGES_ARTIFACTS=$3" &&
+set_mode() { [ "$1" != "$OLD_NS" ] || switch_go || return 1
+  kubectl -n "$1" set env "deployment/$2" "PAGES_ARTIFACTS=$3" &&
   kubectl -n "$1" rollout status "deployment/$2" --timeout=180s &&
   kubectl -n "$1" exec "deployment/$2" -c pages -- node -p process.env.PAGES_ARTIFACTS; }
 # Exact undo of the freeze of the old Pages: the Deployment is again as before 1a (checked in 0.4).
@@ -57,14 +72,16 @@ open_old() { kubectl -n "$OLD_NS" set env "deployment/$OLD" "$OLD_OPEN" &&
   kubectl -n "$OLD_NS" rollout status "deployment/$OLD" --timeout=180s &&
   kubectl -n "$OLD_NS" exec "deployment/$OLD" -c pages -- node -p process.env.PAGES_ARTIFACTS; }
 # Compares the settings of the new ConfigMap, public in Git, with what the old pod really uses.
-same_settings() { local new; new=$(kubectl kustomize "$APPS/apps/pages/deploy/k8s/overlays/remote-$TIER" |
-    sed -n 's/^  \([A-Z][A-Z0-9_]*\): /\1=/p' | tr -d '"' | sort) && [ -n "$new" ] &&
-  diff <(echo "$new") <(kubectl -n "$OLD_NS" exec "deployment/$OLD" -c pages -- node -p \
-    'process.argv.slice(1).map((name) => name + "=" + process.env[name]).join("\n")' $(cut -d= -f1 <<< "$new") | sort) &&
-  echo 'settings: same'; }
+same_settings() { kubectl kustomize "$APPS/apps/pages/deploy/k8s/overlays/remote-$TIER" |
+    sed -n 's/^  \([A-Z][A-Z0-9_]*\): /\1=/p' | tr -d '"' | sort > "$WORK/new-settings" && [ -s "$WORK/new-settings" ] &&
+  kubectl -n "$OLD_NS" exec "deployment/$OLD" -c pages -- node -p \
+    'process.argv.slice(1).map((name) => name + "=" + process.env[name]).join("\n")' \
+    $(cut -d= -f1 "$WORK/new-settings") | sort > "$WORK/old-settings" &&
+  diff "$WORK/new-settings" "$WORK/old-settings" && echo 'settings: same'; }
 # Checks from inside a Pages pod: check_home <namespace> <deployment> <mode> <database>
 check_home() { kubectl -n "$1" exec -i "deployment/$2" -c pages -- node --input-type=module - "$3" "$4" \
   < "$APPS/apps/pages/deploy/check-home.mjs"; }
+
 stop_pages() { kubectl -n "$NEW_NS" delete deployment pages --ignore-not-found --wait=true &&
   { kubectl -n "$NEW_NS" wait --for=delete pod -l app.kubernetes.io/name=pages --timeout=60s || true; } &&
   test -z "$(kubectl -n "$NEW_NS" get pod -l app.kubernetes.io/name=pages -o name)"; }
