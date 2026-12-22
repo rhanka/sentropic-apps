@@ -583,12 +583,26 @@ export async function publishApp(opts) {
       written.push(f.path);
     }
     const publicBase = (opts.publicBaseUrl ?? `https://${site.host}`).replace(/\/+$/, '');
+    // Entry points outside assets/ may still be served stale by the edge
+    // cache for a few seconds after the switch: retry those for up to
+    // 30s. Immutable assets are checked once.
+    const readBackDeadline = Date.now() + (opts.readBackTimeoutMs ?? 30000);
+    const retryDelay = opts.readBackRetryMs ?? 1000;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     for (const f of files) {
-      const body = await readPublic(fetchFn, `${publicBase}/${f.path.split('/').map(rfc3986).join('/')}`, site.host, opts.resolveIp);
-      if (sha256(body) !== f.sha256) {
-        receipt.results = written.map((p) => ({ path: p, readBack: p === f.path ? 'mismatch' : 'ok' }));
-        await s3.put(`${folder}/releases/${digest}/receipt.json`, Buffer.from(JSON.stringify(receipt)), { contentType: 'application/json', cacheControl: 'no-store' }).catch(() => {});
-        fail(`read-back mismatch for ${f.path}`);
+      const url = `${publicBase}/${f.path.split('/').map(rfc3986).join('/')}`;
+      const retryable = !f.path.startsWith('assets/');
+      let body = null;
+      for (;;) {
+        try { body = await readPublic(fetchFn, url, site.host, opts.resolveIp); }
+        catch (e) { if (!retryable || Date.now() >= readBackDeadline) throw e; await sleep(retryDelay); continue; }
+        if (sha256(body) === f.sha256) break;
+        if (!retryable || Date.now() >= readBackDeadline) {
+          receipt.results = written.map((p) => ({ path: p, readBack: p === f.path ? 'mismatch' : 'ok' }));
+          await s3.put(`${folder}/releases/${digest}/receipt.json`, Buffer.from(JSON.stringify(receipt)), { contentType: 'application/json', cacheControl: 'no-store' }).catch(() => {});
+          fail(`read-back mismatch for ${f.path}`);
+        }
+        await sleep(retryDelay);
       }
     }
     await assertStillLocked('at the final read-back');

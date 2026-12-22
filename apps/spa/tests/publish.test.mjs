@@ -278,6 +278,14 @@ test('way back: GitHub releases failing (403) falls back to the signed S3 copy',
   assert.equal(keyBody(fx, 'stp-games/live/index.html'), '<html>v1</html>');
 });
 
+test('read-back retries a stale non-assets answer, then succeeds (I2)', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  fx.state.staleIndexReads = 2;
+  const r = await publishApp(optsFor(fx, cosignBin, { digest, readBackTimeoutMs: 5000, readBackRetryMs: 10 }));
+  assert.equal(r.ok, true);
+  assert.equal(keyBody(fx, 'stp-games/live/index.html'), '<html>v1</html>');
+});
+
 test('read-back mismatch is an error', async (t) => {
   const { fx, cosignBin, digest } = await setup(t, goodFiles());
   fx.state.corruptPublic = true;
