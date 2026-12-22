@@ -187,6 +187,10 @@ test('tar content checks: outside, absolute, link, hidden, bomb, unknown type', 
   assert.throws(() => parseTarGzip(tar([{ name: '.hidden.txt', body: 'x' }, ...goodFiles()]), s), /hidden/);
   assert.throws(() => parseTarGzip(tar([{ name: 'big.js', body: Buffer.alloc(5000, 65) }, ...goodFiles()]), s), /size|limit|gunzip/);
   assert.throws(() => parseTarGzip(tar([{ name: 'x.exe', body: 'x' }, ...goodFiles()]), site()), /refused/);
+  // Same character rule as the nginx server (B3): a file the edge would refuse must not be publishable.
+  for (const bad of ['assets/bad name.js', 'assets/x?y.js', 'assets/x#y.js', 'assets/x%20y.js', 'assets/x\ty.js', 'assets/café.js']) {
+    assert.throws(() => parseTarGzip(tar([{ name: bad, body: 'x' }, ...goodFiles()]), site()), /bad segment/, bad);
+  }
   assert.throws(() => parseTarGzip(tar([{ name: 'sw.js', body: 'x' }]), site()), /index\.html/);
 });
 

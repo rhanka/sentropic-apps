@@ -270,6 +270,8 @@ function validateEntryPath(name, isDir) {
   if (name.includes('\\')) fail(`tar: backslash refused (${name})`);
   const clean = name.replace(/^\.\//, '').replace(/\/$/, '');
   if (!clean) fail('tar: empty path');
+  // Same characters as the nginx rule in spa.conf: every published file must be servable.
+  if (!/^[A-Za-z0-9._~@+\/-]+$/.test(clean)) fail(`tar: bad segment (${name})`);
   for (const seg of clean.split('/')) {
     if (seg === '' || seg === '..') fail(`tar: path outside the folder (${name})`);
     if (seg === '.') fail(`tar: dot segment refused (${name})`);

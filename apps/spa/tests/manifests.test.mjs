@@ -142,6 +142,8 @@ test('nginx rules carry the production contract', () => {
   }
   assert.doesNotMatch(all, /access_log (?!off)/);
   assert.match(spa, /if \(\$request_method !~ \^\(GET\|HEAD\)\$\)/);
+  assert.match(spa, /if \(\$uri !~ "\^\//);
+  assert.match(spa, /A-Za-z0-9\._~@\+\/-.*\\z/);
 
   // Fallback, real 404, cache headers, security headers, gzip.
   assert.match(main, /default\s+\/index\.html;/);

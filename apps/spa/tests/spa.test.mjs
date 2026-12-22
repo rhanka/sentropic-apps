@@ -174,6 +174,27 @@ test('a file replaced in S3 is seen within the cache delay', { timeout: 60000 },
   assert.fail(`replaced index.html not seen within cache delay; last body: ${seen}`);
 });
 
+test('crafted links cannot choose the S3 answer and never reach S3 (B3)', async () => {
+  const enc = await spa({ path: '/assets/x%2fmissing.js' });
+  assert.equal(enc.status, 404, 'encoded slash is normalized by nginx, then missing');
+  const before = (await fake({ path: '/__test__/last' })).body.toString();
+  const paths = [
+    '/assets/x%20HTTP/1.1%0d%0aHost:%20example.com%0d%0a%0d%0a',
+    '/assets/x%0a',
+    '/assets/x%3Facl',
+    '/assets/x%09',
+    '/assets/x%23y',
+    '/assets/x%5cy',
+    '/assets/x%0d%0a',
+  ];
+  for (const path of paths) {
+    const res = await spa({ path });
+    assert.equal(res.status, 404, path);
+  }
+  const after = (await fake({ path: '/__test__/last' })).body.toString();
+  assert.equal(after, before, 'no new request reached the fake S3');
+});
+
 test('when S3 stops, cached files stay served and uncached ones fail clean', { timeout: 60000 }, async () => {
   const cached = await spa({ path: '/assets/visitor-check.js' });
   assert.equal(cached.status, 200);
