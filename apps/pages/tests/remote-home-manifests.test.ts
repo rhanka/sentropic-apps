@@ -171,7 +171,7 @@ test('the new files hold no Secret and no credential', () => {
 
 test('the runbook stops production first, prints no secret and names existing files', () => {
   const runbook = readFileSync(new URL('MOVE.md', deploy), 'utf8');
-  const stop = runbook.indexOf('## STOP: the production switch is not approved');
+  const stop = runbook.indexOf('## STOP: the production switch is approved on conditions');
   assert.ok(stop > 0 && stop < runbook.indexOf('```bash'));
   const commands = [...runbook.matchAll(/```bash\n(.*?)```/gs)].map(([, block]) => block).join('\n');
   assert.doesNotMatch(commands, /rollout undo|get secret[^\n]*-o (?:yaml|json\b|jsonpath)|base64|describe secret|printenv/);

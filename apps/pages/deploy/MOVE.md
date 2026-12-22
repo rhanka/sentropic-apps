@@ -12,14 +12,21 @@ Four rules hold from line 1a to line C:
 - Never `kubectl rollout undo`, and never reapply `overlays/preprod` or `overlays/prod`: the live
   pod may read Secrets that Git does not name (`db.md`). The lines below change one variable instead.
 
-## STOP: the production switch is not approved
+## STOP: the production switch is approved on conditions
 
 | In production | Owner's answer | Setting that opens it |
 | --- | --- | --- |
 | Line 0 (checks) and line 0b (test copy, removed right after) | **approved on 21/12**: "Oui, tout préparer" | `PREP_GO` |
-| Line 1a and everything after it | **not approved**: asked on 22/12 at about 13:00 | `SWITCH_GO` and `BACKUP` |
+| Line 1a and after, for **step 1 only**, with its way back (line W) | **approved on 22/12 at 09:22, on conditions**: see below | `SWITCH_GO` and `BACKUP` |
+| Step 2 (line 2), and line C after it | **not approved** | none: `SWITCH_GO` does not stop them, so do not run them |
 
-- Fill `SWITCH_GO` only when the conductor relays the owner's GO for the switch, with its date and hour.
+The conditions of the answer of 22/12:
+
+1. The test copy of line 0b is `EQUAL`.
+2. The operators, or their stand-ins, hold until the end of the 12-hour way back.
+
+- Fill `SWITCH_GO` only with the value that the conductor gives, at about 17:30, after checking these conditions. Until then it
+  stays empty, and an empty `SWITCH_GO` refuses the switch.
 - Without `PREP_GO`, the settings name namespaces that do not exist, so every command fails. Without `SWITCH_GO`, the
   freeze, a new Pages in mode `on` and the routes are refused.
 - **The preprod rehearsal is the test of this procedure.** Production needs its report first: step 1, line W and step 1
@@ -29,11 +36,12 @@ Four rules hold from line 1a to line C:
 
 Every operator of stp-apps pastes this block first, in one terminal kept open to the end. If the terminal is lost, paste
 it again with the same values: every line can be resumed from there.
+First set `APPS` and `SENTROPIC` to the paths given by the conductor: the default folders are on other branches.
 
 ```bash
 set -o pipefail; umask 077
-APPS=~/src/sentropic-apps            # checkout of sentropic-apps, at the merged commit
-SENTROPIC=~/src/sentropic            # checkout of sentropic, at the merge of the copy Job
+APPS=~/src/sentropic-apps            # set the path given by the conductor: checkout at the commit given by the conductor
+SENTROPIC=~/src/sentropic            # the same, for sentropic: checkout at the commit given by the conductor
 WORK=$(mktemp -d)
 TIER=preprod                         # or: prod
 PREP_GO=''                           # prod, lines 0 and 0b: date and hour of the owner's answer
@@ -209,6 +217,7 @@ sessions are expected to last until the end of the 12-hour way back, or a stand-
 A stand-in is ready when it has, before 1a: the checkouts of the settings block at the same commits, the same cluster context,
 the same values in its own terminal, and line 0.4 passed. It runs nothing else until the conductor gives it the line. Only
 one session acts at a time: the conductor first checks that the stopped session has no command running.
+A stand-in without a loop, which does not read its messages by itself, must answer a live message less than 5 minutes before 1a.
 
 stp-apps sends the conductor one message at the start and one at the end of each line, with the time. The stand-in trusts what it
 reads, not the messages: `public_mode`, the routes of `$NEW_NS`, and the mode and image of both Pages.
@@ -422,10 +431,11 @@ signouts_to_new
 
 Expected: only `UPDATE 0` or `UPDATE 1` lines, or nothing. Otherwise: run it again once, then go back as 1c.
 
-Then **k8s**, at the signal of stp-apps. This block needs nothing from the settings above:
+Then **k8s**, at the signal of stp-apps. This block needs nothing from the settings above. Set `APPS` to the path given by the
+conductor: the default folder is on another branch.
 
 ```bash
-APPS=~/src/sentropic-apps            # checkout of sentropic-apps, at the merged commit
+APPS=~/src/sentropic-apps            # set the path given by the conductor: checkout at the commit given by the conductor
 TIER=preprod                         # or: prod
 SWITCH_GO=''                         # prod only: date and hour of the owner's GO, given by the conductor
 if [ "$TIER" = prod ] && [ -z "$SWITCH_GO" ]; then echo 'STOP: no GO for the production switch'
