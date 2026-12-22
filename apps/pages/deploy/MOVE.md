@@ -77,6 +77,17 @@ old_sql() { kubectl -n "$OLD_NS" exec -i postgres-0 -- psql -X -tA -U app -d "$1
 drop_copy() { local used; used=$(kubectl -n "$NEW_NS" get deployment/pages ingressroute/pages-site --ignore-not-found -o name) || return 1
   [ -z "$used" ] || { echo "STOP: still in place: $used"; return 1; }
   echo 'DROP SCHEMA artifacts, artifact_host, pages_app, cluster_mesh, cluster_mesh_outbox CASCADE' | new_sql; }
+# Counts what a copy leaves in the new namespace. An unanswered question prints UNKNOWN, never 0.
+left_sql="SELECT 'schemas ' || count(*) FROM pg_namespace WHERE nspname IN ('artifacts', 'artifact_host', 'pages_app', 'cluster_mesh', 'cluster_mesh_outbox')
+  UNION ALL SELECT 'objects owned by pages_migration ' || count(*) FROM pg_shdepend
+  WHERE refclassid = 'pg_authid'::regclass AND refobjid = to_regrole('pages_migration') AND deptype = 'o' AND classid <> 'pg_default_acl'::regclass"
+count_left() { local names; names=$(kubectl -n "$NEW_NS" get "${@:2}" --ignore-not-found -o name) || { echo "$1 UNKNOWN"; return 1; }
+  echo "$1 $(grep -c . <<< "$names")"; }
+nothing_left() { echo "$left_sql" | new_sql || echo 'database UNKNOWN'
+  count_left 'Pages Deployments' deployment/pages
+  count_left 'copy Jobs' job/pages-data-copy
+  count_left 'Pages and copy pods' pod -l 'app.kubernetes.io/name in (pages, pages-data-copy)'
+  count_left 'volumes other than the database' pvc --field-selector metadata.name!=data-remote-postgres-0; }
 # Prints the statements that repeat, on the other side, the sign-outs already made on this one.
 signed_out="SELECT format('UPDATE pages_app.reader_sessions SET revoked_at = %L WHERE storage_scope_id = %L AND session_id = %L AND revoked_at IS NULL;',
   revoked_at, storage_scope_id, session_id) FROM pages_app.reader_sessions WHERE revoked_at IS NOT NULL AND expires_at > now()"
@@ -138,12 +149,30 @@ Otherwise: stop and correct `OLD_DB` or the check that says `no`. Users see no c
 date; run_copy forward; date
 [[ $state == *Complete* ]] && start_pages "remote-$TIER" readonly "$IMAGE_PAGES" && check_home "$NEW_NS" pages readonly remote
 stop_pages && drop_copy
+kubectl -n "$NEW_NS" delete job pages-data-copy --ignore-not-found --wait=true
+nothing_left
+kubectl -n "$NEW_NS" get cronjob remote-pgbackup -o jsonpath='{.status.lastScheduleTime}{"\n"}'
 ```
 
 Expected: `result: EQUAL`, `copy kept`, `RESULT: Complete`; the image digest and `readonly`, then
-`successfully rolled out`; every check `yes`; `DROP SCHEMA`. Write down both times: they give the length of 1b.
-Otherwise: run the last command alone, then report to the conductor. Step 1 does not start. Users see no change.
+`successfully rolled out`; every check `yes`; `DROP SCHEMA`; then **six lines that all end with 0**; then a backup time earlier than the first `date`
+(or nothing), so no backup holds the test copy. Write down both times: they give the length of 1b.
+Otherwise: run the last four commands again, alone, then report to the conductor. Step 1 does not start. Users see no change.
 Use `forward`, not `prod/test`: `test` removes the copy before the pod can read it.
+
+This was real data. **The test copy is removed only when the six lines say 0**; keep that output as the receipt.
+
+| Object | After the test copy | Proof |
+| --- | --- | --- |
+| Five schemas, with every table, sequence and function | removed by `drop_copy` | `schemas 0`, `objects owned by pages_migration 0` |
+| Pages Deployment and its pod (no volume) | removed by `stop_pages` | `Pages Deployments 0`, `Pages and copy pods 0` |
+| Copy Job, its pod, and the temporary volume that held the dump | removed with the Job | `copy Jobs 0`, `Pages and copy pods 0` |
+| Persistent volumes | none was created | `volumes other than the database 0` |
+| Roles `pages_migration`, `pages_runtime`; on the old server `pages_copy_reader` | stay for step 1; they hold no data | the first owns nothing; line C removes the last |
+| Secrets, network rules, ConfigMaps, Service `pages` | stay for step 1; settings only, no page and no user | line C removes the temporary Secrets |
+| Report in `$WORK` | stays; names, counts and fingerprints only | |
+
+Not provable from here: the server's own write-ahead log may keep traces until PostgreSQL reuses its files, on the same volume.
 
 ## Step 1: Pages moves, with today's program
 
@@ -324,9 +353,16 @@ kubectl -n "$OLD_NS" delete secret/pages-return-db
 # k8s
 kubectl -n "$OLD_NS" delete networkpolicy allow-pages-data-copy-to-postgres
 kubectl -n "$OLD_NS" delete "ingress/$OLD" ingressroute/pages-content middleware/pages-content-permissions
+# stp-apps, the proof
+echo "SELECT 'left ' || count(*) FROM (SELECT datname FROM pg_database WHERE datname = 'pages_return'
+  UNION ALL SELECT rolname FROM pg_roles WHERE rolname = 'pages_copy_reader') AS found" | old_sql postgres
+count_left 'temporary Secrets' secret/pages-copy-source secret/pages-copy-return; count_left 'copy Jobs' job/pages-data-copy
+kubectl -n "$OLD_NS" get "deployment/$OLD" secret/pages-return-db networkpolicy/allow-pages-data-copy-to-postgres
+public_mode
 ```
 
-Expected: each object `deleted`, `DROP DATABASE`, `source reader: removed`; then `public_mode` still says `401`.
+Expected: each object `deleted`, `DROP DATABASE`, `source reader: removed`; then `left 0`, `temporary Secrets 0`,
+`copy Jobs 0`, three `not found`, and `401`.
 Otherwise: a "not found" is fine; anything else is reported, and nothing is at risk.
 **Keep the old database `$OLD_DB`** until the owner decides to delete it.
 
