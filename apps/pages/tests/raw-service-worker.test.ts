@@ -23,7 +23,8 @@ function v1Router() {
     grantAge: 55, redeem: async () => undefined,
     raw: async (_id: string, input: { path: string }) => {
       calls.push(input.path);
-      return { status: 200, stream: streamOf(Buffer.from('self.onfetch = () => {};')), headers: { 'Content-Type': 'text/javascript' } };
+      return { status: 200, permitted: async () => true, stream: streamOf(Buffer.from('self.onfetch = () => {};')),
+        headers: { 'Content-Type': 'text/javascript' } };
     },
   } as never });
   return { route, calls, logs };
