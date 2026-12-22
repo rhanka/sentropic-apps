@@ -174,6 +174,8 @@ test('the runbook stops production first, prints no secret and names existing fi
   const commands = [...runbook.matchAll(/```bash\n(.*?)```/gs)].map(([, block]) => block).join('\n');
   assert.doesNotMatch(commands, /rollout undo|get secret[^\n]*-o (?:yaml|json\b|jsonpath)|base64|describe secret|printenv/);
   assert.doesNotMatch(commands, /overlays\/(?:preprod|prod)\b/);
+  // One setting chooses the program of step 1.
+  assert.equal(commands.match(/\bIMAGE_PAGES=/g)?.length, 1);
   for (const [, path] of commands.matchAll(/\$APPS\/apps\/pages\/deploy\/([\w./$-]+)/g)) {
     for (const { tier } of homes) assert.ok(existsSync(new URL(path.replace('$TIER', tier), deploy)), path);
   }

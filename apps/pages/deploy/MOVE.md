@@ -29,7 +29,9 @@ SENTROPIC=~/src/sentropic            # checkout of sentropic, at the merge of th
 WORK=$(mktemp -d)
 TIER=preprod                         # or: prod
 OWNER_GO=''                          # prod only: date and hour of the owner's GO
-# Today's program with the upload fix #132. On 21/12 both old pods ran sha256:e360a791...: they keep it.
+# The program of step 1, set here only: 280d4632a, today's program with the upload fix #132.
+# If the owner refuses that fix, use the image of the old pods instead (a07337b9), and change nothing else:
+#   sha256:e360a79188ed62a4833d908b40a09dc2bcc28d1a0d245b43bd1dfcdc2e540e46
 IMAGE_PAGES=sha256:845cb586b10e9eca55031ad3c7cee00f88756a756bb44b576e5c614c9f8e2f7a
 IMAGE_JOINT=                         # line 2 only: the digest returned by the image build
 case $TIER in
@@ -398,5 +400,5 @@ The list compares the manifests in Git. Line 0.4 compares the pods that really r
 - Old-format Secrets `pages-s3-writer` and `pages-s3-reader` left out: mode `on` never reads them.
 - Secret `pages-comments` is named and required: the live pods use it, Git did not say so, and without its key the program turns comments off without an error.
 - Production only: the Deployment is named and labelled `pages`, not `pages-static`, because the network rules of the new namespace admit `pages`.
-- Image: the one with the upload fix #132. A way back returns to the older image of the old pod, without that fix.
+- Image: `IMAGE_PAGES`. With the upload fix #132, only `server/app.ts` and `server/router.ts` differ from the old pod: no migration, no setting. A way back returns to the program without that fix.
 - Line 2 only: image, `JOINT_FUNCTIONS=pages`, port 8081, health on 9091, 500m and 700Mi.
