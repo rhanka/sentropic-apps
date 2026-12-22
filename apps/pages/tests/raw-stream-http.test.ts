@@ -15,12 +15,12 @@ import { html, KiB, manyFiles, MiB, rawFixture, sha256, tagged, type StoredFile 
 type Fixture = ReturnType<typeof rawFixture>;
 
 /** The reader behind a real HTTP server and the server's own `send`. */
-async function listen(t: TestContext, f: Fixture, idleMs?: number) {
+async function listen(t: TestContext, f: Fixture, { idleMs, sourceMs }: { idleMs?: number; sourceMs?: number } = {}) {
   const lines: string[] = [];
   let left = 0;
   const server = createServer((req, res) => {
     res.once('close', () => { if (!res.writableFinished) left += 1; });
-    f.route(req, req.url!).then((response) => send(req, res, response, idleMs))
+    f.route(req, req.url!).then((response) => Reflect.apply(send, undefined, [req, res, response, idleMs, sourceMs]))
       .catch((error) => { lines.push(failureLine(error, 'Pages response failed')); res.destroy(); });
   });
   t.after(() => { server.close(); server.closeAllConnections(); });
@@ -140,7 +140,7 @@ test('a damaged file cuts the connection and leaves one line, without address or
 
 test('the inactivity guard cuts a reader who takes nothing, closes S3 and logs nothing', async (t) => {
   const f = rawFixture([html(32 * MiB)]);
-  const server = await listen(t, f, 300);
+  const server = await listen(t, f, { idleMs: 300 });
   const res = await server.open();
   await until(() => server.left() === 1 && f.counts.open === 0, 'S3 stays open for a reader who takes nothing');
   assert.deepEqual(server.lines, []);
@@ -150,9 +150,9 @@ test('the inactivity guard cuts a reader who takes nothing, closes S3 and logs n
 test('with the production S3 connections, a slow reader gets the whole page', async (t) => {
   const page = html(32 * MiB);
   const s3 = await httpS3(t, [page], 300);
-  const server = await listen(t, rawFixture([page], { blobs: s3.blobs }), 1500);
+  const server = await listen(t, rawFixture([page], { blobs: s3.blobs }), { idleMs: 1500, sourceMs: 300 });
   const res = await server.open();
-  // Three times the requestTimeout of the client without reading S3.
+  // Three times the requestTimeout of the client, and the limit of a silent S3, without reading S3.
   await wait(900);
   assert.equal(s3.counts.open, 1);
   const hash = createHash('sha256');
@@ -170,11 +170,12 @@ test('with the production S3 connections, a slow reader gets the whole page', as
 test('with the production S3 connections, a silent S3 is cut and its connection freed', async (t) => {
   const page = html(8 * MiB);
   const s3 = await httpS3(t, [page], 300);
-  const server = await listen(t, rawFixture([page], { blobs: s3.blobs }), 300);
+  const server = await listen(t, rawFixture([page], { blobs: s3.blobs }), { sourceMs: 300 });
   s3.hooks.stopAt = MiB;
   const res = await server.open();
   const closed = new Promise((resolve) => { res.once('close', resolve); });
   res.resume();
+  await until(() => server.left() === 1, 'a silent S3 is not cut');
   await closed;
   assert.equal(res.complete, false);
   await until(() => s3.counts.open === 0, 'the connection of a silent S3 stays open');
@@ -188,7 +189,7 @@ test('with the production S3 connections, a page of 120 files opened twice at on
   const s3 = await httpS3(t, files, 5000);
   let answer!: () => void;
   s3.hooks.gate = new Promise((resolve) => { answer = resolve; });
-  const server = await listen(t, rawFixture(files, { blobs: s3.blobs, commentsEnabled: false }));
+  const server = await listen(t, rawFixture(files, { blobs: s3.blobs, commentsEnabled: false, downloads: { perAccount: 40 } }));
   const answers = [...files, ...files].map(async ({ path, bytes }) => {
     const res = await server.open(`/${path}`);
     return res.statusCode === 200 && bytes.equals(Buffer.concat(await res.toArray()));
@@ -218,5 +219,52 @@ test('over HTTP, a client who leaves the queue frees it', async (t) => {
   const [served] = await next;
   assert.deepEqual([served.statusCode, f.counts.opened], [200, 2]);
   served.on('error', () => undefined).destroy();
+  await until(() => f.counts.open === 0, 'S3 stays open');
+});
+
+test('a client who leaves while the first chunk of S3 is awaited closes S3 at once', async (t) => {
+  for (const size of [MiB, 64 * KiB]) {
+    const f = rawFixture([html(size)]);
+    f.hooks.stall = true;
+    const server = await listen(t, f);
+    const req = server.call();
+    await until(() => f.counts.open === 1, 'S3 was not opened');
+    req.destroy();
+    await until(() => server.left() === 1 && f.counts.open === 0, `${size}: S3 stays open for a client who left`);
+    assert.deepEqual(server.lines, []);
+  }
+});
+
+test('a database failure during a download cuts it, frees S3 and leaves the server up', async (t) => {
+  const page = html(32 * MiB);
+  const f = rawFixture([page]);
+  const server = await listen(t, f);
+  const res = await server.open();
+  const closed = new Promise((resolve) => { res.once('close', resolve); });
+  await wait(100);
+  f.hooks.failQuery = Object.assign(new Error('terminating connection'), { code: '57P01' });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 31_000 });
+  res.resume();
+  await closed;
+  t.mock.timers.reset();
+  assert.equal(res.complete, false);
+  assert.equal(f.hooks.failQuery, undefined, 'the rights were not checked');
+  await until(() => f.counts.open === 0, 'S3 stays open after a database failure');
+  assert.deepEqual(server.lines, ['Pages response failed']);
+  const next = await server.open();
+  assert.equal(next.statusCode, 200);
+  next.destroy();
+});
+
+test('30 pictures of 1 MiB for one account are served although nobody reads them', async (t) => {
+  // More than the 10 places of an account: a file leaves S3 as soon as the system has buffered it.
+  const files = Array.from({ length: 30 }, (_, i): StoredFile =>
+    ({ path: `${i}.png`, mimeType: 'image/png', bytes: Buffer.alloc(MiB, `picture ${i} `) }));
+  const f = rawFixture(files);
+  const server = await listen(t, f);
+  const answers = await Promise.all(files.map(({ path }) => server.open(`/${path}`)));
+  t.diagnostic(`${answers.filter(({ statusCode }) => statusCode !== 200).length} of 30 pictures refused, ${f.counts.peak} S3 bodies open at most`);
+  assert.ok(answers.every(({ statusCode }) => statusCode === 200));
+  answers.forEach((res) => res.destroy());
   await until(() => f.counts.open === 0, 'S3 stays open');
 });
