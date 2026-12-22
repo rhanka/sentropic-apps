@@ -6,7 +6,7 @@ import {
 import { createPostgresManagementUnit } from '@sentropic/artifacts/adapters/postgres-management';
 import { createPostgresReaderConsentStore } from '@sentropic/artifacts/adapters/postgres-reader-consent';
 import { CONTENT_GRANT_TTL_SECONDS, createHmacGrantSigner, createTicketService } from '@sentropic/artifacts/content/grants';
-import { createContentHandler, type ContentHandlerDeps } from '@sentropic/artifacts/content/handler';
+import { createContentHandler, type ContentHandlerDeps, type ContentRequest } from '@sentropic/artifacts/content/handler';
 import { accessModeOf, evaluateAccess } from '@sentropic/artifacts/server/access';
 import { createReaderConsentService } from '@sentropic/artifacts/server/consent-grant';
 import { decideGateB, type ReaderConsentRecord } from '@sentropic/artifacts/server/consent';
@@ -15,7 +15,9 @@ import type { ReaderActivation, ReaderGate } from '../../core/src/ports/pages.ts
 import type { SiteActor, SiteSession } from '../ports.ts';
 import { noncePattern } from '../reader-grant.ts';
 import { pageIdPattern } from '../../shell/svelte/host.ts';
-import { createIconCache, publishedIcon } from '../favicon.ts';
+import { createIconCache, maxIconBytes, publishedIcon } from '../favicon.ts';
+import { RequestError } from '../router.ts';
+import { pacedBody, permittedBody, readBody } from '../stream.ts';
 import { GRANT_COOKIE_NAME } from '@sentropic/artifacts/content/headers';
 import { approvedImportQuery, type ImportApproval } from './cutover.ts';
 import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing.ts';
@@ -29,6 +31,13 @@ export const readerScopeVersion = '1';
 
 /** Machine-readable outcome of a consent grant, mapped to status+code by the router. */
 export type ReaderGrantResult = 'granted' | 'page_not_found' | 'release_not_visible' | 'release_mismatch';
+
+/** The object does not exist for this reader: 404, where a storage failure is 503. */
+export class MissingBlobError extends Error {}
+
+// The package's S3 adapter tells a missing object from a failure by this message alone.
+const isMissing = (error: unknown) => error instanceof MissingBlobError ||
+  (error instanceof Error && / is missing for a compatibility read$/.test(error.message));
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -48,7 +57,7 @@ export function pageDisplayTitle(title: string, importedTitle?: string | null) {
 
 export type PagesReaderOptions = PagesSharingOptions & {
   content: Pick<ContentHandlerDeps, 'acls' | 'publication' | 'lifecycle'> & {
-    blobs: Pick<ContentHandlerDeps['blobs'], 'getBlob' | 'getBlobRange'>;
+    blobs: Required<Pick<ContentHandlerDeps['blobs'], 'openBlobBody'>>;
   };
   profileDigest: string;
 };
@@ -171,14 +180,36 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
     if (consumed) return grants.issue({ subjectId, artifactId, releaseId });
   }
 
-  const denyBlobWrite = async () => { throw new Error('The Pages reader has read-only blob access'); };
-  const raw = createContentHandler({ ...content, baseDomain, grants, tickets, isApprovedAccount: approved, blobs: {
-    getBlob: content.blobs.getBlob.bind(content.blobs),
-    getBlobRange: content.blobs.getBlobRange?.bind(content.blobs),
-    putBlob: denyBlobWrite,
-    deleteBlob: denyBlobWrite,
-    listKeys: denyBlobWrite,
-  } });
+  const denied = async () => { throw new Error('The Pages reader only streams published files'); };
+
+  /**
+   * One request through the package's content handler, which checks the grant and the live rights,
+   * finds the file and opens S3 without reading it. The handler answers 404 to every S3 failure, so
+   * the failure is kept aside: the caller answers 503 after its own last access check.
+   */
+  async function open(request: ContentRequest) {
+    let failure: unknown;
+    let blobKey: string | undefined;
+    const handler = createContentHandler({ ...content, baseDomain, grants, tickets, isApprovedAccount: approved,
+      // Pages publishes no pinned release: every read is the package's bounded streamed read. A pinned
+      // release would answer 404 without a request to S3.
+      versions: { openVersionStream() { throw new Error('Pages has no pinned release'); } },
+      references: { read: async () => undefined, readCutover: async () => ({ cutoverAt: '9999-12-31T23:59:59.999Z' }) },
+      allowLegacyReads: true,
+      blobs: { getBlob: denied, putBlob: denied, deleteBlob: denied, listKeys: denied,
+        async openBlobBody(key, range) {
+          try {
+            const opened = await content.blobs.openBlobBody(key, range);
+            blobKey = key;
+            // A range cannot be checked against the digest of the whole file, only its length can.
+            return pacedBody(opened, range ? undefined : key.slice(key.lastIndexOf('/') + 1));
+          } catch (error) {
+            if (!isMissing(error)) failure = error;
+            throw error;
+          }
+        } } });
+    return { ...await handler.handle(request), blobKey, failed: failure !== undefined };
+  }
   const iconCache = createIconCache();
 
   return {
@@ -265,16 +296,17 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       // serve a caller who lost access. Immutable releases key the cache.
       const icon = await iconCache.resolve(`${page.artifactId}\0${page.releaseId}`, async () => {
         const cookie = `${GRANT_COOKIE_NAME}=${grants.issue({ subjectId, artifactId: page.artifactId, releaseId: page.releaseId })}`;
-        // A range request goes through the same handler, grant, live ACL and
-        // manifest checks as a whole-file read. The slice itself carries no
-        // whole-file digest check (impossible without reading the file); the
-        // handler rejects slices whose length disagrees with the manifest.
+        // The same handler, grant, live ACL and manifest checks as a page. The
+        // first bytes of index.html carry no digest check (impossible without
+        // reading the file); an icon file is read whole and verified.
         const viaRaw = async (path: string, range?: string) => {
-          const result = await raw.handle({ method: 'GET', host: new URL(page.targetOrigin).host,
+          const result = await open({ method: 'GET', host: new URL(page.targetOrigin).host,
             path: '/' + path.split('/').map(encodeURIComponent).join('/'), cookie,
             ...(range === undefined ? {} : { range }) });
-          return (result.status === 200 || result.status === 206) && result.bytes
-            ? { bytes: result.bytes, contentType: result.headers['content-type'] } : null;
+          if (!result.stream) return null;
+          // Too long, damaged or stalled: the default icon is shown, and nothing is cached.
+          const bytes = await readBody(result.stream, maxIconBytes).catch(() => null);
+          return bytes && { bytes, contentType: result.headers['content-type'] };
         };
         return publishedIcon({
           getFile: (_id, _releaseId, path) => viaRaw(path),
@@ -284,7 +316,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       });
       if ((await evaluateGate(page.artifactId, subjectId)).allowed) return icon;
     },
-    async raw(selector: string, request: Parameters<typeof raw.handle>[0], token: string) {
+    async raw(selector: string, request: ContentRequest, token: string) {
       let claims;
       try { claims = grants.verify(token); } catch { return; }
       const permitted = async () => {
@@ -293,8 +325,20 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
           (await evaluateGate(page.artifactId, claims.subjectId)).allowed;
       };
       if (!await permitted()) return;
-      const result = await raw.handle(request);
-      if (await permitted()) return result;
+      const result = await open(request);
+      let allowed = false;
+      try {
+        allowed = await permitted();
+      } finally {
+        if (!allowed) await result.stream?.cancel?.();
+      }
+      if (!allowed) return;
+      if (result.failed) throw new RequestError(503, 'storage_unavailable');
+      // A download under way outlives a new release, as before, but not the right to read this one.
+      const { artifactId, releaseId = '', subjectId } = claims;
+      const entitled = async () => await content.lifecycle.getReleaseState(releaseId) === 'ready' &&
+        !!await readable(artifactId, subjectId) && (await evaluateGate(artifactId, subjectId)).allowed;
+      return { ...result, stream: result.stream && permittedBody(result.stream, entitled) };
     },
   };
 }

@@ -18,6 +18,7 @@ import { createPagesMcpAuth } from './v1/mcp-auth.ts';
 import { createPagesModeration } from './v1/moderation.ts';
 import { createPagesReader, revokeReaderSession } from './v1/reader.ts';
 import { createPagesSharing } from './v1/sharing.ts';
+import { pipeBody, StreamedResponse } from './stream.ts';
 
 type AppOptions = {
   env?: Record<string, string | undefined>;
@@ -50,15 +51,23 @@ function limit(name: string, value: string | undefined, fallback: number) {
   return number;
 }
 
-async function send(req: IncomingMessage, res: ServerResponse, response: Response) {
-  const bytes = response.body ? Buffer.from(await response.arrayBuffer()) : undefined;
-  for (const [name, value] of response.headers) {
-    if (name !== 'set-cookie') res.setHeader(name, value);
+export async function send(req: IncomingMessage, res: ServerResponse, response: Response, idleMs?: number) {
+  const streamed = response instanceof StreamedResponse ? response.body : null;
+  const bytes = response.body && !streamed ? Buffer.from(await response.arrayBuffer()) : undefined;
+  try {
+    for (const [name, value] of response.headers) {
+      if (name !== 'set-cookie') res.setHeader(name, value);
+    }
+    const cookies = response.headers.getSetCookie();
+    if (cookies.length) res.setHeader('Set-Cookie', cookies);
+    if (!req.complete || response.status === 413) res.setHeader('Connection', 'close');
+    res.writeHead(response.status);
+  } catch (error) {
+    await streamed?.cancel();
+    throw error;
   }
-  const cookies = response.headers.getSetCookie();
-  if (cookies.length) res.setHeader('Set-Cookie', cookies);
-  if (!req.complete || response.status === 413) res.setHeader('Connection', 'close');
-  res.writeHead(response.status).end(bytes);
+  if (streamed) await pipeBody(res, streamed, idleMs);
+  else res.end(bytes);
 }
 
 export function createPagesServer({ env = process.env, s3Fetch = fetch, log = console.error }: AppOptions = {}) {
