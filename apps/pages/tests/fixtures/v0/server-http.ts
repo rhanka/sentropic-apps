@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
+import { request, type Agent, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const site = 'https://preprod.pages.sent-tech.ca';
@@ -136,22 +136,23 @@ export async function readPublishedPage(call: Client, session: string, artifactI
   return { artifactId, releaseId, host, grant, post };
 }
 
-// Stream a large HTML body slowly enough that a refusal answered before the
+// Stream a large body slowly enough that a refusal answered before the
 // body is read closes the socket mid-upload and hides the refusal.
 // The promise rejects unless every chunk was written before the answer.
-export async function streamPublish(port: number, headers: OutgoingHttpHeaders, chunks: Buffer[]) {
+export async function streamPublish(port: number, headers: OutgoingHttpHeaders, chunks: Buffer[],
+  { path = '/upload/publish?title=Large', agent = false }: { path?: string; agent?: Agent | false } = {}) {
   const req = request({
-    hostname: '127.0.0.1', port, path: '/upload/publish?title=Large', method: 'POST', agent: false,
+    hostname: '127.0.0.1', port, path, method: 'POST', agent,
     headers: { Host: rawBase, 'Content-Type': 'text/html', ...headers },
   });
   req.setTimeout(10_000, () => req.destroy(new Error('large publish timed out')));
-  const response = new Promise<{ status: number; body: string }>((resolve, reject) => {
+  const response = new Promise<{ status: number; headers: IncomingHttpHeaders; body: string }>((resolve, reject) => {
     req.on('response', (res) => {
       res.setEncoding('utf8');
       let body = '';
       res.on('data', (chunk) => { body += chunk; });
       res.on('error', reject);
-      res.on('end', () => resolve({ status: res.statusCode!, body }));
+      res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body }));
     });
     req.on('error', reject);
   });
@@ -172,5 +173,5 @@ export async function streamPublish(port: number, headers: OutgoingHttpHeaders, 
   const result = await response;
   await writer;
   assert.ok(written, 'upload was cut before the whole body was sent');
-  return result;
+  return { ...result, reusedSocket: req.reusedSocket };
 }

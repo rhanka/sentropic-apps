@@ -40,6 +40,12 @@ const unsupportedRequestMethods = new Set(['CONNECT', 'TRACE', 'TRACK']);
 // the form limit would let one JSON body take several hundred MiB of heap.
 const publicationJsonLimit = 65 * 1024 * 1024;
 
+/** The body limit of a route that accepts publications, or undefined for any other path. */
+export function publishBodyLimit(path: string) {
+  if (path === '/upload/publish') return ZIP_LIMITS.maxRequestBytes;
+  if (path === pagesMcpPath || /^\/api\/artifacts_publish(?:_bundle(?:_v2)?)?$/.test(path)) return publicationJsonLimit;
+}
+
 export const permissionsPolicy = 'publickey-credentials-get=(), publickey-credentials-create=()';
 export const rawCsp = (site: string) => `sandbox allow-scripts allow-same-origin; default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; media-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors ${site}`;
 
@@ -897,8 +903,7 @@ export function createSiteRouter(options: SiteOptions) {
       }
     }
     if (artifactsRoute) {
-      const canPublish = path === pagesMcpPath || /^\/api\/artifacts_publish(?:_bundle(?:_v2)?)?$/.test(path);
-      const result = await artifactsRoute(webRequest(route), () => json(route.req, canPublish ? publicationJsonLimit : jsonLimit));
+      const result = await artifactsRoute(webRequest(route), () => json(route.req, publishBodyLimit(path) ?? jsonLimit));
       if (result) return result;
     }
     if (isComments && !comments.enabled) return notFound();

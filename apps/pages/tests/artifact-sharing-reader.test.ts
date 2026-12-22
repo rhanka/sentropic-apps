@@ -159,8 +159,8 @@ async function fixture(t: TestContext) {
     return releaseId as string;
   }
 
-  const stream = (headers: Record<string, string>) =>
-    streamPublish(port, headers, Array<Buffer>(8).fill(Buffer.alloc(64 * 1024, 0x61)));
+  const stream = (headers: Record<string, string>, path?: string) =>
+    streamPublish(port, headers, Array<Buffer>(8).fill(Buffer.alloc(64 * 1024, 0x61)), { path });
 
   return { pool, host: artifacts.readerHost, call, start, login, legacyLogin, stream, post, owner, viewer, admin, setAccess, publishB, reads,
     async userRef(actor: SiteActor) {
@@ -211,6 +211,27 @@ test('v1 publishing follows the principal directory and every refusal survives a
     assert.deepEqual(await publish(session), [403, 'forbidden']);
     assert.deepEqual(await rows(), []);
     assert.equal(await publish(await f.login(f.viewer)), 201);
+  });
+
+test('a refused large JSON publish stays readable on the API and MCP routes',
+  { skip: !databaseUrl && 'Run test-pages-db' }, async (t) => {
+    const f = await fixture(t);
+    const session = await f.login(f.owner);
+    const json = { 'Content-Type': 'application/json' };
+    const foreign = { ...json, Origin: 'https://studio.example.test', 'Sec-Fetch-Site': 'cross-site' };
+    const api = ['/api/artifacts_publish', '/api/artifacts_publish_bundle', '/api/artifacts_publish_bundle_v2'];
+    for (const path of api) {
+      const anonymous = await f.stream({ ...json, ...sameOrigin(site) }, path);
+      assert.deepEqual([anonymous.status, JSON.parse(anonymous.body)], [401, { code: 'unauthorized' }], path);
+    }
+    const mcp = '/api/v1/mcp/apps/pages';
+    const challenged = await f.stream(json, mcp);
+    assert.equal(challenged.status, 401);
+    assert.match(String(challenged.headers['www-authenticate']), /^Bearer /);
+    for (const path of [...api, mcp]) {
+      const forged = await f.stream({ ...foreign, Cookie: session }, path);
+      assert.deepEqual([forged.status, JSON.parse(forged.body)], [403, { code: 'origin_forbidden' }], path);
+    }
   });
 
 test('invitation redemption, package ACL lifetime, comments authority and audited moderation',
