@@ -295,7 +295,7 @@ This was real data. **The line is finished only when `copy removed: yes` is in t
 | Object | After the test copy | Proof |
 | --- | --- | --- |
 | Five schemas, with every table, sequence and function | removed | `schemas 0`, `objects owned by pages_migration 0` |
-| Copy Job, its pod, and the temporary volume that held the whole dump | removed at once, not after the 4 hours of the Job | `copy Jobs 0`, `Pages and copy pods 0` |
+| Copy Job, its pod, and the temporary volume that held the whole dump | removed at once, without waiting for the Job to expire | `copy Jobs 0`, `Pages and copy pods 0` |
 | Pages Deployment and its pod (no volume) | removed | `Pages Deployments 0`, `Pages and copy pods 0` |
 | Network rule and script of the copy Job | removed; 1b creates them again | `copy network rules 0` |
 | Persistent volumes | none was created | `volumes other than the database 0` |
