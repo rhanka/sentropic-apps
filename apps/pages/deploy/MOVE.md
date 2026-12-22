@@ -178,21 +178,37 @@ reset_return() { new_in_use && stop_old && echo 'DROP DATABASE IF EXISTS pages_r
   echo 'REVOKE ALL ON DATABASE pages_return FROM public' | old_sql postgres; }
 ```
 
+## Before line 0: what must exist, and who gives it
+
+Line 0 checks these; it creates only the empty return database. Requests A1 and K1 were sent on 21/12. For production,
+the owner's answer of 21/12 covers them all, except the routes.
+
+| Needed | Who | Request | Receipt expected |
+| --- | --- | --- | --- |
+| Backup of today's production database, read back | stp-apps | A1, 1.2 | time, size, number of tables read back |
+| Database unit `remote-postgres`: sentropic, `packages/remote/deploy/k8s/db`, overlay of the tier | stp-apps | A1, 2.1 | `remote-postgres` 1/1 |
+| Logins: `copy/pages-roles.sql` on the new database, `copy/source-reader.sql` on the old one; the command is at the top of each file | stp-apps | A1, 2.2 | the last line of each file |
+| Secrets of 0.2 | stp-apps | A1, 2.3 | names only |
+| Network rules for `pages` and `pages-data-copy`, service account `pages-data-copy` | k8s | K1, 1 | applied, both namespaces |
+| Certificates `pages-site-tls` and `pages-content-tls` | k8s | K1, 2 | both `Ready` |
+| Joint image, for line 2 | k8s | K1, 4 | its digest |
+| Someone who can apply and remove the routes within minutes | k8s | K1, 5 and 6 | a name and hours |
+
 ## Line 0. Everything is in place (stp-apps)
 
 **0.1** The right cluster, room in the namespace, and an empty database with its two logins.
 
 ```bash
 kubectl config current-context; kubectl -n "$NEW_NS" get resourcequota
-kubectl -n "$NEW_NS" get statefulset/remote-postgres cronjob/remote-pgbackup
+kubectl -n "$NEW_NS" get statefulset/remote-postgres cronjob/remote-pgbackup serviceaccount/pages-data-copy
 echo "SELECT 'logins ' || count(*) FROM pg_roles WHERE rolname IN ('pages_migration', 'pages_runtime')" | new_sql
-echo "$left_sql" | new_sql
+nothing_left
 ```
 
 Expected: the OVH cluster; `limits.cpu` 2 and `limits.memory` 2Gi, with 700m and 1Gi free;
-`remote-postgres` 1/1 and the backup CronJob; `logins 2`; `schemas 0`; `objects owned by pages_migration 0`.
-Otherwise: stop. Nothing has changed yet. In production this database **did not exist on 21/12**: it is deployed first,
-then `pages-roles.sql` is applied (sentropic, `packages/remote/deploy/k8s/db` and `copy`).
+`remote-postgres` 1/1, the backup CronJob and the service account; `logins 2`; seven lines that end with 0, then
+`copy removed: yes`.
+Otherwise: stop. Nothing has changed yet. In production this database **did not exist on 21/12**.
 
 **0.2** The Secrets exist, by name, and `pages-db` holds its three keys.
 
@@ -223,52 +239,69 @@ Expected: `CREATE DATABASE` (or "already exists"), `REVOKE`, then `0`.
 Otherwise: if the role does not exist, correct `OLD_ROLE` from the owner shown by `echo '\l' | old_sql postgres`.
 If the count is not 0, stop: someone used this database.
 
-**0.4** The old Pages is open and the public address answers.
+**0.4** The old Pages is open and the public address answers. In production, run this outside busy hours: it is the one
+check that loads the pod which serves the visitors, for some seconds.
 
 ```bash
+kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD"
 kubectl -n "$OLD_NS" exec "deployment/$OLD" -c pages -- node -p process.env.PAGES_ARTIFACTS
 kubectl -n "$OLD_NS" get "deployment/$OLD" -o jsonpath='{.spec.template.spec.containers[0].env[*].name}{"\nmode: "}{.spec.template.spec.containers[0].env[?(@.name=="PAGES_ARTIFACTS")].value}{"\n"}'
-same_settings
+old_database; same_settings
 public_mode; check_home "$OLD_NS" "$OLD" on "$OLD_DB"
+kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD"
 ```
 
 Expected: `on`; the names `DATABASE_URL`, `PAGES_SESSION_DATABASE_URL`, `PAGES_V0_IMPORT_DIGEST`,
 `PAGES_V0_IMPORT_COMPLETION_ID`, `COMMENTS_CURSOR_KEY`, in any order, and in production also `PAGES_ARTIFACTS` and
-`PAGES_MAX_PAGES_PER_USER`; `mode:` alone in preprod, `mode: on` in production; `settings: same`;
-`{"code":"unauthorized"} 401`; every line `yes`.
+`PAGES_MAX_PAGES_PER_USER`; `mode:` alone in preprod, `mode: on` in production; the two database variables, both from
+`pages-pg-rehearsal` in preprod and `pages-pg-app` in production; `settings: same`; `{"code":"unauthorized"} 401`;
+every line `yes`; the same pod, with the same number of restarts, before and after.
 If `mode:` differs, correct `OLD_OPEN` before 1a. If another name is listed, or `same_settings` shows a line, stop: the new
 pod would lose that setting. It is corrected in the overlay of the new home, by a pull request.
-Otherwise: stop and correct `OLD_DB` or the check that says `no`. Users see no change.
+Otherwise: stop and correct `OLD_DB` or the check that says `no`. If the pod restarted, do not repeat the check; report.
+
+**0.5** Production only: the backup of today's database. Write its time, its size and the number of tables that were read
+back in the report, then in `BACKUP`. Example: `BACKUP='21/12 22:05, 12 MB, 58 tables read back'`.
+Otherwise: stop. Line 1a refuses to start without it.
 
 ## Line 0b. Production only: test copy, Pages stays open (stp-apps)
 
+Outside busy hours: the copy reads every row of the database that serves the visitors. It cannot write there or block a
+write, but it can slow Pages down. In a second terminal, with the settings pasted, repeat this during the copy:
+
 ```bash
-date -u; run_copy forward; date -u
-[[ $state == *Complete* ]] && start_pages "remote-$TIER" readonly "$IMAGE_PAGES" && check_home "$NEW_NS" pages readonly remote
-stop_pages && drop_copy
-kubectl -n "$NEW_NS" delete job pages-data-copy --ignore-not-found --wait=true
-nothing_left
+public_mode; kubectl -n "$OLD_NS" get pod -l "app.kubernetes.io/name=$OLD"; kubectl -n "$OLD_NS" get pod postgres-0
+```
+
+If `401` takes more than 5 seconds or a pod restarts, stop the copy: Ctrl-C in the first terminal, then `stop_pages; drop_copy`.
+
+```bash
+date -u; run_copy forward &&
+  start_pages "remote-$TIER" readonly "$IMAGE_PAGES" && check_home "$NEW_NS" pages readonly remote; date -u
+stop_pages; drop_copy
 kubectl -n "$NEW_NS" get cronjob remote-pgbackup -o jsonpath='{.status.lastScheduleTime}{"\n"}'
 ```
 
 Expected: `result: EQUAL`, `copy kept`, `RESULT: Complete`; the image digest and `readonly`, then
-`successfully rolled out`; every check `yes`; `DROP SCHEMA`; then **six lines that all end with 0**; then a backup time earlier than the first date
-(both in UTC), or nothing: no backup holds the test copy. If it is later, k8s deletes that one backup
-and says so. Write down both times: they give the length of 1b.
-Otherwise: run the last four commands again, alone, then report to the conductor. Step 1 does not start. Users see no change.
-Use `forward`, not `prod/test`: `test` removes the copy before the pod can read it.
+`successfully rolled out`; every check `yes`; then the seven lines that end with 0 and **`copy removed: yes`**; then a backup
+time earlier than the first date (both in UTC), or nothing: no backup holds the test copy. If it is later, k8s deletes
+that one backup and says so. Write down the duration of the copy: 1b takes the same.
+Otherwise: `stop_pages; drop_copy` again, until it says `copy removed: yes`, then report. Users see no change.
+**If the terminal was lost**, paste the settings in a new one, then `stop_pages; drop_copy`. It works at any moment and
+can be repeated. Use `forward`, not `prod/test`: `test` removes the copy before the pod can read it.
 
-This was real data. **The test copy is removed only when the six lines say 0**; keep that output as the receipt.
+This was real data. **The line is finished only when `copy removed: yes` is in the report.**
 
 | Object | After the test copy | Proof |
 | --- | --- | --- |
-| Five schemas, with every table, sequence and function | removed by `drop_copy` | `schemas 0`, `objects owned by pages_migration 0` |
-| Pages Deployment and its pod (no volume) | removed by `stop_pages` | `Pages Deployments 0`, `Pages and copy pods 0` |
-| Copy Job, its pod, and the temporary volume that held the dump | removed with the Job | `copy Jobs 0`, `Pages and copy pods 0` |
+| Five schemas, with every table, sequence and function | removed | `schemas 0`, `objects owned by pages_migration 0` |
+| Copy Job, its pod, and the temporary volume that held the whole dump | removed at once, not after the 4 hours of the Job | `copy Jobs 0`, `Pages and copy pods 0` |
+| Pages Deployment and its pod (no volume) | removed | `Pages Deployments 0`, `Pages and copy pods 0` |
+| Network rule and script of the copy Job | removed; 1b creates them again | `copy network rules 0` |
 | Persistent volumes | none was created | `volumes other than the database 0` |
-| Roles `pages_migration`, `pages_runtime`; on the old server `pages_copy_reader` | stay for step 1; they hold no data | the first owns nothing; line C removes the last |
-| Secrets, network rules, ConfigMaps, Service `pages` | stay for step 1; settings only, no page and no user | line C removes the temporary Secrets |
-| Report in `$WORK` | stays; names, counts and fingerprints only | |
+| Roles `pages_migration`, `pages_runtime`; on the old server `pages_copy_reader` | **keep**, step 1 needs them; they hold no data | the first owns nothing; line C removes the last |
+| Secrets, rules of the platform, ConfigMap and Service `pages` | **keep**, step 1 needs them; no page and no user | line C removes the temporary Secrets |
+| Reports in `$WORK` | keep; names, counts and fingerprints only | |
 
 Not provable from here: the server's own write-ahead log may keep traces until PostgreSQL reuses its files, on the same volume.
 
