@@ -3,6 +3,9 @@ import { assetMime } from '../core/src/ports/profile.ts';
 import type { PageMetadata, ReleaseReaderPort } from './ports.ts';
 import { MAX_PREFIX, parseHeadPrefix } from './head-prefix.ts';
 
+/** An icon file longer than this is not an icon: the default one is shown. */
+export const maxIconBytes = 1024 * 1024;
+
 export type PublishedIcon = { type: string; bytes: Buffer<ArrayBuffer> };
 
 const imageTypes = new Set(['image/png', 'image/svg+xml', 'image/x-icon', 'image/vnd.microsoft.icon']);
@@ -84,10 +87,9 @@ function hrefClosed(html: string, href: string): boolean {
 
 export async function publishedIcon(reader: ReleaseReaderPort, page: Pick<PageMetadata, 'id' | 'releaseId'> &
   Partial<Pick<PageMetadata, 'files'>>, origin: string): Promise<PublishedIcon | undefined> {
-  // parseHeadPrefix never uses more than MAX_PREFIX characters, so the icon
-  // lookup reads at most that many bytes. Readers without a range read (the
-  // legacy S3 reader) keep the whole-file read; the bytes are still sliced
-  // before decoding so only the prefix is ever decoded or parsed.
+  // An icon is looked for in the first 64 KiB of the page. Readers without a
+  // range read (the legacy S3 reader) keep the whole-file read; the bytes are
+  // still sliced before decoding so only the prefix is ever decoded or parsed.
   const index = reader.getFileRange
     ? await reader.getFileRange(page.id, page.releaseId, 'index.html', 0, MAX_PREFIX - 1)
     : await reader.getFile(page.id, page.releaseId, 'index.html');

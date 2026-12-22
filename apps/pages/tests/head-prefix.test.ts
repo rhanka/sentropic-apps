@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { defaultTreeAdapter, parse } from 'parse5';
+import { defaultTreeAdapter, parse, type DefaultTreeAdapterTypes } from 'parse5';
 import { publishedIcon } from '../server/favicon.ts';
-import { injectReaderAgent } from '../server/router.ts';
+import { MAX_PREFIX, parseHeadPrefix } from '../server/head-prefix.ts';
+import { readerAgentInsertion } from '../server/router.ts';
 const tag = '<script defer src="/_reader/agent.js"></script>';
+function injectReaderAgent(bytes: Buffer) {
+  const { offset, bytes: unit } = readerAgentInsertion(bytes);
+  return Buffer.concat([bytes.subarray(0, offset), unit, bytes.subarray(offset)]);
+}
 // Verbatim pre-fix injectReaderAgent, for full-parse offset equivalence.
 function injectOld(bytes: Buffer) {
   const prefix = bytes.subarray(0, 3).toString('hex');
@@ -42,7 +47,7 @@ const corpus = [
   '<head><script><!--<script></script></script></head><p>y', '<head><script>var s="<!--<script>";</script></head><p>y', '<head><meta content=a"b><title>t</title></head><p>x',
   "<head data-x=a'b><title>t</title></head><p>x", '<head><meta content=a"></head>"><title>t</title></head><p>x', '<head><template><svg><foreignObject><p>x</p></foreignObject></svg></template></head><p>y',
   '<head><template><math><annotation-xml encoding="text/html"><p></head></p></annotation-xml></math></template></head><p>y', '<head><template><svg><script>a</head></script></svg></template></head><p>y',
-  '<head><!--' + 'x'.repeat(70_000) + '--></head><p>y', '<head><title>t</title><body><p>x</p>' + 'z'.repeat(70_000),
+  '<head><title>t</title><body><p>x</p>' + 'z'.repeat(70_000),
 ];
 const encoded = (s: string, e: 'utf-8' | 'utf-16le' | 'utf-16be') => {
   const body = Buffer.from(s, e === 'utf-8' ? 'utf8' : 'utf16le'); if (e === 'utf-16be') body.swap16();
@@ -57,14 +62,26 @@ test('injection bytes match the full-parse result on every corpus case and encod
   }
 });
 
-test('a ~4 MB body injects with a bounded heap delta', () => {
-  injectReaderAgent(Buffer.from('<head></head><p>warm</p>'));
-  const big = Buffer.from(`<head><title>t</title></head><body>${'<p>x</p>'.repeat(512 * 1024)}</body>`);
-  const before = process.memoryUsage().heapUsed; const out = injectReaderAgent(big);
-  const delta = process.memoryUsage().heapUsed - before;
-  assert(delta < 32 * 1024 * 1024, `heap delta ${(delta / 1048576).toFixed(1)} MiB`);
-  assert.equal(out.length, big.length + tag.length);
-  assert.equal(out.indexOf(Buffer.from(tag)), big.indexOf(Buffer.from('</head>')));
+test('a head that ends with the window gets the tag at its end; one unit longer, right after its start', () => {
+  for (const e of ['utf-8', 'utf-16le', 'utf-16be'] as const) {
+    const wide = e === 'utf-8' ? 1 : 2;
+    const units = (MAX_PREFIX - (e === 'utf-8' ? 3 : 2)) / wide;
+    const page = (extra: number) => encoded(`<head><!--${'x'.repeat(units - '<head><!----></head>'.length + extra)}--></head><p>y</p>`, e);
+    assert.deepEqual(injectReaderAgent(page(0)), injectOld(page(0)), e);
+    const { offset } = readerAgentInsertion(page(1));
+    assert.equal(offset, MAX_PREFIX - units * wide + '<head>'.length * wide, e);
+  }
+});
+
+test('a 32 MiB page gives 64 KiB to the parser', () => {
+  const doc = parseHeadPrefix(`<p>${'x'.repeat(32 * 1024 * 1024)}`);
+  const ends: number[] = [];
+  const visit = (node: DefaultTreeAdapterTypes.Node) => {
+    if (node.sourceCodeLocation) ends.push(node.sourceCodeLocation.endOffset);
+    if ('childNodes' in node) node.childNodes.forEach(visit);
+  };
+  visit(doc);
+  assert.equal(Math.max(...ends), MAX_PREFIX);
 });
 
 test('publishedIcon finds the head icon without parsing the large body', async () => {
@@ -74,11 +91,11 @@ test('publishedIcon finds the head icon without parsing the large body', async (
 });
 
 test('consecutive scripts and styles in head terminate and match the full parse', { timeout: 10_000 }, () => {
-  const source = `<head>${'<script>a</script><style>b</style>'.repeat(4096)}</head><p>x</p>`;
+  const source = `<head>${'<script>a</script><style>b</style>'.repeat(1024)}</head><p>x</p>`;
   assert.deepEqual(injectReaderAgent(Buffer.from(source, 'latin1')), injectOld(Buffer.from(source, 'latin1')));
 });
 
-test('no head close beyond the 1 MiB cap uses the defined prefix fallback', { timeout: 30_000 }, () => {
+test('a head that closes beyond the window uses the defined prefix fallback', { timeout: 30_000 }, () => {
   const source = `<head><!--${'x'.repeat(2 * 1024 * 1024)}--></head><p>y</p>`;
   const out = injectReaderAgent(Buffer.from(source, 'latin1'));
   assert.equal(out.indexOf(Buffer.from(tag)), '<head>'.length);

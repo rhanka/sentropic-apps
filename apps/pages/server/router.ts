@@ -17,6 +17,7 @@ import {
 import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
 import { createIconCache, publishedIcon } from './favicon.ts';
 import { MAX_PREFIX, parseHeadPrefix } from './head-prefix.ts';
+import { type Insertion, insertedBody, StreamedResponse, webBody } from './stream.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 import type { McpAuth } from '@sentropic/mcp-auth';
@@ -226,13 +227,13 @@ function releaseMime(segments: string[]) {
   return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
 }
 
-export function injectReaderAgent(bytes: Buffer) {
+/** Where the agent tag goes in a page, from its first bytes: the parser never sees more than MAX_PREFIX of them. */
+export function readerAgentInsertion(bytes: Buffer): Insertion {
   const prefix = bytes.subarray(0, 3).toString('hex');
   const utf16 = prefix.startsWith('fffe') ? 'utf-16le' : prefix.startsWith('feff') ? 'utf-16be' : undefined;
   const bom = utf16 ? 2 : prefix === 'efbbbf' ? 3 : 0;
   // Preserve the original bytes. For ASCII-compatible encodings, Latin-1 gives parser offsets in bytes.
-  // parseHeadPrefix never reads past MAX_PREFIX code units, so decode only that window, not the whole file.
-  const window = bytes.subarray(0, bom + (MAX_PREFIX + 1) * (utf16 ? 2 : 1));
+  const window = bytes.subarray(0, MAX_PREFIX);
   const html = utf16 ? new TextDecoder(utf16).decode(window) : window.toString('latin1', bom);
   const { childNodes } = parseHeadPrefix(html);
   const root = childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'html');
@@ -243,7 +244,19 @@ export function injectReaderAgent(bytes: Buffer) {
   const offset = bom + position * (utf16 ? 2 : 1);
   const tag = Buffer.from(`<script defer src="${readerAgentPath}"></script>`, utf16 ? 'utf16le' : 'ascii');
   if (utf16 === 'utf-16be') tag.swap16();
-  return Buffer.concat([bytes.subarray(0, offset), tag, bytes.subarray(offset)]);
+  return { offset, bytes: tag };
+}
+
+/** Insertions already located, by blob key: a key names its bytes, so an entry never becomes stale. */
+function createInsertionCache(maxEntries = 1024) {
+  const insertions = new Map<string, Insertion>();
+  return {
+    get: (key: string) => insertions.get(key),
+    set(key: string, insertion: Insertion) {
+      if (insertions.size >= maxEntries) insertions.delete(insertions.keys().next().value!);
+      insertions.set(key, insertion);
+    },
+  };
 }
 
 type LegacyRaw = { reader: ReleaseReaderPort; verifier: ReaderGrantVerifier; access: PageAccessPort;
@@ -281,6 +294,7 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
   const serviceWorker = ({ req }: Route) => req.headersDistinct['service-worker'] !== undefined ||
     (req.headersDistinct['sec-fetch-dest'] ?? []).some((value) =>
       value.split(',').some((item) => item.trim().toLowerCase() === 'serviceworker'));
+  const insertions = createInsertionCache();
   const active = (id: string, grantId: string | null) => grantId === null || legacy?.access.hasReaderGrant(id, grantId);
 
   async function activate(route: Route, id: string, note: ReaderNote) {
@@ -322,19 +336,26 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
       const result = await artifactReader.raw(id, { method, host: new URL(route.origin).host, path: route.path,
         cookie: `${grantCookie}=${token}`, range: route.req.headers.range, accept: route.req.headers.accept }, token);
       if (!result) return notFound();
-      const headers = new Headers(result.headers);
-      let bytes = result.bytes && Buffer.from(result.bytes);
-      if (headers.get('Content-Type')?.split(';', 1)[0] === 'text/html') {
-        headers.delete('X-Frame-Options');
-        headers.set('Content-Security-Policy', rawCsp(site));
-        if (agent && result.status === 200) {
-          headers.delete('Content-Length');
-          if (bytes) bytes = injectReaderAgent(bytes);
+      let { stream } = result;
+      try {
+        const headers = new Headers(result.headers);
+        if (headers.get('Content-Type')?.split(';', 1)[0] === 'text/html') {
+          headers.delete('X-Frame-Options');
+          headers.set('Content-Security-Policy', rawCsp(site));
+          if (agent && result.status === 200) {
+            headers.delete('Content-Length');
+            const { blobKey } = result;
+            if (stream) stream = insertedBody(stream, blobKey === undefined ? undefined : insertions.get(blobKey),
+              readerAgentInsertion, (insertion) => { if (blobKey !== undefined) insertions.set(blobKey, insertion); });
+          }
         }
+        if (stream) return new StreamedResponse(webBody(stream), { status: result.status, headers });
+        if (method === 'HEAD') return new Response(null, { status: result.status, headers });
+        return Response.json(result.body, { status: result.status, headers });
+      } catch (error) {
+        await stream?.cancel?.();
+        throw error;
       }
-      if (method === 'HEAD') return new Response(null, { status: result.status, headers });
-      if (result.body !== undefined) return Response.json(result.body, { status: result.status, headers });
-      return new Response(bytes, { status: result.status, headers });
     }
     if (!legacy || (!legacy.readOnly && method !== 'GET')) return notFound();
     if (legacy.readOnly && route.path === '/') {
@@ -348,9 +369,12 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
       ? new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } }) : forbidden();
     const file = await legacy.reader.getFile(id, grant.releaseId, segments.join('/'));
     if (!file) return notFound();
-    const bytes = Buffer.from(file.bytes);
-    return new Response(method === 'HEAD' ? null : agent && mime === 'text/html' ? injectReaderAgent(bytes) : bytes,
-      { headers: { 'Content-Type': mime } });
+    let bytes = Buffer.from(file.bytes);
+    if (agent && mime === 'text/html') {
+      const { offset, bytes: tag } = readerAgentInsertion(bytes);
+      bytes = Buffer.concat([bytes.subarray(0, offset), tag, bytes.subarray(offset)]);
+    }
+    return new Response(method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': mime } });
   }
 
   return async (route: Route, id: string) => {
