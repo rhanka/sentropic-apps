@@ -105,15 +105,14 @@ export type DownloadPlace = { release(): void; waited: boolean };
  */
 export function createDownloadPlaces({ max = 40, perAccount = 10, queue = 1000, waitMs = 10_000 }: DownloadLimits = {}) {
   let used = 0;
-  // A set keeps the order of arrival, and a request in the middle leaves it at no cost.
   const heldBy = new Map<string, number>();
-  // A set keeps the order of arrival, and a request in the middle leaves it at no cost.
   const mayTake = (account: string) => used < max && (heldBy.get(account) ?? 0) < perAccount;
+  // A set keeps the order of arrival, and a request in the middle leaves it at no cost.
   const waiting = new Set<{ account: string; take: () => void }>();
   const place = (account: string, waited: boolean): DownloadPlace => {
     used += 1;
-    let held = true;
     heldBy.set(account, (heldBy.get(account) ?? 0) + 1);
+    let held = true;
     return { waited, release() {
       if (!held) return;
       held = false;
@@ -143,6 +142,7 @@ export function createDownloadPlaces({ max = 40, perAccount = 10, queue = 1000, 
     waiting.add(next);
   });
 }
+
 /**
  * The files read whole and not yet handed to the system, all readers together: 64 MiB, which is 256
  * files of the largest size. With 40 longer downloads of 256 KiB each, the process holds 74 MiB of
@@ -165,7 +165,6 @@ export function createByteBudget(max = 64 * 1024 * 1024) {
 export async function* wholeBody(bytes: Uint8Array): AsyncGenerator<Uint8Array> {
   if (bytes.byteLength) yield bytes;
 }
-
 
 /** Calls `release` once the source has ended, failed or been cancelled. */
 export function releasingBody(source: Body, release: () => void): Body {
@@ -225,8 +224,8 @@ export async function primedBody(source: Body, signal?: AbortSignal, sourceMs = 
   try {
     first = await Promise.race([iterator.next(), stalled]);
   } catch (error) {
-    if (signal?.aborted) return;
     await source.cancel?.();
+    if (signal?.aborted) return;
     throw error;
   } finally {
     clearTimeout(timer);
@@ -282,6 +281,7 @@ export async function readBody(source: Body, limit: number, signal?: AbortSignal
     throw stalled ? silent() : error;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', cut);
     await source.cancel?.();
   }
 }
@@ -295,26 +295,31 @@ export async function pipeBody(res: ServerResponse, body: ReadableStream<Uint8Ar
   const reader = body.getReader();
   const leave = () => { void reader.cancel().catch(() => undefined); };
   if (res.destroyed) return leave();
-    signal?.removeEventListener('abort', cut);
-  // Also emitted once a complete answer has left: the guard covers its last bytes.
-  res.once('close', leave);
-  for (;;) {
-    reading = true;
-    const { done, value } = await reader.read();
-    reading = false;
-    if (stalled) throw silent();
-    if (res.destroyed) return;
-    if (done) break;
-    guard.progress();
-    if (res.write(value)) continue;
-    await writable(res);
-    if (res.destroyed) return;
-    guard.progress();
+  let stalled = false;
+  /** Waits for one side. After `ms` the body is closed and the connection cut, which ends either wait. */
+  async function within<T>(ms: number, work: Promise<T>, late?: () => void) {
+    const timer = setTimeout(() => { late?.(); leave(); res.destroy(); }, ms);
+    try { return await work; } finally { clearTimeout(timer); }
   }
-  res.end();
+  res.once('close', leave);
+  try {
+    for (;;) {
+      const { done, value } = await within(sourceMs, reader.read(), () => { stalled = true; });
+      if (stalled) throw silent();
+      if (res.destroyed) return;
+      if (done) break;
+      await within(idleMs, taken(res, (sent) => res.write(value, sent)));
+      if (res.destroyed) return;
+    }
+    await within(idleMs, taken(res, (sent) => res.end(sent)));
+  } finally {
+    res.off('close', leave);
+  }
 }
 
-const writable = (res: ServerResponse) => new Promise<void>((resolve) => {
-  const done = () => { res.off('drain', done).off('close', done); resolve(); };
-  res.on('drain', done).on('close', done);
+/** Resolves once the system has taken all the bytes of `send`, or the connection is closed. */
+const taken = (res: ServerResponse, send: (sent: () => void) => void) => new Promise<void>((resolve) => {
+  const done = () => { res.off('close', done); resolve(); };
+  res.once('close', done);
+  send(done);
 });

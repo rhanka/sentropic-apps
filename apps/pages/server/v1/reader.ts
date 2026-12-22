@@ -17,8 +17,8 @@ import { noncePattern } from '../reader-grant.ts';
 import { pageIdPattern } from '../../shell/svelte/host.ts';
 import { createIconCache, maxIconBytes, publishedIcon } from '../favicon.ts';
 import { RequestError } from '../router.ts';
-import { type Body, createDownloadPlaces, type DownloadLimits, pacedBody, permittedBody, readBody, releasingBody,
-  SMALL_FILE_BYTES } from '../stream.ts';
+import { type Body, createByteBudget, createDownloadPlaces, type DownloadLimits, pacedBody, permittedBody, readBody,
+  releasingBody, SMALL_FILE_BYTES, wholeBody } from '../stream.ts';
 import { GRANT_COOKIE_NAME } from '@sentropic/artifacts/content/headers';
 import { approvedImportQuery, type ImportApproval } from './cutover.ts';
 import { finalizeClient, principalOf, type PagesSharingOptions } from './sharing.ts';
@@ -213,6 +213,7 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
   }
   // Every S3 read of this reader takes a place first: files, HEAD and icons.
   const takePlace = createDownloadPlaces(options.downloads);
+  const holdBytes = createByteBudget(options.downloads?.heldBytes);
   const iconCache = createIconCache();
 
   return {
@@ -323,11 +324,11 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
       if (still?.artifactId === page.artifactId && still.releaseId === page.releaseId &&
           (await evaluateGate(page.artifactId, subjectId)).allowed) return icon;
     },
-    async raw(selector: string, request: ContentRequest, token: string, signal?: AbortSignal) {
     /**
      * Opens one published file. With a `stream`, the caller obtains the first chunk it will send, then
      * asks `permitted`, and only then gives the answer a status: S3 may have taken long to send it.
      */
+    async raw(selector: string, request: ContentRequest, token: string, signal?: AbortSignal) {
       let claims;
       try { claims = grants.verify(token); } catch { return; }
       const permitted = async () => {
@@ -353,12 +354,23 @@ export function createPagesReader(options: PagesReaderOptions, site: string, sec
         const result = await open(request);
         body = result.stream && releasingBody(result.stream, place.release);
         let failure: unknown;
-        if (body && Number(result.headers['content-length']) <= SMALL_FILE_BYTES) {
-          // Read whole and verified: S3 is closed and the place is free before the rights are checked again.
-          const bytes = await readBody(body, SMALL_FILE_BYTES).catch((error) => { failure = error; });
-          body = (async function* () { if (bytes?.byteLength) yield bytes; })();
+        let whole = false;
+        const length = Number(result.headers['content-length']);
+        if (body && length <= SMALL_FILE_BYTES) {
+          // Read whole and verified: S3 is closed and the place is free. The bytes count until they are sent.
+          const free = holdBytes(length);
+          try {
+            if (!free) throw new RequestError(503, 'too_many_downloads', 5);
+            body = releasingBody(wholeBody(await readBody(body, SMALL_FILE_BYTES, signal)), free);
+            whole = true;
+          } catch (error) {
+            free?.();
+            failure = error;
+          }
+          if (signal?.aborted) return;
         }
-        if (!await permitted()) return;
+        // A file read whole has its first chunk ready: the check of the caller follows at once.
+        if (!whole && !await permitted()) return;
         if (result.failed) throw new RequestError(503, 'storage_unavailable');
         if (failure) throw failure;
         handedOver = body !== undefined;
