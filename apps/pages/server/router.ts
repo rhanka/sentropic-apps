@@ -15,7 +15,7 @@ import {
   type SiteActor, type ZipReaderPort,
 } from './ports.ts';
 import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
-import { publishedIcon } from './favicon.ts';
+import { createIconCache, publishedIcon } from './favicon.ts';
 import { MAX_PREFIX, parseHeadPrefix } from './head-prefix.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
@@ -489,6 +489,7 @@ export function createSiteRouter(options: SiteOptions) {
   const readOnly = v1?.readOnly ?? legacy!.readOnly;
   const countLegacyUpload = hourlyBudget(legacy?.uploadAttemptsPerHour ?? 0);
   const countLegacyLookup = hourlyBudget(legacy?.lookupAttemptsPerHour ?? 0);
+  const iconCache = createIconCache();
   const artifactsRoute = v1 && createPagesArtifactRoutes(v1.artifacts, readOnly, v1.browserUpload, v1.mcpAuth ?? null, comments);
   const readOnlyResponse = () => errorResponse(503, 'pages_read_only');
 
@@ -691,7 +692,10 @@ export function createSiteRouter(options: SiteOptions) {
 
   async function favicon(route: Route, actor: SiteActor, { hasConsent, reader }: LegacySite) {
     const { page } = await requireReadablePage(query(route).get('pageId'), actor);
-    const icon = await hasConsent(page, actor) && await publishedIcon(reader, page, shell.rawOrigin(page.id));
+    // Readable-page and consent checks run before the cache on every request.
+    const icon = await hasConsent(page, actor) &&
+      await iconCache.resolve(`${page.id}\0${page.releaseId}`,
+        () => publishedIcon(reader, page, shell.rawOrigin(page.id)));
     if (!icon) return await shell.render('/favicon.ico') ?? notFound();
     return new Response(icon.bytes, { headers: {
       'Content-Type': icon.type,
