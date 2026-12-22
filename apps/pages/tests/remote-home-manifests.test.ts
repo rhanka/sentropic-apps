@@ -197,7 +197,8 @@ esac
 eval "case \\"\\$*\\" in $ANSWERS *) ;; esac"
 `);
 writeFileSync(join(bench, 'sleep'), '#!/bin/sh\n');
-for (const name of ['kubectl', 'sleep']) chmodSync(join(bench, name), 0o755);
+writeFileSync(join(bench, 'curl'), `#!/bin/sh\necho '{"code":"unauthorized"} 401'\n`);
+for (const name of ['kubectl', 'sleep', 'curl']) chmodSync(join(bench, name), 0o755);
 
 type Gates = { PREP_GO?: string; SWITCH_GO?: string; BACKUP?: string };
 function operator(tier: string, gates: Gates, line: string, answers = '') {
@@ -244,6 +245,42 @@ test('production needs one answer for the preparation and another for the switch
   const route = operator('prod', {}, block.replace('TIER=preprod', 'TIER=prod'));
   assert.match(route.out, /STOP: no GO for the production switch/);
   assert.equal(route.calls, '');
+});
+
+// Everything the runbook asks of the old production namespace, except to read or to wait.
+const oldWrites = (calls: string) => calls.split('\n').filter((call) =>
+  /(?:^|\s)-n sentropic(?:\s|$)/.test(call) && !/^-n sentropic (?:get|exec|wait|rollout status) /.test(call));
+// Worst case: the new routes exist and every pod says it is open.
+const inUse = '*ingressroute*) printf "a\\nb\\n";; *process.env*) echo on;; *jsonpath*) echo DATABASE_URL=x;;';
+
+test('only the undo of the freeze writes to the old production Pages before the switch is approved', { skip }, () => {
+  const runbook = readFileSync(new URL('MOVE.md', deploy), 'utf8');
+  const [settings, ...pasted] = [...runbook.matchAll(/```bash\n(.*?)```/gs)].map(([, block]) => block);
+  const functions = [...settings.matchAll(/^(\w+)\(\) \{/gm)].map(([, name]) => name);
+  const writers = (gates: Gates) => functions.filter((name) =>
+    oldWrites(operator('prod', gates, `${name} "$OLD_NS" "$OLD" readonly`, inUse).calls).length);
+  assert.deepEqual(writers(approved), ['set_mode', 'open_old', 'start_old', 'stop_old', 'point_old', 'point_old_literally',
+    'abandon_return', 'reset_return']);
+  assert.deepEqual(writers(prepared), ['open_old']);
+
+  // The same for every block that an operator pastes, k8s included.
+  const undo = '-n sentropic set env deployment/pages-static PAGES_ARTIFACTS=on';
+  let written = 0;
+  for (const block of pasted) {
+    const line = block.replace('TIER=preprod', 'TIER=prod');
+    const early = operator('prod', prepared, line, inUse).calls;
+    assert.deepEqual(oldWrites(early).filter((call) => call !== undo), [], block);
+    assert.doesNotMatch(early, /DROP DATABASE|set remove yes/, block);
+    const later = line.replace("SWITCH_GO=''", "SWITCH_GO='today'");
+    written += oldWrites(operator('prod', approved, later, inUse).calls).length;
+  }
+  assert.ok(written > 5);
+});
+
+test('a sign-out that cannot be repeated is reported, as with bash', { skip }, () => {
+  assert.equal(operator('preprod', {}, 'signouts_to_new').status, 0);
+  assert.equal(operator('preprod', {}, 'signouts_to_new', '*" postgres-0 "*) exit 1;;').status, 1);
+  assert.equal(operator('preprod', {}, 'signouts_to_old', '*"exec -i remote-postgres-0"*) exit 1;;').status, 1);
 });
 
 test('opening the old Pages undoes its freeze exactly', { skip }, () => {
@@ -330,7 +367,11 @@ test('the way back has two forms, can be abandoned, and never drops the live dat
   const abandoned = operator('preprod', {}, 'abandon_return', both);
   const stopped = abandoned.calls.indexOf(`${old} scale deployment/pages --replicas=0`);
   const reopened = abandoned.calls.indexOf('-n sentropic-apps-remote-preprod set env deployment/pages PAGES_ARTIFACTS=on');
-  assert.ok(stopped > 0 && reopened > stopped, abandoned.calls);
+  // W1 may have scaled the new pod to zero.
+  const restarted = abandoned.calls.indexOf('-n sentropic-apps-remote-preprod scale deployment/pages --replicas=1');
+  assert.ok(stopped > 0 && restarted > stopped && reopened > restarted, abandoned.calls);
+  assert.equal(abandoned.status, 0, abandoned.out);
+  assert.match(abandoned.out, /unauthorized"\} 401\n$/);
   assert.doesNotMatch(operator('preprod', {}, 'abandon_return').calls, /set env|scale/);
 
   assert.match(operator('preprod', {}, 'reset_return', both + '*process.env*) echo on;;').calls, /DROP DATABASE IF EXISTS pages_return/);
