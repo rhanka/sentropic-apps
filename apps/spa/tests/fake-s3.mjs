@@ -1,0 +1,101 @@
+// Fake S3 for the spa container test (make test-spa, CI only).
+// Serves public-read objects from memory, like the real bucket: a missing
+// key answers 403 (what OVHcloud S3 returns for a missing public object),
+// ETag/Last-Modified are honoured with 304, and every request is recorded
+// so the test can prove that nothing about the visitor reaches S3.
+// Test-only control paths under /__test__/ mutate the store or simulate
+// S3 stopping; they never pass through nginx.
+import { createServer } from 'node:http';
+
+const port = Number(process.env.FAKE_S3_PORT ?? 9000);
+
+const objects = new Map();
+function seed(key, body, type) {
+  objects.set(key, {
+    body: Buffer.from(body),
+    type,
+    etag: `"${Buffer.byteLength(body)}-${key}"`,
+    modified: 'Wed, 21 Dec 2026 00:00:00 GMT',
+  });
+}
+const longJs = 'console.log("sentropic-apps-spa");\n'.repeat(64);
+seed('sentropic-apps-spa/stp-games/live/index.html', '<h1>games v1</h1>\n', 'text/html');
+seed('sentropic-apps-spa/stp-games/live/sw.js', '/* games sw v1 */\n', 'application/javascript');
+seed('sentropic-apps-spa/stp-games/live/manifest.webmanifest', '{"name":"games","display":"standalone"}\n', 'application/manifest+json');
+seed('sentropic-apps-spa/stp-games/live/assets/app-abc123.js', longJs, 'application/javascript');
+seed('sentropic-apps-spa/stp-games/live/assets/style-xyz.css', 'body { color: #111; }\n'.repeat(64), 'text/css');
+seed('sentropic-apps-spa/stp-games/live/assets/visitor-check.js', 'visitor check payload\n'.repeat(8), 'application/javascript');
+seed('sentropic-apps-spa/stp-games/live/icon-192.png', '\x89PNG\r\n\x1a\nfake-icon', 'image/png');
+
+let down = false;
+let lastRequest = null;
+
+const server = createServer((req, res) => {
+  const url = new URL(req.url, 'http://fake-s3');
+  if (url.pathname.startsWith('/__test__/')) {
+    if (url.pathname === '/__test__/last' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(lastRequest));
+      return;
+    }
+    if (url.pathname === '/__test__/put' && req.method === 'PUT') {
+      const key = url.searchParams.get('key');
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        objects.set(key, {
+          body,
+          type: 'text/html',
+          etag: `"${body.length}-${key}-r${Date.now()}"`,
+          modified: new Date().toUTCString(),
+        });
+        res.writeHead(200);
+        res.end('ok\n');
+      });
+      return;
+    }
+    if (url.pathname === '/__test__/down' && req.method === 'POST') {
+      down = url.searchParams.get('mode') !== 'up';
+      res.writeHead(200);
+      res.end('ok\n');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+
+  lastRequest = {
+    method: req.method,
+    path: url.pathname,
+    query: url.search,
+    headers: req.headers,
+  };
+  if (down) {
+    // S3 stopped: reset the connection so nginx sees an upstream error,
+    // never a 403/404 answer it could turn into a wrong 404.
+    req.socket.destroy();
+    return;
+  }
+
+  const object = objects.get(url.pathname.replace(/^\//, ''));
+  if (!object) {
+    res.writeHead(403, { 'content-type': 'application/xml' });
+    res.end('<Error><Code>AccessDenied</Code></Error>\n');
+    return;
+  }
+  if (req.headers['if-none-match'] === object.etag) {
+    res.writeHead(304, { etag: object.etag, 'last-modified': object.modified });
+    res.end();
+    return;
+  }
+  res.writeHead(200, {
+    'content-type': object.type,
+    etag: object.etag,
+    'last-modified': object.modified,
+    'content-length': object.body.length,
+  });
+  res.end(req.method === 'HEAD' ? undefined : object.body);
+});
+server.listen(port, () => console.error(`fake-s3 listening on ${port}`));
