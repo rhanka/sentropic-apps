@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
 import { createPagesServer } from '../server/app.ts';
 import { createCommentsPgDriver } from '../server/comments/driver.ts';
@@ -32,7 +33,8 @@ async function lose(borrowed: pg.PoolClient, query = borrowed.query.bind(borrowe
   // Not events.once(): it would add the missing 'error' listener.
   const ended = new Promise<void>((resolve) => { borrowed.once('end', () => resolve()); });
   await query("SET LOCAL idle_in_transaction_session_timeout = '50ms'");
-  await ended;
+  // Without a listener, pg throws before it announces the end.
+  await Promise.race([ended, delay(2000, undefined, { ref: false })]);
 }
 
 async function survivesLoss(pool: pg.Pool) {
@@ -142,7 +144,7 @@ test('the comments driver replaces idle connections that the server ends', live,
   assert.equal(await readOne(), 1);
   const { rowCount } = await admin.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1', [name]);
   assert.equal(rowCount, 2, 'main and control');
-  for (let i = 0; i < 100 && logs().length < 2; i += 1) await new Promise((resolve) => { setTimeout(resolve, 20); });
+  for (let i = 0; i < 100 && logs().length < 2; i += 1) await delay(20);
   // One line per connection: no address, credential or content.
   assert.deepEqual(logs(), Array(2).fill(['Pages comments database connection failed']));
   assert.equal(await readOne(), 1);
