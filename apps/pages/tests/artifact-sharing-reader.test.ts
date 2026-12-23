@@ -204,12 +204,14 @@ test('v1 publishing follows the principal directory and every refusal survives a
     assert.deepEqual(await publish(session), [403, 'forbidden']);
     assert.deepEqual(await rows(), [{ approved: false }]);
 
-    // Removing the row revokes the live session's rights; only a sign-in, which
-    // checks the account with the IdP again, may restore them.
+    // Removing the row does not revoke a live session: the next upload
+    // provisions the principal again, approved by default. Durable refusal
+    // is approved=false (see above), which provisioning never reverts.
     await f.pool.query('DELETE FROM pages_app.artifact_attempts WHERE actor_id=$1', [principal]);
     await f.pool.query('DELETE FROM pages_app.artifact_principals WHERE actor_id=$1', [principal]);
-    assert.deepEqual(await publish(session), [403, 'forbidden']);
     assert.deepEqual(await rows(), []);
+    assert.equal(await publish(session), 201);
+    assert.deepEqual(await rows(), [{ approved: true }]);
     assert.equal(await publish(await f.login(f.viewer)), 201);
   });
 

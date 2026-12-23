@@ -436,6 +436,9 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   return {
     ready, storageScopeId, profile, recordSignIn, execute, invoke, directory, readerConsent, uploadPages, publishUploadedFiles, browserUpload,
     async countUpload(actor: SiteSession) {
+      // A session that never went through the OIDC callback has no principal
+      // row yet, and approved() is false without one. Provision first.
+      await recordSignIn(actor);
       const principal = principalOf(actor);
       if (!await readerHost.approved(principal)) throw new RequestError(403, 'forbidden');
       if (!await countAttempt(principal, 'upload', uploadAttempts)) throw new RequestError(429, 'rate_limited');

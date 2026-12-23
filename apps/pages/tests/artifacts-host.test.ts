@@ -229,3 +229,52 @@ test('Pages installs the artifacts database twice and commits a replayable S3 pu
     assert.equal((await confirm('POST'))?.status, 404);
   });
 });
+
+test('countUpload provisions a first-time user instead of returning 403', {
+  skip: !testDatabaseUrl && 'needs the pinned Pages PostgreSQL runner',
+}, async (t) => {
+  const { openPagesArtifacts } = await import('../server/v1/artifacts.ts');
+  const { Pool } = createRequire(new URL('../package.json', import.meta.url))('pg') as
+    typeof import('pg');
+  const admin = new Pool({ connectionString: testDatabaseUrl });
+  try {
+    await admin.query('CREATE DATABASE pages_pa_count_upload');
+  } finally {
+    await admin.end();
+  }
+  const databaseUrl = new URL('/pages_pa_count_upload', testDatabaseUrl).href;
+  const db = new Pool({ connectionString: databaseUrl });
+  t.after(() => db.end());
+  const importEnv = await importEmptyPreprod(db);
+  await importEmptyPreprod(db);
+
+  const host = openPagesArtifacts({
+    PAGES_ARTIFACTS: 'on', DATABASE_URL: databaseUrl, ...importEnv,
+    PUBLIC_URL: 'https://preprod.pages.sent-tech.ca', OIDC_ISSUER: 'https://auth.sent-tech.ca',
+    READER_TICKET_HMAC_KEY: 'cd'.repeat(32),
+    PAGES_V1_S3_ENDPOINT: 'http://127.0.0.1:1', PAGES_V1_S3_REGION: 'bhs', PAGES_V1_S3_BUCKET: 'pages',
+    PAGES_V1_S3_WRITER_ACCESS_KEY: 'writer', PAGES_V1_S3_WRITER_SECRET_KEY: 'test-writer-secret',
+    PAGES_V1_S3_READER_ACCESS_KEY: 'reader', PAGES_V1_S3_READER_SECRET_KEY: 'test-reader-secret',
+  });
+  assert.ok(host);
+  t.after(() => host.close());
+  await host.ready();
+
+  const actor = {
+    iss: 'https://auth.sent-tech.ca', sub: 'first-upload-owner', name: 'First Timer',
+    email: 'first@example.test', emailVerified: true, exp: Math.floor(Date.now() / 1000) + 600,
+  };
+  const principal = userKeyFor(actor.iss, actor.sub);
+  assert.deepEqual((await db.query('SELECT actor_id FROM pages_app.artifact_principals WHERE actor_id = $1',
+    [principal])).rows, []);
+  // The first call provisions the user row instead of refusing with 403.
+  await host.countUpload(actor);
+  const provisioned = (await db.query('SELECT approved FROM pages_app.artifact_principals WHERE actor_id = $1',
+    [principal])).rows;
+  assert.equal(provisioned.length, 1);
+  assert.equal(provisioned[0].approved, true);
+  // A deapproved user stays refused: provisioning must not resurrect approval.
+  await db.query('UPDATE pages_app.artifact_principals SET approved = false WHERE actor_id = $1', [principal]);
+  await assert.rejects(host.countUpload(actor), (error: unknown) =>
+    error instanceof Error && (error as { status?: unknown }).status === 403);
+});
