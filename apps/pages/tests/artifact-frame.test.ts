@@ -509,6 +509,7 @@ test('a text being written stays when the comments are asked for again', { timeo
     listing: (n) => ({ threads: 1, delayMs: 0, fails: n === 2 || n === 3 }) });
   await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
   await page.getByRole('button', { name: /^Commentaires/ }).first().click();
+  await page.locator('button.st-review-panel__thread-card').first().click();
   await page.getByRole('button', { name: 'Fermer le fil', exact: true }).first().click();
   await page.getByText(loadFailure).waitFor({ timeout: 15_000 });
   await page.getByRole('button', { name: 'Ajouter un commentaire' }).click();
