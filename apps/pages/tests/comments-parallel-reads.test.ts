@@ -78,4 +78,11 @@ test('several people opening a page at once all read its comments',
       }
     }
     assert.deepEqual(refused, []);
+
+    // A right that is removed is refused at the very next request.
+    assert.deepEqual([...new Set(await open(guest))].filter((status) => !status.endsWith(' 200')), []);
+    const [{ grantId }] = JSON.parse((await call(`/api/artifacts_list_access?pageId=${artifactId}`, { headers: { Cookie: owner } })).body) as { grantId: string }[];
+    assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, revoke: grantId })).status, 204);
+    assert.deepEqual(await open(guest), ['context 404', 'by-resource 404']);
+    assert.ok((await open(mine)).every((status) => status.endsWith(' 200')));
   });

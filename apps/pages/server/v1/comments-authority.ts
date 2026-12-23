@@ -14,6 +14,12 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
   const current = new AsyncLocalStorage<{ principal: string; actor: SiteActor; pageId: string;
     releaseId: string; resource: ReturnType<typeof pageResource>; active: boolean; trusted: Trust }>();
 
+  // One read of the store asks for the rights of the same person again for each record, twice, inside a transaction of
+  // two seconds: with a few threads and some load it ran out of time. One read decides once, its last
+  // check included. The slot belongs to that read alone (page.oneRead): its retry, the next request, another person and
+  // every write ask again.
+  const oneRead = new AsyncLocalStorage<{ verdict?: ReturnType<typeof access> }>();
+
   // trusted: MCP publisher read path (no browser session, no reader consent). Only the
   // artifact owner passes; select() still applies directory approval, ACL and release state.
   async function access(actor: SiteActor, pageId: string, releaseId?: string, trusted: Trust = false) {
@@ -44,7 +50,9 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
   async function fresh(principal: string) {
     const page = current.getStore();
     if (!page?.active || page.principal !== principal) return;
-    const verdict = await access(page.actor, page.pageId, page.releaseId, page.trusted);
+    const ask = () => access(page.actor, page.pageId, page.releaseId, page.trusted);
+    const read = oneRead.getStore();
+    const verdict = await (read ? read.verdict ??= ask() : ask());
     if (verdict?.consented) return { verdict, page };
   }
 
@@ -119,6 +127,7 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
     const resource = pageResource(ctx);
     const principal = principalOf(actor);
     return { ...ctx, resource, principal, consented, canComment, canModerate,
+      oneRead: <T>(run: () => Promise<T>) => oneRead.run({}, run),
       withContext: async <T>(run: () => Promise<T>) => {
         const request = { principal, actor, pageId, releaseId: selection.releaseId, resource, active: consented, trusted };
         try { return await current.run(request, run); } finally { request.active = false; }

@@ -11,6 +11,7 @@ import type { ListingPage, ListingReader } from './assemble.ts';
 import { EXPORT_FORMATS, commentsJson, commentsMarkdown, type ExportFormat } from './export.ts';
 import { CommentsReadError, createReadBudget } from './read-budget.ts';
 import { commentPages } from './read.ts';
+import { noteFailure, retryRead } from './read-retry.ts';
 import { ATTRIBUTION, BODY_CODEC, pageResource, validateD1Creation, type D12Ctx } from './validate-d12.ts';
 
 // CP0 D5: ten frozen bounds, at or above the internal work profile.
@@ -76,6 +77,8 @@ type CommentsPage = D12Ctx & {
   principal: string; consented: boolean; canComment: boolean; canModerate?: boolean;
   resource: ReturnType<typeof pageResource>;
   withContext<T>(run: () => Promise<T>): Promise<T>;
+  /** Runs one read of the store, which then decides the rights of the person once instead of for each record. */
+  oneRead?<T>(run: () => Promise<T>): Promise<T>;
 };
 
 type CommentsAuthority<Actor> = {
@@ -184,7 +187,8 @@ export function openPagesComments<Actor>(
   }
   const { capabilities, resolver, decisions, authorship } = ports;
   const secret = cursorSecret(env.COMMENTS_CURSOR_KEY);
-  const { driver, close, withAdvisoryLock } = createCommentsPgDriver(env.DATABASE_URL);
+  const { driver: pgDriver, close, withAdvisoryLock } = createCommentsPgDriver(env.DATABASE_URL);
+  const driver: typeof pgDriver = { transaction: (options, operation) => noteFailure(() => pgDriver.transaction(options, operation)) };
   async function initialize(): Promise<OpenedComments> {
     // Serialize the whole first open between pods: a session advisory lock
     // taken before any transaction, so a second pod waits here instead of
@@ -225,8 +229,15 @@ export function openPagesComments<Actor>(
     const page = await authority?.open(actor, pageId, release);
     if (!page || !authority) return commentsMissing();
     if (!page.consented) return Response.json({ code: 'forbidden' }, { status: 403 });
-    return page.withContext(() => routePage(request, tail, page, authority));
+    return page.withContext(() => answer(request, tail, page, authority));
   } };
+
+  // The download makes many reads: each of them comes back here.
+  function answer(request: MountRequest, tail: string, page: CommentsPage, authority: CommentsAuthority<Actor>) {
+    const run = () => routePage(request, tail, page, authority);
+    if (request.req.method !== 'GET' || tail === '/export') return run();
+    return retryRead(() => page.oneRead ? page.oneRead(run) : run(), request.signal);
+  }
 
   // Publisher read path: the same listing routes and visibility rule the
   // browser uses, run under a trusted page context (owner only, enforced by the
@@ -317,9 +328,9 @@ export function openPagesComments<Actor>(
   // Reads page after page and keeps at most twice the bound in memory, whatever the size of the history.
   async function readComments(page: CommentsPage, authority: CommentsAuthority<Actor>, signal: AbortSignal): Promise<ArtifactCommentsRead> {
     const { pageId } = page;
-    const call = async (tail: string): Promise<Response> => routePage({
+    const call = async (tail: string): Promise<Response> => answer({
       req: { method: 'GET', headers: {} } as IncomingMessage, origin: 'http://comments.internal',
-      target: '/api/comments/' + pageId + tail, path: '/api/comments/' + pageId + tail.split('?', 1)[0],
+      target: '/api/comments/' + pageId + tail, path: '/api/comments/' + pageId + tail.split('?', 1)[0], signal,
     }, tail.split('?', 1)[0], page, authority);
     const read: ListingReader = async (entry, cursor) => {
       const params = new URLSearchParams({ limit: '100' });
