@@ -31,7 +31,8 @@ function cursorSecret(value: string): string {
   throw new Error('COMMENTS_CURSOR_KEY must encode 32 bytes in hex or base64');
 }
 
-export type CommentsPorts = Required<Pick<CommentsServiceOptions, 'capabilities' | 'resolver' | 'decisions'>>;
+export type CommentsPorts = Required<Pick<CommentsServiceOptions, 'capabilities' | 'resolver' | 'decisions'>> &
+  Pick<CommentsServiceOptions, 'authorship'>;
 type CommentsStorageRoot = Awaited<ReturnType<typeof createCommentsPostgresStorage>>;
 type CommentsGrant = Parameters<CommentsStorageRoot['bindNew']>[0];
 
@@ -51,6 +52,8 @@ const mountPath = new RegExp(`^/api/comments/(${uuid})(/.*)?$`);
 // GET /threads/:id/lifecycle reads the thread's lifecycle chain so readers can
 // reconstruct the closed flag and the lifecycle head after a reload (PR #53 B1).
 const lifecyclePath = new RegExp(`^/threads/(${uuid})/lifecycle$`);
+// One comment, on the v1 artifact mount: a new revision (edit) and its tombstone (delete).
+const commentWritePath = new RegExp(`^/(${uuid})/(revisions|lifecycle)$`);
 const creations = new Map<string, Creation>([['/annotations', 'annotation'], ['/threads', 'thread'], ['/', 'comment']]);
 const invalid = () => Response.json({ code: 'invalid-request' }, { status: 400 });
 async function readBytes(req: IncomingMessage) {
@@ -64,7 +67,7 @@ async function readBytes(req: IncomingMessage) {
 }
 
 type CommentsPage = D12Ctx & {
-  principal: string; consented: boolean; canComment: boolean;
+  principal: string; consented: boolean; canComment: boolean; canModerate?: boolean;
   resource: ReturnType<typeof pageResource>;
   withContext<T>(run: () => Promise<T>): Promise<T>;
 };
@@ -143,7 +146,7 @@ export function openPagesComments<Actor>(
     return { enabled: false, opened: null, route: async () => commentsMissing(), close: async () => {},
       listArtifactComments: async () => { throw new Error('comments_unavailable'); } };
   }
-  const { capabilities, resolver, decisions } = ports;
+  const { capabilities, resolver, decisions, authorship } = ports;
   const secret = cursorSecret(env.COMMENTS_CURSOR_KEY);
   const { driver, close, withAdvisoryLock } = createCommentsPgDriver(env.DATABASE_URL);
   async function initialize(): Promise<OpenedComments> {
@@ -161,7 +164,7 @@ export function openPagesComments<Actor>(
       if (!readOnly) await applyCommentsMigrations(driver);
       const storageRoot = await createCommentsPostgresStorage({
         driver, layout: COMMENTS_LAYOUT, cursorSecret: secret, history: commentsHostHistory(), domainClock,
-        services: { capacity: COMMENTS_CAPACITY, capabilities, resolver, decisions, clock },
+        services: { capacity: COMMENTS_CAPACITY, capabilities, resolver, decisions, clock, ...(authorship && { authorship }) },
       });
       const module = createCommentsModule({ storage: storageRoot.adapter(), capacity: COMMENTS_CAPACITY });
       const router = createCanonicalCommentsRouter({ store: module.store, capabilities, resolver, decisions }, { capacity: COMMENTS_CAPACITY });
@@ -245,6 +248,7 @@ export function openPagesComments<Actor>(
     const { scope, resource, principal, canComment, releaseId } = page;
     if (req.method === 'GET' && tail === '/context') return query ? invalid() :
       Response.json({ scope, resource, principal, canComment: canComment && !readOnly,
+        canModerate: page.canModerate === true && !readOnly,
         releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION, lifecycle: artifactAuthority });
     if (req.method === 'GET' && tail === '/labels') {
       const params = new URLSearchParams(query);
@@ -256,12 +260,13 @@ export function openPagesComments<Actor>(
     // Issue #1141: thread lifecycle (close = archive, reopen = restore) is exposed
     // on the v1 artifact mount only; the canonical router owns the command itself.
     const lifecycle = artifactAuthority && req.method === 'POST' ? lifecyclePath.exec(tail) : null;
+    const commentWrite = artifactAuthority && req.method === 'POST' ? commentWritePath.exec(tail) : null;
     // PR #53 B1: the lifecycle chain read is admitted on every mount as a plain
     // 'read' so list() can reconstruct closed state after a reload.
     const lifecycleRead = req.method === 'GET' ? lifecyclePath.exec(tail) : null;
     const listing = req.method === 'GET' ? listingOf(tail, query, page) : null;
     const admitted = read ? (read[1] ? 'paged' : 'head') : listing ? 'listing' : creation ? 'creation'
-      : lifecycle ? 'lifecycle' : lifecycleRead ? 'lifecycle-read' : null;
+      : lifecycle ? 'lifecycle' : commentWrite ? 'comment-write' : lifecycleRead ? 'lifecycle-read' : null;
     if (!admitted) return commentsMissing();
     // Paged tails (reads and the lifecycle chain read) admit only cursor/limit
     // keys, each at most once — the same hygiene as the listing gate (R2-N4).
@@ -272,7 +277,7 @@ export function openPagesComments<Actor>(
     const queryValid = admitted === 'listing' ? listing === 'valid'
       : !query || ((admitted === 'paged' || admitted === 'lifecycle-read') && pagedQuery);
     if (!queryValid) return invalid();
-    type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive';
+    type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive' | 'tombstone';
     const withGrant = async <T>(capability: 'read' | 'comment' | 'revise' | LifecycleCapability, run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
       if (!await capabilities.check(principal, capability, [resource])) return null;
       const day = new Date(domainClock.now()).toISOString().slice(0, 10);
@@ -285,6 +290,38 @@ export function openPagesComments<Actor>(
       await runtime.storageRoot.bindNew(grant);
       return run(runtime, grant);
     };
+    const validKey = (key: unknown) => typeof key === 'string' && key.length > 0 && key.length <= 256;
+    const isRevision = (expected: unknown) => typeof expected === 'object' && expected !== null &&
+      isDeepStrictEqual(Object.keys(expected).sort(), ['kind', 'revisionHash']) &&
+      (expected as { kind: unknown }).kind === 'revision' &&
+      typeof (expected as { revisionHash: unknown }).revisionHash === 'string' &&
+      (expected as { revisionHash: string }).revisionHash.length > 0;
+    const pinReader = {
+      async readAnnotationHead(annotationId: string) {
+        const record = await head({ kind: 'annotation-revisions', annotationId });
+        return record && 'kind' in record && record.kind === 'annotation-revision' ? record : null;
+      },
+      async readThreadHead(threadId: string) {
+        const record = await head({ kind: 'thread-structure-revisions', threadId });
+        return record && 'kind' in record && record.kind === 'thread-structure-revision' ? record : null;
+      },
+    };
+    const head = (selection: CommentsReadRequest['selection']) => withGrant('read', ({ module }, grant) =>
+      module.withContext(grant, () => module.services.read({ scope, selection })));
+    // Who registered a comment of this page first, in which thread, and whether that thread is closed.
+    // services.targets refuses a comment of a sibling page and a deleted one alike ('denied').
+    const storedComment = (commentId: string) => withGrant('read', ({ module }, grant) => module.withContext(grant, async () => {
+      const selection = { kind: 'comment-revisions', commentId } as const;
+      const targets = await module.services.targets({ scope, selection, capability: 'read' });
+      if (!targets.length || !await capabilities.check(principal, 'read', targets)) return null;
+      const chain = await module.services.read({ scope, selection, page: { limit: 1, cursor: null } });
+      const first = chain && 'records' in chain ? chain.records[0] : null;
+      if (first?.kind !== 'comment-revision') return null;
+      const state = await module.services.read({ scope,
+        selection: { kind: 'lifecycle-events', objectKind: 'thread', objectId: first.threadId } });
+      return { author: first.provenance.registration.principal, threadId: first.threadId,
+        closed: !!state && 'action' in state && state.action === 'archive' };
+    }));
     try {
       // PR #53 B1 / R2-M1 / R3-M1: the lifecycle chain read runs inside the
       // same fault contract as every other tail — client faults answer
@@ -319,9 +356,15 @@ export function openPagesComments<Actor>(
           return Response.json(chain);
         }))) ?? Response.json({ code: 'denied' }, { status: 403 });
       }
+      // The earlier texts of an edited comment belong to its author only.
+      if (read?.[1] && !/^\/(?:annotations|threads)\//.test(tail)) {
+        const stored = await storedComment(tail.split('/')[1]);
+        if (!stored) return commentsMissing();
+        if (stored.author !== principal) return Response.json({ code: 'not_author' }, { status: 403 });
+      }
       let body: Uint8Array<ArrayBuffer> | undefined;
       let capability: 'read' | 'comment' | 'revise' | LifecycleCapability = 'read';
-      if (creation || lifecycle) {
+      if (creation || lifecycle || commentWrite) {
         const bytes = await readBytes(req);
         if (!bytes) return Response.json({ code: 'body_too_large' }, { status: 413 });
         if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') return invalid();
@@ -330,21 +373,35 @@ export function openPagesComments<Actor>(
         if (creation) {
           if (!envelope || !isDeepStrictEqual(Object.keys(envelope).sort(), ['content', 'decisionRef', 'expected', 'idempotencyKey', 'scope'])) return invalid();
           const { content, decisionRef, expected, idempotencyKey, scope } = envelope;
-          if (decisionRef !== '' || typeof idempotencyKey !== 'string' || !idempotencyKey.length || idempotencyKey.length > 256 ||
+          if (decisionRef !== '' || !validKey(idempotencyKey) ||
               !isDeepStrictEqual(scope, page.scope) || !isDeepStrictEqual(expected, { kind: 'creation', aggregateVersion: 0 })) return invalid();
-          const head = (selection: CommentsReadRequest['selection']) => withGrant('read', ({ module }, grant) =>
-            module.withContext(grant, () => module.services.read({ scope: page.scope, selection })));
-          await validateD1Creation(creation, content, page, undefined, {
-            async readAnnotationHead(annotationId) {
-              const record = await head({ kind: 'annotation-revisions', annotationId });
-              return record && 'kind' in record && record.kind === 'annotation-revision' ? record : null;
-            },
-            async readThreadHead(threadId) {
-              const record = await head({ kind: 'thread-structure-revisions', threadId });
-              return record && 'kind' in record && record.kind === 'thread-structure-revision' ? record : null;
-            },
-          });
+          await validateD1Creation(creation, content, page, undefined, pinReader);
           capability = creation === 'annotation' ? 'revise' : 'comment';
+        } else if (commentWrite) {
+          const [, commentId, kind] = commentWrite;
+          const edit = kind === 'revisions';
+          if (!envelope || !isDeepStrictEqual(Object.keys(envelope).sort(), edit
+            ? ['content', 'decisionRef', 'expected', 'idempotencyKey', 'scope']
+            : ['action', 'archiveKind', 'decisionRef', 'expected', 'idempotencyKey', 'objectId', 'objectKind', 'reason', 'scope'])) return invalid();
+          if (envelope.decisionRef !== '' || !validKey(envelope.idempotencyKey) || !isDeepStrictEqual(envelope.scope, page.scope)) return invalid();
+          // A deletion is final and comes first in the comment's lifecycle; nothing else is admitted here.
+          if (edit ? !isRevision(envelope.expected) || envelope.content?.commentId !== commentId
+            : envelope.objectKind !== 'comment' || envelope.objectId !== commentId || envelope.action !== 'tombstone' ||
+              envelope.archiveKind !== null || envelope.reason !== null ||
+              !isDeepStrictEqual(envelope.expected, { kind: 'creation', aggregateVersion: 0 })) return invalid();
+          capability = edit ? 'revise' : 'tombstone';
+          if (!await capabilities.check(principal, capability, [resource])) return Response.json({ code: 'denied' }, { status: 403 });
+          const stored = await storedComment(commentId);
+          if (!stored) return commentsMissing();
+          // Only the author edits. The author or a platform administrator deletes: never the page owner as such.
+          // The authorship port repeats the deletion rule inside the write transaction.
+          const own = stored.author === principal;
+          if (!own && (edit || !page.canModerate)) return Response.json({ code: 'not_author' }, { status: 403 });
+          if (stored.closed && !(!edit && page.canModerate)) return Response.json({ code: 'thread_closed' }, { status: 409 });
+          if (edit) {
+            if (envelope.content.threadId !== stored.threadId) return invalid();
+            await validateD1Creation('comment', envelope.content, page, undefined, pinReader);
+          }
         } else {
           const [, threadId] = lifecycle!;
           if (!envelope || !isDeepStrictEqual(Object.keys(envelope).sort(),

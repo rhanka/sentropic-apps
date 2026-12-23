@@ -33,7 +33,8 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
         [pageId, principal]);
       canComment = role.rows.length === 1;
     }
-    return { consented, canComment, selection };
+    // Administrators may delete any comment of a page they read (PLAN-pages-v0.md); MCP actors are never administrators.
+    return { consented, canComment, canModerate: !trusted && actor.admin, selection };
   }
 
   async function fresh(principal: string) {
@@ -48,9 +49,11 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
       async check(principal, capability, targets) {
         const result = await fresh(principal);
         return !!result && targets.length > 0 && targets.every((target) => isDeepStrictEqual(target, result.page.resource)) &&
-          (capability === 'read' || (result.verdict.canComment && (capability === 'comment' || capability === 'revise' ||
+          (capability === 'read' || (capability === 'tombstone' && result.verdict.canModerate) || (result.verdict.canComment && (capability === 'comment' || capability === 'revise' ||
             // Issue #1141: thread close/reopen for page participants (owner, commenters).
-            capability === 'shared-archive' || capability === 'shared-restore' || capability === 'personal-archive')));
+            capability === 'shared-archive' || capability === 'shared-restore' || capability === 'personal-archive' ||
+            // Whose comment it is: the authorship port below.
+            capability === 'tombstone')));
       },
     } satisfies CommentsPorts['capabilities'],
     resolver: {
@@ -59,6 +62,14 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
         return result && isDeepStrictEqual(target, result.page.resource) ? 'exact' : 'unavailable';
       },
     } satisfies CommentsPorts['resolver'],
+    authorship: {
+      // Threads are closed and reopened by any participant; a comment is deleted by its author or an administrator.
+      async check({ principal, author, objectKind, action }) {
+        if (action !== 'tombstone') return true;
+        const result = await fresh(principal);
+        return objectKind === 'comment' && !!result && (author === principal || result.verdict.canModerate);
+      },
+    } satisfies CommentsPorts['authorship'],
     async labels(pageId: string, principals: ReadonlySet<string>) {
       const page = current.getStore();
       if (!page?.active || page.pageId !== pageId) return {};
@@ -79,12 +90,12 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
   async function open(actor: SiteActor, pageId: string, requestedRelease: string | undefined, trusted: boolean) {
     const verdict = await access(actor, pageId, requestedRelease, trusted);
     if (!verdict) return null;
-    const { selection, consented, canComment } = verdict;
+    const { selection, consented, canComment, canModerate } = verdict;
     const ctx = { scope: { tenantId: storageScopeId, workspaceId: `personal:${selection.acl.ownerId}` },
       pageId, releaseId: selection.releaseId };
     const resource = pageResource(ctx);
     const principal = principalOf(actor);
-    return { ...ctx, resource, principal, consented, canComment,
+    return { ...ctx, resource, principal, consented, canComment, canModerate,
       withContext: async <T>(run: () => Promise<T>) => {
         const request = { principal, actor, pageId, releaseId: selection.releaseId, resource, active: consented, trusted };
         try { return await current.run(request, run); } finally { request.active = false; }
