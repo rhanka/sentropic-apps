@@ -425,6 +425,7 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   }
 
   // The package lists pages without the date of their current version: one query adds it to the page of results.
+  // The order stays the package's: its cursor follows it, so a sort by this date inside one page of results would be wrong.
   async function withLastPublished(outcome: Awaited<ReturnType<ArtifactApp['execute']>>): Promise<typeof outcome> {
     const listed = outcome.ok && (outcome.result.body as { artifacts?: { artifactId: string }[] }).artifacts;
     if (!outcome.ok || !listed || !listed.length) return outcome;
