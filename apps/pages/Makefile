@@ -45,6 +45,8 @@ test-pages-db: PAGES_DB_TESTS += apps/pages/tests/database-connection-loss.test.
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/page-list.test.ts
 # Edit and delete of one's own comment: rights on the server, then the page itself.
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-edit-delete.test.ts
+# Download of all the comments of a page.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-export.test.ts
 
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env

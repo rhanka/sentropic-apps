@@ -2,7 +2,7 @@
   import { Alert, AppChrome, Badge, Button, Icon, IdentityMenu, Modal, OverflowMenu, ThemeProvider } from '@sentropic/design-system-svelte';
   import { entropicTheme } from '@sentropic/design-system-themes';
   import type { ReaderGate } from '../../../core/src/ports/pages.ts';
-  import { artifactId, artifactPublication, loginUrl, logout, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
+  import { artifactId, artifactPublication, downloadComments, loginUrl, logout, pageError, pages, siteLogin, type SiteAccount } from './api.ts';
   import { locale, setLocale, translate } from './locale.ts';
   import Reader from './Reader.svelte';
   import Sharing from './Sharing.svelte';
@@ -80,6 +80,25 @@
     }
   }
 
+  async function saveComments(format: 'markdown' | 'json') {
+    copyStatus = '';
+    error = '';
+    if (!managedArtifactId || pageActionBusy) return;
+    pageActionBusy = true;
+    try {
+      await downloadComments(managedArtifactId, format);
+    } catch (cause) {
+      error = pageError(cause, $translate('Impossible de télécharger les commentaires.', 'The comments could not be downloaded.'), {
+        denied: $translate('Vous n’avez pas accès aux commentaires de cette page.', 'You do not have access to the comments of this page.'),
+        forbidden: $translate('Acceptez d’abord de lire cette page.', 'Agree to read this page first.'),
+        export_busy: $translate('D’autres téléchargements sont en cours. Réessayez dans quelques secondes.',
+          'Other downloads are running. Try again in a few seconds.'),
+      });
+    } finally {
+      pageActionBusy = false;
+    }
+  }
+
   async function removePage() {
     if (!managedArtifactId || !page?.canDelete || pageActionBusy || !window.confirm($translate(
       `Supprimer « ${page.title} » ?`, `Delete “${page.title}”?`,
@@ -128,6 +147,12 @@
         page.searchParams.set('view', 'page');
         window.open(page.href, '_blank', 'noopener');
       } },
+    ...(gate?.commentsEnabled && account?.artifacts ? [
+      { value: 'comments-markdown', label: $translate('Télécharger les commentaires (Markdown)', 'Download the comments (Markdown)'),
+        disabled: pageActionBusy, onclick: () => saveComments('markdown') },
+      { value: 'comments-json', label: $translate('Télécharger les commentaires (JSON)', 'Download the comments (JSON)'),
+        disabled: pageActionBusy, onclick: () => saveComments('json') },
+    ] : []),
     ...(artifactId && gate?.owner?.isYou && (account?.artifacts || !account?.readOnly) ? [{
       value: 'version', label: account?.artifacts ? $translate('Versions', 'Versions') :
         $translate('Publier une nouvelle version', 'Publish a new version'),
