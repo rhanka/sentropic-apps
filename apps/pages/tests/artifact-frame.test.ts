@@ -336,6 +336,8 @@ async function openCommentsProbe(t: TestContext, options: {
   contextFails?: boolean;
   // Fail the by-resource listing, so the first list() rejects.
   byResourceFails?: boolean;
+  // Fail only the first listings, this many.
+  failedListings?: number;
   // Answer the context with a different release, so no listing is issued.
   releaseMismatch?: boolean;
 }) {
@@ -348,6 +350,7 @@ async function openCommentsProbe(t: TestContext, options: {
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
   const commentsEnabled = options.commentsEnabled ?? true;
   let closed = options.lifecycle === 'closed';
+  let listings = 0;
   const sectionKey = () => options.anchor === 'aid'
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
     : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
@@ -377,7 +380,7 @@ async function openCommentsProbe(t: TestContext, options: {
       } });
     }
     if (pathname.endsWith('/threads/by-resource')) {
-      if (options.byResourceFails) {
+      if ((listings += 1) <= (options.failedListings ?? 0) || options.byResourceFails) {
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
       if (options.delayThreadsByResourceMs) {
@@ -435,8 +438,38 @@ async function openCommentsProbe(t: TestContext, options: {
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
   });
   await page.goto(`${site}/p/${id}`);
-  return { page };
+  return { page, listings: () => listings };
 }
+
+const loadFailure = 'Les commentaires n’ont pas pu être chargés.';
+
+test('a failed reading of the comments is made again once by itself, and nobody sees an error', { timeout: 60_000 }, async (t) => {
+  const { page, listings } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', failedListings: 1 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  assert.equal(listings(), 2);
+  assert.equal(await page.getByText(loadFailure).count(), 0);
+});
+
+test('comments that cannot be read are never shown as an empty list, and a button asks again', { timeout: 90_000 }, async (t) => {
+  const { page, listings } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', failedListings: 2 });
+  await page.getByText(loadFailure).waitFor({ timeout: 30_000 });
+  assert.equal(listings(), 2, 'one automatic retry, not a loop');
+  await page.getByRole('button', { name: 'Commentaires', exact: true }).click();
+  await page.waitForTimeout(500);
+  assert.equal(await page.getByText('Aucun fil').count(), 0, 'a failed reading is not an empty list');
+  await page.getByRole('button', { name: 'Réessayer' }).click();
+  await page.getByText(loadFailure).waitFor({ state: 'hidden' });
+  await page.getByText('Great heading').first().waitFor();
+  assert.equal(listings(), 3);
+});
+
+test('a reading that takes long is announced within five seconds, and its comments still show', { timeout: 90_000 }, async (t) => {
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', delayThreadsByResourceMs: 9000 });
+  await page.waitForRequest((request) => request.url().includes('/threads/by-resource'), { timeout: 30_000 });
+  await page.getByText(loadFailure).waitFor({ timeout: 5000 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 15_000 });
+  assert.equal(await page.getByText(loadFailure).count(), 0);
+});
 
 async function liveText(page: import('playwright-core').Page): Promise<string> {
   return (await page.locator('.st-review-layer__sr-live').textContent()) ?? '';
@@ -760,7 +793,7 @@ test('the header comments entry shows a plain name when the comments listing fai
   }
   assert.equal(label, 'Commentaires');
   assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
-  await page.getByText('Les commentaires ne sont pas disponibles.').waitFor({ timeout: 15_000 });
+  await page.getByText(loadFailure).waitFor({ timeout: 15_000 });
 });
 
 test('the header comments entry shows a plain name when no client will list for the release', { timeout: 90_000 }, async (t) => {

@@ -56,6 +56,14 @@
   let contextDone = $state(false);
   let commentsSettled = $state(false);
   let commentsFailed = $state(false);
+  // A listing arrived: only then may the panel say that there is no comment.
+  let commentsListed = $state(false);
+  // Asks for the comments again after a failure (the button of the message).
+  let retryComments = $state<() => Promise<void>>();
+  let commentsRetrying = $state(false);
+  // Says that the comments are not there when they take longer; comments that arrive later still show.
+  const COMMENTS_MS = 4500;
+  let commentsLate: ReturnType<typeof setTimeout> | undefined;
   let reviewMode = $state<ReviewMode>('view');
   // Write callbacks stay withheld unless the context grants them: read-only
   // readers see threads but no composer and no lifecycle buttons (PR #53 M1),
@@ -419,28 +427,70 @@
     contextDone = false;
     commentsSettled = false;
     commentsFailed = false;
+    commentsListed = false;
+    retryComments = undefined;
+    commentsRetrying = false;
+    clearTimeout(commentsLate);
+    commentsLate = undefined;
     reviewMode = 'view';
     reviewGeneration += 1;
     agentPresence.reset();
+  }
+
+  // A failed read is made once more by itself; a refusal is not.
+  async function readTwice<T>(read: () => Promise<T>, generation: number): Promise<T> {
+    try { return await read(); } catch (cause) {
+      if (cause instanceof CommentsRequestError && cause.status < 500) throw cause;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      if (disposed || generation !== reviewGeneration) throw cause;
+      return read();
+    }
+  }
+
+  function expectComments(retry: () => Promise<void>) {
+    commentsLate ??= setTimeout(() => {
+      if (disposed) return;
+      commentError = commentsLoadError(undefined);
+      commentsFailed = true;
+      retryComments = retry;
+    }, COMMENTS_MS);
+  }
+
+  function commentsAnswered() {
+    clearTimeout(commentsLate);
+    commentsLate = undefined;
+  }
+
+  async function tryCommentsAgain() {
+    if (!retryComments || commentsRetrying) return;
+    const generation = reviewGeneration;
+    commentsRetrying = true;
+    try { await retryComments(); } finally { if (generation === reviewGeneration) commentsRetrying = false; }
   }
 
   async function reloadComments() {
     const client = commentsClient;
     if (!client || disposed) return;
     const generation = reviewGeneration;
+    expectComments(reloadComments);
     try {
-      const rows = await client.list();
+      const rows = await readTwice(() => client.list(), generation);
       if (!disposed && generation === reviewGeneration) {
         comments = rows;
+        commentsListed = true;
         commentsFailed = false;
+        commentError = '';
+        commentErrorSignIn = false;
       }
     } catch (cause) {
       if (!disposed && generation === reviewGeneration) {
         commentError = commentsLoadError(cause);
         commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
         commentsFailed = true;
+        retryComments = reloadComments;
       }
     } finally {
+      if (!disposed && generation === reviewGeneration) commentsAnswered();
       if (!disposed && generation === reviewGeneration) commentsSettled = true;
     }
   }
@@ -450,7 +500,7 @@
     if (cause instanceof CommentsRequestError && cause.status === 401) {
       return t('Reconnectez-vous pour voir les commentaires.', 'Sign in to view comments.');
     }
-    return t('Les commentaires ne sont pas disponibles.', 'Comments are unavailable.');
+    return t('Les commentaires n’ont pas pu être chargés.', 'The comments could not be loaded.');
   }
 
   type CommentWrite = 'post' | 'resolve' | 'reopen' | 'edit' | 'delete';
@@ -618,33 +668,44 @@
     // The context outcome unblocks review mode (with the first listing when
     // a client exists); a failed context still unblocks it, without threads.
     const markContextDone = () => { if (!disposed && stopReview === close) contextDone = true; };
-    try {
-      const context = await fetchCommentsContext(id, access.releaseId);
-      if (stopReview === close && context.releaseId === access.releaseId) {
-        reviewAccess = { principal: context.principal, canComment: context.canComment, canModerate: context.canModerate === true, lifecycle: context.lifecycle === true };
-        commentsClient = openReaderComments(id, access.releaseId, context);
-        void reloadComments();
-      } else if (stopReview === close) {
-        // The context names another release, so no client will ever list;
-        // the header settles on the plain name, not on loading forever.
-        commentsSettled = true;
-        commentsFailed = true;
+    const generation = reviewGeneration;
+    const openComments = async () => {
+      expectComments(openComments);
+      try {
+        const context = await readTwice(() => fetchCommentsContext(id, access.releaseId), generation);
+        if (stopReview === close && context.releaseId === access.releaseId) {
+          reviewAccess = { principal: context.principal, canComment: context.canComment, canModerate: context.canModerate === true, lifecycle: context.lifecycle === true };
+          commentsClient = openReaderComments(id, access.releaseId, context);
+          commentsSettled = false;
+          void reloadComments();
+        } else if (stopReview === close) {
+          // The context names another release, so no client will ever list;
+          // the header settles on the plain name, not on loading forever.
+          commentsSettled = true;
+          commentsFailed = true;
+          commentError = commentsLoadError(undefined);
+          retryComments = openComments;
+          commentsAnswered();
+        }
+        markContextDone();
+      } catch (cause) {
+        markContextDone();
+        // No client will ever list for this release, so the header leaves the
+        // loading name for the plain one; the error below stays the signal.
+        if (!disposed && stopReview === close) {
+          commentsSettled = true;
+          commentsFailed = true;
+        }
+        // The published page stays usable, but a failed comments context must
+        // say so instead of silently hiding threads and the composer (PR #53 B3).
+        if (disposed || stopReview !== close) return;
+        commentError = commentsLoadError(cause);
+        commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
+        retryComments = openComments;
+        commentsAnswered();
       }
-      markContextDone();
-    } catch (cause) {
-      markContextDone();
-      // No client will ever list for this release, so the header leaves the
-      // loading name for the plain one; the error below stays the signal.
-      if (!disposed && stopReview === close) {
-        commentsSettled = true;
-        commentsFailed = true;
-      }
-      // The published page stays usable, but a failed comments context must
-      // say so instead of silently hiding threads and the composer (PR #53 B3).
-      if (disposed || stopReview !== close) return;
-      commentError = commentsLoadError(cause);
-      commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
-    }
+    };
+    await openComments();
   }
 
   async function load() {
@@ -808,13 +869,15 @@
             are unavailable (and stays authoritative through dismiss): a second
             in-flow Alert would double the signal and shrink the published page. -->
           <Alert class="reader-error" tone="error" title={commentError}>
-            {#if commentErrorSignIn}
-              {#snippet actions()}
+            {#snippet actions()}
+              {#if commentErrorSignIn}
                 <Button size="sm" onclick={() => location.assign(artifactId ? loginUrl() : '/_session/start')}>
                   {$translate('Se reconnecter', 'Sign in again')}
                 </Button>
-              {/snippet}
-            {/if}
+              {:else}
+                <Button size="sm" disabled={commentsRetrying} onclick={tryCommentsAgain}>{$translate('Réessayer', 'Try again')}</Button>
+              {/if}
+            {/snippet}
           </Alert>
         {/if}
         {#snippet readerComposer(context: CommentLayerComposerContext)}
@@ -828,7 +891,7 @@
         <CommentLayer class="reader-review" mode={reviewMode} {frame} {anchorSource} {comments}
           target={{ kind: 'artifact', id: gate.artifactId ?? artifactId ?? '' }} artifactVersion={gate.releaseId}
           {currentUser}
-          canComment={canWrite} {panelOpen} composer={readerComposer}
+          canComment={canWrite} panelOpen={panelOpen && commentsListed} composer={readerComposer}
           onPanelClose={() => { panelOpen = false; }}
           onSelect={(threadId) => { if (threadId) panelOpen = true; }}
           onCreate={canWrite ? createComment : undefined} onReply={canWrite ? replyComment : undefined}

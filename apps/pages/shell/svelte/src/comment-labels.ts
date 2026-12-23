@@ -15,6 +15,8 @@ export const threadStateLabel = (t: Translate, state: CommentState) => state ===
 
 export function anchorLabel(t: Translate, anchor: AnchorPayload | null, maxLength?: number): string {
   if (anchor === null) return t('Endroit introuvable', 'Unattached');
+  // The selector of a block without a name says nothing to a reader.
+  if (anchor.t === 'element' && !anchor.aid) return t('Bloc de la page', 'Block of the page');
   const label = formatAnchorLabel(anchor, maxLength);
   return anchor.t === 'region' ? t(label.replace(/^Region/, 'Zone'), label) : label;
 }
