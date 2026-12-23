@@ -43,7 +43,8 @@ seed('stp-games/live/assets/visitor-check.js', 'visitor check payload\n'.repeat(
 seed('stp-games/live/assets/conditional-abc.js', 'conditional asset payload\n'.repeat(8), 'text/javascript; charset=utf-8');
 seed('stp-games/live/icon-192.png', '\x89PNG\r\n\x1a\nfake-icon', 'image/png');
 
-let down = false;
+// '' (S3 answers), 'down' (connection reset) or '503' (S3 answers 503).
+let failure = '';
 let lastRequest = null;
 
 const server = createServer((req, res) => {
@@ -79,7 +80,8 @@ const server = createServer((req, res) => {
       return;
     }
     if (url.pathname === '/__test__/down' && req.method === 'POST') {
-      down = url.searchParams.get('mode') !== 'up';
+      const mode = url.searchParams.get('mode');
+      failure = mode === 'up' ? '' : mode;
       res.writeHead(200);
       res.end('ok\n');
       return;
@@ -95,7 +97,12 @@ const server = createServer((req, res) => {
     query: url.search,
     headers: req.headers,
   };
-  if (down) {
+  if (failure === '503') {
+    res.writeHead(503, { 'content-type': 'application/xml' });
+    res.end('<Error><Code>SlowDown</Code></Error>\n');
+    return;
+  }
+  if (failure) {
     // S3 stopped: reset the connection so nginx sees an upstream error,
     // never a 403/404 answer it could turn into a wrong 404.
     req.socket.destroy();
