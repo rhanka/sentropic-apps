@@ -85,7 +85,7 @@ export function createPagesArtifactRoutes(host: PagesArtifactHost, readOnly = fa
             return error(403, 'insufficient_scope');
           }
           if (readOnly && scope === writeScope) return error(503, 'pages_read_only');
-          const deps = { get: (artifactId: string) => host.invoke('artifacts_get', { artifactId }, actor), comments };
+          const deps = { get: (artifactId: string) => host.invoke('artifacts_get', { artifactId }, actor), comments, signal: request.signal };
           const outcome = await (args.name === COMMENTS_LIST_TOOL_NAME ? runCommentsList(args.arguments ?? {}, actor, deps)
             : runCommentsWrite(args.name as CommentsWriteToolName, args.arguments ?? {}, actor, deps));
           return reply({ isError: !outcome.ok, structuredContent: outcome.body,

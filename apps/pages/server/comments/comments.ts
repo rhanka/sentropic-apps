@@ -9,6 +9,7 @@ import { COMMENTS_LAYOUT, applyCommentsMigrations, commentsHostHistory } from '.
 import { createCommentsPgDriver } from './driver.ts';
 import type { ListingPage, ListingReader } from './assemble.ts';
 import { EXPORT_FORMATS, commentsJson, commentsMarkdown, type ExportFormat } from './export.ts';
+import { CommentsReadError, createReadBudget } from './read-budget.ts';
 import { commentPages } from './read.ts';
 import { ATTRIBUTION, BODY_CODEC, pageResource, validateD1Creation, type D12Ctx } from './validate-d12.ts';
 
@@ -45,7 +46,9 @@ interface OpenedComments {
   readonly fetch: (grant: CommentsGrant, request: Request) => Promise<Response>;
 }
 
-type MountRequest = { req: IncomingMessage; origin: string; target: string; path: string };
+type MountRequest = { req: IncomingMessage; origin: string; target: string; path: string;
+  /** Aborts when the client leaves before the answer. */
+  signal?: AbortSignal };
 type Creation = 'annotation' | 'thread' | 'comment';
 type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive' | 'tombstone';
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
@@ -99,7 +102,6 @@ export interface ArtifactCommentsRead {
 export const ARTIFACT_COMMENTS_MAX_ROWS = 5000;
 /** Bound on the text one read keeps, in characters: 5,000 comments of the maximum size would not fit in the pod. */
 export const ARTIFACT_COMMENTS_MAX_CHARS = 4 * 1024 * 1024;
-const MAX_EXPORTS = 2;
 
 /** Sort by activity (editedAt ?? createdAt, then commentId) and keep the NEWEST max rows; the oldest are dropped. */
 export function boundArtifactComments(rows: ArtifactCommentRow[], max = ARTIFACT_COMMENTS_MAX_ROWS,
@@ -129,8 +131,11 @@ export interface PagesComments<Actor> {
   readonly enabled: boolean;
   readonly opened: Promise<OpenedComments> | null;
   readonly route: (request: MountRequest, actor: Actor | null) => Promise<Response>;
-  /** Visible comments of an artifact, oldest first, through the browser listing path. null = no access. */
-  readonly listArtifactComments: (actor: Actor, pageId: string) => Promise<ArtifactCommentsRead | null>;
+  /**
+   * Visible comments of an artifact, oldest first, through the browser listing path. null = no access.
+   * Throws a CommentsReadError when all places are taken, the time is over or `signal` aborts.
+   */
+  readonly listArtifactComments: (actor: Actor, pageId: string, signal?: AbortSignal) => Promise<ArtifactCommentsRead | null>;
   /** Answer, close or reopen a thread as the owner of the page. null = no access. */
   readonly writeArtifactThread: (actor: Actor, pageId: string, command: ArtifactThreadCommand) => Promise<ArtifactThreadResult | null>;
   readonly close: () => Promise<void>;
@@ -203,7 +208,7 @@ export function openPagesComments<Actor>(
     });
   }
   let opened: Promise<OpenedComments> | undefined;
-  let runningExports = 0;
+  const readAll = createReadBudget();
   function open() {
     return opened ??= initialize().catch((error) => {
       opened = undefined;
@@ -226,13 +231,13 @@ export function openPagesComments<Actor>(
   // Publisher read path: the same listing routes and visibility rule the
   // browser uses, run under a trusted page context (owner only, enforced by the
   // authority's openTrusted). Rows come out sorted by activity (editedAt ?? createdAt, then commentId).
-  async function listArtifactComments(actor: Actor, pageId: string): Promise<ArtifactCommentsRead | null> {
+  async function listArtifactComments(actor: Actor, pageId: string, client?: AbortSignal): Promise<ArtifactCommentsRead | null> {
     const page = await authority?.openTrusted?.(actor, pageId);
     if (!page || !authority) return null;
-    return page.withContext(async () => {
-      const read = await readComments(page, authority);
-      return { ...read, names: await authorNames(page.pageId, authority, read.rows) };
-    });
+    return page.withContext(() => readAll(page.principal, client, async (signal) => {
+      const read = await readComments(page, authority, signal);
+      return { ...read, names: await authorNames(page.pageId, authority, read.rows, signal) };
+    }));
   }
 
   async function writeArtifactThread(actor: Actor, pageId: string, command: ArtifactThreadCommand): Promise<ArtifactThreadResult | null> {
@@ -292,11 +297,13 @@ export function openPagesComments<Actor>(
   }
 
   /** Display names of the authors. A name the page no longer knows, or that is an address, becomes « Membre 1 », « Membre 2 »… */
-  async function authorNames(pageId: string, authority: CommentsAuthority<Actor>, rows: readonly ArtifactCommentRow[]) {
+  async function authorNames(pageId: string, authority: CommentsAuthority<Actor>, rows: readonly ArtifactCommentRow[],
+    signal: AbortSignal) {
     const principals = [...new Set(rows.map(({ principal }) => principal))];
     const names = new Map<string, string>();
     let unnamed = 0;
     for (let at = 0; at < principals.length; at += 100) {
+      signal.throwIfAborted();
       const chunk = principals.slice(at, at + 100);
       const labels = await authority.labels(pageId, new Set(chunk));
       for (const principal of chunk) {
@@ -308,7 +315,7 @@ export function openPagesComments<Actor>(
   }
 
   // Reads page after page and keeps at most twice the bound in memory, whatever the size of the history.
-  async function readComments(page: CommentsPage, authority: CommentsAuthority<Actor>): Promise<ArtifactCommentsRead> {
+  async function readComments(page: CommentsPage, authority: CommentsAuthority<Actor>, signal: AbortSignal): Promise<ArtifactCommentsRead> {
     const { pageId } = page;
     const call = async (tail: string): Promise<Response> => routePage({
       req: { method: 'GET', headers: {} } as IncomingMessage, origin: 'http://comments.internal',
@@ -334,7 +341,7 @@ export function openPagesComments<Actor>(
       chars = rows.reduce((sum, row) => sum + row.body.length, 0);
       truncated ||= bounded.truncated;
     };
-    for await (const { thread, page: listing } of commentPages(read, page)) {
+    for await (const { thread, page: listing } of commentPages(read, page, signal)) {
       for (const [index, record] of listing.records.entries()) {
         if (!record || record.kind !== 'comment-revision') continue;
         const registration = record.provenance?.registration as { principal?: unknown; registeredAt?: unknown } | undefined;
@@ -356,28 +363,33 @@ export function openPagesComments<Actor>(
     return { rows, truncated };
   }
 
-  async function exportComments(origin: string, format: ExportFormat, page: CommentsPage, authority: CommentsAuthority<Actor>) {
-    if (runningExports >= MAX_EXPORTS) return Response.json({ code: 'export_busy' }, { status: 429, headers: { 'Retry-After': '5' } });
-    runningExports += 1;
+  async function exportComments(origin: string, format: ExportFormat, page: CommentsPage, authority: CommentsAuthority<Actor>, client?: AbortSignal) {
     try {
-      const { rows, truncated } = await readComments(page, authority);
-      const described = await authority.describe?.(page.pageId, new Set(rows.flatMap(({ threadReleaseId }) => threadReleaseId ?? [])));
-      if (!described) return Response.json({ code: 'denied' }, { status: 403 });
-      const { title, currentVersion, versions } = described;
-      const input = { rows, truncated, versions, names: await authorNames(page.pageId, authority, rows), exportedAt: new Date(clock.now()).toISOString(),
-        page: { id: page.pageId, title, url: `${origin}/p/${page.pageId}`, currentVersion } };
-      const { type, extension } = EXPORT_FORMATS[format];
-      return new Response(format === 'json' ? commentsJson(input) : commentsMarkdown(input), { headers: {
-        'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
-        'Content-Disposition': `attachment; filename="commentaires-${page.pageId}.${extension}"`,
-      } });
+      return await readAll(page.principal, client, (signal) => commentsFile(origin, format, page, authority, signal));
     } catch (error) {
+      if (error instanceof CommentsReadError) {
+        return error.code === 'busy' ? Response.json({ code: 'export_busy' }, { status: 429, headers: { 'Retry-After': '5' } })
+          : Response.json({ code: 'export_timeout' }, { status: 503 });
+      }
       if ((error as { status?: unknown }).status === 403) return Response.json({ code: 'denied' }, { status: 403 });
       console.error(JSON.stringify({ event: 'comments_export_error', errorClass: error instanceof Error ? error.constructor.name : typeof error }));
       return commentsUnavailable();
-    } finally {
-      runningExports -= 1;
     }
+  }
+
+  async function commentsFile(origin: string, format: ExportFormat, page: CommentsPage, authority: CommentsAuthority<Actor>, signal: AbortSignal) {
+    const { rows, truncated } = await readComments(page, authority, signal);
+    signal.throwIfAborted();
+    const described = await authority.describe?.(page.pageId, new Set(rows.flatMap(({ threadReleaseId }) => threadReleaseId ?? [])));
+    if (!described) return Response.json({ code: 'denied' }, { status: 403 });
+    const { title, currentVersion, versions } = described;
+    const input = { rows, truncated, versions, names: await authorNames(page.pageId, authority, rows, signal), exportedAt: new Date(clock.now()).toISOString(),
+      page: { id: page.pageId, title, url: `${origin}/p/${page.pageId}`, currentVersion } };
+    const { type, extension } = EXPORT_FORMATS[format];
+    return new Response(format === 'json' ? commentsJson(input) : commentsMarkdown(input), { headers: {
+      'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': `attachment; filename="commentaires-${page.pageId}.${extension}"`,
+    } });
   }
 
   /** Reads and writes of the comments store under the rights of the person of this page context. */
@@ -423,7 +435,7 @@ export function openPagesComments<Actor>(
     return { withGrant, head, pinReader, storedComment };
   }
 
-  async function routePage({ req, origin, target, path }: MountRequest, tail: string, page: CommentsPage, authority: CommentsAuthority<Actor>) {
+  async function routePage({ req, origin, target, path, signal }: MountRequest, tail: string, page: CommentsPage, authority: CommentsAuthority<Actor>) {
     const query = target.slice(path.length);
     const { scope, resource, principal, canComment, releaseId } = page;
     if (req.method === 'GET' && tail === '/context') return query ? invalid() :
@@ -437,7 +449,7 @@ export function openPagesComments<Actor>(
     }
     if (artifactAuthority && req.method === 'GET' && tail === '/export') {
       const format = /^\?format=(json|markdown)$/.exec(query)?.[1] as ExportFormat | undefined;
-      return format ? exportComments(origin, format, page, authority) : invalid();
+      return format ? exportComments(origin, format, page, authority, signal) : invalid();
     }
     const read = req.method === 'GET' ? readPath.exec(tail) : null;
     const creation = req.method === 'POST' ? creations.get(tail) : undefined;

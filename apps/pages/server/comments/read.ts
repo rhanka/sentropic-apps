@@ -7,23 +7,24 @@ export interface ListedThread { threadId: string; sectionKey: string; releaseId:
 
 const BATCH = 8;
 
-async function* follow(read: ListingReader, list: Parameters<ListingReader>[0], first?: ListingPage): AsyncGenerator<ListingPage> {
+async function* follow(read: ListingReader, list: Parameters<ListingReader>[0], signal?: AbortSignal, first?: ListingPage): AsyncGenerator<ListingPage> {
   const seen = new Set<string>();
   let page = first ?? await read(list, null);
   for (;;) {
     yield page;
     if (page.nextCursor === null || seen.has(page.nextCursor)) return;
     seen.add(page.nextCursor);
+    signal?.throwIfAborted();
     page = await read(list, page.nextCursor);
   }
 }
 
-/** Every listing page of every visible thread, thread after thread. */
-export async function* commentPages(read: ListingReader, ctx: D12Ctx): AsyncGenerator<{ thread: ListedThread; page: ListingPage }> {
+/** Every listing page of every visible thread, thread after thread, until `signal` aborts. */
+export async function* commentPages(read: ListingReader, ctx: D12Ctx, signal?: AbortSignal): AsyncGenerator<{ thread: ListedThread; page: ListingPage }> {
   const own = pageResource(ctx);
   const anchors = new Map<string, { sectionKey: string; releaseId: string | null }>();
   const threads: { threadId: string; annotationId: string; closed: boolean }[] = [];
-  for await (const page of follow(read, { kind: 'by-resource' })) {
+  for await (const page of follow(read, { kind: 'by-resource' }, signal)) {
     for (const [index, record] of page.records.entries()) {
       if (record?.kind === 'annotation-revision') {
         const sectionKey = sectionOf(record, own);
@@ -39,10 +40,11 @@ export async function* commentPages(read: ListingReader, ctx: D12Ctx): AsyncGene
     return anchor ? [{ threadId, closed, ...anchor }] : [];
   });
   for (let at = 0; at < visible.length; at += BATCH) {
+    signal?.throwIfAborted();
     const batch = visible.slice(at, at + BATCH);
     const first = await Promise.all(batch.map(({ threadId }) => read({ kind: 'by-thread', threadId }, null)));
     for (const [index, thread] of batch.entries()) {
-      for await (const page of follow(read, { kind: 'by-thread', threadId: thread.threadId }, first[index])) yield { thread, page };
+      for await (const page of follow(read, { kind: 'by-thread', threadId: thread.threadId }, signal, first[index])) yield { thread, page };
     }
   }
 }

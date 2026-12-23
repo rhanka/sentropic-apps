@@ -93,6 +93,8 @@
         forbidden: $translate('Acceptez d’abord de lire cette page.', 'Agree to read this page first.'),
         export_busy: $translate('D’autres téléchargements sont en cours. Réessayez dans quelques secondes.',
           'Other downloads are running. Try again in a few seconds.'),
+        export_timeout: $translate('Le téléchargement a pris trop de temps et a été arrêté. Réessayez plus tard.',
+          'The download took too long and was stopped. Try again later.'),
       });
     } finally {
       pageActionBusy = false;

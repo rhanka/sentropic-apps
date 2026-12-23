@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { request } from 'node:http';
 import { test } from 'node:test';
+import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises';
 import { encodeAnchor } from '@sentropic/design-system-review-core';
 import { userKeyFor } from '../server/adapters/s3.ts';
 import type { ListingPage } from '../server/comments/assemble.ts';
 import { ARTIFACT_COMMENTS_MAX_CHARS, boundArtifactComments, type ArtifactCommentRow } from '../server/comments/comments.ts';
 import { commentsJson, commentsMarkdown, type CommentsExport } from '../server/comments/export.ts';
+import { createReadBudget } from '../server/comments/read-budget.ts';
 import { commentPages } from '../server/comments/read.ts';
 import { openPagesBrowser } from './fixtures/v0/browser.ts';
 import { commentsClient } from './fixtures/v0/comments-client.ts';
@@ -128,6 +131,85 @@ test('reading keeps the newest comments within the row and text bounds, one list
   assert.equal(seen.length, 100);
   assert.deepEqual([calls, peak], [20 + 100, 8]);
 });
+
+test('a listing that never ends stops at the deadline, and its place is free', async () => {
+  const ctx = { scope: { tenantId: 't', workspaceId: 'w' }, pageId: randomUUID(), releaseId: version };
+  const own = { scope: ctx.scope, namespace: 'artifacts', kind: 'artifact', id: ctx.pageId };
+  for (const endless of ['by-resource', 'by-thread']) {
+    let calls = 0;
+    const read = async (list: { kind: string }): Promise<ListingPage> => {
+      calls += 1;
+      await turn();
+      return { nextCursor: list.kind === endless ? String(calls) : null, records: list.kind === 'by-thread' ? [] : [
+        { kind: 'annotation-revision', annotationId: 'a', visualAnchors: [{ anchor: { kind: 'ui', resource: own, surfaceKey: 'key', renderVersion: version } }] },
+        { kind: 'thread-structure-revision', threadId: 't', annotationId: 'a' }] as never };
+    };
+    const readAll = createReadBudget(150);
+    const whole = () => readAll('reader', undefined, async (signal) => {
+      for await (const _ of commentPages(read as never, ctx, signal)) { /* nothing is kept */ }
+    });
+    await assert.rejects(whole(), { code: 'timeout' }, endless);
+    const stopped = calls;
+    assert.ok(stopped > 10, 'the listing went on');
+    await delay(50);
+    assert.ok(calls <= stopped + 1, 'nothing is read after the deadline');
+    await assert.rejects(whole(), { code: 'timeout' }, 'the place was free again');
+  }
+});
+
+test('two readings at once, one for a caller; one that is stuck or whose client left gives its place back', async () => {
+  const readAll = createReadBudget(300);
+  const stuck = () => new Promise<never>(() => {});
+  const gone = new AbortController();
+  const first = readAll('a', gone.signal, stuck);
+  await assert.rejects(readAll('a', undefined, async () => 'second place'), { code: 'busy' });
+  const second = readAll('b', undefined, stuck);
+  await assert.rejects(readAll('c', undefined, async () => 'third'), { code: 'busy' });
+  gone.abort();
+  await assert.rejects(first, { code: 'gone' });
+  assert.equal(await readAll('a', undefined, async () => 'done'), 'done');
+  await assert.rejects(second, { code: 'timeout' });
+  assert.deepEqual(await Promise.all([readAll('b', undefined, async () => 1), readAll('c', undefined, async () => 2)]), [1, 2]);
+  await assert.rejects(readAll('d', undefined, async () => { throw new Error('store'); }), /store/);
+  assert.equal(await readAll('d', undefined, async () => 'done'), 'done');
+});
+
+test('a download and the MCP list share the places, and a client who leaves frees its own',
+  { skip: !databaseUrl && 'Run test-pages-db', timeout: 120_000 }, async (t) => {
+    const { call, sign, idp, port, db } = await startReaderStack(t, 'pages_comment_budget');
+    const owner = await sign('owner', 'Ada Owner');
+    const { artifactId } = await publishAndRead(call, owner, testHtml,
+      testHtml.replace('<!doctype html>', '<!doctype html><script defer src="/_reader/agent.js"></script>'));
+    const mine = await commentsClient(call, owner, artifactId);
+    await mine.create('one comment');
+    const token = await idp.accessToken({ sub: 'owner', aud: site + '/api/v1/mcp/apps/pages', scope: 'pages:artifacts:read', client_id: 'h2a' });
+    const list = async () => JSON.parse((await call('/api/v1/mcp/apps/pages', { method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'artifacts_comments_list', arguments: { artifactId } } }) })).body).result;
+
+    // The store stops answering while the first download reads it.
+    const lock = await db.connect();
+    try {
+      await lock.query('BEGIN');
+      await lock.query('LOCK TABLE cluster_mesh.comments_headers IN ACCESS EXCLUSIVE MODE');
+      const download = request({ hostname: '127.0.0.1', port, path: `/api/comments/${artifactId}/export?format=json`, agent: false,
+        headers: { Host: new URL(site).host, Cookie: owner, Origin: site, 'Sec-Fetch-Site': 'same-origin' } });
+      download.on('error', () => undefined);
+      download.end();
+      await delay(1000);
+      const busy = await mine.get('/export?format=json');
+      assert.deepEqual([busy.status, JSON.parse(busy.body).code], [429, 'export_busy']);
+      const listed = await list();
+      assert.deepEqual([listed.isError, listed.structuredContent.code], [true, 'comments_busy']);
+      download.destroy();
+      await delay(300);
+      const next = mine.get('/export?format=json');
+      await delay(300);
+      await lock.query('ROLLBACK');
+      assert.equal((await next).status, 200, 'the place of the client who left is free');
+    } finally { lock.release(); }
+    assert.equal((await list()).isError, false);
+  });
 
 test('a reader downloads the comments of a page, and only a reader',
   { skip: !databaseUrl && 'Run test-pages-db', timeout: 240_000 }, async (t) => {

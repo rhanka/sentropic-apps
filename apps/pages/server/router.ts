@@ -152,12 +152,21 @@ const sameOrigin = ({ req, origin }: Route) =>
 
 const mutation = (method: string | undefined) => method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
 
-function webRequest({ req, origin, target }: Route, method = req.method) {
+/** Runs `answer` with a signal that aborts when the client leaves before the answer. */
+async function whileConnected<T>({ req: { socket } }: Route, answer: (signal: AbortSignal) => Promise<T>) {
+  const gone = new AbortController();
+  const leave = () => gone.abort();
+  if (socket.destroyed) leave();
+  socket.once('close', leave);
+  try { return await answer(gone.signal); } finally { socket.off('close', leave); }
+}
+
+function webRequest({ req, origin, target }: Route, method = req.method, signal?: AbortSignal) {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
     if (typeof value === 'string') headers.set(name, value);
   }
-  return new Request(origin + target, { method, headers });
+  return new Request(origin + target, { method, headers, signal });
 }
 
 function checkLength(req: IncomingMessage, limit: number) {
@@ -963,7 +972,8 @@ export function createSiteRouter(options: SiteOptions) {
       }
     }
     if (artifactsRoute) {
-      const result = await artifactsRoute(webRequest(route), () => json(route.req, publishBodyLimit(path) ?? jsonLimit));
+      const result = await whileConnected(route, (signal) =>
+        artifactsRoute(webRequest(route, method, signal), () => json(route.req, publishBodyLimit(path) ?? jsonLimit)));
       if (result) return result;
     }
     if (isComments && !comments.enabled) return notFound();
@@ -973,7 +983,8 @@ export function createSiteRouter(options: SiteOptions) {
     }
     if (isComments) {
       if (readOnly && mutation(method)) return readOnlyResponse();
-      return comments.route(route, await auth.session(webRequest(route, 'GET')));
+      const actor = await auth.session(webRequest(route, 'GET'));
+      return whileConnected(route, (signal) => comments.route({ ...route, signal }, actor));
     }
     switch (path) {
       case '/auth/login': return auth.login(webRequest(route));
