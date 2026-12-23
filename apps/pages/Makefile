@@ -43,6 +43,8 @@ test-pages-db: PAGES_DB_TESTS += apps/pages/tests/remote-home-check.test.ts
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/database-connection-loss.test.ts
 # The page list: date of the last published version, S3 reads per listing.
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/page-list.test.ts
+# Edit and delete of one's own comment: rights on the server, then the page itself.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-edit-delete.test.ts
 
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env

@@ -18,6 +18,8 @@ export interface CommentsContext {
   resource: CommentsResource;
   principal: string;
   canComment: boolean;
+  /** A platform administrator: may delete the comments of others. Absent on older servers. */
+  canModerate?: boolean;
   releaseId: string;
   bodyCodec: { format: string; codecId: string; specDigest: string; extensions: readonly string[] };
   attribution: Record<string, unknown>;
@@ -33,13 +35,18 @@ export class CommentsRequestError extends Error {
 }
 
 const CREATION = { kind: 'creation', aggregateVersion: 0 } as const;
-type CommentMeta = { principal: string; registeredAt: number };
+// `hash` is the comment's current revision: an edit pins it, so a text changed elsewhere is never overwritten unseen.
+type CommentMeta = { principal: string; registeredAt: number; editedAt: number | null; hash: string };
 
 export interface ReaderComments {
   readonly context: CommentsContext;
   list(): Promise<ReviewComment[]>;
   create(payload: CommentLayerCreatePayload): Promise<void>;
   reply(threadId: string, body: string): Promise<void>;
+  /** New text for one's own comment. The server refuses anybody but the author. */
+  edit(commentId: string, body: string): Promise<void>;
+  /** Final deletion of one comment; the replies of its thread stay. */
+  remove(commentId: string): Promise<void>;
   setClosed(threadId: string, closed: boolean): Promise<void>;
 }
 
@@ -66,6 +73,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
   const lifecycleHeads = new Map<string, string>();
   const closedThreads = new Map<string, boolean>();
   let threads = new Map<string, AssembledThread>();
+  let comments = new Map<string, CommentMeta>();
   // Labels cache: a failed /labels read keeps the last good names instead of
   // relabelling every author (PR #53 MINOR 5).
   let labelCache: Record<string, string> = {};
@@ -93,14 +101,15 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
     scope: context.scope, content, decisionRef: '', expected: CREATION, idempotencyKey: `${kind}:${id}:1`,
   });
 
-  async function frameDigest(width: number, height: number): Promise<string> {
-    const basis = JSON.stringify(['pages-frame-v1', pageId, context.releaseId, width, height]);
-    if (typeof crypto !== 'undefined' && crypto.subtle) {
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(basis));
-      return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-    }
-    return `pages-frame-v1:${width}x${height}`;
+  async function sha256(text: string): Promise<string | null> {
+    if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
   }
+
+  const frameDigest = async (width: number, height: number) =>
+    await sha256(JSON.stringify(['pages-frame-v1', pageId, context.releaseId, width, height])) ??
+      `pages-frame-v1:${width}x${height}`;
 
   // Fail-closed lifecycle projection for one thread: page its lifecycle chain
   // to exhaustion, then derive the closed flag and the head hash the next
@@ -142,19 +151,24 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
         ? `/threads/by-resource?namespace=${encodeURIComponent(resource.namespace)}&kind=${encodeURIComponent(resource.kind)}&id=${encodeURIComponent(resource.id)}&${params}`
         : `/threads/${encodeURIComponent(entry.threadId)}/comments?${params}`;
       const page = await expectOk<ListingPage>(await request(tail));
-      for (const record of page.records) {
+      for (const [index, record] of page.records.entries()) {
         if (!record || record.kind !== 'comment-revision') continue;
         const registration = record.provenance?.registration;
         if (!registration || typeof registration !== 'object') continue;
         const { principal, registeredAt } = registration as { principal?: unknown; registeredAt?: unknown };
         if (typeof principal !== 'string' || principal.length === 0) continue;
         if (typeof registeredAt !== 'number' || !Number.isFinite(registeredAt)) continue;
-        commentMeta.set(record.commentId, { principal, registeredAt });
+        // The head record of an edited comment carries the edit's own date and principal: the listing
+        // state names the author and the date of the first text.
+        const state = page.states?.[index];
+        commentMeta.set(record.commentId, { principal: state?.author ?? principal, registeredAt: state?.createdAt ?? registeredAt,
+          editedAt: state?.editedAt ?? null, hash: record.hash });
       }
       return page;
     };
     const assembled = await fetchThreads(read, { scope: context.scope, pageId, releaseId: context.releaseId });
     threads = new Map(assembled.map((thread) => [thread.threadId, thread]));
+    comments = commentMeta;
     // Reconstruct lifecycle state from the server, in the same bounded batches
     // of 8 concurrent reads the assembler uses (PR #53 B1).
     for (let i = 0; i < assembled.length; i += 8) {
@@ -183,8 +197,10 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
         const meta = commentMeta.get(row.commentId);
         if (!meta) continue;
         let createdAt: string;
+        let updatedAt: string | undefined;
         try {
           createdAt = new Date(meta.registeredAt).toISOString();
+          if (meta.editedAt !== null) updatedAt = new Date(meta.editedAt).toISOString();
         } catch {
           continue;
         }
@@ -197,6 +213,7 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
           state,
           body: row.text,
           createdAt,
+          ...(updatedAt && { updatedAt }),
         };
         rows.push({
           ...wire,
@@ -272,6 +289,34 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
     await post('/', envelope('comment', commentId, comment));
   }
 
+  async function edit(commentId: string, body: string): Promise<void> {
+    checkBodySize(body);
+    const meta = comments.get(commentId);
+    const thread = [...threads.values()].find(({ rows }) => rows.some((row) => row.commentId === commentId));
+    const row = thread?.rows.find((entry) => entry.commentId === commentId);
+    if (!meta || !thread || !row) throw new CommentsRequestError(404, 'not_found');
+    if (row.text === body) return;
+    await post(`/${encodeURIComponent(commentId)}/revisions`, {
+      scope: context.scope, decisionRef: '', expected: { kind: 'revision', revisionHash: meta.hash },
+      // The same text on the same revision replays; another text is another command.
+      idempotencyKey: `edit:${commentId}:${meta.hash}:${await sha256(body) ?? crypto.randomUUID()}`,
+      content: {
+        threadId: thread.threadId, commentId, parentCommentId: null,
+        structureRevision: { id: thread.threadId, hash: thread.structureHash },
+        annotationPin: { annotationId: thread.annotationId, revisionHash: thread.annotationHash },
+        body: { text: body, codec: context.bodyCodec },
+        provenance: { attribution: context.attribution },
+      },
+    });
+  }
+
+  async function remove(commentId: string): Promise<void> {
+    await post(`/${encodeURIComponent(commentId)}/lifecycle`, {
+      scope: context.scope, objectKind: 'comment', objectId: commentId, action: 'tombstone', archiveKind: null,
+      reason: null, decisionRef: '', idempotencyKey: `delete:${commentId}`, expected: CREATION,
+    });
+  }
+
   async function setClosed(threadId: string, closed: boolean): Promise<void> {
     const action = closed ? 'archive' : 'restore';
     const head = lifecycleHeads.get(threadId);
@@ -294,5 +339,5 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
     closedThreads.set(threadId, closed);
   }
 
-  return { context, list, create, reply, setClosed };
+  return { context, list, create, reply, edit, remove, setClosed };
 }

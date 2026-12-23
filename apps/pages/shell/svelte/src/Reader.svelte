@@ -34,7 +34,7 @@
     openThreadCount?: number | null | 'unavailable';
   } = $props();
   let anchorSource = $state.raw<CommentLayerFrameSource | null>(null);
-  let reviewAccess = $state<{ principal: string; canComment: boolean; lifecycle: boolean }>();
+  let reviewAccess = $state<{ principal: string; canComment: boolean; canModerate: boolean; lifecycle: boolean }>();
   let comments = $state<ReviewComment[]>([]);
   let commentsClient = $state<ReaderComments>();
   let commentError = $state('');
@@ -62,6 +62,8 @@
   // tail (PR #53 M3).
   const canWrite = $derived(!!anchorSource && reviewAccess?.canComment === true);
   const canLifecycle = $derived(canWrite && reviewAccess?.lifecycle === true);
+  // Editing is the author's alone. Deleting is the author's or a platform administrator's.
+  const canModerate = $derived(reviewAccess?.canModerate === true && reviewAccess.lifecycle);
   const currentUser = $derived({
     actorId: reviewAccess?.principal ?? '', kind: 'human' as const,
     displayLabel: $translate('Vous', 'You'), color: '#64748b',
@@ -440,8 +442,23 @@
     return t('Les commentaires ne sont pas disponibles.', 'Comments are unavailable.');
   }
 
-  function commentsWriteError(cause: unknown, kind: 'post' | 'resolve' | 'reopen' = 'post'): string {
+  type CommentWrite = 'post' | 'resolve' | 'reopen' | 'edit' | 'delete';
+
+  function commentsWriteError(cause: unknown, kind: CommentWrite = 'post'): string {
     const t = get(translate);
+    if (kind === 'edit' || kind === 'delete') {
+      const { status, code } = cause instanceof CommentsRequestError ? cause : { status: 0, code: '' };
+      if (code === 'thread_closed') return t('Ce fil est fermé. Rouvrez-le d’abord.', 'This thread is closed. Reopen it first.');
+      if (code === 'not_author') return t('Ce commentaire n’est pas le vôtre.', 'This comment is not yours.');
+      if (status === 401) return t('Reconnectez-vous, puis réessayez.', 'Sign in again, then retry.');
+      // The server answers alike for a comment already deleted and for a right withdrawn since the page was opened.
+      if (status === 403 || status === 404) return t('Ce commentaire n’existe plus, ou vous n’avez plus le droit de le changer.',
+        'This comment no longer exists, or you may no longer change it.');
+      if (status === 409) return t('Ce commentaire a changé entre-temps. Vérifiez-le, puis réessayez.', 'This comment changed in the meantime. Check it, then retry.');
+      if (code !== 'body_too_large' && status !== 413) return kind === 'edit'
+        ? t('Le commentaire n’a pas pu être modifié.', 'The comment could not be edited.')
+        : t('Le commentaire n’a pas pu être supprimé.', 'The comment could not be deleted.');
+    }
     if (cause instanceof CommentsRequestError && cause.code === 'body_too_large') {
       return t('Le commentaire dépasse la limite de 8 Kio.', 'The comment exceeds the 8 KiB limit.');
     }
@@ -482,12 +499,15 @@
   // longer reads twice, with the Alert buried under the Drawer at 360 px
   // (R2-N1). A failed relist after a successful write only records the
   // listing error: the write itself must not read as failed.
-  async function writeComment(run: () => Promise<void>, kind: 'post' | 'resolve' | 'reopen' = 'post') {
+  async function writeComment(run: () => Promise<void>, kind: CommentWrite = 'post') {
     commentError = '';
     commentErrorSignIn = false;
     try {
       await run();
     } catch (cause) {
+      // An edit or a delete refused because the page is out of date: show the current state before the next try.
+      if ((kind === 'edit' || kind === 'delete') && cause instanceof CommentsRequestError &&
+          [403, 404, 409].includes(cause.status)) await reloadComments();
       throw new Error(commentsWriteError(cause, kind));
     }
     await reloadComments();
@@ -508,6 +528,16 @@
   function replyComment(threadId: string, body: string) {
     const client = commentsClient;
     return writeComment(() => client ? client.reply(threadId, body) : missingClient(), 'post');
+  }
+
+  function editComment(commentId: string, body: string) {
+    const client = commentsClient;
+    return writeComment(() => client ? client.edit(commentId, body) : missingClient(), 'edit');
+  }
+
+  function deleteComment(commentId: string) {
+    const client = commentsClient;
+    return writeComment(() => client ? client.remove(commentId) : missingClient(), 'delete');
   }
 
   function closeThread(threadId: string) {
@@ -580,7 +610,7 @@
     try {
       const context = await fetchCommentsContext(id, access.releaseId);
       if (stopReview === close && context.releaseId === access.releaseId) {
-        reviewAccess = { principal: context.principal, canComment: context.canComment, lifecycle: context.lifecycle === true };
+        reviewAccess = { principal: context.principal, canComment: context.canComment, canModerate: context.canModerate === true, lifecycle: context.lifecycle === true };
         commentsClient = openReaderComments(id, access.releaseId, context);
         void reloadComments();
       } else if (stopReview === close) {
@@ -791,6 +821,8 @@
           onPanelClose={() => { panelOpen = false; }}
           onSelect={(threadId) => { if (threadId) panelOpen = true; }}
           onCreate={canWrite ? createComment : undefined} onReply={canWrite ? replyComment : undefined}
+          {canModerate} onEditComment={canLifecycle ? editComment : undefined}
+          onDeleteComment={canLifecycle || canModerate ? deleteComment : undefined}
           onResolve={canLifecycle ? closeThread : undefined} onReopen={canLifecycle ? reopenThread : undefined} />
       {:else}
         {@render frame()}
