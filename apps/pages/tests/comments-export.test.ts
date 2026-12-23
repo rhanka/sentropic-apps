@@ -187,11 +187,11 @@ test('a download and the MCP list share the places, and a client who leaves free
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'artifacts_comments_list', arguments: { artifactId } } }) })).body).result;
 
-    // The store stops answering while the first download reads it.
+    // The first download waits for the title of the page, which only a download reads.
     const lock = await db.connect();
     try {
       await lock.query('BEGIN');
-      await lock.query('LOCK TABLE cluster_mesh.comments_headers IN ACCESS EXCLUSIVE MODE');
+      await lock.query('LOCK TABLE pages_app.v0_imports IN ACCESS EXCLUSIVE MODE');
       const download = request({ hostname: '127.0.0.1', port, path: `/api/comments/${artifactId}/export?format=json`, agent: false,
         headers: { Host: new URL(site).host, Cookie: owner, Origin: site, 'Sec-Fetch-Site': 'same-origin' } });
       download.on('error', () => undefined);
