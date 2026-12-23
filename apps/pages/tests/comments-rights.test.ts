@@ -13,13 +13,15 @@ function rights() {
   const owner = principalOf(person('owner'));
   const allowed = new Set(['owner', 'guest'].map((sub) => principalOf(person(sub))));
   const asked: string[] = [];
+  let failure: Error | undefined;
   const reader = { sessions: { active: async () => true }, evaluateGate: async () => ({ allowed: true }),
     select: async (_: string, principal: string) => {
       asked.push(principal);
+      if (failure) throw failure;
       return allowed.has(principal) ? { artifactId: pageId, releaseId, acl: { ownerId: owner, grants: [] } } : undefined;
     } };
   const pool = { query: async () => ({ rows: [{}] }) };
-  return { asked, allowed, authority: createArtifactCommentsAuthority({ pool, storageScopeId: 'pages-test', directory: {} } as never, reader as never) };
+  return { asked, allowed, fail: (error?: Error) => { failure = error; }, authority: createArtifactCommentsAuthority({ pool, storageScopeId: 'pages-test', directory: {} } as never, reader as never) };
 }
 
 test('one read decides the rights once; the next read of the same request asks again', async () => {
@@ -65,4 +67,35 @@ test('a write asks at every check, and nobody receives the decision of somebody 
   }));
   assert.deepEqual(await Promise.all([read(mine, owner), read(theirs, guest)]), [[true, false], [true, false]]);
   assert.deepEqual(asked.toSorted(), [owner, guest].toSorted());
+});
+
+test('a refusal or a failure stays what it is for the whole read, and leaves nothing for the next one', async () => {
+  const { asked, allowed, authority, fail } = rights();
+  const guest = principalOf(person('guest'));
+  const page = (await authority.open(person('guest'), pageId))!;
+  const check = () => authority.capabilities.check(guest, 'read', [page.resource]);
+  await page.withContext(async () => {
+    // Removed during a read: this read goes on with its decision, a write and the next read see the removal.
+    await page.oneRead(async () => {
+      assert.equal(await check(), true);
+      allowed.delete(guest);
+      assert.equal(await check(), true);
+    });
+    assert.equal(await check(), false);
+    await page.oneRead(async () => {
+      assert.equal(await check(), false);
+      allowed.add(guest);
+      assert.equal(await check(), false, 'a refusal is not turned into a right');
+    });
+    asked.length = 0;
+    await page.oneRead(async () => {
+      fail(new Error('database'));
+      await assert.rejects(check(), /database/);
+      fail(undefined);
+      await assert.rejects(check(), /database/, 'a failure is not turned into a right');
+      assert.equal(await authority.resolver.resolve(guest, page.resource).catch(() => 'failed'), 'failed');
+    });
+    assert.equal(asked.length, 1);
+    assert.equal(await page.oneRead(check), true);
+  });
 });

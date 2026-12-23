@@ -42,7 +42,9 @@ export async function* commentPages(read: ListingReader, ctx: D12Ctx, signal?: A
   for (let at = 0; at < visible.length; at += BATCH) {
     signal?.throwIfAborted();
     const batch = visible.slice(at, at + BATCH);
-    const first = await Promise.all(batch.map(({ threadId }) => read({ kind: 'by-thread', threadId }, null)));
+    // All of them end before a failure is told: nothing may go on after the end of the whole reading.
+    const answers = await Promise.allSettled(batch.map(({ threadId }) => read({ kind: 'by-thread', threadId }, null)));
+    const first = answers.map((answer) => { if (answer.status === 'rejected') throw answer.reason; return answer.value; });
     for (const [index, thread] of batch.entries()) {
       for await (const page of follow(read, { kind: 'by-thread', threadId: thread.threadId }, signal, first[index])) yield { thread, page };
     }

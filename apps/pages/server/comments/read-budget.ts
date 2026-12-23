@@ -14,8 +14,8 @@ export class CommentsReadError extends Error {
 
 /**
  * Runs `work` in one of the places, one at most for the same caller, refused at once when there is none.
- * The place is free as soon as the work ends, the time is over or `client` aborts, even if the work is stuck: `work`
- * must check its signal between two reads.
+ * The caller has its answer as soon as the time is over or `client` aborts. The place is free only when the work itself
+ * has ended, so that no more than PLACES ever run: `work` must check its signal between two reads.
  */
 export function createReadBudget(ms = READ_ALL_MS) {
   const callers = new Set<string>();
@@ -27,15 +27,17 @@ export function createReadBudget(ms = READ_ALL_MS) {
     const { signal } = stop;
     const leave = () => stop.abort(new CommentsReadError('gone'));
     client?.addEventListener('abort', leave);
+    const running = work(signal);
+    const free = () => { callers.delete(caller); };
+    running.then(free, free);
     const timer = setTimeout(() => stop.abort(new CommentsReadError('timeout')), ms);
     try {
-      return await Promise.race([work(signal), new Promise<never>((_, reject) => {
+      return await Promise.race([running, new Promise<never>((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason));
       })]);
     } finally {
       clearTimeout(timer);
       client?.removeEventListener('abort', leave);
-      callers.delete(caller);
     }
   };
 }

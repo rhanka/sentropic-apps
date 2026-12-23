@@ -12,6 +12,6 @@ export function readerLinkScript(site: string) {
     `const link=event.composedPath().find((node)=>node instanceof Element&&node.matches("a[href],area[href]"));` +
     `if(!link||link.hasAttribute("download"))return;let url;` +
     `try{url=new URL(link.getAttribute("href"),document.baseURI)}catch{return}` +
-    `if(!/^https?:$/.test(url.protocol)||("."+url.hostname).endsWith(${JSON.stringify('.' + hostname)}))return;` +
+    `if(!/^https?:$/.test(url.protocol)||("."+url.hostname.replace(/\\.$/,"")).endsWith(${JSON.stringify('.' + hostname)}))return;` +
     `event.preventDefault();parent.postMessage({type:"pages.open-link.v1",url:url.href},${JSON.stringify(origin)})})})()</script>`;
 }

@@ -103,6 +103,20 @@ test('links in the page, to other pages and handled by the page itself open no t
   assert.ok(await frame.locator('html').evaluate((root) => root.scrollTop > 0), 'the link inside the page still scrolls');
 });
 
+test('a link to this site written with the final dot of its name is left to the page', { timeout: 90_000 }, async (t) => {
+  const dotted = new URL(site).host + '.';
+  const { context, visits, frame } = await open(t, `<a target="_blank" href="https://${dotted}/p/${B}">Dotted</a>
+    <a target="_blank" href="https://outside.example./other">Outside</a><p id="state"></p>
+    <script>addEventListener('click', (event) => setTimeout(() => {
+      document.getElementById('state').textContent = 'taken: ' + event.defaultPrevented; }));</script>`);
+  await frame.getByRole('link', { name: 'Dotted' }).click();
+  await frame.getByText('taken: false').waitFor();
+  await frame.getByRole('link', { name: 'Outside' }).click();
+  await frame.getByText('taken: true').waitFor();
+  assert.deepEqual(visits.filter(({ url }) => url.includes('/p/')), []);
+  assert.ok(context.pages().every((tab) => !tab.url().includes(dotted)));
+});
+
 test('a script of the page opens nothing without a click', { timeout: 90_000 }, async (t) => {
   const request = `parent.postMessage({type:'pages.open-link.v1', url:'${outside}/forged'}, '${site}')`;
   const { page, context, visits, frame } = await open(t, `<a id="link" target="_blank" href="${outside}/synthetic">Link</a><p id="state"></p>

@@ -145,7 +145,11 @@ export function errorFor(cause: unknown): Response {
   return errorResponse(500, 'internal_error');
 }
 
-type Route = { req: IncomingMessage; origin: string; target: string; path: string };
+type Route = { req: IncomingMessage; origin: string; target: string; path: string;
+  /** Aborts when the answer is no longer awaited. */
+  signal?: AbortSignal;
+  /** When the request arrived (performance.now()). */
+  arrived?: number };
 
 const sameOrigin = ({ req, origin }: Route) =>
   req.headers.origin === origin && req.headers['sec-fetch-site'] === 'same-origin';
@@ -984,7 +988,8 @@ export function createSiteRouter(options: SiteOptions) {
     if (isComments) {
       if (readOnly && mutation(method)) return readOnlyResponse();
       const actor = await auth.session(webRequest(route, 'GET'));
-      return whileConnected(route, (signal) => comments.route({ ...route, signal }, actor));
+      return whileConnected(route, (client) =>
+        comments.route({ ...route, signal: route.signal ? AbortSignal.any([client, route.signal]) : client }, actor));
     }
     switch (path) {
       case '/auth/login': return auth.login(webRequest(route));

@@ -83,6 +83,30 @@ test('hostile names, quotes and texts stay inside their block or their line in t
   }
 });
 
+test('identifiers and selectors can be copied from the Markdown file as they are', () => {
+  // The code span of CommonMark: closed by a run of as many backticks, then one space less on both sides.
+  const span = (line: string) => {
+    const [, fence, inside, end] = /(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)(.*)$/.exec(line)!;
+    assert.ok(fence);
+    return { value: /^ .* $/.test(inside) && inside.trim() ? inside.slice(1, -1) : inside, end };
+  };
+  const place = (anchor: string) => {
+    const lines = commentsMarkdown(input([row(1, { anchor })])).split('\n');
+    assert.ok(lines.includes('- Identifiant : `aaaaaaaa-0000-4000-8000-000000000001`'));
+    assert.ok(lines.some((line) => line.startsWith(`- Version de la page : \`${version}\`, publiée`)));
+    const found = lines.filter((line) => line.startsWith('- Endroit : '));
+    assert.equal(found.length, 1);
+    return span(found[0]);
+  };
+  for (const selector of ['p:nth-of-type(1)', 'main > section:nth-of-type(2) > p', 'a[title="a`b"]', 'a[title="```"]']) {
+    assert.deepEqual(place(encodeAnchor({ t: 'element', sel: selector, v: version })), { value: selector, end: '' });
+  }
+  // A place that is not an anchor of the page is still one line of code, whatever it holds.
+  for (const key of ['`', '``x', 'x`', ' x ', '`a` <b>``', ...hostile.filter((text) => !/[\r\n\u2028\u202e\u0000\ud800]|[\u{e0000}-\u{e007f}]/u.test(text))]) {
+    assert.deepEqual(place(key), { value: key, end: '' }, key);
+  }
+});
+
 test('the files name the state, the version, the place and the edit, and never the account', () => {
   const rows = [row(3, { threadId: 'bbbbbbbb-0000-4000-8000-000000000002', archived: true, threadReleaseId: randomUUID(),
     anchor: encodeAnchor({ t: 'text', q: { exact: 'the quoted words', prefix: '', suffix: '' }, v: version }) }),
@@ -158,18 +182,26 @@ test('a listing that never ends stops at the deadline, and its place is free', a
   }
 });
 
-test('two readings at once, one for a caller; one that is stuck or whose client left gives its place back', async () => {
+test('two readings at once, one for a caller; the place is free when the reading itself has ended', async () => {
   const readAll = createReadBudget(300);
-  const stuck = () => new Promise<never>(() => {});
+  const ends: (() => void)[] = [];
+  const slow = () => new Promise<string>((resolve) => { ends.push(() => resolve('late')); });
   const gone = new AbortController();
-  const first = readAll('a', gone.signal, stuck);
+  const first = readAll('a', gone.signal, slow);
   await assert.rejects(readAll('a', undefined, async () => 'second place'), { code: 'busy' });
-  const second = readAll('b', undefined, stuck);
+  const second = readAll('b', undefined, slow);
   await assert.rejects(readAll('c', undefined, async () => 'third'), { code: 'busy' });
+  // Both callers have their answer, and their readings still run.
   gone.abort();
   await assert.rejects(first, { code: 'gone' });
-  assert.equal(await readAll('a', undefined, async () => 'done'), 'done');
   await assert.rejects(second, { code: 'timeout' });
+  for (const caller of ['a', 'c']) await assert.rejects(readAll(caller, undefined, async () => 'too many'), { code: 'busy' }, caller);
+  ends[0]();
+  await turn();
+  assert.equal(await readAll('c', undefined, async () => 'done'), 'done');
+  await assert.rejects(readAll('b', undefined, async () => 'still running'), { code: 'busy' });
+  ends[1]();
+  await turn();
   assert.deepEqual(await Promise.all([readAll('b', undefined, async () => 1), readAll('c', undefined, async () => 2)]), [1, 2]);
   await assert.rejects(readAll('d', undefined, async () => { throw new Error('store'); }), /store/);
   assert.equal(await readAll('d', undefined, async () => 'done'), 'done');
@@ -194,7 +226,10 @@ test('a download and the MCP list share the places, and a client who leaves free
     const held = new Promise<void>((resolve) => { answer = resolve; });
     let asked!: () => void;
     const reached = new Promise<void>((resolve) => { asked = resolve; });
+    // Asked again after the title, for the names of the authors.
+    let people = 0;
     t.mock.method(pg.Pool.prototype, 'query', function (this: unknown, ...args: unknown[]) {
+      if (typeof args[0] === 'string' && args[0].includes('display_name AS "displayName"')) people += 1;
       if (typeof args[0] !== 'string' || !args[0].includes('i.display_title, c.release_id')) return query.apply(this, args);
       asked();
       return held.then(() => query.apply(this, args));
@@ -211,10 +246,18 @@ test('a download and the MCP list share the places, and a client who leaves free
       assert.deepEqual([listed.isError, listed.structuredContent.code], [true, 'comments_busy']);
       download.destroy();
       await delay(300);
-      const next = mine.get('/export?format=json');
-      await delay(300);
+      assert.equal((await mine.get('/export?format=json')).status, 429, 'the reading of the client who left still runs');
+      people = 0;
       answer();
-      assert.equal((await next).status, 200, 'the place of the client who left is free');
+      await delay(300);
+      assert.equal(people, 0, 'nothing else is read for a client who left');
+      let next = 429;
+      for (let attempt = 0; attempt < 20 && next === 429; attempt += 1) {
+        await delay(100);
+        next = (await mine.get('/export?format=json')).status;
+      }
+      assert.equal(next, 200, 'the place of the client who left is free');
+      assert.ok(people > 0);
     } finally { answer(); }
     assert.equal((await list()).isError, false);
   });
@@ -283,6 +326,14 @@ test('a reader downloads the comments of a page, and only a reader',
       assert.equal(saved.suggestedFilename(), `commentaires-${artifactId}.${extension}`);
       assert.match(await readFile(await saved.path(), 'utf8'), /after the edit/);
     }
+    // A download that is stopped says so, and saves nothing.
+    let saved = 0;
+    page.on('download', () => { saved += 1; });
+    await page.route('**/export?*', (route) => route.fulfill({ status: 503, json: { code: 'export_timeout' } }));
+    await menu.click();
+    await page.getByRole('menuitem', { name: 'Télécharger les commentaires (JSON)' }).click();
+    await page.getByText('Le téléchargement a pris trop de temps et a été arrêté. Réessayez plus tard.').waitFor({ timeout: 15_000 });
+    assert.equal(saved, 0);
 
     const [{ grantId }] = JSON.parse((await call(`/api/artifacts_list_access?pageId=${artifactId}`, { headers: { Cookie: owner } })).body) as { grantId: string }[];
     assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, revoke: grantId })).status, 204);

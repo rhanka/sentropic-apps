@@ -12,7 +12,7 @@
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { publishedFrameUrl } from './reader-location.ts';
   import { destinationPath, readLinkRequest, readNavigationRequest, type NavigationRequest } from './reader-navigation.ts';
-  import { connectReviewFrame } from './review-frame.ts';
+  import { connectReviewFrame, createUnattachedSource } from './review-frame.ts';
 
   // A pending `pages.navigate.v1` request keeps the exact binding it was read
   // from, so an explicit confirm can prove the request still holds before the
@@ -64,6 +64,7 @@
   // Says that the comments are not there when they take longer; comments that arrive later still show.
   const COMMENTS_MS = 4500;
   let commentsLate: ReturnType<typeof setTimeout> | undefined;
+  let lateRetry: () => Promise<void>;
   let reviewMode = $state<ReviewMode>('view');
   // Write callbacks stay withheld unless the context grants them: read-only
   // readers see threads but no composer and no lifecycle buttons (PR #53 M1),
@@ -153,6 +154,10 @@
   let refreshing = false;
   let agentMissing = $state(false);
   const agentPresence = createReaderAgentPresence((missing) => { agentMissing = missing; });
+  // Without the agent the threads can still be read; `canWrite` stays on the real source.
+  const layerSource = $derived(anchorSource ?? (agentMissing && gate ? createUnattachedSource(gate.releaseId) : null));
+  // The panel opens when it can tell: a listing arrived, and its threads have a source to go by.
+  const panelReady = $derived(commentsListed && (layerSource !== null || comments.length === 0));
   // Dismissed banner stays dismissed for this page view: only a new gate
   // (openRelease) clears it, never a re-arm within the same view.
   let agentBannerDismissed = $state(false);
@@ -437,22 +442,28 @@
     agentPresence.reset();
   }
 
+  // Only the last listing, and the last context, asked for may change the page: an older one can end after it.
+  let lastListing = 0;
+  let lastOpening = 0;
+
   // A failed read is made once more by itself; a refusal is not.
-  async function readTwice<T>(read: () => Promise<T>, generation: number): Promise<T> {
+  async function readTwice<T>(read: () => Promise<T>, awaited: () => boolean): Promise<T> {
     try { return await read(); } catch (cause) {
       if (cause instanceof CommentsRequestError && cause.status < 500) throw cause;
       await new Promise((resolve) => setTimeout(resolve, 500));
-      if (disposed || generation !== reviewGeneration) throw cause;
+      if (!awaited()) throw cause;
       return read();
     }
   }
 
+  // One time for the context and the listing; the button asks again for the one that is missing.
   function expectComments(retry: () => Promise<void>) {
+    lateRetry = retry;
     commentsLate ??= setTimeout(() => {
       if (disposed) return;
       commentError = commentsLoadError(undefined);
       commentsFailed = true;
-      retryComments = retry;
+      retryComments = lateRetry;
     }, COMMENTS_MS);
   }
 
@@ -472,10 +483,12 @@
     const client = commentsClient;
     if (!client || disposed) return;
     const generation = reviewGeneration;
+    const turn = ++lastListing;
+    const awaited = () => !disposed && generation === reviewGeneration && turn === lastListing;
     expectComments(reloadComments);
     try {
-      const rows = await readTwice(() => client.list(), generation);
-      if (!disposed && generation === reviewGeneration) {
+      const rows = await readTwice(() => client.list(), awaited);
+      if (awaited()) {
         comments = rows;
         commentsListed = true;
         commentsFailed = false;
@@ -483,15 +496,17 @@
         commentErrorSignIn = false;
       }
     } catch (cause) {
-      if (!disposed && generation === reviewGeneration) {
+      if (awaited()) {
         commentError = commentsLoadError(cause);
         commentErrorSignIn = cause instanceof CommentsRequestError && cause.status === 401;
         commentsFailed = true;
         retryComments = reloadComments;
       }
     } finally {
-      if (!disposed && generation === reviewGeneration) commentsAnswered();
-      if (!disposed && generation === reviewGeneration) commentsSettled = true;
+      if (awaited()) {
+        commentsAnswered();
+        commentsSettled = true;
+      }
     }
   }
 
@@ -670,14 +685,19 @@
     const markContextDone = () => { if (!disposed && stopReview === close) contextDone = true; };
     const generation = reviewGeneration;
     const openComments = async () => {
+      const turn = ++lastOpening;
+      let listed: Promise<void> | undefined;
+      const awaited = () => !disposed && generation === reviewGeneration && turn === lastOpening;
       expectComments(openComments);
       try {
-        const context = await readTwice(() => fetchCommentsContext(id, access.releaseId), generation);
+        const context = await readTwice(() => fetchCommentsContext(id, access.releaseId), awaited);
+        if (!awaited()) return;
         if (stopReview === close && context.releaseId === access.releaseId) {
           reviewAccess = { principal: context.principal, canComment: context.canComment, canModerate: context.canModerate === true, lifecycle: context.lifecycle === true };
           commentsClient = openReaderComments(id, access.releaseId, context);
           commentsSettled = false;
-          void reloadComments();
+          // The button waits for the end of the listing: a second click would start another one.
+          listed = reloadComments();
         } else if (stopReview === close) {
           // The context names another release, so no client will ever list;
           // the header settles on the plain name, not on loading forever.
@@ -688,7 +708,9 @@
           commentsAnswered();
         }
         markContextDone();
+        await listed;
       } catch (cause) {
+        if (!awaited()) return;
         markContextDone();
         // No client will ever list for this release, so the header leaves the
         // loading name for the plain one; the error below stays the signal.
@@ -888,10 +910,10 @@
             autofocus trapFocus
             onSubmit={context.submit} onCancel={context.cancel} />
         {/snippet}
-        <CommentLayer class="reader-review" mode={reviewMode} {frame} {anchorSource} {comments}
+        <CommentLayer class="reader-review" mode={reviewMode} {frame} anchorSource={layerSource} {comments}
           target={{ kind: 'artifact', id: gate.artifactId ?? artifactId ?? '' }} artifactVersion={gate.releaseId}
           {currentUser}
-          canComment={canWrite} panelOpen={panelOpen && commentsListed} composer={readerComposer}
+          canComment={canWrite} panelOpen={panelOpen && panelReady} composer={readerComposer}
           onPanelClose={() => { panelOpen = false; }}
           onSelect={(threadId) => { if (threadId) panelOpen = true; }}
           onCreate={canWrite ? createComment : undefined} onReply={canWrite ? replyComment : undefined}

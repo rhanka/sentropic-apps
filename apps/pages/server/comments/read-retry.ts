@@ -3,10 +3,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 const ATTEMPTS = 3;
-/** The whole read, its retries included. The reader page itself answers within five seconds. */
+/** From the arrival of the request to its answer, retries included. The reader page itself speaks within five seconds. */
 const READ_MS = 4200;
-/** No retry starts later: the store gives each of them two seconds. */
-const LAST_START_MS = 2400;
+/** No retry starts later after the arrival. The store gives up after two seconds, and a read needs far less than one. */
+const LAST_START_MS = 3000;
 // Serialization failure, deadlock, lock not available, query cancelled (deadline), idle transaction ended.
 const passing = new Set(['40001', '40P01', '55P03', '57014', '25P03']);
 // The store's own words, without a SQLSTATE when its time ran out between two queries.
@@ -30,35 +30,43 @@ export async function noteFailure<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+const incomplete = () => Response.json({ code: 'incomplete' }, { status: 503 });
+
 /**
- * Makes a read again after a short random wait when it failed for a passing reason, and answers in any case within
- * READ_MS. Logs the class, the SQLSTATE and the store's condition of a last failure.
+ * Answers a read at most `ms` after `arrived` (performance.now()), whatever `answer` does: session and rights included.
+ * The signal given to `answer` aborts then: no other read starts.
  */
-export async function retryRead(read: () => Promise<Response>, signal?: AbortSignal, ms = READ_MS): Promise<Response> {
+export async function withinReadTime(arrived: number, answer: (signal: AbortSignal) => Promise<Response>, ms = READ_MS): Promise<Response> {
+  const stop = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let over = false;
   const late = new Promise<Response>((resolve) => {
     timer = setTimeout(() => {
-      over = true;
+      stop.abort();
       console.error(JSON.stringify({ event: 'comments_read_failed', attempts: null, errorClass: 'ReadTimeout', sqlState: null, condition: null }));
-      resolve(Response.json({ code: 'incomplete' }, { status: 503 }));
-    }, ms);
+      resolve(incomplete());
+    }, Math.max(0, arrived + ms - performance.now()));
   });
-  try { return await Promise.race([attempts(read, () => over || signal?.aborted === true), late]); } finally { clearTimeout(timer); }
+  try { return await Promise.race([answer(stop.signal), late]); } finally { clearTimeout(timer); }
 }
 
-async function attempts(read: () => Promise<Response>, stopped: () => boolean): Promise<Response> {
-  const start = performance.now();
+/**
+ * Makes a read again after a short random wait when it failed for a passing reason, until `signal` aborts.
+ * Logs the class, the SQLSTATE and the store's condition of a last failure.
+ */
+export async function retryRead(read: () => Promise<Response>, signal?: AbortSignal, arrived = performance.now()): Promise<Response> {
+  const stopped = () => signal?.aborted === true;
+  if (stopped()) return incomplete();
   for (let attempt = 1; ; attempt += 1) {
     const failure: { error?: unknown } = {};
     const response = await failures.run(failure, read);
     if (response.status !== 503) return response;
     const cause = causeOf(failure.error);
     const passes = cause.sqlState ? passing.has(cause.sqlState) : passingConditions.has(cause.condition ?? '');
-    if (attempt === ATTEMPTS || !passes || stopped() || performance.now() - start > LAST_START_MS) {
+    if (attempt === ATTEMPTS || !passes || stopped() || performance.now() - arrived > LAST_START_MS) {
       if (!stopped()) console.error(JSON.stringify({ event: 'comments_read_failed', attempts: attempt, ...cause }));
       return response;
     }
     await new Promise((resolve) => setTimeout(resolve, 20 + Math.random() * 80 * attempt));
+    if (stopped()) return response;
   }
 }
