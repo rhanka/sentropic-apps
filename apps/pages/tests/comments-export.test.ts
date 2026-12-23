@@ -141,7 +141,7 @@ test('a listing that never ends stops at the deadline, and its place is free', a
       calls += 1;
       await turn();
       return { nextCursor: list.kind === endless ? String(calls) : null, records: list.kind === 'by-thread' ? [] : [
-        { kind: 'annotation-revision', annotationId: 'a', visualAnchors: [{ anchor: { kind: 'ui', resource: own, surfaceKey: 'key', renderVersion: version } }] },
+        { kind: 'annotation-revision', annotationId: 'a', secondary: [], visualAnchors: [{ anchor: { kind: 'ui', resource: own, surfaceKey: 'key', renderVersion: version } }] },
         { kind: 'thread-structure-revision', threadId: 't', annotationId: 'a' }] as never };
     };
     const readAll = createReadBudget(150);

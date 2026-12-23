@@ -9,6 +9,13 @@ export const rawBase = 'preprod.pages.sent-tech.ca';
 export const nonceName = '__Host-artifacts_nonce';
 export const grantName = '__Host-artifacts_grant';
 
+/** A page as served, without the script for its links (reader-links.test.ts), which every page carries once. */
+export function withoutLinkScript(served: string) {
+  const parts = served.split(readerLinkScript(site));
+  assert.equal(parts.length, 2);
+  return parts.join('');
+}
+
 type Options = {
   host?: string;
   method?: string;
@@ -128,9 +135,7 @@ export async function readPublishedPage(call: Client, session: string, artifactI
   const grant = cookie(active.headers, grantName);
   const raw = await call('/index.html', { host, headers: { Cookie: grant, 'Sec-Fetch-Dest': 'iframe' } });
   assert.equal(raw.status, 200);
-  // Every page carries the script for its links once (reader-links.test.ts); the callers compare the rest.
-  assert.equal(raw.body.split(readerLinkScript(site)).length, 2);
-  assert.equal(raw.body.replace(readerLinkScript(site), ''), expectedHtml);
+  assert.equal(withoutLinkScript(raw.body), expectedHtml);
   const csp = String(raw.headers['content-security-policy']);
   assert.match(csp, /^sandbox allow-scripts allow-same-origin;/);
   assert.ok(csp.endsWith(`frame-ancestors ${site}`));
