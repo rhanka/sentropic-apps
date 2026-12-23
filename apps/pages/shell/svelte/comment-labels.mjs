@@ -1,5 +1,6 @@
 // The pinned design-system comment components have English-only text and no label options, except the composer.
 // Each entry replaces one exact piece of their source, so a new design-system version that moves one stops the build.
+// `unchanged` pins a piece the entries rely on: a default wording compared at run time, or the complete list of filters.
 import { fileURLToPath } from 'node:url';
 
 const source = (name) => JSON.stringify(fileURLToPath(new URL('./src/' + name, import.meta.url)));
@@ -9,6 +10,7 @@ const attribute = (name, en, fr, times = 1) => [`${name}="${en}"`, `${name}={${t
 const inline = (en, fr, times = 1) => [`>${en}<`, `>{${t(en, fr)}}<`, times];
 const line = (en, fr, times = 1) => [new RegExp(`(\\n\\s+)${en.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\n)`, 'g'), (_, space) => `${space}{${t(en, fr)}}`, times];
 const value = (en, fr, times = 1) => [JSON.stringify(en), t(en, fr), times];
+const unchanged = (text) => [text, () => text, 1];
 const state = (from) => [`getCommentStateLabel(${from})`, `threadStateLabel($translate, ${from})`, 1];
 const anchor = (from, times = 1) => [`formatAnchorLabel(${from}`, `anchorLabel($translate, ${from}`, times];
 
@@ -48,6 +50,12 @@ const components = {
     ['      <ThreadPanel\n', `      <ThreadPanel title={${t('Comments', 'Commentaires')}}\n`, 1],
   ],
   'ThreadPanel.svelte': [
+    unchanged(`    { id: "all", label: "All" },
+    { id: "open", label: "Open" },
+    { id: "resolved", label: "Resolved" },
+    { id: "mine", label: "Mine" },
+  ];`),
+    unchanged('    title = "Comments",'),
     ['<span>{option.label}</span>', `<span>{option.id === "all" ? ${t('All', 'Tous')} : option.id === "open" ? ${t('Open', 'Ouverts')} : option.id === "resolved" ? ${
       t('Resolved', 'Fermés')} : ${t('Mine', 'Les miens')}}</span>`, 1],
     value('Thread resolved.', 'Fil fermé.'), value('Thread reopened.', 'Fil rouvert.'), value('Reply posted.', 'Réponse publiée.'),
@@ -66,6 +74,7 @@ const components = {
     ['    side="bottom"\n', `    side="bottom"\n    closeLabel={${t('Close', 'Fermer')}}\n`, 1],
   ],
   'OrphanList.svelte': [
+    unchanged('    heading = "No longer attached",'),
     ['<span>{heading}</span>', `<span>{heading === "No longer attached" ? ${t('No longer attached', 'Endroit introuvable')} : heading}</span>`, 1],
     attribute('title', 'No unattached threads', 'Aucun fil'),
     attribute('message', 'All comment threads are currently anchored to the document.', 'Tous les fils sont rattachés à la page.'),
@@ -84,6 +93,8 @@ const components = {
   ],
   'CommentComposer.svelte': [
     // Defaults of its options, when the caller gives none.
+    unchanged('    placeholder = "Add a comment…",'), unchanged('    label = "Comment body",'),
+    unchanged('    cancelLabel = "Cancel",'), unchanged('    submitLabel = "Comment",'),
     ['{placeholder}\n', `placeholder={placeholder === "Add a comment…" ? ${t('Add a comment…', 'Votre commentaire…')} : placeholder}\n`, 1],
     ['aria-label={label}', `aria-label={label === "Comment body" ? ${t('Comment body', 'Texte du commentaire')} : label}`, 1],
     ['{cancelLabel}\n', `{cancelLabel === "Cancel" ? ${t('Cancel', 'Annuler')} : cancelLabel}\n`, 1],
@@ -121,9 +132,17 @@ const components = {
   ],
 };
 
-export function translateComments(path, code) {
+/** Stops the build when a component above was not in it: it moved or changed name, and its labels would stay English. */
+export function requireTranslated(translated) {
+  const missing = Object.keys(components).filter((name) => !translated.has(name));
+  if (missing.length) throw new Error(`Recheck the comment labels after updating the design system: ${missing.join(', ')} not found`);
+}
+
+/** The source with its French labels; adds the name of the component to `translated`. */
+export function translateComments(path, code, translated) {
   const [, name] = /\/@sentropic\/design-system-svelte\/dist\/([^/]+)$/.exec(path) ?? [];
   if (!name || !Object.hasOwn(components, name)) return code;
+  translated.add(name);
   for (const [before, after, times] of components[name]) {
     const found = typeof before === 'string' ? code.split(before).length - 1 : [...code.matchAll(before)].length;
     if (found !== times) throw new Error(`Recheck the comment labels of ${name} after updating the design system: ${found} times ${before}`);
