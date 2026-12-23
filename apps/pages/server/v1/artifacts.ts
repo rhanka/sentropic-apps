@@ -30,7 +30,7 @@ import { RequestError } from '../router.ts';
 import { createPagesArtifactApplication } from './artifact-application.ts';
 import { approvedImportQuery, approvedV0Import } from './cutover.ts';
 import type { PagesModerationOptions } from './moderation.ts';
-import type { PagesReaderOptions } from './reader.ts';
+import { MissingBlobError, type PagesReaderOptions } from './reader.ts';
 import { createPagesManagementUnit, finalizeClient, principalOf, transaction } from './sharing.ts';
 
 export type PagesArtifactsReaderHost = PagesReaderOptions & PagesModerationOptions & {
@@ -101,6 +101,18 @@ export function pagesBrowserUploadEnabled(value: string | undefined, limits?: Pa
   return value === 'on' && pagesBrowserUploadCapable(limits);
 }
 
+/**
+ * The connections of the S3 client that serves published files. `requestTimeout` ends when S3 answers with
+ * its headers (@smithy/node-http-handler 4.14.2), so it never cuts a body that waits for a slow reader. A
+ * `socketTimeout` would: it stays off, and the inactivity guard of the download (stream.ts) closes the
+ * connection. 50 connections is the default of the SDK, written down: ten more than the places of stream.ts,
+ * for the connections that are closing.
+ */
+export const readerRequestHandler = (requestTimeout = 5000) => ({
+  connectionTimeout: 3000, requestTimeout, throwOnRequestTimeout: true, socketTimeout: 0,
+  httpAgent: { maxSockets: 50 }, httpsAgent: { maxSockets: 50 },
+});
+
 export function openPagesArtifacts(env: Record<string, string | undefined>, log: (message: string) => void = console.error) {
   const mode = pagesArtifactsMode(env.PAGES_ARTIFACTS);
   if (mode === 'off' || mode === 'legacy') return;
@@ -139,7 +151,7 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
     requestHandler: { connectionTimeout: 3000, requestTimeout: 5000, throwOnRequestTimeout: true },
     requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED' } as const;
   const writer = new S3Client({ ...s3Config, credentials: writerCredentials });
-  const reader = new S3Client({ ...s3Config, credentials: readerCredentials });
+  const reader = new S3Client({ ...s3Config, requestHandler: readerRequestHandler(), credentials: readerCredentials });
   const blobs = createS3BlobStore({ client: writer, bucket });
   const rawBlobs = createS3BlobStore({ client: reader, bucket });
   const staging = createS3StagingStore({ client: writer, bucket });
@@ -334,10 +346,12 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
     };
   }
 
-  const rawReader = {
-    getBlob: async (key: string) => key.startsWith(`artifacts/${storageScopeId}/blobs/sha256/`) ? rawBlobs.getBlob(key) : undefined,
-    getBlobRange: async (key: string, start: number, end: number) => key.startsWith(`artifacts/${storageScopeId}/blobs/sha256/`)
-      ? rawBlobs.getBlobRange?.(key, start, end) : undefined,
+  // The only read of published bytes: streamed, and never outside this tier's scope.
+  const rawReader: PagesReaderOptions['content']['blobs'] = {
+    async openBlobBody(key, range) {
+      if (!key.startsWith(`artifacts/${storageScopeId}/blobs/sha256/`)) throw new MissingBlobError();
+      return rawBlobs.openBlobBody(key, range);
+    },
   };
   const readerHost: PagesArtifactsReaderHost = {
     pool, storageScopeId, directory, coordinator, profileDigest: profile.profileDigest,

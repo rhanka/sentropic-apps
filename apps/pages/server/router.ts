@@ -15,8 +15,9 @@ import {
   type SiteActor, type ZipReaderPort,
 } from './ports.ts';
 import { assertSafeId, pagePrefix, userKeyFor } from './adapters/s3.ts';
-import { publishedIcon } from './favicon.ts';
+import { createIconCache, publishedIcon } from './favicon.ts';
 import { MAX_PREFIX, parseHeadPrefix } from './head-prefix.ts';
+import { type Body, DownloadError, type Insertion, insertedBody, primedBody, StreamedResponse, webBody } from './stream.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 import type { McpAuth } from '@sentropic/mcp-auth';
@@ -111,11 +112,14 @@ type ReaderNote = { pageId?: string; requestedReleaseId?: string; seenReleaseId?
 export class RequestError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfter: number | undefined;
 
-  constructor(status: number, code: string) {
+  /** `retryAfter`, in seconds, tells the client when a refusal under load can be retried. */
+  constructor(status: number, code: string, retryAfter?: number) {
     super(code);
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -126,7 +130,12 @@ const storeErrors = new Map<string, number>([
 ]);
 
 export function errorFor(cause: unknown): Response {
-  if (cause instanceof RequestError) return errorResponse(cause.status, cause.code);
+  if (cause instanceof RequestError) {
+    const response = errorResponse(cause.status, cause.code);
+    if (cause.retryAfter !== undefined) response.headers.set('Retry-After', String(cause.retryAfter));
+    return response;
+  }
+  if (cause instanceof DownloadError && cause.storage) return errorResponse(503, 'storage_unavailable');
   if (cause instanceof Error && 'code' in cause && typeof cause.code === 'string') {
     const status = storeErrors.get(cause.code);
     if (status) return errorResponse(status, cause.code);
@@ -226,24 +235,33 @@ function releaseMime(segments: string[]) {
   return mime && !bundleError([{ path: segments.join('/'), mime, size: 0 }], false) ? mime : '';
 }
 
-export function injectReaderAgent(bytes: Buffer) {
+/**
+ * Where the agent tag goes in a page, from its first bytes: the parser never sees more than MAX_PREFIX of them.
+ * At the end of the head; when the head goes on beyond the window, right after its start, or after the last
+ * Content-Security-Policy meta of the author, which applies to the agent as it does at the end of the head.
+ */
+export function readerAgentInsertion(bytes: Buffer): Insertion {
   const prefix = bytes.subarray(0, 3).toString('hex');
   const utf16 = prefix.startsWith('fffe') ? 'utf-16le' : prefix.startsWith('feff') ? 'utf-16be' : undefined;
   const bom = utf16 ? 2 : prefix === 'efbbbf' ? 3 : 0;
   // Preserve the original bytes. For ASCII-compatible encodings, Latin-1 gives parser offsets in bytes.
-  // parseHeadPrefix never reads past MAX_PREFIX code units, so decode only that window, not the whole file.
-  const window = bytes.subarray(0, bom + (MAX_PREFIX + 1) * (utf16 ? 2 : 1));
+  const window = bytes.subarray(0, MAX_PREFIX);
   const html = utf16 ? new TextDecoder(utf16).decode(window) : window.toString('latin1', bom);
   const { childNodes } = parseHeadPrefix(html);
   const root = childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'html');
   const head = root?.childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'head');
+  const body = root?.childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'body');
+  const headGoesOn = bytes.length >= MAX_PREFIX && !body?.sourceCodeLocation && !body?.childNodes.length;
+  const policy = headGoesOn ? head?.childNodes.filter(defaultTreeAdapter.isElementNode).findLast((node) =>
+    node.tagName === 'meta' && node.attrs.some(({ name, value }) =>
+      name === 'http-equiv' && value.trim().toLowerCase() === 'content-security-policy')) : undefined;
   const doctype = childNodes.find(defaultTreeAdapter.isDocumentTypeNode);
-  const position = head?.sourceCodeLocation?.endTag?.startOffset ?? head?.sourceCodeLocation?.startTag?.endOffset ??
+  const position = head?.sourceCodeLocation?.endTag?.startOffset ?? policy?.sourceCodeLocation?.endOffset ?? head?.sourceCodeLocation?.startTag?.endOffset ??
     root?.sourceCodeLocation?.startTag?.endOffset ?? doctype?.sourceCodeLocation?.endOffset ?? 0;
   const offset = bom + position * (utf16 ? 2 : 1);
   const tag = Buffer.from(`<script defer src="${readerAgentPath}"></script>`, utf16 ? 'utf16le' : 'ascii');
   if (utf16 === 'utf-16be') tag.swap16();
-  return Buffer.concat([bytes.subarray(0, offset), tag, bytes.subarray(offset)]);
+  return { offset, bytes: tag };
 }
 
 type LegacyRaw = { reader: ReleaseReaderPort; verifier: ReaderGrantVerifier; access: PageAccessPort;
@@ -252,7 +270,8 @@ type RawOptions = {
   artifactReader: Pick<ReturnType<typeof createPagesReader>, 'redeem' | 'raw' | 'grantAge'>;
 } | LegacyRaw;
 
-export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean; log?: (message: string) => void }) {
+export function createRawRouter(site: string, options: RawOptions & { commentsEnabled: boolean; log?: (message: string) => void;
+  /** Shortens the wait for the first byte of S3 in tests. */ sourceMs?: number }) {
   const artifactReader = 'artifactReader' in options ? options.artifactReader : undefined;
   const legacy = 'reader' in options ? options : undefined;
   const rawMode = artifactReader ? 'v1' : 'legacy';
@@ -319,22 +338,47 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
     if (artifactReader) {
       if (document(route)) return new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } });
       const token = readCookie(route.req, grantCookie);
-      const result = await artifactReader.raw(id, { method, host: new URL(route.origin).host, path: route.path,
-        cookie: `${grantCookie}=${token}`, range: route.req.headers.range, accept: route.req.headers.accept }, token);
-      if (!result) return notFound();
-      const headers = new Headers(result.headers);
-      let bytes = result.bytes && Buffer.from(result.bytes);
-      if (headers.get('Content-Type')?.split(';', 1)[0] === 'text/html') {
-        headers.delete('X-Frame-Options');
-        headers.set('Content-Security-Policy', rawCsp(site));
-        if (agent && result.status === 200) {
-          headers.delete('Content-Length');
-          if (bytes) bytes = injectReaderAgent(bytes);
+      // A client who leaves before the answer starts gives up its place, and closes S3, at once.
+      const gone = new AbortController();
+      const leave = () => gone.abort();
+      const { socket } = route.req;
+      if (socket.destroyed) leave();
+      socket.once('close', leave);
+      let stream: Body | undefined;
+      try {
+        const result = await artifactReader.raw(id, { method, host: new URL(route.origin).host, path: route.path,
+          cookie: `${grantCookie}=${token}`, range: route.req.headers.range, accept: route.req.headers.accept }, token, gone.signal);
+        if (!result) return notFound();
+        stream = result.stream;
+        const headers = new Headers(result.headers);
+        if (headers.get('Content-Type')?.split(';', 1)[0] === 'text/html') {
+          headers.delete('X-Frame-Options');
+          headers.set('Content-Security-Policy', rawCsp(site));
+          if (agent && result.status === 200) {
+            // The stored length no longer holds: the answer is chunked.
+            headers.delete('Content-Length');
+            if (stream) stream = insertedBody(stream, readerAgentInsertion);
+          }
         }
+        if (stream) {
+          const primed = await primedBody(stream, gone.signal, options.sourceMs);
+          if (!primed) return notFound();
+          stream = primed;
+          // The last check, once everything before the first byte has been waited for.
+          if (!await result.permitted()) {
+            await stream.cancel?.();
+            return notFound();
+          }
+          return new StreamedResponse(webBody(stream), { status: result.status, headers });
+        }
+        if (method === 'HEAD') return new Response(null, { status: result.status, headers });
+        return Response.json(result.body, { status: result.status, headers });
+      } catch (error) {
+        await stream?.cancel?.();
+        throw error;
+      } finally {
+        socket.off('close', leave);
       }
-      if (method === 'HEAD') return new Response(null, { status: result.status, headers });
-      if (result.body !== undefined) return Response.json(result.body, { status: result.status, headers });
-      return new Response(bytes, { status: result.status, headers });
     }
     if (!legacy || (!legacy.readOnly && method !== 'GET')) return notFound();
     if (legacy.readOnly && route.path === '/') {
@@ -348,9 +392,12 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
       ? new Response(null, { status: 302, headers: { Location: `${site}/p/${id}` } }) : forbidden();
     const file = await legacy.reader.getFile(id, grant.releaseId, segments.join('/'));
     if (!file) return notFound();
-    const bytes = Buffer.from(file.bytes);
-    return new Response(method === 'HEAD' ? null : agent && mime === 'text/html' ? injectReaderAgent(bytes) : bytes,
-      { headers: { 'Content-Type': mime } });
+    let bytes = Buffer.from(file.bytes);
+    if (agent && mime === 'text/html') {
+      const { offset, bytes: tag } = readerAgentInsertion(bytes);
+      bytes = Buffer.concat([bytes.subarray(0, offset), tag, bytes.subarray(offset)]);
+    }
+    return new Response(method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': mime } });
   }
 
   return async (route: Route, id: string) => {
@@ -489,6 +536,7 @@ export function createSiteRouter(options: SiteOptions) {
   const readOnly = v1?.readOnly ?? legacy!.readOnly;
   const countLegacyUpload = hourlyBudget(legacy?.uploadAttemptsPerHour ?? 0);
   const countLegacyLookup = hourlyBudget(legacy?.lookupAttemptsPerHour ?? 0);
+  const iconCache = createIconCache();
   const artifactsRoute = v1 && createPagesArtifactRoutes(v1.artifacts, readOnly, v1.browserUpload, v1.mcpAuth ?? null, comments);
   const readOnlyResponse = () => errorResponse(503, 'pages_read_only');
 
@@ -690,9 +738,17 @@ export function createSiteRouter(options: SiteOptions) {
   }
 
   async function favicon(route: Route, actor: SiteActor, { hasConsent, reader }: LegacySite) {
-    const { page } = await requireReadablePage(query(route).get('pageId'), actor);
-    const icon = await hasConsent(page, actor) && await publishedIcon(reader, page, shell.rawOrigin(page.id));
-    if (!icon) return await shell.render('/favicon.ico') ?? notFound();
+    const requestedId = query(route).get('pageId');
+    const { page } = await requireReadablePage(requestedId, actor);
+    // Readable-page and consent checks run before the cache on every request, and again after it:
+    // the icon may have come from a load that lasted.
+    const icon = await hasConsent(page, actor) &&
+      await iconCache.resolve(`${page.id}\0${page.releaseId}`,
+        () => publishedIcon(reader, page, shell.rawOrigin(page.id)));
+    const still = icon ? (await requireReadablePage(requestedId, actor)).page : undefined;
+    if (!icon || still?.releaseId !== page.releaseId || !await hasConsent(still, actor)) {
+      return await shell.render('/favicon.ico') ?? notFound();
+    }
     return new Response(icon.bytes, { headers: {
       'Content-Type': icon.type,
       'Content-Security-Policy': "default-src 'none'; sandbox",

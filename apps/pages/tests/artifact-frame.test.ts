@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test, type TestContext } from 'node:test';
 import { encodeAnchor, FRAME_PROTOCOL } from '@sentropic/design-system-review-core';
 import { chromium, type Browser } from 'playwright-core';
-import { rawCsp } from '../server/router.ts';
+import { rawCsp, readerAgentInsertion } from '../server/router.ts';
 import { createShell } from '../shell/svelte/host.ts';
 import { browserOptions } from './fixtures/static-page/browser.ts';
 import { rawBase, site } from './fixtures/v0/server-http.ts';
@@ -33,7 +33,7 @@ const id = 'b0000000-0000-4000-8000-000000000001';
 const raw = `https://${id}.${rawBase}`;
 const attackerUrl = `${raw}/attacker.html`;
 
-async function openReviewPage(t: TestContext, inlineScript = '', head = '', reloadHead?: string) {
+async function openReviewPage(t: TestContext, inlineScript = '', head = '', reloadHead?: string, published?: Buffer, script?: string) {
   const browser = await chromium.launch(await browserOptions(t));
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -62,11 +62,16 @@ async function openReviewPage(t: TestContext, inlineScript = '', head = '', relo
       onmessage = () => parent.postMessage({type:'reader-active'}, '${site}');</script>` });
     }
     if (origin === raw && pathname === '/_reader/agent.js') return route.fulfill({ contentType: 'text/javascript', body: agent });
+    if (script && origin === raw && pathname === '/app.js') return route.fulfill({ contentType: 'text/javascript', body: script });
     if (request.url() === attackerUrl) return route.fulfill({ contentType: 'text/html',
       body: await readFile(new URL('./fixtures/review/attacker.html', import.meta.url)) });
     if (origin === raw && pathname === '/index.html') {
       // Later loads of the published frame can differ (e.g. a blocked first
       // load retried clean), while the other tests keep one head for every load.
+      if (published) {
+        pageLoads += 1;
+        return route.fulfill({ contentType: 'text/html', body: published, headers: { 'Content-Security-Policy': rawCsp(site) } });
+      }
       const slot = pageLoads++ === 0 ? head : (reloadHead ?? head);
       return route.fulfill({ contentType: 'text/html', body:
       `<head>${slot}</head><h1 data-anchor-id="heading">Published page</h1>${inlineScript}<script defer src="/_reader/agent.js"></script>`,
@@ -103,6 +108,46 @@ test('the visible review frame opens a composer and rebinds after navigation', {
   await Promise.all([page.waitForResponse(raw + '/index.html'), page.clock.fastForward(40_000)]);
   await pick();
   assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').count(), 0);
+});
+
+// Three pages whose head ends beyond the 64 KiB the server looks at. `before` is what precedes the agent.
+const filler = 'x'.repeat(200 * 1024);
+function publishedWithAgent(before: string, after: string) {
+  const stored = Buffer.from(before + after);
+  const { offset, bytes } = readerAgentInsertion(stored);
+  assert.equal(offset, before.length);
+  return Buffer.concat([stored.subarray(0, offset), bytes, stored.subarray(offset)]);
+}
+
+test('a page with a 200 KB module in its head can be commented, and the module sees its own DOM', { timeout: 60_000 }, async (t) => {
+  const { page, arm, heading, composer } = await openReviewPage(t, '', '', undefined, publishedWithAgent('<!doctype html><head>',
+    `<title>t</title><script type="module">/*${filler}*/
+    document.querySelector('h1').dataset.seen = document.body.children.length;</script></head><h1 data-anchor-id="heading">Published page</h1>`));
+  await page.frameLocator('iframe.published-page').locator('h1[data-seen="1"]').waitFor();
+  await arm();
+  await heading.click();
+  await composer.getByRole('textbox').waitFor();
+});
+
+test('a page whose deferred script writes its content after a long head can be commented', { timeout: 60_000 }, async (t) => {
+  const { page, arm, heading, composer } = await openReviewPage(t, '', '', undefined, publishedWithAgent('<!doctype html><head>',
+    `<title>t</title><style>/*${filler}*/</style><script defer src="/app.js"></script></head><main></main>`),
+  `const seen = document.body.children.length;
+    document.querySelector('main').innerHTML = '<h1 data-anchor-id="heading" data-seen="' + seen + '">Published page</h1>';`);
+  await page.frameLocator('iframe.published-page').locator('h1[data-seen="1"]').waitFor();
+  await arm();
+  await heading.click();
+  await composer.getByRole('textbox').waitFor();
+});
+
+test('a CSP meta of the author still keeps the agent out of a page with a long head', { timeout: 60_000 }, async (t) => {
+  const { page } = await openReviewPage(t, '', '', undefined, publishedWithAgent(
+    `<!doctype html><head><title>t</title><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-own'">`,
+    `<script type="module" nonce="own">/*${filler}*/
+    document.querySelector('h1').dataset.seen = document.body.children.length;</script></head><h1>Published page</h1>`));
+  await page.frameLocator('iframe.published-page').locator('h1[data-seen="1"]').waitFor();
+  await page.clock.fastForward(5_000);
+  await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').waitFor();
 });
 
 test('a page whose meta CSP blocks the agent shows the comments-unavailable message', { timeout: 60_000 }, async (t) => {
