@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import { get } from 'svelte/store';
-  import { Alert, Button, CommentComposer, CommentLayer, formatAnchorLabel, Notification, type CommentLayerComposerContext, type CommentLayerCreatePayload, type CommentLayerFrameSource, type ReviewMode } from '@sentropic/design-system-svelte';
+  import { Alert, Button, CommentComposer, CommentLayer, Notification, type CommentLayerComposerContext, type CommentLayerCreatePayload, type CommentLayerFrameSource, type ReviewMode } from '@sentropic/design-system-svelte';
   import type { AnchorPayload, ReviewComment } from '@sentropic/design-system-review-core';
   import type { Account, ReaderGate } from '../../../core/src/ports/pages.ts';
   import { artifactId, grantPageConsent, loginUrl, pageError, pages, requestCode, requestStatus, siteLogin } from './api.ts';
+  import { anchorLabel } from './comment-labels.ts';
   import { translate } from './locale.ts';
   import { controlReaderBridge, type ReaderBridge } from './reader-bridge.ts';
   import { CommentsRequestError, fetchCommentsContext, openReaderComments, type ReaderComments } from './reader-comments.ts';
@@ -109,8 +110,8 @@
   // which must never reach the reader. Text quotes and `#aid` labels stay on
   // the design system formatter; aid-less blocks read as a neutral label.
   function composerAnchorLabel(anchor: AnchorPayload | null): string {
-    if (anchor?.t === 'element' && !anchor.aid) return get(translate)('Bloc sélectionné', 'Selected block');
-    return formatAnchorLabel(anchor, 140);
+    if (anchor?.t === 'element' && !anchor.aid) return $translate('Bloc sélectionné', 'Selected block');
+    return anchorLabel($translate, anchor, 140);
   }
   let stopReview: (() => void) | undefined;
   let bridge = $state<HTMLIFrameElement>();
@@ -765,9 +766,9 @@
       {@const { targetOrigin } = gate}
       {#if agentMissing && gate?.commentsEnabled && !agentBannerDismissed}
         <!-- Neutral copy: from the cross-origin parent a failed frame load and a CSP-blocked agent are indistinguishable. -->
-        <div class="reader-agent-missing"><Notification title="Les commentaires ne sont pas disponibles sur cette page." dismissible dismissLabel="Fermer" onDismiss={dismissAgentBanner}>
+        <div class="reader-agent-missing"><Notification title={$translate('Les commentaires ne sont pas disponibles sur cette page.', 'Comments are not available on this page.')} dismissible dismissLabel={$translate('Fermer', 'Close')} onDismiss={dismissAgentBanner}>
           {#snippet actions()}
-            <Button variant="secondary" onclick={reloadPublishedFrame}>Recharger</Button>
+            <Button variant="secondary" onclick={reloadPublishedFrame}>{$translate('Recharger', 'Reload')}</Button>
           {/snippet}
         </Notification></div>
       {/if}
@@ -810,7 +811,7 @@
           <CommentComposer
             author={currentUser}
             quotePreview={composerAnchorLabel(context.anchor)}
-            anchorError={context.error}
+            anchorError={context.error && $translate('Cet endroit ne peut pas recevoir de commentaire.', context.error)}
             autofocus trapFocus
             onSubmit={context.submit} onCancel={context.cancel} />
         {/snippet}
