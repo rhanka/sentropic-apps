@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { CommentsPorts } from '../comments/comments.ts';
 import { pageResource } from '../comments/validate-d12.ts';
 import type { SiteActor } from '../ports.ts';
-import { type PagesReaderOptions, type createPagesReader } from './reader.ts';
+import { pageDisplayTitle, type PagesReaderOptions, type createPagesReader } from './reader.ts';
 import { principalOf } from './sharing.ts';
 
 export function createArtifactCommentsAuthority({ pool, storageScopeId, directory }: PagesReaderOptions,
@@ -81,6 +81,25 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
       const people = await Promise.all(selected.map(async (principal) =>
         [principal, (await directory.describePrincipal(storageScopeId, principal))?.displayName ?? 'Membre'] as const));
       return Object.fromEntries(people);
+    },
+    async describe(pageId: string, releaseIds: ReadonlySet<string>) {
+      const page = current.getStore();
+      if (!page?.active || page.pageId !== pageId) return null;
+      const result = await fresh(page.principal);
+      if (!result) return null;
+      const [{ rows: [artifact] }, { rows: releases }] = await Promise.all([
+        pool.query<{ title: string | null; display_title: string | null; release_id: string | null }>(
+          `SELECT a.metadata->>'title' AS title, i.display_title, c.release_id FROM artifacts.artifacts a
+             LEFT JOIN artifacts.artifact_current c ON c.artifact_id=a.id
+             LEFT JOIN pages_app.v0_imports i
+               ON i.artifact_id=a.id AND i.storage_scope_id=a.storage_scope_id AND a.binding_name='v0/' || a.id::text
+           WHERE a.id=$1 AND a.storage_scope_id=$2`, [pageId, storageScopeId]),
+        pool.query<{ id: string; created_at: Date }>(
+          'SELECT id, created_at FROM artifacts.releases WHERE artifact_id=$1 AND id::text = ANY($2::text[])', [pageId, [...releaseIds]]),
+      ]);
+      if (!artifact) return null;
+      return { title: pageDisplayTitle(artifact.title ?? '', artifact.display_title) ?? '', currentVersion: artifact.release_id ?? '',
+        versions: new Map(releases.map(({ id, created_at }) => [id, created_at.toISOString()])) };
     },
     open: (actor: SiteActor, pageId: string, requestedRelease?: string) => open(actor, pageId, requestedRelease, false),
     // Read-only page context for the artifact owner (MCP publisher read path).

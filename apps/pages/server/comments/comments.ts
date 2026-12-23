@@ -7,7 +7,9 @@ import type { CommentsReadRequest, CommentsServiceOptions } from '@sentropic/clu
 import type { CapacityDescriptor } from '@sentropic/comments';
 import { COMMENTS_LAYOUT, applyCommentsMigrations, commentsHostHistory } from './migrate.ts';
 import { createCommentsPgDriver } from './driver.ts';
-import { fetchThreads, type ListingPage, type ListingReader } from './assemble.ts';
+import type { ListingPage, ListingReader } from './assemble.ts';
+import { EXPORT_FORMATS, commentsJson, commentsMarkdown, type ExportFormat } from './export.ts';
+import { commentPages } from './read.ts';
 import { ATTRIBUTION, BODY_CODEC, pageResource, validateD1Creation, type D12Ctx } from './validate-d12.ts';
 
 // CP0 D5: ten frozen bounds, at or above the internal work profile.
@@ -75,6 +77,8 @@ type CommentsPage = D12Ctx & {
 type CommentsAuthority<Actor> = {
   open(actor: Actor, pageId: string, releaseId?: string): Promise<CommentsPage | null>;
   labels(pageId: string, principals: ReadonlySet<string>): Promise<Record<string, string>>;
+  /** Title, current version and publication dates of the page, for the comments file. */
+  describe?(pageId: string, releaseIds: ReadonlySet<string>): Promise<{ title: string; currentVersion: string; versions: Map<string, string> } | null>;
   /** Page context for an actor whose write permission the caller verified; no session or consent. */
   openTrusted?(actor: Actor, pageId: string): Promise<CommentsPage | null>;
 };
@@ -85,16 +89,30 @@ export interface ArtifactCommentRow {
   principal: string; isOwner: boolean; attribution: unknown; createdAt: number; editedAt: number | null;
   archived: boolean; body: string;
 }
-export interface ArtifactCommentsRead { rows: ArtifactCommentRow[]; truncated: boolean }
+export interface ArtifactCommentsRead {
+  rows: ArtifactCommentRow[]; truncated: boolean;
+  /** What a person may see of each author: a display name, never an address or an identifier. */
+  names?: ReadonlyMap<string, string>;
+}
 // Hard bound on the rows one read returns (newest activity kept, oldest dropped; truncated=true when it cuts); the listing is paged in memory.
 export const ARTIFACT_COMMENTS_MAX_ROWS = 5000;
+/** Bound on the text one read keeps, in characters: 5,000 comments of the maximum size would not fit in the pod. */
+export const ARTIFACT_COMMENTS_MAX_CHARS = 4 * 1024 * 1024;
+const MAX_EXPORTS = 2;
 
 /** Sort by activity (editedAt ?? createdAt, then commentId) and keep the NEWEST max rows; the oldest are dropped. */
-export function boundArtifactComments(rows: ArtifactCommentRow[], max = ARTIFACT_COMMENTS_MAX_ROWS): ArtifactCommentsRead {
+export function boundArtifactComments(rows: ArtifactCommentRow[], max = ARTIFACT_COMMENTS_MAX_ROWS,
+  maxChars = ARTIFACT_COMMENTS_MAX_CHARS): ArtifactCommentsRead {
   // Keep the MOST RECENT activity when bounded: a publisher polls for new answers, so the oldest rows go first.
   const activity = (row: ArtifactCommentRow) => row.editedAt ?? row.createdAt;
   rows.sort((a, b) => activity(a) - activity(b) || (a.commentId < b.commentId ? -1 : a.commentId > b.commentId ? 1 : 0));
-  return { rows: rows.slice(-max), truncated: rows.length > max };
+  let from = Math.max(0, rows.length - max);
+  let chars = 0;
+  for (let index = rows.length - 1; index >= from; index -= 1) {
+    chars += rows[index].body.length;
+    if (chars > maxChars) from = index + 1;
+  }
+  return { rows: rows.slice(from), truncated: from > 0 };
 }
 
 export interface PagesComments<Actor> {
@@ -172,6 +190,7 @@ export function openPagesComments<Actor>(
     });
   }
   let opened: Promise<OpenedComments> | undefined;
+  let runningExports = 0;
   function open() {
     return opened ??= initialize().catch((error) => {
       opened = undefined;
@@ -191,56 +210,105 @@ export function openPagesComments<Actor>(
     return page.withContext(() => routePage(request, tail, page, authority));
   } };
 
-  // Publisher read path: the same listing routes and fetchThreads assembler the
+  // Publisher read path: the same listing routes and visibility rule the
   // browser uses, run under a trusted page context (owner only, enforced by the
   // authority's openTrusted). Rows come out sorted by activity (editedAt ?? createdAt, then commentId).
   async function listArtifactComments(actor: Actor, pageId: string): Promise<ArtifactCommentsRead | null> {
     const page = await authority?.openTrusted?.(actor, pageId);
     if (!page || !authority) return null;
     return page.withContext(async () => {
-      const call = async (tail: string): Promise<Response> => routePage({
-        req: { method: 'GET', headers: {} } as IncomingMessage, origin: 'http://comments.internal',
-        target: '/api/comments/' + pageId + tail, path: '/api/comments/' + pageId + tail.split('?', 1)[0],
-      }, tail.split('?', 1)[0], page, authority);
-      const meta = new Map<string, { principal: string; registeredAt: number; editedAt: number | null; attribution: unknown; archived: boolean }>();
-      const archivedThreads = new Set<string>();
-      const read: ListingReader = async (entry, cursor) => {
-        const params = new URLSearchParams({ limit: '100' });
-        if (cursor) params.set('cursor', cursor);
-        const { resource } = page;
-        const response = await call(entry.kind === 'by-resource'
-          ? '/threads/by-resource?' + new URLSearchParams({ namespace: resource.namespace, kind: resource.kind, id: resource.id }) + '&' + params
-          : '/threads/' + entry.threadId + '/comments?' + params);
-        if (!response.ok) throw Object.assign(new Error('comments listing failed'), { status: response.status });
-        const body = await response.json() as ListingPage;
-        for (const [index, record] of body.records.entries()) {
-          if (record?.kind === 'thread-structure-revision' && body.states?.[index]?.archived === true) archivedThreads.add(record.threadId);
-          if (!record || record.kind !== 'comment-revision') continue;
-          const registration = record.provenance?.registration as { principal?: unknown; registeredAt?: unknown } | undefined;
-          if (typeof registration?.principal !== 'string' || !registration.principal ||
-              typeof registration.registeredAt !== 'number' || !Number.isFinite(registration.registeredAt)) continue;
-          const state = body.states?.[index];
-          meta.set(record.commentId, { principal: registration.principal,
-            registeredAt: typeof state?.createdAt === 'number' ? state.createdAt : registration.registeredAt,
-            editedAt: typeof state?.editedAt === 'number' ? state.editedAt : null,
-            attribution: record.provenance.attribution, archived: state?.archived === true });
-        }
-        return body;
-      };
-      const threads = await fetchThreads(read, { scope: page.scope, pageId, releaseId: page.releaseId });
-      const ownerId = page.scope.workspaceId.replace(/^personal:/, '');
-      const rows: ArtifactCommentRow[] = [];
-      for (const thread of threads) {
-        for (const row of thread.rows) {
-          const known = meta.get(row.commentId);
-          if (!known) continue;
-          rows.push({ commentId: row.commentId, threadId: row.threadId, anchor: row.sectionKey, threadReleaseId: thread.releaseId,
-            principal: known.principal, isOwner: known.principal === ownerId, attribution: known.attribution,
-            createdAt: known.registeredAt, editedAt: known.editedAt, archived: known.archived || archivedThreads.has(row.threadId), body: row.text });
-        }
-      }
-      return boundArtifactComments(rows);
+      const read = await readComments(page, authority);
+      return { ...read, names: await authorNames(page.pageId, authority, read.rows) };
     });
+  }
+
+  /** Display names of the authors. A name the page no longer knows, or that is an address, becomes « Membre 1 », « Membre 2 »… */
+  async function authorNames(pageId: string, authority: CommentsAuthority<Actor>, rows: readonly ArtifactCommentRow[]) {
+    const principals = [...new Set(rows.map(({ principal }) => principal))];
+    const names = new Map<string, string>();
+    let unnamed = 0;
+    for (let at = 0; at < principals.length; at += 100) {
+      const chunk = principals.slice(at, at + 100);
+      const labels = await authority.labels(pageId, new Set(chunk));
+      for (const principal of chunk) {
+        const label = labels[principal]?.trim().slice(0, 200);
+        names.set(principal, label && label !== 'Membre' && !label.includes('@') ? label : `Membre ${unnamed += 1}`);
+      }
+    }
+    return names;
+  }
+
+  // Reads page after page and keeps at most twice the bound in memory, whatever the size of the history.
+  async function readComments(page: CommentsPage, authority: CommentsAuthority<Actor>): Promise<ArtifactCommentsRead> {
+    const { pageId } = page;
+    const call = async (tail: string): Promise<Response> => routePage({
+      req: { method: 'GET', headers: {} } as IncomingMessage, origin: 'http://comments.internal',
+      target: '/api/comments/' + pageId + tail, path: '/api/comments/' + pageId + tail.split('?', 1)[0],
+    }, tail.split('?', 1)[0], page, authority);
+    const read: ListingReader = async (entry, cursor) => {
+      const params = new URLSearchParams({ limit: '100' });
+      if (cursor) params.set('cursor', cursor);
+      const { resource } = page;
+      const response = await call(entry.kind === 'by-resource'
+        ? '/threads/by-resource?' + new URLSearchParams({ namespace: resource.namespace, kind: resource.kind, id: resource.id }) + '&' + params
+        : '/threads/' + entry.threadId + '/comments?' + params);
+      if (!response.ok) throw Object.assign(new Error('comments listing failed'), { status: response.status });
+      return await response.json() as ListingPage;
+    };
+    const ownerId = page.scope.workspaceId.replace(/^personal:/, '');
+    let rows: ArtifactCommentRow[] = [];
+    let chars = 0;
+    let truncated = false;
+    const trim = () => {
+      const bounded = boundArtifactComments(rows);
+      rows = bounded.rows;
+      chars = rows.reduce((sum, row) => sum + row.body.length, 0);
+      truncated ||= bounded.truncated;
+    };
+    for await (const { thread, page: listing } of commentPages(read, page)) {
+      for (const [index, record] of listing.records.entries()) {
+        if (!record || record.kind !== 'comment-revision') continue;
+        const registration = record.provenance?.registration as { principal?: unknown; registeredAt?: unknown } | undefined;
+        if (typeof registration?.principal !== 'string' || !registration.principal ||
+            typeof registration.registeredAt !== 'number' || !Number.isFinite(registration.registeredAt)) continue;
+        const state = listing.states?.[index];
+        // The head of an edited comment names who edited it: the listing state names the author of the first text.
+        const principal = typeof state?.author === 'string' ? state.author : registration.principal;
+        rows.push({ commentId: record.commentId, threadId: thread.threadId, anchor: thread.sectionKey, threadReleaseId: thread.releaseId,
+          principal, isOwner: principal === ownerId, attribution: record.provenance.attribution,
+          createdAt: typeof state?.createdAt === 'number' ? state.createdAt : registration.registeredAt,
+          editedAt: typeof state?.editedAt === 'number' ? state.editedAt : null,
+          archived: state?.archived === true || thread.closed, body: record.body.text });
+        chars += record.body.text.length;
+      }
+      if (rows.length >= 2 * ARTIFACT_COMMENTS_MAX_ROWS || chars >= 2 * ARTIFACT_COMMENTS_MAX_CHARS) trim();
+    }
+    trim();
+    return { rows, truncated };
+  }
+
+  async function exportComments(origin: string, format: ExportFormat, page: CommentsPage, authority: CommentsAuthority<Actor>) {
+    if (runningExports >= MAX_EXPORTS) return Response.json({ code: 'export_busy' }, { status: 429, headers: { 'Retry-After': '5' } });
+    runningExports += 1;
+    try {
+      const { rows, truncated } = await readComments(page, authority);
+      const described = await authority.describe?.(page.pageId, new Set(rows.flatMap(({ threadReleaseId }) => threadReleaseId ?? [])));
+      if (!described) return Response.json({ code: 'denied' }, { status: 403 });
+      const { title, currentVersion, versions } = described;
+      const input = { rows, truncated, versions, names: await authorNames(page.pageId, authority, rows), exportedAt: new Date(clock.now()).toISOString(),
+        page: { id: page.pageId, title, url: `${origin}/p/${page.pageId}`, currentVersion } };
+      const { type, extension } = EXPORT_FORMATS[format];
+      return new Response(format === 'json' ? commentsJson(input) : commentsMarkdown(input), { headers: {
+        'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+        'Content-Disposition': `attachment; filename="commentaires-${page.pageId}.${extension}"`,
+      } });
+    } catch (error) {
+      if ((error as { status?: unknown }).status === 403) return Response.json({ code: 'denied' }, { status: 403 });
+      console.error(JSON.stringify({ event: 'comments_export_error', errorClass: error instanceof Error ? error.constructor.name : typeof error }));
+      return commentsUnavailable();
+    } finally {
+      runningExports -= 1;
+    }
   }
 
   async function routePage({ req, origin, target, path }: MountRequest, tail: string, page: CommentsPage, authority: CommentsAuthority<Actor>) {
@@ -254,6 +322,10 @@ export function openPagesComments<Actor>(
       const params = new URLSearchParams(query);
       if ([...params.keys()].some((key) => key !== 'principal')) return invalid();
       return Response.json(await authority.labels(page.pageId, new Set(params.getAll('principal'))));
+    }
+    if (artifactAuthority && req.method === 'GET' && tail === '/export') {
+      const format = /^\?format=(json|markdown)$/.exec(query)?.[1] as ExportFormat | undefined;
+      return format ? exportComments(origin, format, page, authority) : invalid();
     }
     const read = req.method === 'GET' ? readPath.exec(tail) : null;
     const creation = req.method === 'POST' ? creations.get(tail) : undefined;
