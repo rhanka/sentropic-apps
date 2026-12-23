@@ -76,6 +76,18 @@ export function commentsJson(input: CommentsExport): string {
 const clean = (text: string) => text.replace(/\p{Surrogate}/gu, '\ufffd').replace(/\r\n?/g, '\n').replace(removedInMarkdown, '\ufffd');
 /** One line of text, without any Markdown or HTML meaning. */
 const inline = (text: string) => clean(text).replace(/\s+/g, ' ').trim().replace(/[!-/:-@[-`{-~]/g, '\\$&');
+/**
+ * An identifier or a selector, to copy as it is: a code span takes no escape. Its run of backticks is longer than any
+ * inside; Markdown drops one space on each side when a backtick or a space would touch it.
+ */
+function code(text: string) {
+  const value = clean(text).replace(/\n/g, ' ');
+  if (!value.trim()) return inline(value);
+  const longest = (value.match(/`+/g) ?? []).reduce((length, run) => Math.max(length, run.length), 0);
+  const fence = '`'.repeat(longest + 1);
+  const space = /^[` ]|[` ]$/.test(value) ? ' ' : '';
+  return fence + space + value + space + fence;
+}
 /** A block nothing in the text can close: its fence is longer than any run of backticks inside. */
 function block(text: string) {
   const longest = (text.match(/`+/g) ?? []).reduce((length, run) => Math.max(length, run.length), 2);
@@ -97,13 +109,13 @@ export function commentsMarkdown(input: CommentsExport): string {
   for (const [index, thread] of threads.entries()) {
     const { anchor, version } = thread;
     parts.push(`## Fil ${index + 1} (${thread.state === 'closed' ? 'fermé' : 'ouvert'})`, [
-      `- Identifiant : ${inline(thread.id)}`,
-      `- Version de la page : ${version.id === null ? 'inconnue' : inline(version.id) +
+      `- Identifiant : ${code(thread.id)}`,
+      `- Version de la page : ${version.id === null ? 'inconnue' : code(version.id) +
         (version.publishedAt ? `, publiée le ${day(version.publishedAt)}` : '') + (version.current ? ' (version actuelle)' : ' (ancienne version)')}`,
       anchor.kind === 'text' ? '- Endroit : le texte cité ci-dessous'
-        : anchor.kind === 'element' ? `- Endroit : élément ${inline(anchor.name ?? anchor.selector)}`
+        : anchor.kind === 'element' ? `- Endroit : élément ${code(anchor.name ?? anchor.selector)}`
           : anchor.kind === 'region' ? `- Endroit : zone à ${Math.round(anchor.x * 100)} % de la gauche et ${Math.round(anchor.y * 100)} % du haut`
-            : `- Endroit : ${inline(anchor.key)}`,
+            : `- Endroit : ${code(anchor.key)}`,
     ].join('\n'));
     if (anchor.kind === 'text') parts.push(block(anchor.quote));
     for (const comment of thread.comments) {

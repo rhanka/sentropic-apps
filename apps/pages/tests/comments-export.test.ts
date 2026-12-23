@@ -83,6 +83,30 @@ test('hostile names, quotes and texts stay inside their block or their line in t
   }
 });
 
+test('identifiers and selectors can be copied from the Markdown file as they are', () => {
+  // The code span of CommonMark: closed by a run of as many backticks, then one space less on both sides.
+  const span = (line: string) => {
+    const [, fence, inside, end] = /(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)(.*)$/.exec(line)!;
+    assert.ok(fence);
+    return { value: /^ .* $/.test(inside) && inside.trim() ? inside.slice(1, -1) : inside, end };
+  };
+  const place = (anchor: string) => {
+    const lines = commentsMarkdown(input([row(1, { anchor })])).split('\n');
+    assert.ok(lines.includes('- Identifiant : `aaaaaaaa-0000-4000-8000-000000000001`'));
+    assert.ok(lines.some((line) => line.startsWith(`- Version de la page : \`${version}\`, publiée`)));
+    const found = lines.filter((line) => line.startsWith('- Endroit : '));
+    assert.equal(found.length, 1);
+    return span(found[0]);
+  };
+  for (const selector of ['p:nth-of-type(1)', 'main > section:nth-of-type(2) > p', 'a[title="a`b"]', 'a[title="```"]']) {
+    assert.deepEqual(place(encodeAnchor({ t: 'element', sel: selector, v: version })), { value: selector, end: '' });
+  }
+  // A place that is not an anchor of the page is still one line of code, whatever it holds.
+  for (const key of ['`', '``x', 'x`', ' x ', '`a` <b>``', ...hostile.filter((text) => !/[\r\n\u2028\u202e\u0000\ud800]|[\u{e0000}-\u{e007f}]/u.test(text))]) {
+    assert.deepEqual(place(key), { value: key, end: '' }, key);
+  }
+});
+
 test('the files name the state, the version, the place and the edit, and never the account', () => {
   const rows = [row(3, { threadId: 'bbbbbbbb-0000-4000-8000-000000000002', archived: true, threadReleaseId: randomUUID(),
     anchor: encodeAnchor({ t: 'text', q: { exact: 'the quoted words', prefix: '', suffix: '' }, v: version }) }),
