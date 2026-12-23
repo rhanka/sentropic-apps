@@ -6,6 +6,8 @@ import { commentsClient } from './fixtures/v0/comments-client.ts';
 import { startReaderStack } from './fixtures/v0/reader-stack.ts';
 import { publishAndRead, readPublishedPage, testHtml } from './fixtures/v0/server-http.ts';
 
+// 701 measured for one opening of a page with 4 comments; 1621 when the rights were asked again for each record.
+const QUERIES_PER_OPENING = 750;
 // The database of the deployed site answers over a network; the one of the tests is in the next container.
 const ROUND_TRIPS_MS = [0, 1, 3];
 
@@ -29,6 +31,8 @@ test('several people opening a page at once all read its comments',
     // Refuses the matching queries, this many times, as PostgreSQL does for two transactions that collide.
     let refusal: { match: RegExp; left: number; hits: number } | undefined;
     const query = pg.Client.prototype.query as unknown as (...args: unknown[]) => unknown;
+    // Holds the answer of the matching queries, this many times.
+    let stall: { match: RegExp; left: number; ms: number } | undefined;
     t.mock.method(pg.Client.prototype, 'query', function (this: unknown, ...args: unknown[]) {
       queries += 1;
       const text = typeof args[0] === 'string' ? args[0] : (args[0] as { text?: string })?.text ?? '';
@@ -40,6 +44,7 @@ test('several people opening a page at once all read its comments',
           return typeof callback === 'function' ? void setImmediate(() => callback(error)) : Promise.reject(error);
         }
       }
+      const wait = stall?.match.test(text) && (stall.left -= 1) >= 0 ? stall.ms : roundTrip;
       const note = (error: unknown) => {
         const { code, message } = error as { code?: string; message?: string };
         failed[code ?? message ?? 'unknown'] = (failed[code ?? message ?? 'unknown'] ?? 0) + 1;
@@ -48,12 +53,12 @@ test('several people opening a page at once all read its comments',
       if (typeof done === 'function') {
         args[args.length - 1] = (error: unknown, result: unknown) => {
           if (error) note(error);
-          setTimeout(() => done(error, result), roundTrip);
+          setTimeout(() => done(error, result), wait);
         };
         return query.apply(this, args);
       }
       const answer = query.apply(this, args);
-      return answer instanceof Promise ? answer.then(async (result) => { await delay(roundTrip); return result; },
+      return answer instanceof Promise ? answer.then(async (result) => { await delay(wait); return result; },
         (error) => { note(error); throw error; }) : answer;
     });
 
@@ -86,6 +91,7 @@ test('several people opening a page at once all read its comments',
         t.diagnostic(`${people} openings, ${roundTrip} ms a query: ${queries} queries, ${Math.round(performance.now() - at)} ms, ` +
           `${bad.length} of ${statuses.length} reads refused ${JSON.stringify([...new Set(bad)])}, SQLSTATE ${JSON.stringify(failed)}`);
         refused.push(...bad);
+        assert.ok(queries <= people * QUERIES_PER_OPENING, `${queries} queries for ${people} openings`);
       }
     }
     assert.deepEqual(refused, []);
@@ -109,6 +115,29 @@ test('several people opening a page at once all read its comments',
     await assert.rejects(mine.create('sent once'));
     assert.equal(refusal.hits, 1, 'a write is not made again');
     refusal = undefined;
+
+    // A transaction that runs out of the two seconds of the store, before its first query and during the read.
+    for (const match of [/^BEGIN ISOLATION LEVEL SERIALIZABLE/, /^SHOW synchronous_commit/]) {
+      log.mock.resetCalls();
+      stall = { match, left: 1, ms: 2100 };
+      const start = performance.now();
+      const answer = await mine.get(listing);
+      t.diagnostic(`${match}: ${answer.status} after ${Math.round(performance.now() - start)} ms, ${JSON.stringify(log.mock.calls.map(({ arguments: [line] }) => line))}`);
+      assert.equal(answer.status, 200, String(match));
+    }
+    // The answer comes in time even when everything before the store is slow, the session of the reader included.
+    log.mock.resetCalls();
+    stall = { match: /./, left: Infinity, ms: 1500 };
+    const start = performance.now();
+    const late = await mine.get(listing);
+    const took = performance.now() - start;
+    stall = undefined;
+    t.diagnostic(`slow database: ${late.status} after ${Math.round(took)} ms`);
+    assert.deepEqual([late.status, JSON.parse(late.body).code], [503, 'incomplete']);
+    assert.ok(took < 4700, `answered after ${took} ms`);
+    assert.equal(finalFailures().length, 1);
+    await delay(2500);
+    assert.equal((await mine.get(listing)).status, 200);
     log.mock.restore();
 
     // A right that is removed is refused at the very next request.

@@ -336,8 +336,11 @@ async function openCommentsProbe(t: TestContext, options: {
   contextFails?: boolean;
   // Fail the by-resource listing, so the first list() rejects.
   byResourceFails?: boolean;
-  // Fail only the first listings, this many.
+  // Fail only the first listings, or the first contexts, this many.
   failedListings?: number;
+  failedContexts?: number;
+  // What one listing (1, 2...) answers in place of openThreads, and after how long.
+  listing?: (n: number) => { threads: number; delayMs: number };
   // Answer the context with a different release, so no listing is issued.
   releaseMismatch?: boolean;
 }) {
@@ -351,6 +354,7 @@ async function openCommentsProbe(t: TestContext, options: {
   const commentsEnabled = options.commentsEnabled ?? true;
   let closed = options.lifecycle === 'closed';
   let listings = 0;
+  let contexts = 0;
   const sectionKey = () => options.anchor === 'aid'
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
     : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
@@ -368,7 +372,7 @@ async function openCommentsProbe(t: TestContext, options: {
     const request = route.request();
     const { origin, pathname } = new URL(request.url());
     if (pathname.endsWith('/context') && pathname.startsWith('/api/comments/')) {
-      if (options.contextFails) {
+      if ((contexts += 1) <= (options.failedContexts ?? 0) || options.contextFails) {
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
       const contextRelease = options.releaseMismatch ? 'b0000000-0000-4000-8000-000000000002' : id;
@@ -383,10 +387,9 @@ async function openCommentsProbe(t: TestContext, options: {
       if ((listings += 1) <= (options.failedListings ?? 0) || options.byResourceFails) {
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
-      if (options.delayThreadsByResourceMs) {
-        await new Promise((resolve) => setTimeout(resolve, options.delayThreadsByResourceMs));
-      }
-      return route.fulfill({ json: { records: threads.flatMap((thread, index) => [
+      const { threads: shown, delayMs } = options.listing?.(listings) ?? { threads: threadCount, delayMs: options.delayThreadsByResourceMs ?? 0 };
+      if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return route.fulfill({ json: { records: threads.slice(0, shown).flatMap((thread, index) => [
         { kind: 'annotation-revision', annotationId: thread.annotationId, secondary: [],
           visualAnchors: [{ anchor: { kind: 'ui', resource: resource(), surfaceKey: sectionKey() } }], hash: `ah${index + 1}` },
         { kind: 'thread-structure-revision', threadId: thread.threadId, annotationId: thread.annotationId, hash: `sh${index + 1}` },
@@ -467,8 +470,44 @@ test('a reading that takes long is announced within five seconds, and its commen
   const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', delayThreadsByResourceMs: 9000 });
   await page.waitForRequest((request) => request.url().includes('/threads/by-resource'), { timeout: 30_000 });
   await page.getByText(loadFailure).waitFor({ timeout: 5000 });
+  assert.equal(await page.getByRole('button', { name: /^Commentaires/ }).first().getAttribute('aria-label'), 'Commentaires', 'no count meanwhile');
+  assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
   await page.locator('button.st-review-pin').first().waitFor({ timeout: 15_000 });
   assert.equal(await page.getByText(loadFailure).count(), 0);
+});
+
+test('two clicks on the button start one reading, and the button waits for its end', { timeout: 90_000 }, async (t) => {
+  const { page, listings } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', failedContexts: 2,
+    listing: () => ({ threads: 1, delayMs: 2000 }) });
+  const button = page.getByRole('button', { name: 'Réessayer' });
+  await button.waitFor({ timeout: 30_000 });
+  assert.equal(listings(), 0);
+  await button.dblclick();
+  await page.waitForTimeout(1000);
+  assert.equal(listings(), 1, 'the listing is on its way');
+  if (await button.count()) assert.ok(await button.isDisabled(), 'a third click would start another one');
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 15_000 });
+  assert.equal(listings(), 1);
+});
+
+test('an older reading that ends last does not replace the newer one, and a text being written stays', { timeout: 90_000 }, async (t) => {
+  const { page, listings } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', openThreads: 3,
+    listing: (n) => n === 1 ? { threads: 1, delayMs: 10_000 } : { threads: 3, delayMs: 0 } });
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
+  await heading.waitFor({ timeout: 30_000 });
+  await page.getByRole('button', { name: 'Ajouter un commentaire' }).click();
+  await heading.click();
+  const text = page.getByRole('dialog', { name: 'Ajouter un commentaire' }).getByRole('textbox');
+  await text.fill('Being written');
+  await page.getByRole('button', { name: 'Réessayer' }).click({ timeout: 15_000 });
+  const badge = page.locator('.comments-button .st-badge');
+  await badge.waitFor({ timeout: 5000 });
+  assert.equal((await badge.textContent())?.trim(), '3');
+  assert.equal(await text.inputValue(), 'Being written');
+  await page.waitForTimeout(9000);
+  assert.equal(listings(), 2);
+  assert.equal((await badge.textContent())?.trim(), '3', 'the first reading ended after the second');
+  assert.equal(await text.inputValue(), 'Being written');
 });
 
 async function liveText(page: import('playwright-core').Page): Promise<string> {

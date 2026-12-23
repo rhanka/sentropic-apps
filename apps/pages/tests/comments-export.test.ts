@@ -158,18 +158,26 @@ test('a listing that never ends stops at the deadline, and its place is free', a
   }
 });
 
-test('two readings at once, one for a caller; one that is stuck or whose client left gives its place back', async () => {
+test('two readings at once, one for a caller; the place is free when the reading itself has ended', async () => {
   const readAll = createReadBudget(300);
-  const stuck = () => new Promise<never>(() => {});
+  const ends: (() => void)[] = [];
+  const slow = () => new Promise<string>((resolve) => { ends.push(() => resolve('late')); });
   const gone = new AbortController();
-  const first = readAll('a', gone.signal, stuck);
+  const first = readAll('a', gone.signal, slow);
   await assert.rejects(readAll('a', undefined, async () => 'second place'), { code: 'busy' });
-  const second = readAll('b', undefined, stuck);
+  const second = readAll('b', undefined, slow);
   await assert.rejects(readAll('c', undefined, async () => 'third'), { code: 'busy' });
+  // Both callers have their answer, and their readings still run.
   gone.abort();
   await assert.rejects(first, { code: 'gone' });
-  assert.equal(await readAll('a', undefined, async () => 'done'), 'done');
   await assert.rejects(second, { code: 'timeout' });
+  for (const caller of ['a', 'c']) await assert.rejects(readAll(caller, undefined, async () => 'too many'), { code: 'busy' }, caller);
+  ends[0]();
+  await turn();
+  assert.equal(await readAll('c', undefined, async () => 'done'), 'done');
+  await assert.rejects(readAll('b', undefined, async () => 'still running'), { code: 'busy' });
+  ends[1]();
+  await turn();
   assert.deepEqual(await Promise.all([readAll('b', undefined, async () => 1), readAll('c', undefined, async () => 2)]), [1, 2]);
   await assert.rejects(readAll('d', undefined, async () => { throw new Error('store'); }), /store/);
   assert.equal(await readAll('d', undefined, async () => 'done'), 'done');
@@ -211,10 +219,14 @@ test('a download and the MCP list share the places, and a client who leaves free
       assert.deepEqual([listed.isError, listed.structuredContent.code], [true, 'comments_busy']);
       download.destroy();
       await delay(300);
-      const next = mine.get('/export?format=json');
-      await delay(300);
+      assert.equal((await mine.get('/export?format=json')).status, 429, 'the reading of the client who left still runs');
       answer();
-      assert.equal((await next).status, 200, 'the place of the client who left is free');
+      let next = 429;
+      for (let attempt = 0; attempt < 20 && next === 429; attempt += 1) {
+        await delay(100);
+        next = (await mine.get('/export?format=json')).status;
+      }
+      assert.equal(next, 200, 'the place of the client who left is free');
     } finally { answer(); }
     assert.equal((await list()).isError, false);
   });
@@ -283,6 +295,14 @@ test('a reader downloads the comments of a page, and only a reader',
       assert.equal(saved.suggestedFilename(), `commentaires-${artifactId}.${extension}`);
       assert.match(await readFile(await saved.path(), 'utf8'), /after the edit/);
     }
+    // A download that is stopped says so, and saves nothing.
+    let saved = 0;
+    page.on('download', () => { saved += 1; });
+    await page.route('**/export?*', (route) => route.fulfill({ status: 503, json: { code: 'export_timeout' } }));
+    await menu.click();
+    await page.getByRole('menuitem', { name: 'Télécharger les commentaires (JSON)' }).click();
+    await page.getByText('Le téléchargement a pris trop de temps et a été arrêté. Réessayez plus tard.').waitFor({ timeout: 15_000 });
+    assert.equal(saved, 0);
 
     const [{ grantId }] = JSON.parse((await call(`/api/artifacts_list_access?pageId=${artifactId}`, { headers: { Cookie: owner } })).body) as { grantId: string }[];
     assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, revoke: grantId })).status, 204);

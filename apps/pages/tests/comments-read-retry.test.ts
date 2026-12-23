@@ -47,6 +47,16 @@ test('another failure is not made again; its class and SQLSTATE are logged, neve
   assert.equal(gone.runs(), 1);
 });
 
+test('no retry starts when the two seconds of the store would pass the total time', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  for (const [seconds, runs] of [[2, 2], [2.5, 1]]) {
+    const read = readOf(failure('40001'));
+    const arrived = performance.now() - seconds * 1000;
+    assert.equal((await retryRead(read.read, undefined, arrived)).status, runs === 2 ? 200 : 503);
+    assert.equal(read.runs(), runs, `${seconds} s after the request`);
+  }
+});
+
 test('a read that is stuck is answered when its time is over', async (t) => {
   const log = t.mock.method(console, 'error', () => undefined);
   const start = performance.now();
