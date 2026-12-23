@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import pg from 'pg';
+import { commentsClient } from './fixtures/v0/comments-client.ts';
+import { startReaderStack } from './fixtures/v0/reader-stack.ts';
+import { publishAndRead, readPublishedPage, testHtml } from './fixtures/v0/server-http.ts';
+
+// The database of the deployed site answers over a network; the one of the tests is in the next container.
+const ROUND_TRIPS_MS = [0, 1, 3];
+
+test('several people opening a page at once all read its comments',
+  { skip: !process.env.DATABASE_URL && 'Run test-pages-db', timeout: 300_000 }, async (t) => {
+    const { call, sign } = await startReaderStack(t, 'pages_parallel_reads');
+    const owner = await sign('owner', 'Ada Owner');
+    const guestCookie = await sign('guest', 'Gus Guest');
+    const html = testHtml.replace('<!doctype html>', '<!doctype html><script defer src="/_reader/agent.js"></script>');
+    const { artifactId, post } = await publishAndRead(call, owner, testHtml, html);
+    assert.equal((await post('/api/artifacts_set_access', { pageId: artifactId, email: 'guest@example.test', role: 'commenter' })).status, 204);
+    await readPublishedPage(call, guestCookie, artifactId, { grantConsent: true, expectedHtml: html });
+    const mine = await commentsClient(call, owner, artifactId);
+    const guest = await commentsClient(call, guestCookie, artifactId);
+    for (let n = 0; n < 4; n += 1) await mine.create(`comment ${n}`);
+
+    // The server runs in this process: every query is counted and answers after the round trip.
+    let roundTrip = 0;
+    let queries = 0;
+    let failed: Record<string, number> = {};
+    const query = pg.Client.prototype.query as unknown as (...args: unknown[]) => unknown;
+    t.mock.method(pg.Client.prototype, 'query', function (this: unknown, ...args: unknown[]) {
+      queries += 1;
+      const note = (error: unknown) => {
+        const { code, message } = error as { code?: string; message?: string };
+        failed[code ?? message ?? 'unknown'] = (failed[code ?? message ?? 'unknown'] ?? 0) + 1;
+      };
+      const done = args.at(-1);
+      if (typeof done === 'function') {
+        args[args.length - 1] = (error: unknown, result: unknown) => {
+          if (error) note(error);
+          setTimeout(() => done(error, result), roundTrip);
+        };
+        return query.apply(this, args);
+      }
+      const answer = query.apply(this, args);
+      return answer instanceof Promise ? answer.then(async (result) => { await delay(roundTrip); return result; },
+        (error) => { note(error); throw error; }) : answer;
+    });
+
+    const { namespace, kind, id } = mine.context.resource;
+    // What the reader page asks when it opens.
+    const open = async (person: typeof mine) => {
+      const statuses: string[] = [];
+      const get = async (tail: string) => {
+        const answer = await person.get(tail).catch((error: Error) => ({ status: error.message.slice(0, 24), body: '' }));
+        statuses.push(`${tail.split('?')[0].split('/').at(-1) || 'comments'} ${answer.status}`);
+        return answer;
+      };
+      await get('/context');
+      const listed = await get(`/threads/by-resource?namespace=${namespace}&kind=${kind}&id=${id}&limit=100`);
+      if (listed.status !== 200) return statuses;
+      const threads = (JSON.parse(listed.body).records as { kind: string; threadId: string }[])
+        .filter((record) => record.kind === 'thread-structure-revision').map(({ threadId }) => threadId);
+      await Promise.all(threads.map((threadId) => get(`/threads/${threadId}/comments?limit=100`)));
+      await Promise.all(threads.map((threadId) => get(`/threads/${threadId}/lifecycle?limit=100`)));
+      return statuses;
+    };
+    const refused: string[] = [];
+    for (roundTrip of ROUND_TRIPS_MS) {
+      for (const people of [1, 3, 9]) {
+        queries = 0;
+        failed = {};
+        const at = performance.now();
+        const statuses = (await Promise.all(Array.from({ length: people }, (_, n) => open(n % 2 ? mine : guest)))).flat();
+        const bad = statuses.filter((status) => !status.endsWith(' 200'));
+        t.diagnostic(`${people} openings, ${roundTrip} ms a query: ${queries} queries, ${Math.round(performance.now() - at)} ms, ` +
+          `${bad.length} of ${statuses.length} reads refused ${JSON.stringify([...new Set(bad)])}, SQLSTATE ${JSON.stringify(failed)}`);
+        refused.push(...bad);
+      }
+    }
+    assert.deepEqual(refused, []);
+  });

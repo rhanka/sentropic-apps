@@ -49,6 +49,8 @@ test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-edit-delete.test.ts
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-export.test.ts
 # MCP tools of the page owner: answer, close and reopen a thread.
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-mcp-write.test.ts
+# Several people opening a page at once: every read answers.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-parallel-reads.test.ts
 
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env
