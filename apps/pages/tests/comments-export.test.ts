@@ -5,6 +5,7 @@ import { request } from 'node:http';
 import { test } from 'node:test';
 import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises';
 import { encodeAnchor } from '@sentropic/design-system-review-core';
+import pg from 'pg';
 import { userKeyFor } from '../server/adapters/s3.ts';
 import type { ListingPage } from '../server/comments/assemble.ts';
 import { ARTIFACT_COMMENTS_MAX_CHARS, boundArtifactComments, type ArtifactCommentRow } from '../server/comments/comments.ts';
@@ -176,7 +177,7 @@ test('two readings at once, one for a caller; one that is stuck or whose client 
 
 test('a download and the MCP list share the places, and a client who leaves frees its own',
   { skip: !databaseUrl && 'Run test-pages-db', timeout: 120_000 }, async (t) => {
-    const { call, sign, idp, port, db } = await startReaderStack(t, 'pages_comment_budget');
+    const { call, sign, idp, port } = await startReaderStack(t, 'pages_comment_budget');
     const owner = await sign('owner', 'Ada Owner');
     const { artifactId } = await publishAndRead(call, owner, testHtml,
       testHtml.replace('<!doctype html>', '<!doctype html><script defer src="/_reader/agent.js"></script>'));
@@ -187,16 +188,23 @@ test('a download and the MCP list share the places, and a client who leaves free
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'artifacts_comments_list', arguments: { artifactId } } }) })).body).result;
 
-    // The first download waits for the title of the page, which only a download reads.
-    const lock = await db.connect();
+    // The first download waits for the title of the page, a query only a download makes. The server runs in this process.
+    const query = pg.Pool.prototype.query as unknown as (...args: unknown[]) => unknown;
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    let asked!: () => void;
+    const reached = new Promise<void>((resolve) => { asked = resolve; });
+    t.mock.method(pg.Pool.prototype, 'query', function (this: unknown, ...args: unknown[]) {
+      if (typeof args[0] !== 'string' || !args[0].includes('i.display_title, c.release_id')) return query.apply(this, args);
+      asked();
+      return held.then(() => query.apply(this, args));
+    });
     try {
-      await lock.query('BEGIN');
-      await lock.query('LOCK TABLE pages_app.v0_imports IN ACCESS EXCLUSIVE MODE');
       const download = request({ hostname: '127.0.0.1', port, path: `/api/comments/${artifactId}/export?format=json`, agent: false,
         headers: { Host: new URL(site).host, Cookie: owner, Origin: site, 'Sec-Fetch-Site': 'same-origin' } });
       download.on('error', () => undefined);
       download.end();
-      await delay(1000);
+      await reached;
       const busy = await mine.get('/export?format=json');
       assert.deepEqual([busy.status, JSON.parse(busy.body).code], [429, 'export_busy']);
       const listed = await list();
@@ -205,9 +213,9 @@ test('a download and the MCP list share the places, and a client who leaves free
       await delay(300);
       const next = mine.get('/export?format=json');
       await delay(300);
-      await lock.query('ROLLBACK');
+      answer();
       assert.equal((await next).status, 200, 'the place of the client who left is free');
-    } finally { lock.release(); }
+    } finally { answer(); }
     assert.equal((await list()).isError, false);
   });
 
