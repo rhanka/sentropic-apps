@@ -114,6 +114,14 @@ test('several people opening a page at once all read its comments',
     refusal = { match: grants, left: 1, hits: 0 };
     await assert.rejects(mine.create('sent once'));
     assert.equal(refusal.hits, 1, 'a write is not made again');
+    // The role of a guest is asked once when the page is opened, then once for a whole read and at every check of a write.
+    refusal = { match: /role='commenter'/, left: 0, hits: 0 };
+    assert.equal((await guest.get(listing)).status, 200);
+    assert.equal(refusal.hits, 2);
+    refusal.hits = 0;
+    await guest.create('from a guest');
+    t.diagnostic(`the three writes of a new thread: the role is asked ${refusal.hits} times`);
+    assert.ok(refusal.hits > 3 * 2, `${refusal.hits}`);
     refusal = undefined;
 
     // A transaction that runs out of the two seconds of the store, before its first query and during the read.

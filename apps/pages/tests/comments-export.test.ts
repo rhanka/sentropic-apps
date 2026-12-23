@@ -202,7 +202,10 @@ test('a download and the MCP list share the places, and a client who leaves free
     const held = new Promise<void>((resolve) => { answer = resolve; });
     let asked!: () => void;
     const reached = new Promise<void>((resolve) => { asked = resolve; });
+    // Asked again after the title, for the names of the authors.
+    let people = 0;
     t.mock.method(pg.Pool.prototype, 'query', function (this: unknown, ...args: unknown[]) {
+      if (typeof args[0] === 'string' && args[0].includes('display_name AS "displayName"')) people += 1;
       if (typeof args[0] !== 'string' || !args[0].includes('i.display_title, c.release_id')) return query.apply(this, args);
       asked();
       return held.then(() => query.apply(this, args));
@@ -220,13 +223,17 @@ test('a download and the MCP list share the places, and a client who leaves free
       download.destroy();
       await delay(300);
       assert.equal((await mine.get('/export?format=json')).status, 429, 'the reading of the client who left still runs');
+      people = 0;
       answer();
+      await delay(300);
+      assert.equal(people, 0, 'nothing else is read for a client who left');
       let next = 429;
       for (let attempt = 0; attempt < 20 && next === 429; attempt += 1) {
         await delay(100);
         next = (await mine.get('/export?format=json')).status;
       }
       assert.equal(next, 200, 'the place of the client who left is free');
+      assert.ok(people > 0);
     } finally { answer(); }
     assert.equal((await list()).isError, false);
   });
