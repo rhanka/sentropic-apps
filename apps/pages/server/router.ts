@@ -22,6 +22,7 @@ import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
 import type { McpAuth } from '@sentropic/mcp-auth';
 import { createPagesArtifactRoutes, pagesMcpPath, type PagesArtifactHost } from './v1/artifact-routes.ts';
+import { readerLinkScript } from './reader-links.ts';
 import type { createPagesReader, ReaderGrantResult } from './v1/reader.ts';
 import type { createPagesSharing } from './v1/sharing.ts';
 import type { openPagesArtifacts } from './v1/artifacts.ts';
@@ -29,6 +30,7 @@ import type { createPagesModeration } from './v1/moderation.ts';
 
 const rawControls = new Set(['auth', '_session', 'api', 'upload', 'comments', 'admin']);
 const readerAgentPath = '/_reader/agent.js';
+const readerAgentTag = `<script defer src="${readerAgentPath}"></script>`;
 // @sentropic/design-system-review-core 0.2.2, ./agent export (22,754 bytes).
 const readerAgentDigest = '6e6aecdcbb531c6fb2d65740f07a8e9b7877015ace60f681e8e4db6df7d0cdc5';
 const nonceCookie = '__Host-artifacts_nonce';
@@ -236,11 +238,11 @@ function releaseMime(segments: string[]) {
 }
 
 /**
- * Where the agent tag goes in a page, from its first bytes: the parser never sees more than MAX_PREFIX of them.
+ * Where the scripts of the reader (the agent, the links) go in a page, from its first bytes: the parser never sees more than MAX_PREFIX of them.
  * At the end of the head; when the head goes on beyond the window, right after its start, or after the last
  * Content-Security-Policy meta of the author, which applies to the agent as it does at the end of the head.
  */
-export function readerAgentInsertion(bytes: Buffer): Insertion {
+export function readerAgentInsertion(bytes: Buffer, scripts = readerAgentTag): Insertion {
   const prefix = bytes.subarray(0, 3).toString('hex');
   const utf16 = prefix.startsWith('fffe') ? 'utf-16le' : prefix.startsWith('feff') ? 'utf-16be' : undefined;
   const bom = utf16 ? 2 : prefix === 'efbbbf' ? 3 : 0;
@@ -259,7 +261,7 @@ export function readerAgentInsertion(bytes: Buffer): Insertion {
   const position = head?.sourceCodeLocation?.endTag?.startOffset ?? policy?.sourceCodeLocation?.endOffset ?? head?.sourceCodeLocation?.startTag?.endOffset ??
     root?.sourceCodeLocation?.startTag?.endOffset ?? doctype?.sourceCodeLocation?.endOffset ?? 0;
   const offset = bom + position * (utf16 ? 2 : 1);
-  const tag = Buffer.from(`<script defer src="${readerAgentPath}"></script>`, utf16 ? 'utf16le' : 'ascii');
+  const tag = Buffer.from(scripts, utf16 ? 'utf16le' : 'ascii');
   if (utf16 === 'utf-16be') tag.swap16();
   return { offset, bytes: tag };
 }
@@ -292,6 +294,8 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
   if (agent && createHash('sha256').update(agent).digest('hex') !== readerAgentDigest) {
     throw new Error('Pages reader agent digest mismatch');
   }
+  const scripts = readerLinkScript(site) + (agent ? readerAgentTag : '');
+  const insertion = (bytes: Buffer) => readerAgentInsertion(bytes, scripts);
   const document = (route: Route) => route.req.headersDistinct['sec-fetch-dest']?.includes('document');
   // A service worker would outlive the reader grant and could replay cached bytes after
   // expiry or revocation. Browsers mark its script fetches with Service-Worker: script
@@ -354,10 +358,10 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
         if (headers.get('Content-Type')?.split(';', 1)[0] === 'text/html') {
           headers.delete('X-Frame-Options');
           headers.set('Content-Security-Policy', rawCsp(site));
-          if (agent && result.status === 200) {
+          if (result.status === 200) {
             // The stored length no longer holds: the answer is chunked.
             headers.delete('Content-Length');
-            if (stream) stream = insertedBody(stream, readerAgentInsertion);
+            if (stream) stream = insertedBody(stream, insertion);
           }
         }
         if (stream) {
@@ -393,8 +397,8 @@ export function createRawRouter(site: string, options: RawOptions & { commentsEn
     const file = await legacy.reader.getFile(id, grant.releaseId, segments.join('/'));
     if (!file) return notFound();
     let bytes = Buffer.from(file.bytes);
-    if (agent && mime === 'text/html') {
-      const { offset, bytes: tag } = readerAgentInsertion(bytes);
+    if (mime === 'text/html') {
+      const { offset, bytes: tag } = insertion(bytes);
       bytes = Buffer.concat([bytes.subarray(0, offset), tag, bytes.subarray(offset)]);
     }
     return new Response(method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': mime } });

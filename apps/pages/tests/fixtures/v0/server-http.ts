@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { request, type Agent, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
+import { readerLinkScript } from '../../../server/reader-links.ts';
 
 export const site = 'https://preprod.pages.sent-tech.ca';
 export const rawBase = 'preprod.pages.sent-tech.ca';
@@ -127,7 +128,9 @@ export async function readPublishedPage(call: Client, session: string, artifactI
   const grant = cookie(active.headers, grantName);
   const raw = await call('/index.html', { host, headers: { Cookie: grant, 'Sec-Fetch-Dest': 'iframe' } });
   assert.equal(raw.status, 200);
-  assert.equal(raw.body, expectedHtml);
+  // Every page carries the script for its links once (reader-links.test.ts); the callers compare the rest.
+  assert.equal(raw.body.split(readerLinkScript(site)).length, 2);
+  assert.equal(raw.body.replace(readerLinkScript(site), ''), expectedHtml);
   const csp = String(raw.headers['content-security-policy']);
   assert.match(csp, /^sandbox allow-scripts allow-same-origin;/);
   assert.ok(csp.endsWith(`frame-ancestors ${site}`));

@@ -11,7 +11,7 @@
   import { CommentsRequestError, fetchCommentsContext, openReaderComments, type ReaderComments } from './reader-comments.ts';
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { publishedFrameUrl } from './reader-location.ts';
-  import { destinationPath, readNavigationRequest, type NavigationRequest } from './reader-navigation.ts';
+  import { destinationPath, readLinkRequest, readNavigationRequest, type NavigationRequest } from './reader-navigation.ts';
   import { connectReviewFrame } from './review-frame.ts';
 
   // A pending `pages.navigate.v1` request keeps the exact binding it was read
@@ -173,6 +173,7 @@
   onMount(() => {
     const onMessage = (event: MessageEvent) => {
       offerNavigation(event);
+      openLink(event);
       void handleMessage?.(event);
     };
     // Escape cancels a pending confirmation from anywhere in the shell: the
@@ -225,6 +226,15 @@
     // destination the reader is already being asked to accept.
     if (pendingNavigation) return;
     pendingNavigation = { request, frame, targetOrigin: gate.targetOrigin, releaseId: gate.releaseId };
+  }
+
+  // A link of the page to another site opens in a new tab. The frame has no popups; the reader opens the tab, without
+  // `opener` or referrer, so the other site learns nothing of the page. A click in the frame counts as a click here
+  // (user activation), and opening the tab uses it up: a script of the page gets no tab without a click, and one at most.
+  function openLink(event: MessageEvent) {
+    const url = readLinkRequest(event, { frame: publishedFrame?.contentWindow, targetOrigin: gate?.targetOrigin, reading }, location.hostname);
+    if (!url || navigator.userActivation?.isActive !== true) return;
+    window.open(url, '_blank', 'noopener,noreferrer');
   }
 
   function confirmNavigation() {

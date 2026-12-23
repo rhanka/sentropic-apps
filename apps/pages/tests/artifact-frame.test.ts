@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test, type TestContext } from 'node:test';
 import { encodeAnchor, FRAME_PROTOCOL } from '@sentropic/design-system-review-core';
 import { chromium, type Browser } from 'playwright-core';
+import { readerLinkScript } from '../server/reader-links.ts';
 import { rawCsp, readerAgentInsertion } from '../server/router.ts';
 import { createShell } from '../shell/svelte/host.ts';
 import { browserOptions } from './fixtures/static-page/browser.ts';
@@ -108,6 +109,20 @@ test('the visible review frame opens a composer and rebinds after navigation', {
   await Promise.all([page.waitForResponse(raw + '/index.html'), page.clock.fastForward(40_000)]);
   await pick();
   assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').count(), 0);
+});
+
+test('a link picked for a comment opens the composer, not the link', { timeout: 60_000 }, async (t) => {
+  const { page, arm, composer } = await openReviewPage(t, '', readerLinkScript(site) +
+    '<style>a{display:block}</style><body><a data-anchor-id="link" href="https://outside.example/">A link</a>');
+  const link = page.frameLocator('iframe.published-page').getByRole('link', { name: 'A link' });
+  await link.waitFor({ timeout: 30_000 });
+  await arm();
+  await link.click();
+  await composer.getByRole('textbox').waitFor();
+  assert.equal(page.context().pages().length, 1);
+  await composer.getByRole('button', { name: 'Annuler' }).click();
+  // Without a pick the same click is the link's again.
+  await Promise.all([page.waitForEvent('popup'), link.click()]);
 });
 
 // Three pages whose head ends beyond the 64 KiB the server looks at. `before` is what precedes the agent.
