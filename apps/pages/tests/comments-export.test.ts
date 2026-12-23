@@ -139,7 +139,7 @@ test('a listing that never ends stops at the deadline, and its place is free', a
   for (const endless of ['by-resource', 'by-thread']) {
     let calls = 0;
     const read = async (list: { kind: string }): Promise<ListingPage> => {
-      calls += 1;
+      if ((calls += 1) > 1_000_000) throw new Error('never stopped');
       await turn();
       return { nextCursor: list.kind === endless ? String(calls) : null, records: list.kind === 'by-thread' ? [] : [
         { kind: 'annotation-revision', annotationId: 'a', secondary: [], visualAnchors: [{ anchor: { kind: 'ui', resource: own, surfaceKey: 'key', renderVersion: version } }] },
