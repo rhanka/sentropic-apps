@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { noteFailure, retryRead } from '../server/comments/read-retry.ts';
+import { noteFailure, retryRead, withinReadTime } from '../server/comments/read-retry.ts';
 
 const failure = (code?: string) => Object.assign(new Error('Ada wrote: secret'), code && { code });
 /** A read that fails with each error in turn, then answers. */
@@ -44,12 +44,12 @@ test('another failure is not made again; its class and SQLSTATE are logged, neve
   assert.equal((await retryRead(async () => Response.json({ code: 'denied' }, { status: 403 }))).status, 403);
   const gone = readOf(failure('40001'));
   assert.equal((await retryRead(gone.read, AbortSignal.abort())).status, 503);
-  assert.equal(gone.runs(), 1);
+  assert.equal(gone.runs(), 0, 'nobody waits for it');
 });
 
-test('no retry starts when the two seconds of the store would pass the total time', async (t) => {
+test('no retry starts when it would hardly have time to answer', async (t) => {
   t.mock.method(console, 'error', () => undefined);
-  for (const [seconds, runs] of [[2, 2], [2.5, 1]]) {
+  for (const [seconds, runs] of [[2.8, 2], [3.1, 1]]) {
     const read = readOf(failure('40001'));
     const arrived = performance.now() - seconds * 1000;
     assert.equal((await retryRead(read.read, undefined, arrived)).status, runs === 2 ? 200 : 503);
@@ -60,7 +60,15 @@ test('no retry starts when the two seconds of the store would pass the total tim
 test('a read that is stuck is answered when its time is over', async (t) => {
   const log = t.mock.method(console, 'error', () => undefined);
   const start = performance.now();
-  assert.equal((await retryRead(() => new Promise<Response>(() => {}), undefined, 100)).status, 503);
+  let given: AbortSignal | undefined;
+  const stuck = (signal: AbortSignal) => { given = signal; return new Promise<Response>(() => {}); };
+  assert.equal((await withinReadTime(start, undefined, stuck, 100)).status, 503);
   assert.ok(performance.now() - start < 1000);
+  assert.equal(given?.aborted, true, 'nothing else is read');
   assert.equal(log.mock.callCount(), 1);
+  // The time already spent since the request arrived counts.
+  const late = performance.now();
+  assert.equal((await withinReadTime(late - 4000, undefined, stuck)).status, 503);
+  assert.ok(performance.now() - late < 1000);
+  assert.equal((await withinReadTime(late, undefined, async () => new Response())).status, 200);
 });

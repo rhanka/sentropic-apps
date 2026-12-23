@@ -20,6 +20,7 @@ import { MAX_PREFIX, parseHeadPrefix } from './head-prefix.ts';
 import { type Body, DownloadError, type Insertion, insertedBody, primedBody, StreamedResponse, webBody } from './stream.ts';
 import { ZIP_LIMITS } from './adapters/zip.ts';
 import type { PagesComments } from './comments/comments.ts';
+import { withinReadTime } from './comments/read-retry.ts';
 import type { McpAuth } from '@sentropic/mcp-auth';
 import { createPagesArtifactRoutes, pagesMcpPath, type PagesArtifactHost } from './v1/artifact-routes.ts';
 import { readerLinkScript } from './reader-links.ts';
@@ -955,6 +956,7 @@ export function createSiteRouter(options: SiteOptions) {
   }
 
   return async (route: Route) => {
+    const arrived = performance.now();
     const method = route.req.method;
     const path = route.path;
     if (!method || unsupportedRequestMethods.has(method) || (!v1 && path === pagesMcpPath)) return notFound();
@@ -983,8 +985,11 @@ export function createSiteRouter(options: SiteOptions) {
     }
     if (isComments) {
       if (readOnly && mutation(method)) return readOnlyResponse();
-      const actor = await auth.session(webRequest(route, 'GET'));
-      return whileConnected(route, (signal) => comments.route({ ...route, signal }, actor));
+      const answer = async (signal: AbortSignal) =>
+        comments.route({ ...route, signal, arrived }, await auth.session(webRequest(route, 'GET')));
+      // A download has its own, longer time (read-budget.ts).
+      const read = method === 'GET' && !path.endsWith('/export');
+      return whileConnected(route, (client) => read ? withinReadTime(arrived, client, answer) : answer(client));
     }
     switch (path) {
       case '/auth/login': return auth.login(webRequest(route));

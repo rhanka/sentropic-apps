@@ -119,7 +119,7 @@ test('several people opening a page at once all read its comments',
     // A transaction that runs out of the two seconds of the store, before its first query and during the read.
     for (const match of [/^BEGIN ISOLATION LEVEL SERIALIZABLE/, /^SHOW synchronous_commit/]) {
       log.mock.resetCalls();
-      stall = { match, left: 1, ms: 2100 };
+      stall = { match, left: 1, ms: 2020 };
       const start = performance.now();
       const answer = await mine.get(listing);
       t.diagnostic(`${match}: ${answer.status} after ${Math.round(performance.now() - start)} ms, ${JSON.stringify(log.mock.calls.map(({ arguments: [line] }) => line))}`);

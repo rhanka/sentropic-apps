@@ -49,7 +49,9 @@ interface OpenedComments {
 
 type MountRequest = { req: IncomingMessage; origin: string; target: string; path: string;
   /** Aborts when the client leaves before the answer. */
-  signal?: AbortSignal };
+  signal?: AbortSignal;
+  /** When the request arrived (performance.now()). */
+  arrived?: number };
 type Creation = 'annotation' | 'thread' | 'comment';
 type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive' | 'tombstone';
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
@@ -236,7 +238,7 @@ export function openPagesComments<Actor>(
   function answer(request: MountRequest, tail: string, page: CommentsPage, authority: CommentsAuthority<Actor>) {
     const run = () => routePage(request, tail, page, authority);
     if (request.req.method !== 'GET' || tail === '/export') return run();
-    return retryRead(() => page.oneRead ? page.oneRead(run) : run(), request.signal);
+    return retryRead(() => page.oneRead ? page.oneRead(run) : run(), request.signal, request.arrived);
   }
 
   // Publisher read path: the same listing routes and visibility rule the
