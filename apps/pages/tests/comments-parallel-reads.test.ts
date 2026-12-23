@@ -26,9 +26,20 @@ test('several people opening a page at once all read its comments',
     let roundTrip = 0;
     let queries = 0;
     let failed: Record<string, number> = {};
+    // Refuses the matching queries, this many times, as PostgreSQL does for two transactions that collide.
+    let refusal: { match: RegExp; left: number; hits: number } | undefined;
     const query = pg.Client.prototype.query as unknown as (...args: unknown[]) => unknown;
     t.mock.method(pg.Client.prototype, 'query', function (this: unknown, ...args: unknown[]) {
       queries += 1;
+      const text = typeof args[0] === 'string' ? args[0] : (args[0] as { text?: string })?.text ?? '';
+      if (refusal?.match.test(text)) {
+        refusal.hits += 1;
+        if ((refusal.left -= 1) >= 0) {
+          const error = Object.assign(new Error('could not serialize access'), { code: '40001' });
+          const callback = args.at(-1);
+          return typeof callback === 'function' ? void setImmediate(() => callback(error)) : Promise.reject(error);
+        }
+      }
       const note = (error: unknown) => {
         const { code, message } = error as { code?: string; message?: string };
         failed[code ?? message ?? 'unknown'] = (failed[code ?? message ?? 'unknown'] ?? 0) + 1;
@@ -78,6 +89,27 @@ test('several people opening a page at once all read its comments',
       }
     }
     assert.deepEqual(refused, []);
+
+    // Two transactions that collide: a read is made again, a write never is.
+    roundTrip = 0;
+    const listing = `/threads/by-resource?namespace=${namespace}&kind=${kind}&id=${id}&limit=100`;
+    const grants = /INSERT INTO\s+\S*grants/i;
+    const log = t.mock.method(console, 'error', () => undefined);
+    const finalFailures = () => log.mock.calls.map(({ arguments: [line] }) => String(line)).filter((line) => line.includes('comments_read_failed'));
+    refusal = { match: grants, left: 2, hits: 0 };
+    assert.equal((await mine.get(listing)).status, 200);
+    assert.equal(refusal.hits, 3);
+    assert.deepEqual(finalFailures(), []);
+    refusal = { match: grants, left: 9, hits: 0 };
+    assert.notEqual((await mine.get(listing)).status, 200);
+    assert.equal(refusal.hits, 3);
+    assert.equal(finalFailures().length, 1);
+    assert.match(finalFailures()[0], /"attempts":3,.*"sqlState":"40001"/);
+    refusal = { match: grants, left: 1, hits: 0 };
+    await assert.rejects(mine.create('sent once'));
+    assert.equal(refusal.hits, 1, 'a write is not made again');
+    refusal = undefined;
+    log.mock.restore();
 
     // A right that is removed is refused at the very next request.
     assert.deepEqual([...new Set(await open(guest))].filter((status) => !status.endsWith(' 200')), []);
