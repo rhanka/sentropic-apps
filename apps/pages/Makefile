@@ -41,6 +41,8 @@ test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/remote-home-check.test.ts
 # A database connection lost in the middle of a transaction.
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/database-connection-loss.test.ts
+# The page list: date of the last published version, S3 reads per listing.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/page-list.test.ts
 
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env

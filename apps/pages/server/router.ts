@@ -653,7 +653,7 @@ export function createSiteRouter(options: SiteOptions) {
       return errorResponse(400, 'invalid_bundle');
     }
     const release = {
-      releaseId: randomUUID(),
+      releaseId: randomUUID(), lastPublishedAt: new Date().toISOString(),
       files: files.map(({ path, size, mime }) => ({ path, size, mime })),
     };
     const published = (id: string) => Response.json({ artifactId: id, url: `${route.origin}/p/${id}` }, { status: 201 });

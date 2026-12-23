@@ -64,7 +64,7 @@ export async function startReaderStack(t: TestContext, database: string) {
   assert.ok(address && typeof address !== 'string');
   const call = client(address.port);
   const sign = (sub: string) => signIn(call, (u) => idp.authorize(u, { claims: { sub, name: sub, email: `${sub}@example.test` } }));
-  return { call, db, port: address.port, sign };
+  return { call, db, port: address.port, sign, idp, storage };
 }
 
 /** Reader route statuses and console lines, for assertion messages. */
