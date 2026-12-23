@@ -428,7 +428,7 @@ export function openPagesComments<Actor>(
     const { scope, resource, principal, canComment, releaseId } = page;
     if (req.method === 'GET' && tail === '/context') return query ? invalid() :
       Response.json({ scope, resource, principal, canComment: canComment && !readOnly,
-        canModerate: page.canModerate === true && !readOnly,
+        ...(artifactAuthority && { canModerate: page.canModerate === true && !readOnly }),
         releaseId, bodyCodec: BODY_CODEC, attribution: ATTRIBUTION, lifecycle: artifactAuthority });
     if (req.method === 'GET' && tail === '/labels') {
       const params = new URLSearchParams(query);
