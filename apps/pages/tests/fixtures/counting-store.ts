@@ -6,6 +6,7 @@ import { createS3BlobStore } from '@sentropic/artifacts/adapters/s3';
 import { createHmacGrantSigner } from '@sentropic/artifacts/content/grants';
 import { evaluateAccess, type AccessAction, type ArtifactAcl, type SharingPolicyContext } from '@sentropic/artifacts/server/access';
 import type { SiteActor } from '../../server/ports.ts';
+import { readerLinkScript } from '../../server/reader-links.ts';
 import { createRawRouter, errorFor } from '../../server/router.ts';
 import { createPagesReader } from '../../server/v1/reader.ts';
 import { principalOf } from '../../server/v1/sharing.ts';
@@ -23,7 +24,8 @@ export const other: SiteActor = { ...viewer, sub: 'other', email: 'other@example
 const scope = 'pages-preprod';
 const secret = Buffer.alloc(32, 7);
 
-export const tag = '<script defer src="/_reader/agent.js"></script>';
+/** What the server adds to a page: the script for its links, then the comments agent. */
+export const tag = readerLinkScript(site) + '<script defer src="/_reader/agent.js"></script>';
 const top = '<!doctype html><head><title>t</title>';
 export const html = (size: number, sent?: (bytes: Buffer) => Buffer): StoredFile => {
   const bytes = Buffer.alloc(size, '<p>published text</p>\n');
@@ -36,6 +38,10 @@ export const sha256 = (...parts: Uint8Array[]) => {
   return hash.digest('hex');
 };
 export const tagged = (bytes: Buffer) => sha256(bytes.subarray(0, top.length), Buffer.from(tag), bytes.subarray(top.length));
+
+/** What a reader receives when comments are off: the page with the script for its links, any other file as stored. */
+export const served = ({ path, bytes }: Pick<StoredFile, 'path' | 'bytes'>) => path !== 'index.html' ? bytes :
+  Buffer.concat([bytes.subarray(0, top.length), Buffer.from(readerLinkScript(site)), bytes.subarray(top.length)]);
 
 /** A page of 120 files, the limit of a release. */
 export const manyFiles = () => [html(4 * KiB), ...Array.from({ length: 119 }, (_, i): StoredFile =>

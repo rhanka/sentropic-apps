@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test, type TestContext } from 'node:test';
 import { encodeAnchor, FRAME_PROTOCOL } from '@sentropic/design-system-review-core';
 import { chromium, type Browser } from 'playwright-core';
+import { readerLinkScript } from '../server/reader-links.ts';
 import { rawCsp, readerAgentInsertion } from '../server/router.ts';
 import { createShell } from '../shell/svelte/host.ts';
 import { browserOptions } from './fixtures/static-page/browser.ts';
@@ -84,9 +85,9 @@ async function openReviewPage(t: TestContext, inlineScript = '', head = '', relo
   await page.goto(`${site}/p/${id}`);
   return {
     page, commentWrites,
-    arm: () => page.getByRole('button', { name: 'Add comment' }).click(),
+    arm: () => page.getByRole('button', { name: 'Ajouter un commentaire' }).click(),
     heading: page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' }),
-    composer: page.getByRole('dialog', { name: 'Add comment' }),
+    composer: page.getByRole('dialog', { name: 'Ajouter un commentaire' }),
     changeRelease: () => { releaseId = 'b0000000-0000-4000-8000-000000000002'; },
     frameLoads: () => pageLoads,
     bridgeLoads: () => bridgeLoads,
@@ -99,7 +100,7 @@ test('the visible review frame opens a composer and rebinds after navigation', {
     await arm();
     await heading.click();
     await composer.getByRole('textbox').waitFor();
-    await composer.getByRole('button', { name: 'Cancel' }).click();
+    await composer.getByRole('button', { name: 'Annuler' }).click();
   };
   await pick();
   await page.frame({ url: raw + '/index.html' })!.goto(raw + '/index.html');
@@ -108,6 +109,20 @@ test('the visible review frame opens a composer and rebinds after navigation', {
   await Promise.all([page.waitForResponse(raw + '/index.html'), page.clock.fastForward(40_000)]);
   await pick();
   assert.equal(await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').count(), 0);
+});
+
+test('a link picked for a comment opens the composer, not the link', { timeout: 60_000 }, async (t) => {
+  const { page, arm, composer } = await openReviewPage(t, '', readerLinkScript(site) +
+    '<style>a{display:block}</style><body><a data-anchor-id="link" href="https://outside.example/">A link</a>');
+  const link = page.frameLocator('iframe.published-page').getByRole('link', { name: 'A link' });
+  await link.waitFor({ timeout: 30_000 });
+  await arm();
+  await link.click();
+  await composer.getByRole('textbox').waitFor();
+  assert.equal(page.context().pages().length, 1);
+  await composer.getByRole('button', { name: 'Annuler' }).click();
+  // Without a pick the same click is the link's again.
+  await Promise.all([page.waitForEvent('popup'), link.click()]);
 });
 
 // Three pages whose head ends beyond the 64 KiB the server looks at. `before` is what precedes the agent.
@@ -256,7 +271,7 @@ test('a same-realm ready and forged picks can only open an empty composer for an
   assert.equal(await composer.getByText('#forged-visible', { exact: true }).count(), 1);
   assert.equal(await composer.getByRole('textbox').inputValue(), '');
   assert.equal(await composer.getByRole('alert').count(), 0);
-  await composer.getByRole('button', { name: 'Cancel' }).click();
+  await composer.getByRole('button', { name: 'Annuler' }).click();
   await composer.waitFor({ state: 'hidden' });
   assert.deepEqual(commentWrites, []);
 });
@@ -321,6 +336,8 @@ async function openCommentsProbe(t: TestContext, options: {
   contextFails?: boolean;
   // Fail the by-resource listing, so the first list() rejects.
   byResourceFails?: boolean;
+  // Fail only the first listings, this many.
+  failedListings?: number;
   // Answer the context with a different release, so no listing is issued.
   releaseMismatch?: boolean;
 }) {
@@ -333,6 +350,7 @@ async function openCommentsProbe(t: TestContext, options: {
   const agent = await readFile(new URL(import.meta.resolve('@sentropic/design-system-review-core/agent')));
   const commentsEnabled = options.commentsEnabled ?? true;
   let closed = options.lifecycle === 'closed';
+  let listings = 0;
   const sectionKey = () => options.anchor === 'aid'
     ? encodeAnchor({ t: 'element', v: id, aid: 'heading', sel: ':scope' })
     : encodeAnchor({ t: 'element', v: id, sel: 'p:nth-of-type(1)' });
@@ -362,7 +380,7 @@ async function openCommentsProbe(t: TestContext, options: {
       } });
     }
     if (pathname.endsWith('/threads/by-resource')) {
-      if (options.byResourceFails) {
+      if ((listings += 1) <= (options.failedListings ?? 0) || options.byResourceFails) {
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
       if (options.delayThreadsByResourceMs) {
@@ -420,8 +438,38 @@ async function openCommentsProbe(t: TestContext, options: {
     return response ? route.fulfill({ body: Buffer.from(await response.arrayBuffer()), headers: Object.fromEntries(response.headers) }) : route.abort();
   });
   await page.goto(`${site}/p/${id}`);
-  return { page };
+  return { page, listings: () => listings };
 }
+
+const loadFailure = 'Les commentaires n’ont pas pu être chargés.';
+
+test('a failed reading of the comments is made again once by itself, and nobody sees an error', { timeout: 60_000 }, async (t) => {
+  const { page, listings } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', failedListings: 1 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  assert.equal(listings(), 2);
+  assert.equal(await page.getByText(loadFailure).count(), 0);
+});
+
+test('comments that cannot be read are never shown as an empty list, and a button asks again', { timeout: 90_000 }, async (t) => {
+  const { page, listings } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', failedListings: 2 });
+  await page.getByText(loadFailure).waitFor({ timeout: 30_000 });
+  assert.equal(listings(), 2, 'one automatic retry, not a loop');
+  await page.getByRole('button', { name: 'Commentaires', exact: true }).click();
+  await page.waitForTimeout(500);
+  assert.equal(await page.getByText('Aucun fil').count(), 0, 'a failed reading is not an empty list');
+  await page.getByRole('button', { name: 'Réessayer' }).click();
+  await page.getByText(loadFailure).waitFor({ state: 'hidden' });
+  await page.getByText('Great heading').first().waitFor();
+  assert.equal(listings(), 3);
+});
+
+test('a reading that takes long is announced within five seconds, and its comments still show', { timeout: 90_000 }, async (t) => {
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', delayThreadsByResourceMs: 9000 });
+  await page.waitForRequest((request) => request.url().includes('/threads/by-resource'), { timeout: 30_000 });
+  await page.getByText(loadFailure).waitFor({ timeout: 5000 });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 15_000 });
+  assert.equal(await page.getByText(loadFailure).count(), 0);
+});
 
 async function liveText(page: import('playwright-core').Page): Promise<string> {
   return (await page.locator('.st-review-layer__sr-live').textContent()) ?? '';
@@ -431,15 +479,15 @@ test('the composer on a block without data-anchor-id shows a human label, never 
   const { page } = await openCommentsProbe(t, { anchor: 'sel', lifecycle: 'open' });
   const paragraph = page.frameLocator('iframe.published-page').getByText('Intro paragraph');
   await paragraph.waitFor({ timeout: 30_000 });
-  await page.getByRole('button', { name: 'Add comment' }).click();
+  await page.getByRole('button', { name: 'Ajouter un commentaire' }).click();
   await paragraph.click();
-  const composer = page.getByRole('dialog', { name: 'Add comment' });
+  const composer = page.getByRole('dialog', { name: 'Ajouter un commentaire' });
   await composer.getByRole('textbox').waitFor({ timeout: 15_000 });
   // The aid-less element anchor carries only `p:nth-of-type(1)`: the reader
   // sees the neutral label instead.
   await composer.getByText('Bloc sélectionné', { exact: true }).waitFor({ timeout: 15_000 });
   assert.equal(await composer.getByText(/nth-of-type/).count(), 0);
-  await composer.getByRole('button', { name: 'Cancel' }).click();
+  await composer.getByRole('button', { name: 'Annuler' }).click();
   await composer.waitFor({ state: 'hidden' });
 });
 
@@ -469,7 +517,7 @@ test('a resolved thread stays reachable at desktop width after reload', { timeou
   await page.getByRole('button', { name: /Commentaires/ }).click();
   await page.getByText('Great heading').waitFor({ timeout: 15_000 });
   await page.locator('button.st-review-panel__thread-card').first().click();
-  const reopen = page.getByRole('button', { name: 'Reopen', exact: true }).first();
+  const reopen = page.getByRole('button', { name: 'Rouvrir le fil', exact: true }).first();
   await reopen.waitFor({ timeout: 15_000 });
   const answer = page.waitForResponse((response) => {
     const url = new URL(response.url());
@@ -477,7 +525,7 @@ test('a resolved thread stays reachable at desktop width after reload', { timeou
   });
   await reopen.click();
   assert.equal((await answer).status(), 200);
-  await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Fermer le fil', exact: true }).first().waitFor({ timeout: 15_000 });
 });
 
 test('a resolved thread stays reachable at phone width through the header button', { timeout: 90_000 }, async (t) => {
@@ -493,7 +541,7 @@ test('a resolved thread stays reachable at phone width through the header button
   await page.getByRole('button', { name: /Commentaires/ }).click();
   await page.getByText('Great heading').waitFor({ timeout: 15_000 });
   await page.locator('button.st-review-panel__thread-card').first().click();
-  const reopen = page.getByRole('button', { name: 'Reopen', exact: true }).first();
+  const reopen = page.getByRole('button', { name: 'Rouvrir le fil', exact: true }).first();
   await reopen.waitFor({ timeout: 15_000 });
   const answer = page.waitForResponse((response) => {
     const url = new URL(response.url());
@@ -501,7 +549,7 @@ test('a resolved thread stays reachable at phone width through the header button
   });
   await reopen.click();
   assert.equal((await answer).status(), 200);
-  await page.getByRole('button', { name: 'Resolve', exact: true }).first().waitFor({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Fermer le fil', exact: true }).first().waitFor({ timeout: 15_000 });
 });
 
 test('the header Commentaires button opens the comments panel', { timeout: 60_000 }, async (t) => {
@@ -745,7 +793,7 @@ test('the header comments entry shows a plain name when the comments listing fai
   }
   assert.equal(label, 'Commentaires');
   assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
-  await page.getByText('Les commentaires ne sont pas disponibles.').waitFor({ timeout: 15_000 });
+  await page.getByText(loadFailure).waitFor({ timeout: 15_000 });
 });
 
 test('the header comments entry shows a plain name when no client will list for the release', { timeout: 90_000 }, async (t) => {

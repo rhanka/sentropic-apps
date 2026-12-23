@@ -418,8 +418,23 @@ export function openPagesArtifacts(env: Record<string, string | undefined>, log:
   }
 
   function invoke(tool: ArtifactsToolName, args: unknown, actor: ArtifactActor) {
-    return dispatch(profile.selectedCapabilities.includes(tool) ? tool : undefined, args, actor,
-      (ctx) => tools.execute({ tool, args, invocation: ctx }));
+    return dispatch(profile.selectedCapabilities.includes(tool) ? tool : undefined, args, actor, async (ctx) => {
+      const outcome = await tools.execute({ tool, args, invocation: ctx });
+      return tool === 'artifacts_list' ? withLastPublished(outcome) : outcome;
+    });
+  }
+
+  // The package lists pages without the date of their current version: one query adds it to the page of results.
+  // The order stays the package's: its cursor follows it, so a sort by this date inside one page of results would be wrong.
+  async function withLastPublished(outcome: Awaited<ReturnType<ArtifactApp['execute']>>): Promise<typeof outcome> {
+    const listed = outcome.ok && (outcome.result.body as { artifacts?: { artifactId: string }[] }).artifacts;
+    if (!outcome.ok || !listed || !listed.length) return outcome;
+    const { rows } = await pool.query<{ artifact_id: string; created_at: Date }>(`SELECT c.artifact_id, r.created_at
+      FROM artifacts.artifact_current c JOIN artifacts.releases r ON r.id = c.release_id
+      WHERE c.artifact_id = ANY($1::uuid[])`, [listed.map(({ artifactId }) => artifactId)]);
+    const published = new Map(rows.map((row) => [row.artifact_id, row.created_at.toISOString()]));
+    return { ...outcome, result: { ...outcome.result, body: { ...outcome.result.body as object,
+      artifacts: listed.map((entry) => ({ ...entry, lastPublishedAt: published.get(entry.artifactId) ?? null })) } } };
   }
 
   function publishUploadedFiles(artifactId: string, key: string, files: ReleaseFile[], actor: ArtifactActor,

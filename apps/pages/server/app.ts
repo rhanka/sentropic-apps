@@ -122,7 +122,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         });
         const authority = createArtifactCommentsAuthority(host, reader);
         const comments = openPagesComments(env, { capabilities: authority.capabilities, resolver: authority.resolver,
-          decisions: { resolve: async () => null } }, { authority, readOnly, artifactAuthority: true });
+          authorship: authority.authorship, decisions: { resolve: async () => null } }, { authority, readOnly, artifactAuthority: true });
         return {
           comments, artifacts, sessionPool,
           siteRoute: createSiteRouter({

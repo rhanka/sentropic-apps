@@ -4,7 +4,7 @@ import { Socket } from 'node:net';
 import { test } from 'node:test';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { artifactId, html, KiB, manyFiles, MiB, other, rawFixture, type StoredFile, viewer } from './fixtures/counting-store.ts';
+import { artifactId, html, KiB, manyFiles, MiB, other, rawFixture, served, type StoredFile, viewer } from './fixtures/counting-store.ts';
 
 const data = (path: string, size: number): StoredFile => ({ path, mimeType: 'application/json', bytes: Buffer.alloc(size, '[]') });
 const small = data('small.json', 4 * KiB);
@@ -19,9 +19,9 @@ function watch(answer: Promise<Response>) {
 test('a page of 120 files opened twice at once gets every file', async (t) => {
   const files = manyFiles();
   const f = rawFixture(files, { commentsEnabled: false });
-  const answers = await Promise.all([...files, ...files].map(async ({ path, bytes }) => {
-    const response = await f.get(`/${path}`);
-    return { status: response.status, whole: bytes.equals(Buffer.from(await response.arrayBuffer())) };
+  const answers = await Promise.all([...files, ...files].map(async (file) => {
+    const response = await f.get(`/${file.path}`);
+    return { status: response.status, whole: served(file).equals(Buffer.from(await response.arrayBuffer())) };
   }));
   t.diagnostic(`${answers.filter(({ status }) => status === 503).length} of 240 files refused with 503, ${f.counts.peak} S3 bodies open at most`);
   assert.ok(answers.every(({ status, whole }) => status === 200 && whole));

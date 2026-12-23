@@ -10,7 +10,7 @@ import { S3Client } from '@aws-sdk/client-s3';
 import { createS3BlobStore } from '@sentropic/artifacts/adapters/s3';
 import { failureLine, send } from '../server/app.ts';
 import { readerRequestHandler } from '../server/v1/artifacts.ts';
-import { html, KiB, manyFiles, MiB, rawFixture, sha256, tagged, type StoredFile } from './fixtures/counting-store.ts';
+import { html, KiB, manyFiles, MiB, rawFixture, served, sha256, tagged, type StoredFile } from './fixtures/counting-store.ts';
 
 type Fixture = ReturnType<typeof rawFixture>;
 
@@ -190,9 +190,9 @@ test('with the production S3 connections, a page of 120 files opened twice at on
   let answer!: () => void;
   s3.hooks.gate = new Promise((resolve) => { answer = resolve; });
   const server = await listen(t, rawFixture(files, { blobs: s3.blobs, commentsEnabled: false, downloads: { perAccount: 40 } }));
-  const answers = [...files, ...files].map(async ({ path, bytes }) => {
-    const res = await server.open(`/${path}`);
-    return res.statusCode === 200 && bytes.equals(Buffer.concat(await res.toArray()));
+  const answers = [...files, ...files].map(async (file) => {
+    const res = await server.open(`/${file.path}`);
+    return res.statusCode === 200 && served(file).equals(Buffer.concat(await res.toArray()));
   });
   // S3 answers nobody until the places are taken and the other requests have come.
   await until(() => s3.counts.open === 40, 'fewer than 40 files are asked from S3 at once');

@@ -41,6 +41,16 @@ test-pages-manifests: TEST_SETUP = set -e; cd "$(REPO_ROOT)"; mkdir -p .tmp; \
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/remote-home-check.test.ts
 # A database connection lost in the middle of a transaction.
 test-pages-db: PAGES_DB_TESTS += apps/pages/tests/database-connection-loss.test.ts
+# The page list: date of the last published version, S3 reads per listing.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/page-list.test.ts
+# Edit and delete of one's own comment: rights on the server, then the page itself.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-edit-delete.test.ts
+# Download of all the comments of a page.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-export.test.ts
+# MCP tools of the page owner: answer, close and reopen a thread.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-mcp-write.test.ts
+# Several people opening a page at once: every read answers.
+test-pages-db: PAGES_DB_TESTS += apps/pages/tests/comments-parallel-reads.test.ts
 
 .PHONY: smoke-pages-image
 smoke-pages-image: check-env
