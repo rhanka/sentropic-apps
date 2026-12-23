@@ -62,13 +62,13 @@ test('a read that is stuck is answered when its time is over', async (t) => {
   const start = performance.now();
   let given: AbortSignal | undefined;
   const stuck = (signal: AbortSignal) => { given = signal; return new Promise<Response>(() => {}); };
-  assert.equal((await withinReadTime(start, undefined, stuck, 100)).status, 503);
+  assert.equal((await withinReadTime(start, stuck, 100)).status, 503);
   assert.ok(performance.now() - start < 1000);
   assert.equal(given?.aborted, true, 'nothing else is read');
   assert.equal(log.mock.callCount(), 1);
   // The time already spent since the request arrived counts.
   const late = performance.now();
-  assert.equal((await withinReadTime(late - 4000, undefined, stuck)).status, 503);
+  assert.equal((await withinReadTime(late - 4000, stuck)).status, 503);
   assert.ok(performance.now() - late < 1000);
-  assert.equal((await withinReadTime(late, undefined, async () => new Response())).status, 200);
+  assert.equal((await withinReadTime(late, async () => new Response())).status, 200);
 });

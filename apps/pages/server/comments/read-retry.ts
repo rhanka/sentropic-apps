@@ -34,23 +34,19 @@ const incomplete = () => Response.json({ code: 'incomplete' }, { status: 503 });
 
 /**
  * Answers a read at most `ms` after `arrived` (performance.now()), whatever `answer` does: session and rights included.
- * The signal given to `answer` aborts then, or when `client` does: no other read starts.
+ * The signal given to `answer` aborts then: no other read starts.
  */
-export async function withinReadTime(arrived: number, client: AbortSignal | undefined, answer: (signal: AbortSignal) => Promise<Response>,
-  ms = READ_MS): Promise<Response> {
+export async function withinReadTime(arrived: number, answer: (signal: AbortSignal) => Promise<Response>, ms = READ_MS): Promise<Response> {
   const stop = new AbortController();
-  const signal = client ? AbortSignal.any([client, stop.signal]) : stop.signal;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<Response>((resolve) => {
     timer = setTimeout(() => {
       stop.abort();
-      if (!client?.aborted) {
-        console.error(JSON.stringify({ event: 'comments_read_failed', attempts: null, errorClass: 'ReadTimeout', sqlState: null, condition: null }));
-      }
+      console.error(JSON.stringify({ event: 'comments_read_failed', attempts: null, errorClass: 'ReadTimeout', sqlState: null, condition: null }));
       resolve(incomplete());
     }, Math.max(0, arrived + ms - performance.now()));
   });
-  try { return await Promise.race([answer(signal), late]); } finally { clearTimeout(timer); }
+  try { return await Promise.race([answer(stop.signal), late]); } finally { clearTimeout(timer); }
 }
 
 /**

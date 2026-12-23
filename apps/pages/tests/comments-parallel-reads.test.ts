@@ -125,7 +125,7 @@ test('several people opening a page at once all read its comments',
       t.diagnostic(`${match}: ${answer.status} after ${Math.round(performance.now() - start)} ms, ${JSON.stringify(log.mock.calls.map(({ arguments: [line] }) => line))}`);
       assert.equal(answer.status, 200, String(match));
     }
-    // The answer comes in time even when everything before the store is slow, the session of the reader included.
+    // The answer comes in time even when every query is slow, those before the comments included.
     log.mock.resetCalls();
     stall = { match: /./, left: Infinity, ms: 1500 };
     const start = performance.now();

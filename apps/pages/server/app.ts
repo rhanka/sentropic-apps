@@ -8,6 +8,7 @@ import { createPageAccess } from './adapters/sharing-s3.ts';
 import { createZipReader } from './adapters/zip.ts';
 import { createV0CommentsAuthority } from './comments-authority-v0.ts';
 import { openPagesComments, pagesCommentsConfigured } from './comments/comments.ts';
+import { withinReadTime } from './comments/read-retry.ts';
 import type { PageMetadata, SiteActor } from './ports.ts';
 import { createReaderGrant } from './reader-grant.ts';
 import { consentKey, createRawRouter, createSiteRouter, drainBody, errorFor, permissionsPolicy, publishBodyLimit, rawCsp, RequestError } from './router.ts';
@@ -179,6 +180,7 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
   const requireImport = async () => artifacts?.ready().catch(() => { throw new RequestError(503, 'storage_unavailable'); });
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
+    const arrived = performance.now();
     const host = req.headersDistinct.host?.length === 1 ? req.headers.host : undefined;
     const rawId = host && shell.artifactId(host);
     const isSite = host === siteHost;
@@ -204,8 +206,13 @@ export function createPagesServer({ env = process.env, s3Fetch = fetch, log = co
         result = await rawRoute({ req, target, path, origin: shell.rawOrigin(rawId) }, rawId);
       } else {
         const logout = path === '/auth/logout' && req.method === 'POST';
-        if (path !== '/healthz' && path !== '/readyz' && !logout) await requireImport();
-        result = await siteRoute({ req, target, path, origin: site });
+        const answer = async (signal?: AbortSignal) => {
+          if (path !== '/healthz' && path !== '/readyz' && !logout) await requireImport();
+          return siteRoute({ req, target, path, origin: site, signal, arrived });
+        };
+        // The comments of a page are read in a bounded time, all its steps included. A download has its own (read-budget.ts).
+        const commentsRead = req.method === 'GET' && path.startsWith('/api/comments/') && !path.endsWith('/export');
+        result = await (commentsRead ? withinReadTime(arrived, answer) : answer());
       }
     } catch (error) {
       failure = error;
