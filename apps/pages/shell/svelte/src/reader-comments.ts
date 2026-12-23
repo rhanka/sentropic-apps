@@ -138,7 +138,11 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
     return { closed, head };
   }
 
+  // Two listings can run at once, and the older one end last: what writes pin comes from the last one asked for.
+  let lastList = 0;
+
   async function list(): Promise<ReviewComment[]> {
+    const turn = ++lastList;
     const commentMeta = new Map<string, CommentMeta>();
     // The production listing reader: LST1 by-resource, then LST2 by-thread,
     // paged by the assembler itself. Comment head metadata (author, first
@@ -167,15 +171,17 @@ export function openReaderComments(pageId: string, releaseId: string, context: C
       return page;
     };
     const assembled = await fetchThreads(read, { scope: context.scope, pageId, releaseId: context.releaseId });
-    threads = new Map(assembled.map((thread) => [thread.threadId, thread]));
-    comments = commentMeta;
+    if (turn === lastList) {
+      threads = new Map(assembled.map((thread) => [thread.threadId, thread]));
+      comments = commentMeta;
+    }
     // Reconstruct lifecycle state from the server, in the same bounded batches
     // of 8 concurrent reads the assembler uses (PR #53 B1).
     for (let i = 0; i < assembled.length; i += 8) {
       const states = await Promise.all(assembled.slice(i, i + 8).map(async (thread) => ({
         threadId: thread.threadId, state: await readLifecycle(thread.threadId),
       })));
-      for (const { threadId, state } of states) {
+      for (const { threadId, state } of turn === lastList ? states : []) {
         closedThreads.set(threadId, state.closed);
         if (state.head !== null) lifecycleHeads.set(threadId, state.head);
         else lifecycleHeads.delete(threadId);
