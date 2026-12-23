@@ -340,7 +340,7 @@ async function openCommentsProbe(t: TestContext, options: {
   failedListings?: number;
   failedContexts?: number;
   // What one listing (1, 2...) answers in place of openThreads, and after how long.
-  listing?: (n: number) => { threads: number; delayMs: number };
+  listing?: (n: number) => { threads: number; delayMs: number; fails?: boolean };
   // Answer the context with a different release, so no listing is issued.
   releaseMismatch?: boolean;
 }) {
@@ -387,7 +387,8 @@ async function openCommentsProbe(t: TestContext, options: {
       if ((listings += 1) <= (options.failedListings ?? 0) || options.byResourceFails) {
         return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       }
-      const { threads: shown, delayMs } = options.listing?.(listings) ?? { threads: threadCount, delayMs: options.delayThreadsByResourceMs ?? 0 };
+      const { threads: shown, delayMs, fails } = options.listing?.(listings) ?? { threads: threadCount, delayMs: options.delayThreadsByResourceMs ?? 0, fails: false };
+      if (fails) return route.fulfill({ status: 503, json: { code: 'unavailable' } });
       if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
       return route.fulfill({ json: { records: threads.slice(0, shown).flatMap((thread, index) => [
         { kind: 'annotation-revision', annotationId: thread.annotationId, secondary: [],
@@ -490,23 +491,33 @@ test('two clicks on the button start one reading, and the button waits for its e
   assert.equal(listings(), 1);
 });
 
-test('an older reading that ends last does not replace the newer one, and a text being written stays', { timeout: 90_000 }, async (t) => {
+test('an older reading that ends last does not replace the newer one', { timeout: 90_000 }, async (t) => {
   const { page, listings } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', openThreads: 3,
     listing: (n) => n === 1 ? { threads: 1, delayMs: 10_000 } : { threads: 3, delayMs: 0 } });
-  const heading = page.frameLocator('iframe.published-page').getByRole('heading', { name: 'Published page' });
-  await heading.waitFor({ timeout: 30_000 });
-  await page.getByRole('button', { name: 'Ajouter un commentaire' }).click();
-  await heading.click();
-  const text = page.getByRole('dialog', { name: 'Ajouter un commentaire' }).getByRole('textbox');
-  await text.fill('Being written');
-  await page.getByRole('button', { name: 'Réessayer' }).click({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Réessayer' }).click({ timeout: 30_000 });
   const badge = page.locator('.comments-button .st-badge');
   await badge.waitFor({ timeout: 5000 });
   assert.equal((await badge.textContent())?.trim(), '3');
-  assert.equal(await text.inputValue(), 'Being written');
   await page.waitForTimeout(9000);
   assert.equal(listings(), 2);
   assert.equal((await badge.textContent())?.trim(), '3', 'the first reading ended after the second');
+});
+
+test('a text being written stays when the comments are asked for again', { timeout: 90_000 }, async (t) => {
+  // The first listing answers; after a thread is closed, the next one and its automatic retry fail.
+  const { page, listings } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open',
+    listing: (n) => ({ threads: 1, delayMs: 0, fails: n === 2 || n === 3 }) });
+  await page.locator('button.st-review-pin').first().waitFor({ timeout: 30_000 });
+  await page.getByRole('button', { name: /^Commentaires/ }).first().click();
+  await page.getByRole('button', { name: 'Fermer le fil', exact: true }).first().click();
+  await page.getByText(loadFailure).waitFor({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Ajouter un commentaire' }).click();
+  await page.frameLocator('iframe.published-page').getByText('Intro paragraph').click();
+  const text = page.getByRole('dialog', { name: 'Ajouter un commentaire' }).getByRole('textbox');
+  await text.fill('Being written');
+  await page.getByRole('button', { name: 'Réessayer' }).click();
+  await page.getByText(loadFailure).waitFor({ state: 'hidden' });
+  assert.equal(listings(), 4);
   assert.equal(await text.inputValue(), 'Being written');
 });
 
