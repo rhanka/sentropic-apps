@@ -6,14 +6,17 @@ import type { SiteActor } from '../ports.ts';
 import { pageDisplayTitle, type PagesReaderOptions, type createPagesReader } from './reader.ts';
 import { principalOf } from './sharing.ts';
 
+/** MCP path of the page owner: no browser session, no reader consent. It reads, and writes only when asked to. */
+type Trust = false | 'read' | 'write';
+
 export function createArtifactCommentsAuthority({ pool, storageScopeId, directory }: PagesReaderOptions,
   reader: ReturnType<typeof createPagesReader>) {
   const current = new AsyncLocalStorage<{ principal: string; actor: SiteActor; pageId: string;
-    releaseId: string; resource: ReturnType<typeof pageResource>; active: boolean; trusted: boolean }>();
+    releaseId: string; resource: ReturnType<typeof pageResource>; active: boolean; trusted: Trust }>();
 
   // trusted: MCP publisher read path (no browser session, no reader consent). Only the
   // artifact owner passes; select() still applies directory approval, ACL and release state.
-  async function access(actor: SiteActor, pageId: string, releaseId?: string, trusted = false) {
+  async function access(actor: SiteActor, pageId: string, releaseId?: string, trusted: Trust = false) {
     // Browser path: a verified email and a live session. The trusted (MCP) path cannot require
     // emailVerified: IdP access tokens carry no email_verified claim (only the id_token does), so
     // mcp-auth maps it to false. There the signed token sub is the proof: the principal must own
@@ -24,9 +27,10 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
     if (selection?.artifactId !== pageId || (releaseId && selection.releaseId !== releaseId)) return;
     // Trusted reads are owner-only: no session, no consent, but the owner check lives here, not in the caller.
     if (trusted && selection.acl.ownerId !== principal) return;
-    const consented = trusted || (await reader.evaluateGate(pageId, principal)).allowed;
-    // Trusted reads never write: no comment, revise or archive capability without a browser session.
-    let canComment = !trusted && selection.acl.ownerId === principal;
+    const consented = !!trusted || (await reader.evaluateGate(pageId, principal)).allowed;
+    // Trusted reads never write: no comment, revise or archive capability without a browser session,
+    // unless the caller opened the page to write (the MCP write tools, behind the write scope).
+    let canComment = trusted !== 'read' && selection.acl.ownerId === principal;
     if (!trusted && !canComment && consented) {
       const role = await pool.query(
         "SELECT 1 FROM pages_app.access_roles WHERE artifact_id=$1 AND principal_id=$2 AND role='commenter'",
@@ -102,11 +106,11 @@ export function createArtifactCommentsAuthority({ pool, storageScopeId, director
         versions: new Map(releases.map(({ id, created_at }) => [id, created_at.toISOString()])) };
     },
     open: (actor: SiteActor, pageId: string, requestedRelease?: string) => open(actor, pageId, requestedRelease, false),
-    // Read-only page context for the artifact owner (MCP publisher read path).
-    openTrusted: (actor: SiteActor, pageId: string) => open(actor, pageId, undefined, true),
+    // Page context for the artifact owner through MCP: read-only unless the tool writes.
+    openTrusted: (actor: SiteActor, pageId: string, write = false) => open(actor, pageId, undefined, write ? 'write' : 'read'),
   };
 
-  async function open(actor: SiteActor, pageId: string, requestedRelease: string | undefined, trusted: boolean) {
+  async function open(actor: SiteActor, pageId: string, requestedRelease: string | undefined, trusted: Trust) {
     const verdict = await access(actor, pageId, requestedRelease, trusted);
     if (!verdict) return null;
     const { selection, consented, canComment, canModerate } = verdict;

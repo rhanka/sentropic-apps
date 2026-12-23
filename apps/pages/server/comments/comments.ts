@@ -47,6 +47,7 @@ interface OpenedComments {
 
 type MountRequest = { req: IncomingMessage; origin: string; target: string; path: string };
 type Creation = 'annotation' | 'thread' | 'comment';
+type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive' | 'tombstone';
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const readPath = new RegExp(`^/(?:annotations/|threads/)?${uuid}(/revisions)?$`);
 const mountPath = new RegExp(`^/api/comments/(${uuid})(/.*)?$`);
@@ -79,8 +80,8 @@ type CommentsAuthority<Actor> = {
   labels(pageId: string, principals: ReadonlySet<string>): Promise<Record<string, string>>;
   /** Title, current version and publication dates of the page, for the comments file. */
   describe?(pageId: string, releaseIds: ReadonlySet<string>): Promise<{ title: string; currentVersion: string; versions: Map<string, string> } | null>;
-  /** Page context for an actor whose write permission the caller verified; no session or consent. */
-  openTrusted?(actor: Actor, pageId: string): Promise<CommentsPage | null>;
+  /** Page context for an actor whose write permission the caller verified; no session or consent. Reads only, unless `write`. */
+  openTrusted?(actor: Actor, pageId: string, write?: boolean): Promise<CommentsPage | null>;
 };
 
 /** One visible comment as the publisher read path reports it. */
@@ -115,12 +116,23 @@ export function boundArtifactComments(rows: ArtifactCommentRow[], max = ARTIFACT
   return { rows: rows.slice(from), truncated: from > 0 };
 }
 
+/** What an agent signed in as the page owner may do to a thread. */
+export type ArtifactThreadCommand = { threadId: string } &
+  ({ reply: string; idempotencyKey: string } | { state: 'open' | 'closed' });
+export type ArtifactThreadResult = { ok: true; commentId?: string; state: 'open' | 'closed'; changed: boolean } |
+  { ok: false; code: 'not_found' | 'thread_closed' | 'conflict' };
+
+// The stored comment says an agent wrote it: the account is the owner's, the words are not.
+export const AGENT_ATTRIBUTION = { variant: 'ai', assertionClass: 'self-declared', evidence: 'mcp-access-token' } as const;
+
 export interface PagesComments<Actor> {
   readonly enabled: boolean;
   readonly opened: Promise<OpenedComments> | null;
   readonly route: (request: MountRequest, actor: Actor | null) => Promise<Response>;
   /** Visible comments of an artifact, oldest first, through the browser listing path. null = no access. */
   readonly listArtifactComments: (actor: Actor, pageId: string) => Promise<ArtifactCommentsRead | null>;
+  /** Answer, close or reopen a thread as the owner of the page. null = no access. */
+  readonly writeArtifactThread: (actor: Actor, pageId: string, command: ArtifactThreadCommand) => Promise<ArtifactThreadResult | null>;
   readonly close: () => Promise<void>;
 }
 
@@ -162,7 +174,8 @@ export function openPagesComments<Actor>(
 ): PagesComments<Actor> {
   if (!pagesCommentsConfigured(env)) {
     return { enabled: false, opened: null, route: async () => commentsMissing(), close: async () => {},
-      listArtifactComments: async () => { throw new Error('comments_unavailable'); } };
+      listArtifactComments: async () => { throw new Error('comments_unavailable'); },
+      writeArtifactThread: async () => { throw new Error('comments_unavailable'); } };
   }
   const { capabilities, resolver, decisions, authorship } = ports;
   const secret = cursorSecret(env.COMMENTS_CURSOR_KEY);
@@ -198,7 +211,7 @@ export function openPagesComments<Actor>(
     });
   }
   void open().catch(() => undefined);
-  return { enabled: true, get opened() { return open(); }, close, listArtifactComments, route: async (request, actor) => {
+  return { enabled: true, get opened() { return open(); }, close, listArtifactComments, writeArtifactThread, route: async (request, actor) => {
     if (actor === null) return Response.json({ code: 'unauthorized' }, { status: 401 });
     const [, pageId, tail = '/'] = mountPath.exec(request.path) ?? [];
     if (!pageId) return commentsMissing();
@@ -219,6 +232,62 @@ export function openPagesComments<Actor>(
     return page.withContext(async () => {
       const read = await readComments(page, authority);
       return { ...read, names: await authorNames(page.pageId, authority, read.rows) };
+    });
+  }
+
+  async function writeArtifactThread(actor: Actor, pageId: string, command: ArtifactThreadCommand): Promise<ArtifactThreadResult | null> {
+    if (readOnly) throw new Error('pages_read_only');
+    const page = await authority?.openTrusted?.(actor, pageId, true);
+    if (!page) return null;
+    return page.withContext(async () => {
+      const { scope, principal } = page;
+      const { withGrant, head, pinReader } = storeOf(page);
+      const { threadId } = command;
+      const post = async (capability: 'comment' | LifecycleCapability, tail: string, body: object) => {
+        const response = await withGrant(capability, (runtime, grant) => runtime.fetch(grant, new Request('http://comments.internal' + tail, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })));
+        // 403 on an answer whose thread was just read: its identifier belongs to an answer deleted since.
+        if (response?.ok || response?.status === 409 || (response?.status === 403 && capability === 'comment')) return response.ok;
+        throw Object.assign(new Error('comments write failed'), { status: response?.status ?? 403 });
+      };
+      try {
+        // The store refuses a thread of another page ('denied').
+        const thread = await pinReader.readThreadHead(threadId);
+        if (!thread?.annotationId) return { ok: false, code: 'not_found' };
+        const annotation = await pinReader.readAnnotationHead(thread.annotationId);
+        if (!annotation || !isDeepStrictEqual(annotation.primary.resource, page.resource)) return { ok: false, code: 'not_found' };
+        const event = await head({ kind: 'lifecycle-events', objectKind: 'thread', objectId: threadId });
+        const last = event && 'action' in event ? event : null;
+        const state = last?.action === 'archive' ? 'closed' : 'open';
+        if ('state' in command) {
+          if (command.state === state) return { ok: true, state, changed: false };
+          const action = command.state === 'closed' ? 'archive' : 'restore';
+          const done = await post(action === 'archive' ? 'shared-archive' : 'shared-restore', `/threads/${threadId}/lifecycle`, {
+            scope, objectKind: 'thread', objectId: threadId, action, archiveKind: action === 'archive' ? 'shared' : null, reason: null, decisionRef: '',
+            idempotencyKey: `${action}:${threadId}:${last?.hash ?? 'creation'}`,
+            expected: last ? { kind: 'revision', revisionHash: last.hash } : { kind: 'creation', aggregateVersion: 0 } });
+          return done ? { ok: true, state: command.state, changed: true } : { ok: false, code: 'conflict' };
+        }
+        // The same key is the same comment: a retry after a lost answer writes nothing more.
+        const key = createHash('sha256').update(JSON.stringify(['mcp-reply-v1', principal, pageId, threadId, command.idempotencyKey])).digest('hex');
+        const commentId = [key.slice(0, 8), key.slice(8, 12), '8' + key.slice(13, 16), 'a' + key.slice(17, 20), key.slice(20, 32)].join('-');
+        const stored = await head({ kind: 'comment-revisions', commentId }).catch((error: { code?: string }) => {
+          if (error.code === 'denied' || error.code === 'not-found') return null;
+          throw error;
+        });
+        if (stored && 'body' in stored) return stored.body.text === command.reply
+          ? { ok: true, commentId, state, changed: false } : { ok: false, code: 'conflict' };
+        if (state === 'closed') return { ok: false, code: 'thread_closed' };
+        const done = await post('comment', '/', { scope, decisionRef: '', expected: { kind: 'creation', aggregateVersion: 0 }, idempotencyKey: `mcp-reply:${key}`,
+          content: { threadId, commentId, parentCommentId: null, structureRevision: { id: threadId, hash: thread.hash },
+            annotationPin: { annotationId: thread.annotationId, revisionHash: annotation.hash },
+            body: { text: command.reply, codec: BODY_CODEC }, provenance: { attribution: AGENT_ATTRIBUTION } } });
+        return done ? { ok: true, commentId, state, changed: true } : { ok: false, code: 'conflict' };
+      } catch (error) {
+        const { code, status } = error as { code?: string; status?: number };
+        if (code === 'denied' || code === 'not-found' || status === 403 || status === 404) return { ok: false, code: 'not_found' };
+        throw error;
+      }
     });
   }
 
@@ -311,6 +380,49 @@ export function openPagesComments<Actor>(
     }
   }
 
+  /** Reads and writes of the comments store under the rights of the person of this page context. */
+  function storeOf({ scope, resource, principal }: CommentsPage) {
+    const withGrant = async <T>(capability: 'read' | 'comment' | 'revise' | LifecycleCapability, run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
+      if (!await capabilities.check(principal, capability, [resource])) return null;
+      const day = new Date(domainClock.now()).toISOString().slice(0, 10);
+      const operations = capability === 'read' ? ['read'] as const : ['read', 'write'] as const;
+      const token = 'pages:' + createHash('sha256').update(JSON.stringify(['grant-v1', scope.tenantId, scope.workspaceId, principal, operations, '1', '1', day])).digest('hex');
+      const grant: CommentsGrant = { token, moduleId: 'comments', scope, principalId: principal, operations,
+        issuer: 'pages', authorityRevision: '1', policyRevision: '1', moduleAuthority: null,
+        lifetime: { kind: 'lease', expiresAt: new Date(Date.parse(day) + (24 * 60 + 10) * 60_000).toISOString() } };
+      const runtime = await open();
+      await runtime.storageRoot.bindNew(grant);
+      return run(runtime, grant);
+    };
+    const pinReader = {
+      async readAnnotationHead(annotationId: string) {
+        const record = await head({ kind: 'annotation-revisions', annotationId });
+        return record && 'kind' in record && record.kind === 'annotation-revision' ? record : null;
+      },
+      async readThreadHead(threadId: string) {
+        const record = await head({ kind: 'thread-structure-revisions', threadId });
+        return record && 'kind' in record && record.kind === 'thread-structure-revision' ? record : null;
+      },
+    };
+    const head = (selection: CommentsReadRequest['selection']) => withGrant('read', ({ module }, grant) =>
+      module.withContext(grant, () => module.services.read({ scope, selection })));
+    // Who registered a comment of this page first, in which thread, and whether that thread is closed.
+    // services.targets refuses a comment of a sibling page and a deleted one alike ('denied').
+    const storedComment = (commentId: string) => withGrant('read', ({ module }, grant) => module.withContext(grant, async () => {
+      const selection = { kind: 'comment-revisions', commentId } as const;
+      const targets = await module.services.targets({ scope, selection, capability: 'read' });
+      if (!targets.length || !await capabilities.check(principal, 'read', targets)) return null;
+      const chain = await module.services.read({ scope, selection, page: { limit: 1, cursor: null } });
+      const first = chain && 'records' in chain ? chain.records[0] : null;
+      if (first?.kind !== 'comment-revision') return null;
+      const state = await module.services.read({ scope,
+        selection: { kind: 'lifecycle-events', objectKind: 'thread', objectId: first.threadId } });
+      return { author: first.provenance.registration.principal, threadId: first.threadId,
+        closed: !!state && 'action' in state && state.action === 'archive' };
+    }));
+    return { withGrant, head, pinReader, storedComment };
+  }
+
   async function routePage({ req, origin, target, path }: MountRequest, tail: string, page: CommentsPage, authority: CommentsAuthority<Actor>) {
     const query = target.slice(path.length);
     const { scope, resource, principal, canComment, releaseId } = page;
@@ -349,51 +461,13 @@ export function openPagesComments<Actor>(
     const queryValid = admitted === 'listing' ? listing === 'valid'
       : !query || ((admitted === 'paged' || admitted === 'lifecycle-read') && pagedQuery);
     if (!queryValid) return invalid();
-    type LifecycleCapability = 'shared-archive' | 'shared-restore' | 'personal-archive' | 'tombstone';
-    const withGrant = async <T>(capability: 'read' | 'comment' | 'revise' | LifecycleCapability, run: (runtime: OpenedComments, grant: CommentsGrant) => Promise<T>) => {
-      if (!await capabilities.check(principal, capability, [resource])) return null;
-      const day = new Date(domainClock.now()).toISOString().slice(0, 10);
-      const operations = capability === 'read' ? ['read'] as const : ['read', 'write'] as const;
-      const token = 'pages:' + createHash('sha256').update(JSON.stringify(['grant-v1', scope.tenantId, scope.workspaceId, principal, operations, '1', '1', day])).digest('hex');
-      const grant: CommentsGrant = { token, moduleId: 'comments', scope, principalId: principal, operations,
-        issuer: 'pages', authorityRevision: '1', policyRevision: '1', moduleAuthority: null,
-        lifetime: { kind: 'lease', expiresAt: new Date(Date.parse(day) + (24 * 60 + 10) * 60_000).toISOString() } };
-      const runtime = await open();
-      await runtime.storageRoot.bindNew(grant);
-      return run(runtime, grant);
-    };
+    const { withGrant, pinReader, storedComment } = storeOf(page);
     const validKey = (key: unknown) => typeof key === 'string' && key.length > 0 && key.length <= 256;
     const isRevision = (expected: unknown) => typeof expected === 'object' && expected !== null &&
       isDeepStrictEqual(Object.keys(expected).sort(), ['kind', 'revisionHash']) &&
       (expected as { kind: unknown }).kind === 'revision' &&
       typeof (expected as { revisionHash: unknown }).revisionHash === 'string' &&
       (expected as { revisionHash: string }).revisionHash.length > 0;
-    const pinReader = {
-      async readAnnotationHead(annotationId: string) {
-        const record = await head({ kind: 'annotation-revisions', annotationId });
-        return record && 'kind' in record && record.kind === 'annotation-revision' ? record : null;
-      },
-      async readThreadHead(threadId: string) {
-        const record = await head({ kind: 'thread-structure-revisions', threadId });
-        return record && 'kind' in record && record.kind === 'thread-structure-revision' ? record : null;
-      },
-    };
-    const head = (selection: CommentsReadRequest['selection']) => withGrant('read', ({ module }, grant) =>
-      module.withContext(grant, () => module.services.read({ scope, selection })));
-    // Who registered a comment of this page first, in which thread, and whether that thread is closed.
-    // services.targets refuses a comment of a sibling page and a deleted one alike ('denied').
-    const storedComment = (commentId: string) => withGrant('read', ({ module }, grant) => module.withContext(grant, async () => {
-      const selection = { kind: 'comment-revisions', commentId } as const;
-      const targets = await module.services.targets({ scope, selection, capability: 'read' });
-      if (!targets.length || !await capabilities.check(principal, 'read', targets)) return null;
-      const chain = await module.services.read({ scope, selection, page: { limit: 1, cursor: null } });
-      const first = chain && 'records' in chain ? chain.records[0] : null;
-      if (first?.kind !== 'comment-revision') return null;
-      const state = await module.services.read({ scope,
-        selection: { kind: 'lifecycle-events', objectKind: 'thread', objectId: first.threadId } });
-      return { author: first.provenance.registration.principal, threadId: first.threadId,
-        closed: !!state && 'action' in state && state.action === 'archive' };
-    }));
     try {
       // PR #53 B1 / R2-M1 / R3-M1: the lifecycle chain read runs inside the
       // same fault contract as every other tail — client faults answer
