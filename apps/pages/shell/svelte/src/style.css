@@ -193,6 +193,26 @@ p { margin: 0; }
   background: #fff;
 }
 .reader-review { display: grid; grid-template-rows: minmax(0, 1fr) auto; place-self: stretch; min-height: 0; }
+/* The design system leaves the place of the parts of its comments layer to the application. Below 48rem its panel is a
+   sheet over the page. From there on it is a column: right of the page, both as high as the reader. What the layer shows
+   for a new comment lies over the page, clear of the pins of the right edge, and never changes the size of the page. */
+@media (min-width: 48rem) {
+  .reader-review { grid-template: minmax(0, 1fr) / minmax(0, 1fr) auto; }
+  .reader .reader-review > .st-review-layer__frame { grid-area: 1 / 1; }
+  .reader .reader-review > .st-review-layer__panel { grid-area: 1 / 2; display: grid; min-height: 0; overflow-y: auto; }
+  .reader .reader-review > .st-review-layer__flow {
+    grid-area: 1 / 1;
+    place-self: end;
+    z-index: 1;
+    max-height: 100%;
+    margin: 0;
+    padding: var(--st-spacing-4) 3rem var(--st-spacing-4) var(--st-spacing-4);
+    overflow-y: auto;
+    /* Only its controls take the clicks: the page beneath stays usable. */
+    pointer-events: none;
+  }
+  .reader .reader-review > .st-review-layer__flow > * { pointer-events: auto; }
+}
 .reader-error, .header-feedback {
   position: absolute;
   inset-inline: var(--st-spacing-4);

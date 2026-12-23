@@ -12,7 +12,7 @@
   import { createReaderAgentPresence } from './reader-agent-presence.ts';
   import { publishedFrameUrl } from './reader-location.ts';
   import { destinationPath, readLinkRequest, readNavigationRequest, type NavigationRequest } from './reader-navigation.ts';
-  import { connectReviewFrame } from './review-frame.ts';
+  import { connectReviewFrame, createUnattachedSource } from './review-frame.ts';
 
   // A pending `pages.navigate.v1` request keeps the exact binding it was read
   // from, so an explicit confirm can prove the request still holds before the
@@ -154,6 +154,10 @@
   let refreshing = false;
   let agentMissing = $state(false);
   const agentPresence = createReaderAgentPresence((missing) => { agentMissing = missing; });
+  // Without the agent the threads can still be read; `canWrite` stays on the real source.
+  const layerSource = $derived(anchorSource ?? (agentMissing && gate ? createUnattachedSource(gate.releaseId) : null));
+  // The panel opens when it can tell: a listing arrived, and its threads have a source to go by.
+  const panelReady = $derived(commentsListed && (layerSource !== null || comments.length === 0));
   // Dismissed banner stays dismissed for this page view: only a new gate
   // (openRelease) clears it, never a re-arm within the same view.
   let agentBannerDismissed = $state(false);
@@ -906,10 +910,10 @@
             autofocus trapFocus
             onSubmit={context.submit} onCancel={context.cancel} />
         {/snippet}
-        <CommentLayer class="reader-review" mode={reviewMode} {frame} {anchorSource} {comments}
+        <CommentLayer class="reader-review" mode={reviewMode} {frame} anchorSource={layerSource} {comments}
           target={{ kind: 'artifact', id: gate.artifactId ?? artifactId ?? '' }} artifactVersion={gate.releaseId}
           {currentUser}
-          canComment={canWrite} panelOpen={panelOpen && commentsListed} composer={readerComposer}
+          canComment={canWrite} panelOpen={panelOpen && panelReady} composer={readerComposer}
           onPanelClose={() => { panelOpen = false; }}
           onSelect={(threadId) => { if (threadId) panelOpen = true; }}
           onCreate={canWrite ? createComment : undefined} onReply={canWrite ? replyComment : undefined}

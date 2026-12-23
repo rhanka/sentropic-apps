@@ -332,6 +332,8 @@ async function openCommentsProbe(t: TestContext, options: {
   // Extra delay before the by-resource listing answers, so a test can
   // observe the header while the first listing is still in flight.
   delayThreadsByResourceMs?: number;
+  // Head of the published page, such as a policy of its own.
+  pageHead?: string;
   // Fail the comments context call, so no client is ever opened.
   contextFails?: boolean;
   // Fail the by-resource listing, so the first list() rejects.
@@ -435,7 +437,7 @@ async function openCommentsProbe(t: TestContext, options: {
     if (origin === raw && pathname === '/_reader/agent.js') return route.fulfill({ contentType: 'text/javascript', body: agent });
     if (origin === raw && pathname === '/index.html') {
       return route.fulfill({ contentType: 'text/html', body:
-      `<head></head>${options.tall ? '<div style="height:3000px">Spacer</div>' : ''}<h1 data-anchor-id="heading">Published page</h1><p>Intro paragraph</p><script defer src="/_reader/agent.js"></script>`,
+      `<head>${options.pageHead ?? ''}</head>${options.tall ? '<div style="height:3000px">Spacer</div>' : ''}<h1 data-anchor-id="heading">Published page</h1><p>Intro paragraph</p><script defer src="/_reader/agent.js"></script>`,
       headers: { 'Content-Security-Policy': rawCsp(site) } });
     }
     const response = await shell.render(pathname, id);
@@ -475,6 +477,73 @@ test('a reading that takes long is announced within five seconds, and its commen
   assert.equal(await page.locator('.comments-button .st-badge').count(), 0);
   await page.locator('button.st-review-pin').first().waitFor({ timeout: 15_000 });
   assert.equal(await page.getByText(loadFailure).count(), 0);
+});
+
+for (const width of [1440, 1280]) {
+  test(`the comments panel stands right of the page, both over the whole height, at ${width} px`, { timeout: 90_000 }, async (t) => {
+    const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', openThreads: 3, tall: true, viewport: { width, height: 900 } });
+    const box = async (selector: string) => {
+      const found = await page.locator(selector).first().boundingBox();
+      assert.ok(found, selector);
+      return { left: found.x, top: found.y, right: found.x + found.width, bottom: found.y + found.height };
+    };
+    const near = (actual: number, expected: number, what: string) => assert.ok(Math.abs(actual - expected) <= 1, `${what}: ${actual}, not ${expected}`);
+    const add = page.getByRole('button', { name: 'Ajouter un commentaire' });
+    await add.waitFor({ timeout: 30_000 });
+    const reader = await box('.reader');
+    near(reader.bottom, 900, 'end of the reader');
+    // The page has all the room, the button lies over it.
+    assert.deepEqual(await box('iframe.published-page'), reader);
+
+    await page.getByRole('button', { name: /^Commentaires/ }).first().click();
+    await page.getByText('Great heading').first().waitFor();
+    const panel = await box('.st-review-panel');
+    const shown = await box('iframe.published-page');
+    near(panel.right, width, 'right of the panel');
+    near(panel.top, reader.top, 'top of the panel');
+    near(panel.bottom, 900, 'end of the panel');
+    near(shown.left, 0, 'left of the page');
+    near(shown.right, panel.left, 'right of the page');
+    near(shown.top, reader.top, 'top of the page');
+    near(shown.bottom, 900, 'end of the page');
+    assert.ok(shown.right > width - 27 * 16, 'the page keeps the rest of the width');
+    const button = (await add.boundingBox())!;
+    assert.ok(button.x >= shown.left && button.x + button.width <= shown.right - 32, 'the button lies over the page, clear of the pins');
+
+    // A pick and a draft leave the size of the page as it is.
+    await add.click();
+    await page.frameLocator('iframe.published-page').getByText('Intro paragraph').click();
+    await page.getByRole('dialog', { name: 'Ajouter un commentaire' }).getByRole('textbox').waitFor();
+    assert.deepEqual(await box('iframe.published-page'), shown);
+  });
+}
+
+test('on a phone the page keeps its place above the button, and the panel is a sheet over it', { timeout: 90_000 }, async (t) => {
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', viewport: { width: 390, height: 844 } });
+  const add = page.getByRole('button', { name: 'Ajouter un commentaire' });
+  await add.waitFor({ timeout: 30_000 });
+  const frame = page.locator('iframe.published-page');
+  const before = (await frame.boundingBox())!;
+  const button = (await add.boundingBox())!;
+  assert.deepEqual([before.x, before.width], [0, 390]);
+  assert.ok(button.y >= before.y + before.height, 'the button stays below the page');
+  assert.ok(before.height > 600, `${before.height}`);
+  await page.getByRole('button', { name: /^Commentaires/ }).first().click();
+  await page.getByText('Great heading').first().waitFor();
+  assert.deepEqual(await frame.boundingBox(), before);
+});
+
+test('a page whose own policy blocks the agent still lists its threads, to read only', { timeout: 90_000 }, async (t) => {
+  const { page } = await openCommentsProbe(t, { anchor: 'aid', lifecycle: 'open', openThreads: 2, viewport: { width: 1440, height: 900 },
+    pageHead: `<meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">` });
+  const button = page.getByRole('button', { name: 'Commentaires, 2 fils ouverts' });
+  await button.waitFor({ timeout: 30_000 });
+  await button.click();
+  await page.getByText('Les commentaires ne sont pas disponibles sur cette page.').waitFor({ timeout: 30_000 });
+  await page.getByText('Great heading').first().waitFor();
+  assert.equal(await page.getByText('Great heading').count(), 2);
+  assert.equal(await page.getByText('Aucun fil').count(), 0);
+  for (const name of ['Ajouter un commentaire', 'Répondre', 'Fermer le fil']) assert.equal(await page.getByRole('button', { name }).count(), 0, name);
 });
 
 test('two clicks on the button start one reading, and the button waits for its end', { timeout: 90_000 }, async (t) => {
