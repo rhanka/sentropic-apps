@@ -60,7 +60,7 @@ const components = {
     attribute('aria-label', 'Unread', 'Non lu'),
     ['{thread.comments.length === 1 ? "comment" : "comments"}',
       `{thread.comments.length === 1 ? ${t('comment', 'commentaire')} : ${t('comments', 'commentaires')}}`, 1],
-    ['{unreadTotal} unread\n', `{unreadTotal} {${t('unread', 'non lus')}}\n`, 2],
+    ['{unreadTotal} unread\n', `{unreadTotal} {unreadTotal > 1 ? ${t('unread', 'non lus')} : ${t('unread', 'non lu')}}\n`, 2],
     ['{orphaned.length} unattached\n', `{orphaned.length} {${t('unattached', 'sans endroit')}}\n`, 2],
     attribute('aria-label', 'Close comments panel', 'Fermer les commentaires'),
     ['    side="bottom"\n', `    side="bottom"\n    closeLabel={${t('Close', 'Fermer')}}\n`, 1],

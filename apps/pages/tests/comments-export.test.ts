@@ -179,7 +179,14 @@ test('a reader downloads the comments of a page, and only a reader',
     await page.goto(`${site}/p/${artifactId}`);
     const menu = page.getByRole('button', { name: 'Actions de la page' });
     for (const [label, extension] of [['Markdown', 'md'], ['JSON', 'json']]) {
+      await page.setViewportSize({ width: extension === 'md' ? 1440 : 412, height: 900 });
       await menu.click({ timeout: 30_000 });
+      // No label is cut, on a wide screen or a phone.
+      const cut = await page.getByRole('menuitem').evaluateAll((items) => items.filter((item) => {
+        const list = item.closest('.st-overflowMenu__list')!;
+        return list.scrollWidth > list.clientWidth || list.getBoundingClientRect().left < 0;
+      }).length);
+      assert.equal(cut, 0);
       const download = page.waitForEvent('download', { timeout: 15_000 });
       await page.getByRole('menuitem', { name: `Télécharger les commentaires (${label})` }).click();
       const saved = await download;
