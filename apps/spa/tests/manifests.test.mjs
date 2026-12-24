@@ -14,6 +14,8 @@ import { test } from 'node:test';
 const { parseAllDocuments } = createRequire(join(homedir(), 'repo-lint/package.json'))('yaml');
 const WEB_DIGEST =
   'ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70';
+const NODE_DIGEST =
+  'ghcr.io/rhanka/base/node@sha256:5b1f222ce36091f57c82023e7c0b45ecdd24f28c72d40879e4f61c2f169ef5f5';
 
 function rendered() {
   const dir = process.env.SPA_RENDERED_MANIFESTS;
@@ -44,20 +46,27 @@ test('rendered workload: one hardened pod on the pinned base/web digest', () => 
   assert.equal(pod.automountServiceAccountToken, false);
   assert.equal(pod.securityContext.runAsNonRoot, true);
   assert.equal(pod.securityContext.runAsUser, 65532);
-  assert.equal(pod.containers.length, 1);
-  const container = pod.containers[0];
-  assert.equal(container.image, WEB_DIGEST);
-  assert.equal(container.securityContext.readOnlyRootFilesystem, true);
-  assert.equal(container.securityContext.allowPrivilegeEscalation, false);
-  assert.deepEqual(container.securityContext.capabilities.drop, ['ALL']);
+  assert.deepEqual(pod.containers.map(({ name, image }) => [name, image]), [['spa', WEB_DIGEST], ['release-check', NODE_DIGEST]]);
+  const [container, check] = pod.containers;
+  for (const { securityContext } of pod.containers) {
+    assert.equal(securityContext.readOnlyRootFilesystem, true);
+    assert.equal(securityContext.allowPrivilegeEscalation, false);
+    assert.deepEqual(securityContext.capabilities.drop, ['ALL']);
+  }
   assert.deepEqual(container.resources.requests, { cpu: '10m', memory: '32Mi' });
+  // Two pods during a replacement: limits of 500m and 1Gi in the namespace quota.
+  assert.deepEqual(pod.containers.map(({ resources }) => resources.limits), [{ cpu: '100m', memory: '256Mi' }, { cpu: '100m', memory: '256Mi' }]);
   assert.equal(container.ports[0].containerPort, 8080);
 
-  // Probes stay local: /healthz on the default server, never an S3 path.
-  for (const probe of [container.livenessProbe, container.readinessProbe]) {
-    assert.equal(probe.httpGet.path, '/healthz');
-    assert.equal(probe.httpGet.port, 'http');
-  }
+  // Probes stay local. A pod without a verified release has no page, so it gets no visitor.
+  assert.equal(container.startupProbe, undefined);
+  assert.equal(container.livenessProbe.httpGet.path, '/healthz');
+  assert.deepEqual(container.readinessProbe.httpGet, { path: '/index.html', port: 'http', httpHeaders: [{ name: 'Host', value: 'games.sent-tech.ca' }] });
+
+  // Only release-check writes the site; nginx reads it.
+  assert.deepEqual(check.args, ['/check/check.mjs', '/check/trust.json', '/site']);
+  assert.equal(container.volumeMounts.find((m) => m.name === 'site').readOnly, true);
+  assert.deepEqual(check.volumeMounts, [{ name: 'release-check', mountPath: '/check', readOnly: true }, { name: 'site', mountPath: '/site' }]);
 
   const mounts = Object.fromEntries(container.volumeMounts.map((m) => [m.name, m]));
   assert.equal(mounts['nginx-conf'].mountPath, '/etc/nginx/conf.d');
@@ -66,6 +75,8 @@ test('rendered workload: one hardened pod on the pinned base/web digest', () => 
   const volumes = Object.fromEntries(pod.volumes.map((v) => [v.name, v]));
   assert.equal(volumes.tmp.emptyDir.sizeLimit, '256Mi');
   assert.match(volumes['nginx-conf'].configMap.name, /^spa-nginx-/);
+  assert.match(volumes['release-check'].configMap.name, /^spa-release-check-/);
+  assert.deepEqual(volumes.site, { name: 'site', emptyDir: { sizeLimit: '512Mi' } });
 
   const service = find(docs, 'Service', 'spa');
   assert.equal(service.spec.ports[0].port, 80);
@@ -77,6 +88,16 @@ test('ConfigMap carries the three nginx files', () => {
   const configMap = docs.find((doc) => doc.kind === 'ConfigMap' && /^spa-nginx-/.test(doc.metadata.name));
   assert.ok(configMap, 'generated ConfigMap present');
   assert.deepEqual(Object.keys(configMap.data).sort(), ['00-main.conf', 'proxy.inc', 'spa.conf']);
+  assert.equal(configMap.data['proxy.inc'], readFileSync('apps/spa/release-check/static.inc', 'utf8'), 'nginx serves the verified release');
+});
+
+test('ConfigMap carries the release check, with the workflow that the publication accepts', () => {
+  const { data } = rendered().find((doc) => doc.kind === 'ConfigMap' && /^spa-release-check-/.test(doc.metadata.name));
+  assert.deepEqual(Object.keys(data).sort(), ['check.mjs', 'trust.json']);
+  const trust = JSON.parse(data['trust.json']);
+  const [site] = JSON.parse(readFileSync('apps/spa/sites.json', 'utf8')).sites;
+  assert.deepEqual([trust.workflows, trust.claims[8], trust.archive], [[site.workflowIdentity], site.oidcIssuer, site.archivePattern]);
+  assert.equal(trust.asked, null, 'an asked return is not left behind');
 });
 
 test('Ingress asks cert-manager for games.sent-tech.ca', () => {
