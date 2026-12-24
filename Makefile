@@ -399,7 +399,7 @@ test-spa: check-env
 	sed -e 's|proxy\.inc|static.inc|' -e 's|listen 8080|listen 8081|' apps/spa/nginx/spa.conf > .tmp/spa-test/nginx/disk.conf; \
 	cp apps/spa/release-check/static.inc .tmp/spa-test/nginx/; site=.tmp/spa-test/site; mkdir -p "$$site/now/files/assets" "$$site/before/files/assets"; \
 	ln -sfn now "$$site/current"; ln -sfn ../before "$$site/now/former"; echo '// before' > "$$site/before/files/assets/before-abc.js"; \
-	echo '{}' > "$$site/now/about.json"; site="$$site/now/files"; echo '{}' > "$$site/.release.json"; \
+	echo '{}' > "$$site/now/about.json"; echo '{}' > "$$site/now/said.json"; echo '{}' > "$$site/before/about.json"; site="$$site/now/files"; echo '{}' > "$$site/.release.json"; \
 	echo '<h1>games v1</h1>' > "$$site/index.html"; echo '/* sw */' > "$$site/sw.js"; echo '{"name":"games"}' > "$$site/manifest.webmanifest"; \
 	for i in $$(seq 64); do echo 'console.log("sentropic-apps-spa");'; done > "$$site/assets/app-abc123.js"; \
 	$(RUN_KUSTOMIZE) apps/spa/deploy/k8s/overlays/prod > .tmp/spa-test/render/prod.yaml; \
