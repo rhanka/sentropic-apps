@@ -6,6 +6,7 @@
 // Usage: node check.mjs <settings.json> <folder>. Only Node, only the bucket, no secret.
 import { X509Certificate, createHash, createPublicKey, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
 import { dirname, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -182,9 +183,13 @@ function describe(folder, trust, problem) {
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , settings, folder] = process.argv, trust = JSON.parse(readFileSync(settings));
   process.on('SIGTERM', () => process.exit(0)); // the first program of a container gets no default
+  // A name with several addresses: Node gives each one 250 ms to connect, too short on a slow network.
+  setDefaultAutoSelectFamilyAttemptTimeout(5000);
   for (let last; ;) {
     let problem;
-    try { if (!last) tidy(folder); await look(folder, trust); } catch (error) { problem = error.cause?.message ?? error.message; }
+    try { if (!last) tidy(folder); await look(folder, trust); }
+    // Under `fetch failed` is the cause. When every address of a name fails, it has a code and no message.
+    catch ({ message, cause }) { problem = cause?.message || [message, cause?.code].filter(Boolean).join(': '); }
     const line = describe(folder, trust, problem), lasts = line === last;
     if (!lasts) console.log(line);
     if (!lasts && existsSync(join(folder, 'current'))) try {

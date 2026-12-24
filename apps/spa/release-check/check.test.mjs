@@ -137,13 +137,14 @@ for (const [name, words, spoil] of [
 ]) test(`should keep the last good release, whole, against ${name}`, async () => { spoil(); await assert.rejects(look(folder, trust), words); servesOnly(one); });
 
 /** Runs the program itself until its first line and the end of `longer`, or until its own end. `effect` comes before its nth change of the disk. */
-function run(nth, effect, longer = () => {}) {
+function run(nth, effect, longer = () => {}, ...preloads) {
   const place = mkdtempSync(join(root, 'run-')), program = join(place, 'check.mjs'), settings = join(place, 'trust.json');
   symlinkSync(beside('check.mjs'), program); writeFileSync(settings, JSON.stringify(trust)); // a link, as in a ConfigMap
   const spoil = `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module'; let left = ${nth};
     for (const name of ['mkdirSync', 'writeFileSync', 'utimesSync', 'linkSync', 'symlinkSync', 'renameSync', 'rmSync']) { const real = fs[name];
       fs[name] = (...args) => { if (left-- <= 0) { ${effect} } return real(...args); }; } syncBuiltinESMExports();`;
-  const child = spawn(process.execPath, [...(effect ? ['--import', `data:text/javascript,${encodeURIComponent(spoil)}`] : []), program, settings, folder], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const imports = [...(effect ? [spoil] : []), ...preloads].flatMap((code) => ['--import', `data:text/javascript,${encodeURIComponent(code)}`]);
+  const child = spawn(process.execPath, [...imports, program, settings, folder], { stdio: ['ignore', 'pipe', 'inherit'] });
   return new Promise((done) => { let line; child.stdout.once('data', async (data) => { line = JSON.parse(data); await longer(); child.kill(); }); child.once('exit', (code, signal) => done({ line, code, signal })); });
 }
 
@@ -190,6 +191,16 @@ test('should look again at once after a change, and less often at what it has re
   next(); newPod(); trust.everySeconds = 60; await run(0, '', async () => { for (let tries = 0; tries < 200 && !isDeepStrictEqual(site(), two); tries += 1) await pause(50); }); servesOnly(two);
   await start(); change('list', () => 'other')(); hits = 0; const { line } = await run(0, '', () => pause(900));
   assert.match(line.problem, /list is not the signed one/); assert.ok(hits > 3 && hits < 25, `${hits} requests`);
+});
+
+test('should give each address of the bucket 5 s to answer, and name the cause when none does', async () => {
+  const seen = join(root, 'attempt'); trust.bucket = `http://bucket.test:${bucket.address().port}`;
+  // The name of the bucket has two addresses here, and nothing listens on either.
+  const names = `import dns from 'node:dns'; import fs from 'node:fs'; import net from 'node:net';
+    dns.lookup = (host, options, done) => { fs.writeFileSync(${JSON.stringify(seen)}, String(net.getDefaultAutoSelectFamilyAttemptTimeout()));
+      done(null, ['127.0.0.2', '127.0.0.3'].map((address) => ({ address, family: 4 }))); };`;
+  const { line } = await run(0, '', undefined, names);
+  assert.deepEqual([line.problem, readFileSync(seen, 'utf8')], ['fetch failed: ECONNREFUSED', '5000']);
 });
 
 test('should go back to an older release only when the settings ask for it by name', async () => {
