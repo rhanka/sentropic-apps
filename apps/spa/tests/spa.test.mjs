@@ -117,6 +117,40 @@ test('an unknown Host never gets another app', async () => {
   assert.doesNotMatch(res.body.toString(), /games v/);
 });
 
+test('startup probe: 200 when S3 answers, 5xx when it does not', async () => {
+  const probe = (path) => spa({
+    path,
+    host: 'healthz.spa.internal',
+    headers: { cookie: 'session=visitor-secret', authorization: 'Bearer visitor-token' },
+  });
+  const up = await probe('/healthz-upstream');
+  assert.equal(up.status, 200);
+  assert.equal(up.body.toString(), 'ok\n');
+  const last = JSON.parse((await fake({ path: '/__test__/last' })).body.toString());
+  assert.equal(last.method, 'HEAD');
+  assert.equal(last.path, '/');
+  assert.equal(last.headers.host, 'sentropic-apps-spa.s3.bhs.io.cloud.ovh.net');
+  assert.equal(last.headers.cookie, undefined);
+  assert.equal(last.headers.authorization, undefined);
+
+  try {
+    for (const [mode, status] of [['down', 502], ['503', 503]]) {
+      await fake({ method: 'POST', path: `/__test__/down?mode=${mode}` });
+      assert.equal((await probe('/healthz-upstream')).status, status, mode);
+      assert.equal((await probe('/healthz')).status, 200, `readiness stays local: ${mode}`);
+    }
+  } finally {
+    await fake({ method: 'POST', path: '/__test__/down?mode=up' });
+  }
+  assert.equal((await probe('/healthz-upstream')).status, 200, 'S3 back');
+});
+
+test('the startup probe is not a page of the public host', async () => {
+  const res = await spa({ path: '/healthz-upstream' });
+  assert.equal(res.status, 200);
+  assert.match(res.body.toString(), /games v/, 'ordinary client-side route');
+});
+
 test('nothing about the visitor reaches S3', async () => {
   const res = await spa({
     path: '/assets/visitor-check.js?session=should-not-pass',

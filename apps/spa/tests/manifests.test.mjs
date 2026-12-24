@@ -53,11 +53,19 @@ test('rendered workload: one hardened pod on the pinned base/web digest', () => 
   assert.deepEqual(container.resources.requests, { cpu: '10m', memory: '32Mi' });
   assert.equal(container.ports[0].containerPort, 8080);
 
-  // Probes stay local: /healthz on the default server, never an S3 path.
+  // S3 is checked at first boot only; liveness and readiness stay local, so
+  // a short S3 stop never removes a pod whose cache still answers.
+  const internalHost = [{ name: 'Host', value: 'healthz.spa.internal' }];
+  assert.deepEqual(container.startupProbe, {
+    httpGet: { path: '/healthz-upstream', port: 'http', httpHeaders: internalHost },
+    periodSeconds: 2,
+    failureThreshold: 30,
+  });
   for (const probe of [container.livenessProbe, container.readinessProbe]) {
-    assert.equal(probe.httpGet.path, '/healthz');
-    assert.equal(probe.httpGet.port, 'http');
+    assert.deepEqual(probe.httpGet, { path: '/healthz', port: 'http', httpHeaders: internalHost });
   }
+  // The base/web image has neither sleep nor a shell: an exec hook would fail.
+  assert.equal(container.lifecycle, undefined);
 
   const mounts = Object.fromEntries(container.volumeMounts.map((m) => [m.name, m]));
   assert.equal(mounts['nginx-conf'].mountPath, '/etc/nginx/conf.d');
@@ -182,4 +190,33 @@ test('nginx rules carry the production contract', () => {
   // Unknown host answers 404 from the default server.
   assert.match(spa, /listen 8080 default_server;/);
   assert.match(spa, /location = \/healthz \{/);
+});
+
+test('/healthz-upstream takes the same S3 path as visitors, on the default server only', () => {
+  const spa = readFileSync('apps/spa/nginx/spa.conf', 'utf8');
+  const proxy = readFileSync('apps/spa/nginx/proxy.inc', 'utf8');
+  const blocks = spa.match(/^ {4}location = \/healthz-upstream \{$[\s\S]*?^ {4}\}$/gm) ?? [];
+  assert.equal(blocks.length, 1, 'one probe location');
+  assert.ok(
+    spa.indexOf(blocks[0]) < spa.indexOf('server_name games.sent-tech.ca;'),
+    'the probe location belongs to the default server',
+  );
+  const directives = (text) => text.split('\n').map((line) => line.trim());
+  const probe = directives(blocks[0]);
+
+  // The container test drops the TLS lines and rewrites the resolver, so
+  // the production form is compared with proxy.inc here.
+  const shared = directives(proxy).filter((line) =>
+    /^(resolver|resolver_timeout|proxy_http_version|proxy_\w+_timeout|proxy_ssl_\w+|proxy_set_header Host) /.test(line)
+    && !line.startsWith('proxy_cache'));
+  assert.equal(shared.length, 12);
+  for (const line of shared) assert.ok(probe.includes(line), `probe location has: ${line}`);
+
+  assert.ok(probe.includes('proxy_method HEAD;'));
+  assert.ok(probe.includes('proxy_pass https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net/$spa_probe_key;'));
+  assert.ok(probe.includes('set $spa_probe_key "";'));
+  assert.ok(probe.includes('proxy_pass_request_headers off;'));
+  // Only 403 becomes 200, and no cache can answer for S3.
+  assert.deepEqual(probe.filter((line) => line.startsWith('error_page')), ['error_page 403 =200 @s3_reachable;']);
+  assert.ok(!probe.some((line) => /^(proxy_cache|include)/.test(line)));
 });

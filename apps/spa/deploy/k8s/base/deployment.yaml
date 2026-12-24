@@ -56,7 +56,19 @@ spec:
             # cache (/tmp/spa-cache) all live under /tmp on this image.
             - name: tmp
               mountPath: /tmp
-          # Local probes only: /healthz on the default server never calls S3.
+          # First boot only: the pod gets no traffic until it has reached S3
+          # once (DNS, TLS, answer), for at most 60 s before a restart.
+          startupProbe:
+            httpGet:
+              path: /healthz-upstream
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: healthz.spa.internal
+            periodSeconds: 2
+            failureThreshold: 30
+          # Then local probes only: /healthz never calls S3, so a short S3 stop
+          # cannot remove a running pod whose cache still answers.
           livenessProbe:
             httpGet:
               path: /healthz

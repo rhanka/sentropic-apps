@@ -27,6 +27,7 @@ $K apply --dry-run=server -f $OUT/spa.yaml
 # 2. Apply. Way back: $K delete -f $OUT/spa.yaml (nobody uses the address yet).
 $K apply -f $OUT/spa.yaml
 $K rollout status deploy/spa --timeout=120s && $K logs deploy/spa --tail=20
+# No success after 120 s: the startup probe (/healthz-upstream) holds back a pod that does not reach S3. Read the reason as in step 3, for a 503.
 
 # 3. Certificate. After 180 s: $K describe certificate,certificaterequest,order and tell k8s. Do not delete and retry in a loop.
 $K wait --for=condition=Ready certificate/spa-games-tls --timeout=180s
@@ -43,11 +44,16 @@ $PUB --resolve $IP | tee $OUT/receipt.json | grep -E '"ok"'                     
 # "archive not found on GitHub": GitHub may be refusing (60 anonymous requests an hour per address). See: curl -s https://api.github.com/rate_limit
 
 # 5. Checks on the final address. Way back: correct, then steps 2 or 4 again. Nobody sees it yet.
-A=assets/index-Bif-ZsAN.js; C="curl -sS --resolve $H:443:$IP"
+# No restart after a publication: nginx checks index.html again after 10 s, and the old assets stay in S3.
+# Restart only after a change of the nginx rules or of the deployment: $K rollout restart deploy/spa && $K rollout status deploy/spa --timeout=120s
+A=assets/index-Bif-ZsAN.js; C="curl -sS --resolve $H:443:$IP"      # A: an asset of the version just published
+# Right after step 4, probe the root and the asset for 15 s, and note the codes seen in the publication report.
+for i in $(seq 15); do for p in / /$A; do echo "$(date +%T) $($C -o /dev/null -w '%{http_code}' https://$H$p) $p"; done; sleep 1; done | tee $OUT/window.txt | cut -d" " -f2- | sort | uniq -c      # 15 times 200 for each
+# Another code: note it with its time (window.txt), then run the loop again. If it comes back, stop and read the reason (step 3). Do not restart to hide it.
 curl -sS -o /dev/null -w '%{http_code}\n' "$S3/?list-type=2"                                        # 403
 curl -sS -o /dev/null -w '%{http_code}\n' "$S3/stp-games/releases/$D/stp-games-0.1.0.tar.gz"         # 403
 curl -sS -o /dev/null -D - -H 'Accept-Encoding: gzip' "$S3/stp-games/live/$A" | grep -iE 'content-encoding|set-cookie'      # nothing
-$K rollout restart deploy/spa && $K rollout status deploy/spa --timeout=120s; E=$(curl -sSI "$S3/stp-games/live/$A" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'); $C -o /dev/null -w '%{http_code}\n' -H "If-None-Match: $E" https://$H/$A; $C -o /dev/null -w '%{http_code} %{size_download}\n' https://$H/$A    # 304, then 200 54898
+E=$(curl -sSI "$S3/stp-games/live/$A" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'); $C -o /dev/null -w '%{http_code}\n' -H "If-None-Match: $E" https://$H/$A; $C -o /dev/null -w '%{http_code} %{size_download}\n' https://$H/$A    # 304, then 200 54898
 $C -o /dev/null -w '%{http_code}\n' "https://$H/assets/x%20HTTP/1.1%0d%0aHost:%20example.com%0d%0a%0d%0a"      # 404
 $C -o /dev/null -D - -H 'Accept-Encoding: gzip' https://$H/$A | grep -i content-encoding             # gzip
 for p in / /index.html /sw.js /manifest.webmanifest /icons/icon-192.png /missing.js; do $C -o /dev/null -w "%{http_code} $p\n" https://$H$p; done    # 200 five times, then 404
