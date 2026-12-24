@@ -71,3 +71,128 @@ export function readSigned(bundle, trust) {
   return { time, names: new Map(subject.map(({ name, digest }) => [digest.sha256, name])) };
 }
 
+/** Reads a gzipped ustar archive: plain files only, with names that the site server accepts. compare() checks the rest. */
+function unpack(archive) {
+  const tar = gunzipSync(archive, { maxOutputLength: 64 * MIB });
+  const files = new Map();
+  for (let at = 0; tar[at];) {
+    const field = (from, length) => tar.toString('latin1', at + from, at + from + length).split('\0', 1)[0];
+    const path = [field(345, 155), field(0, 100)].filter(Boolean).join('/');
+    const size = Number(`0o${field(124, 12)}`), date = Number(`0o${field(136, 12)}`), start = at + 512;
+    if (field(156, 1) !== '0' || !/^[\w~@-][\w.~@-]*(\/[\w~@-][\w.~@-]*)*$/.test(path)) refuse(`the archive holds a wrong entry: ${path}`);
+    files.set(path, { data: tar.subarray(start, start + size), date });
+    at = start + Math.ceil(size / 512) * 512;
+  }
+  return files;
+}
+
+/** The list and the archive must hold the same files, in both directions. */
+function compare(list, files) {
+  const rest = new Map(files);
+  for (const { path, sha256: digest } of list) {
+    const { data } = rest.get(path) ?? refuse(`${path} is missing from the archive`);
+    if (sha256(data) !== digest) refuse(`${path} is not the file of the signed list`);
+    rest.delete(path);
+  }
+  for (const path of rest.keys()) refuse(`${path} is not in the signed list`);
+  if (!files.has('index.html')) refuse('there is no index.html');
+}
+
+/** What is known of a release on the disk: `current`, or `current/former`, the one that was served before it. */
+function placed(folder, link) {
+  const about = join(folder, link, 'about.json');
+  return existsSync(about) ? JSON.parse(readFileSync(about)) : null;
+}
+
+/** The folder of a release. The same archive signed again gets another one: nothing is ever written over what is served. */
+const home = ({ digest, time }) => `${digest}-${time}`;
+
+/** Removes what a cut, a refusal or an earlier release left behind. */
+function tidy(folder) {
+  const keep = ['current', 'current/former'].map((link) => placed(folder, link)).map((release) => release && home(release));
+  for (const name of readdirSync(folder))
+    if (/^[0-9a-f]{64}-\d+$|^next$/.test(name) && !keep.includes(name)) rmSync(join(folder, name), { recursive: true, force: true });
+}
+
+/** Writes a checked release beside the others. Nobody sees it before place(). */
+function write(folder, files, about) {
+  const put = (path, data) => {
+    const to = join(folder, home(about), path);
+    mkdirSync(dirname(to), { recursive: true });
+    writeFileSync(to, data, { flush: true });
+    return to;
+  };
+  for (const [path, { data, date }] of files) utimesSync(put(join('files', path), data), date, date); // its date makes the ETag
+  put('about.json', JSON.stringify(about));
+}
+
+/** Serves this release, and behind it the one before, for the pages that are still open. Both change in one step. */
+function place(folder, release, former) {
+  const link = (to, path) => { symlinkSync(to, join(folder, 'next')); renameSync(join(folder, 'next'), join(folder, path)); };
+  if (former && !release.alone) link(`../${home(former)}`, `${home(release)}/former`);
+  link(home(release), 'current');
+}
+
+/** Looks at the bucket once. Installs the release it points to, or throws and changes nothing. */
+export async function look(folder, trust) {
+  const read = async (path, limit) => {
+    const answer = await fetch(`${trust.bucket}/${path}`, { signal: AbortSignal.timeout(trust.patienceSeconds * 1000), redirect: 'error' });
+    const parts = []; let size = 0;
+    for await (const part of answer.body) { size += part.length; if (size > limit) refuse(`${path} is too large`); parts.push(part); }
+    return answer.ok ? Buffer.concat(parts) : refuse(`the bucket answers ${answer.status} for ${path}`);
+  };
+  const now = placed(folder, 'current'), before = placed(folder, 'current/former'), oldest = Date.parse(trust.notBefore);
+  const [wanted, former] = trust.asked ? [trust.asked] : String(await read('release.txt', KIB)).split('\n');
+
+  /** Checks all of a release and writes it on the disk. By date, never by number: version numbers went back once. */
+  const take = async (digest, ...newer) => {
+    if (!/^[0-9a-f]{64}$/.test(digest)) refuse('what is asked for is not the digest of a release');
+    const { time, names } = readSigned(JSON.parse(await read(`releases/${digest}/bundle.json`, MIB)), trust);
+    const archive = names.get(digest) ?? refuse('the signature is for another archive');
+    const version = new RegExp(trust.archive).exec(archive)?.[1] ?? refuse(`${archive} is not a release`);
+    for (const [than, limit] of [['the oldest release accepted', oldest], ...newer.map((one) => [`${one?.version}: sign it again`, one?.time ?? 0])])
+      if (!(time > limit)) refuse(`${version}, signed on ${day(time)}, is not newer than ${than}`);
+    const listName = archive.replace(/\.tar\.gz$/, '.manifest.json');
+    const signed = await read(`releases/${digest}/${listName}`, 4 * MIB);
+    if (names.get(sha256(signed)) !== listName) refuse('the list is not the signed one');
+    const packed = await read(`releases/${digest}/${archive}`, 32 * MIB);
+    if (sha256(packed) !== digest) refuse('the archive is not the signed one');
+    const files = unpack(packed), list = JSON.parse(signed);
+    compare(list.files, files);
+    const about = { digest, version, time, until: Date.now() + DAY, alone: list.alone }; // `alone`: it corrects a fault of those before
+    write(folder, files, about);
+    return about;
+  };
+
+  try {
+    if (wanted !== now?.digest) {
+      // The release that was served just before comes back at once, for a day. Any other one is newer than both, or `asked`.
+      const isBack = wanted === before?.digest && before.time > oldest && (before.time > now.time || Date.now() < now.until);
+      place(folder, isBack ? before : await take(wanted, ...(trust.asked ? [] : [now, before])), now);
+    } else if (former && former !== wanted && !before && !now.alone) place(folder, now, await take(former)); // a new pod
+  } finally { tidy(folder); }
+}
+
+/** What is served, and what was refused: one line on the console, and /.release.json on the site. */
+function describe(folder, trust, problem) {
+  const { version, digest, time } = placed(folder, 'current') ?? {}, former = placed(folder, 'current/former')?.version;
+  return JSON.stringify({ version, digest, signed: time && day(time), asked: trust.asked ? true : undefined, former, problem });
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [, , settings, folder] = process.argv, trust = JSON.parse(readFileSync(settings));
+  process.on('SIGTERM', () => process.exit(0)); // the first program of a container gets no default
+  for (let last; ;) {
+    let problem;
+    try { if (!last) tidy(folder); await look(folder, trust); } catch (error) { problem = error.cause?.message ?? error.message; }
+    const line = describe(folder, trust, problem), lasts = line === last;
+    if (!lasts) console.log(line);
+    if (!lasts && existsSync(join(folder, 'current'))) try {
+      writeFileSync(join(folder, 'current/said.json'), line);
+      renameSync(join(folder, 'current/said.json'), join(folder, 'current/files/.release.json'));
+    } catch { /* a full disk cannot stop the next look */ }
+    last = line;
+    // At once after a change: a new pod still misses the release before. Less often when a problem lasts: it is downloaded each time.
+    await pause(trust.everySeconds * 1000 * (problem ? (lasts ? 6 : 1) : Number(lasts)));
+  }
+}
