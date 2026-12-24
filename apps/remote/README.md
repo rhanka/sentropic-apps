@@ -2,7 +2,7 @@
 
 `apps/remote` is **deploy-only**. The Remote application is implemented in `rhanka/sentropic` (`packages/remote`) and built and published by `rhanka/sentropic` CI as `ghcr.io/rhanka/sentropic-apps-remote@sha256:<digest>`.
 
-This directory mirrors the upstream deployment artifacts verbatim from the commit pinned in [`SENTROPIC_REF`](./SENTROPIC_REF) (`9b5c28451d3d24abeb599dc8662317b40360e210`).
+This directory mirrors the upstream deployment artifacts verbatim from the commit pinned in [`SENTROPIC_REF`](./SENTROPIC_REF) (`d5e4dedd48ae99787ba2cf6df5fde238329cba2a`).
 
 ## Mirrored Layout
 
