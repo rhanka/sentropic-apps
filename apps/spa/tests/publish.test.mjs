@@ -92,7 +92,7 @@ process.exit(${failVerify ? '1' : '0'});
 async function fakeServers() {
   const objects = new Map(); const puts = [];
   const state = { archive: null, digest: null, manifestBytes: null, releasesGone: false, releasesFail: false, failPut: null,
-    corruptPublic: false, staleIndexReads: 0, manifestMissing: false, duplicateAsset: false, predicateType: undefined, stealLockAt: null };
+    corruptPublic: false, staleIndexReads: 0, lateAssetReads: 0, manifestMissing: false, duplicateAsset: false, predicateType: undefined, stealLockAt: null };
   const s3 = createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
     const key = decodeURIComponent(u.pathname.replace(/^\/bucket\/?/, ''));
@@ -120,6 +120,10 @@ async function fakeServers() {
       if (req.method === 'GET' && !req.headers.authorization && state.staleIndexReads > 0 && key === 'stp-games/live/index.html') {
         state.staleIndexReads -= 1;
         res.writeHead(200); return res.end('<html>stale</html>');
+      }
+      if (req.method === 'GET' && !req.headers.authorization && state.lateAssetReads > 0 && key.startsWith('stp-games/live/assets/')) {
+        state.lateAssetReads -= 1;
+        res.writeHead(404); return res.end('nf');
       }
       const obj = objects.get(key);
       if (!obj) { res.writeHead(404); return res.end('nf'); }
@@ -208,9 +212,12 @@ test('happy path: write order, ACLs, cache, receipt, no secret', async (t) => {
   assert.ok(idx('live/icon-192.png') < idx('live/manifest.webmanifest'));
   assert.ok(idx('live/manifest.webmanifest') < idx('live/index.html'));
   assert.equal(keys.filter((k) => k.startsWith('stp-games/live/')).at(-1), 'stp-games/live/sw.js');
+  assert.equal(keyBody(fx, 'stp-games/release.txt'), `${digest}\n`);
+  assert.ok(idx('live/sw.js') < idx('stp-games/release.txt'), 'the site server learns of a release when all of it is there');
   const live = fx.puts.filter((p) => p.key.startsWith('stp-games/live/'));
   assert.ok(live.every((p) => p.headers['x-amz-acl'] === 'public-read'));
-  assert.ok(fx.puts.filter((p) => p.key.startsWith('stp-games/releases/')).every((p) => !p.headers['x-amz-acl']));
+  const open = fx.puts.filter((p) => p.headers['x-amz-acl'] && !p.key.startsWith('stp-games/live/')).map((p) => p.key.replace(`stp-games/releases/${digest}/`, ''));
+  assert.deepEqual(open, [ARCHIVE_NAME, MANIFEST_NAME, 'bundle.json', 'stp-games/release.txt'], 'what the site server verifies is public, the receipt and the lock are not');
   assert.equal(fx.objects.get('stp-games/live/assets/app-aaa.js').headers['cache-control'], 'public, max-age=31536000, immutable');
   assert.equal(fx.objects.get('stp-games/live/index.html').headers['cache-control'], 'no-cache');
   assert.ok(!JSON.stringify(receipt).includes(SECRET));
@@ -262,11 +269,25 @@ test('way back: older digest from S3 releases when the GitHub release is gone', 
   const v1 = await setup(t, goodFiles()); const { fx, cosignBin } = v1;
   await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
   setRelease(fx, goodFiles({ index: '<html>v2</html>' }));
-  await publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest }));
+  const second = fx.state.digest; await publishApp(optsFor(fx, cosignBin, { digest: second }));
+  assert.equal(keyBody(fx, 'stp-games/release.txt'), `${second}\n${v1.digest}\n`);
   fx.state.releasesGone = true; fx.state.digest = v1.digest;
-  const r = await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
-  assert.equal(r.ok, true); assert.equal(r.origin, 's3-releases');
-  assert.equal(keyBody(fx, 'stp-games/live/index.html'), '<html>v1</html>');
+  for (let times = 0; times < 2; times += 1) {       // the same command again does not forget the other release
+    const r = await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
+    assert.equal(r.ok, true); assert.equal(r.origin, 's3-releases');
+    assert.equal(keyBody(fx, 'stp-games/live/index.html'), '<html>v1</html>');
+    assert.equal(keyBody(fx, 'stp-games/release.txt'), `${v1.digest}\n${second}\n`);
+  }
+});
+
+test('a release that corrects a security fault names no release before it', async (t) => {
+  const v1 = await setup(t, goodFiles()); const { fx, cosignBin } = v1;
+  await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
+  setRelease(fx, goodFiles({ index: '<html>v2</html>' }), (m) => { m.alone = 'yes'; });
+  await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest })), /bad alone/);
+  setRelease(fx, goodFiles({ index: '<html>v2</html>' }), (m) => { m.alone = true; });
+  await publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest }));
+  assert.equal(keyBody(fx, 'stp-games/release.txt'), `${fx.state.digest}\n`);
 });
 
 test('way back: GitHub releases failing (403) falls back to the signed S3 copy', async (t) => {
@@ -286,10 +307,16 @@ test('read-back retries a stale non-assets answer, then succeeds (I2)', async (t
   assert.equal(keyBody(fx, 'stp-games/live/index.html'), '<html>v1</html>');
 });
 
-test('read-back mismatch is an error', async (t) => {
+test('read-back waits for an asset that the site server has not verified yet', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  fx.state.lateAssetReads = 2;
+  assert.equal((await publishApp(optsFor(fx, cosignBin, { digest, readBackTimeoutMs: 5000, readBackRetryMs: 10 }))).ok, true);
+});
+
+test('read-back mismatch is an error and repeats what the site says', async (t) => {
   const { fx, cosignBin, digest } = await setup(t, goodFiles());
   fx.state.corruptPublic = true;
-  await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest })), /read-back mismatch/);
+  await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest, readBackTimeoutMs: 50, readBackRetryMs: 10 })), /read-back mismatch for assets\/app-aaa\.js; the site says: tampered/);
 });
 
 test('CLI wiring with fake cosign executable; secrets absent from output and argv', async (t) => {
@@ -313,10 +340,6 @@ test('CLI wiring with fake cosign executable; secrets absent from output and arg
   assert.ok(!readFileSync(log, 'utf8').includes(SECRET));
   const bad = await run(['unknown-app', digest, '--github-api-url', fx.ghUrl]);
   assert.notEqual(bad.status, 0);
-  fx.state.corruptPublic = true;
-  setRelease(fx, goodFiles({ index: '<html>x</html>' }));
-  const mm = await run(['stp-games', fx.state.digest, '--github-api-url', fx.ghUrl, '--public-base-url', `${fx.s3Url}/bucket/stp-games/live`]);
-  assert.notEqual(mm.status, 0);
 });
 
 test('several release assets with the given digest: refused before writes', async (t) => {
@@ -439,7 +462,7 @@ test('an archive made with this machine tar and the release workflow options is 
 test('--resolve: the command connects to the given address and keeps the TLS name', async (t) => {
   const { fx, cosignBin, digest } = await setup(t, goodFiles());
   let hello = null;                                  // first bytes of the handshake: no certificate, no key
-  const server = createNetServer((s) => { s.on('error', () => {}); s.once('data', (d) => { hello ??= d; s.destroy(); }); });
+  const server = createNetServer((s) => { s.on('error', () => {}); s.once('data', (d) => { hello ??= d; s.destroy(); child.kill(); }); });
   t.after(() => server.close());
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const env = { ...process.env, COSIGN_BIN: cosignBin, SPA_S3_ENDPOINT: fx.s3Url, SPA_S3_REGION: 'test-region',
@@ -449,7 +472,6 @@ test('--resolve: the command connects to the given address and keeps the TLS nam
     '--github-api-url', fx.ghUrl, '--public-base-url', `https://games.sent-tech.ca:${server.address().port}`,
     '--resolve', '127.0.0.1'], { env });
   let stderr = ''; child.stderr.on('data', (c) => { stderr += c; });
-  const status = await new Promise((r) => child.on('close', r));
+  await new Promise((r) => child.on('close', r));    // stopped at the handshake: it would try again for a minute
   assert.ok(hello?.includes('games.sent-tech.ca'), `no handshake received: ${stderr}`);
-  assert.equal(status, 1);                           // the server cuts the connection on purpose
 });

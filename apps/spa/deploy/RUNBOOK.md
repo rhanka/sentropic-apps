@@ -45,7 +45,7 @@ $PUB --resolve $IP | tee $OUT/receipt.json | grep -E '"ok"'                     
 # 5. Checks on the final address. Way back: correct, then steps 2 or 4 again. Nobody sees it yet.
 A=assets/index-Bif-ZsAN.js; C="curl -sS --resolve $H:443:$IP"
 curl -sS -o /dev/null -w '%{http_code}\n' "$S3/?list-type=2"                                        # 403
-curl -sS -o /dev/null -w '%{http_code}\n' "$S3/stp-games/releases/$D/stp-games-0.1.0.tar.gz"         # 403
+curl -sS -o /dev/null -w '%{http_code}\n' "$S3/stp-games/releases/$D/receipt.json"         # 403
 curl -sS -o /dev/null -D - -H 'Accept-Encoding: gzip' "$S3/stp-games/live/$A" | grep -iE 'content-encoding|set-cookie'      # nothing
 $K rollout restart deploy/spa && $K rollout status deploy/spa --timeout=120s; E=$(curl -sSI "$S3/stp-games/live/$A" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'); $C -o /dev/null -w '%{http_code}\n' -H "If-None-Match: $E" https://$H/$A; $C -o /dev/null -w '%{http_code} %{size_download}\n' https://$H/$A    # 304, then 200 54898
 $C -o /dev/null -w '%{http_code}\n' "https://$H/assets/x%20HTTP/1.1%0d%0aHost:%20example.com%0d%0a%0d%0a"      # 404

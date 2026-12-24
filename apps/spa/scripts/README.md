@@ -32,7 +32,8 @@ release started by pushing a tag is refused: its identity carries
    digest given on the command line. Zero matches fall through to the
    S3 way back (step 6); several matches are refused. The signed JSON
    manifest (`stp-games-<version>.manifest.json`: version, commit, and
-   the path, size, SHA-256 and cache class of each file) must stand
+   the path, size, SHA-256 and cache class of each file; `"alone": true`
+   as well when the release corrects a security fault) must stand
    beside the archive in the same release. The archive SHA-256 is then
    recomputed after the download and compared with the given digest.
 3. Runs `cosign verify-blob-attestation --bundle bundle.json
@@ -62,14 +63,19 @@ release started by pushing a tag is refused: its identity carries
    identical content is skipped. Then takes a short lock object
    (`<folder>/publish.lock.json`, 10 minutes): a second publication of
    the same app is refused while the lock is fresh.
-7. Writes private `releases/<digest>/` (the archive, the manifest and
-   both signature bundles), then public `live/` one object at a time:
-   `assets/`, icons, manifest, `index.html`, `sw.js` last. `live/`
-   objects are `public-read` with their Content-Type and Cache-Control;
-   `releases/` stays private.
+7. Writes `releases/<digest>/` (the archive, the manifest and both
+   signature bundles), then public `live/` one object at a time:
+   `assets/`, icons, manifest, `index.html`, `sw.js` last, then
+   `release.txt`: the digest that the site server must now verify and
+   serve (`../release-check`), then that of the release before, whose
+   files the pages left open still ask for. What that server reads is
+   `public-read`, as on GitHub: archive, manifest, `bundle.json`,
+   `release.txt`.
 8. Reads every live file back through the public address (with
-   `--resolve <ip>` the TLS name is kept) and compares SHA-256. A
-   mismatch exits non-zero. It then stores a private receipt
+   `--resolve <ip>` the TLS name is kept) and compares SHA-256, for up
+   to 60 s: the site changes when its server has verified the release. A
+   mismatch exits non-zero with the reason given by the site
+   (`/.release.json`). It then stores a private receipt
    (`releases/<digest>/receipt.json`): app, digest, previous digest,
    time, files, results. No secret is printed or stored.
 
@@ -98,6 +104,16 @@ of the state of `live/`.
 ```sh
 node apps/spa/scripts/publish.mjs stp-games <older-sha256>
 ```
+
+For a day after a publication, this command brings back the release
+that was served just before: the site changes a few seconds after
+`release.txt`, and the same command goes forward again. The site refuses
+any other release older than the one it serves, and any return after a
+release that is `alone`. Then either publish a new release with the
+former code, or ask for the return in the settings (`../release-check`,
+`asked`). After such a refusal, publish the present release again if you
+give the return up: a site server that starts again would take the older
+one.
 
 When the GitHub release is gone, the archive, the manifest and both
 signature bundles are read from `releases/<digest>/` in S3; both
