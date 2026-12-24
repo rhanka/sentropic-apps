@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# With this component the site serves only the releases that check.mjs has verified.
+# One line of the prod overlay adds it, and taking that line out brings the direct reading back.
+configMapGenerator:
+  - name: spa-release-check
+    files:
+      - check.mjs
+      - trust.json
+  - name: spa-nginx
+    behavior: merge
+    files:
+      - proxy.inc=static.inc
+patches:
+  - path: deployment.yaml
