@@ -94,7 +94,10 @@ test('a page left open finds the files of the release before', { skip: SPA.port 
   assert.match(before.headers['cache-control'] ?? '', /immutable/);
   const said = await spa({ path: '/.release.json' });
   assert.deepEqual([said.status, said.headers['cache-control'], said.headers['content-type']], [200, 'no-cache', 'application/json']);
-  for (const path of ['/about.json', '/former/files/assets/before-abc.js']) assert.equal((await spa({ path })).status, 404, path);
+  // What check.mjs keeps beside the files is never served, nor any path into the release before.
+  for (const path of ['/about.json', '/said.json', '/former/about.json', '/former/files/assets/before-abc.js']) {
+    assert.equal((await spa({ path })).status, 404, path);
+  }
 });
 
 test('text assets are gzipped', async () => {

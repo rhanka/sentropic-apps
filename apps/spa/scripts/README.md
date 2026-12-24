@@ -59,7 +59,8 @@ release started by pushing a tag is refused: its identity carries
    or a malformed record is refused. No absolute or outside path, no
    link or device, no hidden file, `index.html` present, closed list of
    file types, size and count limits from `sites.json`.
-6. Refuses a published `assets/` name that returns with other content;
+6. Refuses a release signed before the one online (see Way back), and a
+   published `assets/` name that returns with other content;
    identical content is skipped. Then takes a short lock object
    (`<folder>/publish.lock.json`, 10 minutes): a second publication of
    the same app is refused while the lock is fresh.
@@ -107,13 +108,16 @@ node apps/spa/scripts/publish.mjs stp-games <older-sha256>
 
 For a day after a publication, this command brings back the release
 that was served just before: the site changes a few seconds after
-`release.txt`, and the same command goes forward again. The site refuses
-any other release older than the one it serves, and any return after a
-release that is `alone`. Then either publish a new release with the
-former code, or ask for the return in the settings (`../release-check`,
-`asked`). After such a refusal, publish the present release again if you
-give the return up: a site server that starts again would take the older
-one.
+`release.txt`, and the same command goes forward again. Any other release
+signed before the one online, and any return after a release that is
+`alone`, stops the command before it writes anything, with the sentence
+the site would say: `0.2.74, signed on ..., is not newer than 0.2.73:
+sign it again`. It reads the order in `release.txt` and counts the day
+from the time the present release was first put online; the site server
+decides last. Then either publish a new release with the former code, or
+ask for the return in the settings (`../release-check`, `asked`). The
+command shares this rule with the site server: it needs
+`../release-check/check.mjs` beside it.
 
 The site also refuses a release signed before one that it has served
 since, for example one built ahead. Have the same archive signed again

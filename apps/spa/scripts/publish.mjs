@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
+import { isReturn, mustFollow } from '../release-check/check.mjs';
 
 export const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -440,6 +441,31 @@ async function readPublic(fetchFn, url, host, resolveIp) {
   });
 }
 
+/** What the bucket says of a release that release.txt names, as the site knows it: signature time and day of return. */
+async function onSite(s3, site, digest) {
+  const json = async (name) => { const data = await s3.get(`${site.folder}/releases/${digest}/${name}`); return data && JSON.parse(data.toString('utf8')); };
+  const bundle = digest ? await json('bundle.json') : null;
+  if (!bundle) return null;
+  const receipt = await json('receipt.json');
+  const since = receipt?.since ?? receipt?.time; // unknown after an interrupted publication: then the site decides alone
+  const name = bundleInfo(bundle).subjects?.find((s) => s.digest?.sha256 === digest)?.name;
+  return { digest, version: archiveVersion(name, site), time: signedAt(bundle) * 1000, since,
+    until: since ? Date.parse(since) + 24 * 3600 * 1000 : Infinity };
+}
+
+/**
+ * The order of the site server (`../release-check`), asked before anything is written: a release that it would
+ * refuse is not published. Returns since when this release is online, if a publication does not change that.
+ */
+async function checkOrder(s3, site, digest, version, time, at) {
+  const [top, second] = String((await s3.get(`${site.folder}/release.txt`)) ?? '').split('\n');
+  const online = await onSite(s3, site, top);
+  if (digest === top) return online?.since;
+  const former = await onSite(s3, site, second);
+  if (online && isReturn(digest, online, former, 0, at)) return former.since;
+  for (const one of [online, former]) if (one) mustFollow(version, time, `${one.version}: sign it again`, one.time);
+}
+
 export async function publishApp(opts) {
   const env = opts.env ?? process.env;
   const fetchFn = opts.fetchFn ?? fetch;
@@ -542,6 +568,8 @@ export async function publishApp(opts) {
         }
       } catch { /* first publication */ }
     }
+    const time = now().toISOString();
+    const since = await checkOrder(s3, site, digest, version, signedAt(bundle) * 1000, Date.parse(time));
     // Immutable assets pre-check, before any write.
     const skipped = new Set();
     for (const f of files) {
@@ -553,7 +581,7 @@ export async function publishApp(opts) {
       }
     }
     receipt = { app: site.app, digest, previousDigest: opts.previousDigest ?? previousDigest ?? null,
-      time: now().toISOString(), ok: false, origin, archive: archiveName, version, manifest: manifestNameFor(archiveName),
+      time, since: since ?? time, ok: false, origin, archive: archiveName, version, manifest: manifestNameFor(archiveName),
       files: files.map((f) => ({ path: f.path, sha256: f.sha256, size: f.size, contentType: f.contentType,
         cacheControl: cacheControlFor(f.path), action: skipped.has(f.path) ? 'skipped-identical' : 'publish' })) };
     if (opts.dryRun) { receipt.ok = true; receipt.dryRun = true; return receipt; }
