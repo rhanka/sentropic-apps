@@ -148,6 +148,8 @@ export function bundleInfo(bundle) {
   return { predicateType: type, subjects };
 }
 export const bundlePredicateType = (bundle) => bundleInfo(bundle).predicateType;
+/** When the public log wrote the signature down. The site goes by it, and the same archive can be signed again. */
+const signedAt = (bundle) => Number(bundle.verificationMaterial?.tlogEntries?.[0]?.integratedTime ?? 0);
 
 function parseOctal(buf, off, len) {
   const raw = buf.subarray(off, off + len).toString('utf8');
@@ -454,7 +456,7 @@ export async function publishApp(opts) {
     const api = (opts.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '');
     const pattern = archiveRegex(site);
     let archive = null, manifestBytes = null, archiveName = null, origin = null;
-    let archiveBundles = null, manifestBundles = null;
+    let archiveBundles = [], manifestBundles = [];
     // GitHub can refuse (rate limit) or fail: fall through to the signed S3 copy.
     let releases = null, githubError = null;
     try { releases = await fetchJson(fetchFn, `${api}/repos/${site.repository}/releases?per_page=100`); } catch (e) { githubError = e; }
@@ -499,20 +501,20 @@ export async function publishApp(opts) {
     const actual = sha256(archive);
     if (actual !== digest) fail(`digest mismatch: expected ${digest}, got ${actual}`);
     const manifestDigest = sha256(manifestBytes);
-    if (!archiveBundles || !manifestBundles) {
-      const bundlesFor = async (subject) => {
+    // GitHub keeps every signature of a file. S3 holds the one published last, for when GitHub does not answer.
+    const bundlesFor = async (subject, saved) => {
+      try {
         const data = await fetchJson(fetchFn, `${api}/repos/${site.repository}/attestations/sha256:${subject}`);
-        if (!data) return null;
-        const list = data.attestations ?? [data];
-        return list.map((e) => bundleOf(e));
-      };
-      archiveBundles ??= await bundlesFor(digest);
-      manifestBundles ??= await bundlesFor(manifestDigest);
-    }
-    if (!archiveBundles?.length) fail('attestation not found on GitHub for the archive');
-    if (!manifestBundles?.length) fail('attestation not found on GitHub for the manifest');
+        return [...saved, ...(data ? data.attestations ?? [data] : []).map((e) => bundleOf(e))];
+      } catch (e) { if (saved.length) return saved; throw e; }
+    };
+    archiveBundles = await bundlesFor(digest, archiveBundles);
+    manifestBundles = await bundlesFor(manifestDigest, manifestBundles);
+    if (!archiveBundles.length) fail('attestation not found on GitHub for the archive');
+    if (!manifestBundles.length) fail('attestation not found on GitHub for the manifest');
     const verifyAny = (bundles, bytes, fileName, subjectDigest, label) => {
-      const usable = bundles.filter((b) => { const t = bundlePredicateType(b); return !t || t === SLSA_PREDICATE_TYPE; });
+      const usable = bundles.filter((b) => { const t = bundlePredicateType(b); return !t || t === SLSA_PREDICATE_TYPE; })
+        .sort((a, b) => signedAt(b) - signedAt(a));
       if (!usable.length) fail(`attestation predicate type refused for ${label} (slsaprovenance1 required)`);
       let last = null;
       for (const b of usable) {

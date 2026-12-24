@@ -115,9 +115,15 @@ former code, or ask for the return in the settings (`../release-check`,
 give the return up: a site server that starts again would take the older
 one.
 
-When the GitHub release is gone, the archive, the manifest and both
-signature bundles are read from `releases/<digest>/` in S3; both
-origin checks run again either way.
+The site also refuses a release signed before one that it has served
+since, for example one built ahead. Have the same archive signed again
+(`docs/RELEASE.md` of stp-games), then run the same command: it takes
+the newest valid signature that GitHub gives and puts it in S3.
+
+When the GitHub release is gone, or older than the last 100, the
+archive and the manifest are read from `releases/<digest>/` in S3, and
+the signature bundles too if GitHub does not give them; both origin
+checks run again either way.
 
 Adding an app is one `sites.json` entry (plus its Ingress and DNS record,
 outside this command).

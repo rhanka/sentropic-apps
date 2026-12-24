@@ -66,12 +66,13 @@ function setRelease(fx, entries, mutate) {
   fx.state.archive = tar(entries); fx.state.digest = sha(fx.state.archive);
   fx.state.manifestBytes = manifestFor(entries, mutate);
 }
-function bundleFor(subjectDigest, predicateType = 'https://slsa.dev/provenance/v1') {
+function bundleFor(subjectDigest, predicateType = 'https://slsa.dev/provenance/v1', integratedTime = '100') {
   const payload = Buffer.from(JSON.stringify({ _type: 'https://in-toto.io/Statement/v1',
     subject: [{ name: 'subject', digest: { sha256: subjectDigest } }], predicateType, predicate: {} })).toString('base64');
-  return { mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', dsseEnvelope: { payload, payloadType: 'application/vnd.in-toto+json', signatures: [{ sig: 'Zm9v' }] } };
+  return { mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', verificationMaterial: { tlogEntries: [{ integratedTime }] }, dsseEnvelope: { payload, payloadType: 'application/vnd.in-toto+json', signatures: [{ sig: 'Zm9v' }] } };
 }
 
+const REFUSED_TIME = '9999'; // the false cosign refuses a signature of that time
 function fakeCosign(dir, { failVerify = false } = {}) {
   const p = join(dir, 'cosign');
   writeFileSync(p, `#!/usr/bin/env node
@@ -80,6 +81,7 @@ const args = process.argv.slice(2);
 if (process.env.FAKE_COSIGN_LOG) fs.appendFileSync(process.env.FAKE_COSIGN_LOG, JSON.stringify(args) + '\\n');
 if (args[0] === 'version') { console.log('cosign v3.1.4'); process.exit(0); }
 if (args[0] !== 'verify-blob-attestation') process.exit(9);
+if (fs.readFileSync(args[args.indexOf('--bundle') + 1], 'utf8').includes('"${REFUSED_TIME}"')) process.exit(7);
 if (${failVerify ? 'true' : 'false'}) console.error('fake cosign: signature refused (test)');
 const need = ['--bundle', '--type', 'slsaprovenance1', '--certificate-identity', 'https://github.com/rhanka/stp-games/.github/workflows/release.yml@refs/heads/main', '--certificate-oidc-issuer', 'https://token.actions.githubusercontent.com'];
 for (const n of need) if (!args.join(' ').includes(n)) process.exit(8);
@@ -92,7 +94,7 @@ process.exit(${failVerify ? '1' : '0'});
 async function fakeServers() {
   const objects = new Map(); const puts = [];
   const state = { archive: null, digest: null, manifestBytes: null, releasesGone: false, releasesFail: false, failPut: null,
-    corruptPublic: false, staleIndexReads: 0, lateAssetReads: 0, manifestMissing: false, duplicateAsset: false, predicateType: undefined, stealLockAt: null };
+    corruptPublic: false, staleIndexReads: 0, lateAssetReads: 0, manifestMissing: false, duplicateAsset: false, predicateType: undefined, signedAt: ['100'], stealLockAt: null };
   const s3 = createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
     const key = decodeURIComponent(u.pathname.replace(/^\/bucket\/?/, ''));
@@ -135,9 +137,10 @@ async function fakeServers() {
     const json = (o, code = 200) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
     if (u.pathname.includes('/attestations/')) {
       const d = u.pathname.split('sha256:')[1];
+      if (!state.signedAt) return json({ message: 'API rate limit exceeded' }, 403);
       const known = d && (d === state.digest || (state.manifestBytes && d === sha(state.manifestBytes)));
       // Real GitHub shape: { repository_id, bundle_url, initiator, bundle }.
-      return known ? json({ attestations: [{ repository_id: 123456, bundle_url: 'https://example.invalid/bundle', initiator: 'user', bundle: bundleFor(d, state.predicateType) }] }) : json({}, 404);
+      return known ? json({ attestations: state.signedAt.map((at) => ({ repository_id: 123456, bundle_url: 'https://example.invalid/bundle', initiator: 'user', bundle: bundleFor(d, state.predicateType, at) })) }) : json({}, 404);
     }
     if (u.pathname.endsWith('/releases')) {
       if (state.releasesFail) return json({ message: 'API rate limit exceeded' }, 403);
@@ -288,6 +291,20 @@ test('a release that corrects a security fault names no release before it', asyn
   setRelease(fx, goodFiles({ index: '<html>v2</html>' }), (m) => { m.alone = true; });
   await publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest }));
   assert.equal(keyBody(fx, 'stp-games/release.txt'), `${fx.state.digest}\n`);
+});
+
+test('an archive signed again is published with its newest valid signature, in whatever order GitHub gives them', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  const publishes = async (signedAt, newest) => {
+    fx.state.signedAt = signedAt; await publishApp(optsFor(fx, cosignBin, { digest }));
+    for (const name of ['bundle.json', 'manifest.bundle.json'])
+      assert.equal(JSON.parse(keyBody(fx, `stp-games/releases/${digest}/${name}`)).verificationMaterial.tlogEntries[0].integratedTime, newest, `${name}, ${signedAt}`);
+  };
+  await publishes(['300'], '300');                   // then signed again: the same command replaces it in S3
+  for (const order of [['300', '1000'], ['1000', '300'], ['300', REFUSED_TIME, '1000']]) { await publishes(order, '1000'); await publishes(['300'], '300'); }
+  fx.state.releasesGone = true;                      // GitHub lists its last 100 releases only: the archive then comes from S3
+  await publishes(['300', '1000'], '1000'); await publishes(['300'], '1000');
+  await publishes(null, '1000');                     // GitHub does not answer: the signature comes from S3 too
 });
 
 test('way back: GitHub releases failing (403) falls back to the signed S3 copy', async (t) => {
