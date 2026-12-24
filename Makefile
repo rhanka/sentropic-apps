@@ -55,7 +55,7 @@ test-qualify: check-env
 .PHONY: test-spa-publish
 test-spa-publish: MOUNT_MODE := ,readonly
 test-spa-publish: check-env
-	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --test apps/spa/tests/publish.test.mjs'
+	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --test apps/spa/tests/publish.test.mjs apps/spa/release-check/check.test.mjs'
 
 test-repo-policy: MOUNT_MODE := ,readonly
 test-repo-policy: check-env
@@ -395,6 +395,13 @@ test-spa: check-env
 		.tmp/spa-test/nginx/00-main.conf .tmp/spa-test/nginx/spa.conf .tmp/spa-test/nginx/proxy.inc; \
 	grep -qF 'proxy_pass http://fake-s3:9000/$$spa_prefix$$spa_upstream_path;' .tmp/spa-test/nginx/proxy.inc; \
 	grep -qF 'proxy_set_header Host sentropic-apps-spa.s3.bhs.io.cloud.ovh.net;' .tmp/spa-test/nginx/proxy.inc; \
+	: "Port 8081: the same site from a verified release on disk, static.inc in the place of proxy.inc."; \
+	sed -e 's|proxy\.inc|static.inc|' -e 's|listen 8080|listen 8081|' apps/spa/nginx/spa.conf > .tmp/spa-test/nginx/disk.conf; \
+	cp apps/spa/release-check/static.inc .tmp/spa-test/nginx/; site=.tmp/spa-test/site; mkdir -p "$$site/now/files/assets" "$$site/before/files/assets"; \
+	ln -sfn now "$$site/current"; ln -sfn ../before "$$site/now/former"; echo '// before' > "$$site/before/files/assets/before-abc.js"; \
+	echo '{}' > "$$site/now/about.json"; site="$$site/now/files"; echo '{}' > "$$site/.release.json"; \
+	echo '<h1>games v1</h1>' > "$$site/index.html"; echo '/* sw */' > "$$site/sw.js"; echo '{"name":"games"}' > "$$site/manifest.webmanifest"; \
+	for i in $$(seq 64); do echo 'console.log("sentropic-apps-spa");'; done > "$$site/assets/app-abc123.js"; \
 	$(RUN_KUSTOMIZE) apps/spa/deploy/k8s/overlays/prod > .tmp/spa-test/render/prod.yaml; \
 	docker network create "$$net" >/dev/null; \
 	docker run -d --name "$$fake_c" --network "$$net" --network-alias=fake-s3 --hostname fake-s3 \
@@ -405,6 +412,7 @@ test-spa: check-env
 		--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 		--read-only --tmpfs /tmp:size=256m,mode=1777 \
 		--mount "type=bind,source=$(REPO_ROOT)/.tmp/spa-test/nginx,target=/etc/nginx/conf.d,readonly" \
+		--mount "type=bind,source=$(REPO_ROOT)/.tmp/spa-test/site,target=/site,readonly" \
 		"$(SPA_WEB_IMAGE)" >/dev/null; \
 	ready=; for i in $$(seq 1 30); do \
 		if docker run --rm --network "$$net" \
@@ -418,6 +426,10 @@ test-spa: check-env
 		--env SPA_BASE=http://spa:8080 --env FAKE_S3_BASE=http://fake-s3:9000 \
 		--mount "type=bind,source=$(REPO_ROOT)/apps/spa/tests,target=/test,readonly" \
 		"$(NODE_IMAGE)" node --test /test/spa.test.mjs; \
+	docker run --rm -i --network "$$net" \
+		--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
+		--env SPA_BASE=http://spa:8081 --mount "type=bind,source=$(REPO_ROOT)/apps/spa/tests,target=/test,readonly" \
+		"$(NODE_IMAGE)" node --test --test-name-pattern='index.html|long cache|immutable|types|gzipped|real 404|HEAD|methods|unknown Host|answer 304|left open' /test/spa.test.mjs; \
 	docker logs "$$spa_c" > .tmp/spa-test/spa.log 2>&1 || true; \
 	if grep -E '"(GET|HEAD|POST|PUT|DELETE|OPTIONS) ' .tmp/spa-test/spa.log >/dev/null; then \
 		echo "spa access log is not empty" >&2; cat .tmp/spa-test/spa.log >&2; exit 1; \

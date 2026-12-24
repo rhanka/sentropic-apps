@@ -81,6 +81,22 @@ test('assets are immutable for one year', async () => {
   securityHeaders(res);
 });
 
+test('files keep their types', async () => {
+  for (const [path, type] of [['/', 'text/html; charset=utf-8'], ['/sw.js', 'text/javascript; charset=utf-8'],
+    ['/assets/app-abc123.js', 'text/javascript; charset=utf-8'], ['/manifest.webmanifest', 'application/manifest+json']]) {
+    assert.equal((await spa({ path })).headers['content-type'], type, path);
+  }
+});
+
+test('a page left open finds the files of the release before', { skip: SPA.port !== '8081' && 'only on static.inc' }, async () => {
+  const before = await spa({ path: '/assets/before-abc.js' });
+  assert.deepEqual([before.status, before.body.toString()], [200, '// before\n']);
+  assert.match(before.headers['cache-control'] ?? '', /immutable/);
+  const said = await spa({ path: '/.release.json' });
+  assert.deepEqual([said.status, said.headers['cache-control'], said.headers['content-type']], [200, 'no-cache', 'application/json']);
+  for (const path of ['/about.json', '/former/files/assets/before-abc.js']) assert.equal((await spa({ path })).status, 404, path);
+});
+
 test('text assets are gzipped', async () => {
   const res = await spa({ path: '/assets/app-abc123.js', headers: { 'accept-encoding': 'gzip' } });
   assert.equal(res.status, 200);
@@ -88,11 +104,10 @@ test('text assets are gzipped', async () => {
   assert.match(gunzipSync(res.body).toString(), /sentropic-apps-spa/);
 });
 
-test('a missing file is a real 404, not the trimmed S3 answer', async () => {
-  for (const path of ['/missing.js', '/assets/missing-xyz.js']) {
+test('a missing file is a real 404 that no browser keeps, never index.html, not the trimmed S3 answer', async () => {
+  for (const path of ['/missing.js', '/assets/missing-xyz.js', '/assets/missing', '/assets/']) {
     const res = await spa({ path });
-    assert.equal(res.status, 404, path);
-    assert.doesNotMatch(res.body.toString(), /AccessDenied|<Error>/, path);
+    assert.deepEqual([res.status, res.body.toString(), res.headers['cache-control']], [404, '404 Not Found\n', undefined], path);
     securityHeaders(res);
   }
 });

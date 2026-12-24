@@ -92,16 +92,17 @@ export function archiveVersion(name, site) {
 }
 export const manifestNameFor = (archiveName) => archiveName.replace(/\.tar\.gz$/, '.manifest.json');
 
-/** Strict shape of the publisher manifest (version, commit, per-file size/SHA-256/cache class). */
+/** Strict shape of the publisher manifest (version, commit, `alone` if need be, per-file size/SHA-256/cache class). */
 export function parseManifest(data) {
   let m = data;
   if (Buffer.isBuffer(m) || m instanceof Uint8Array) {
     try { m = JSON.parse(Buffer.from(m).toString('utf8')); } catch { fail('manifest: not valid JSON'); }
   }
   if (!m || typeof m !== 'object' || Array.isArray(m)) fail('manifest: top level must be an object');
-  for (const k of Object.keys(m)) if (!['version', 'commit', 'files'].includes(k)) fail(`manifest: unknown field ${k}`);
+  for (const k of Object.keys(m)) if (!['version', 'commit', 'alone', 'files'].includes(k)) fail(`manifest: unknown field ${k}`);
   if (typeof m.version !== 'string' || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(m.version)) fail('manifest: bad version');
   if (typeof m.commit !== 'string' || !m.commit) fail('manifest: bad commit');
+  if (![undefined, true].includes(m.alone)) fail('manifest: bad alone');
   if (!Array.isArray(m.files)) fail('manifest: files must be an array');
   const seen = new Set();
   for (const f of m.files) {
@@ -147,6 +148,8 @@ export function bundleInfo(bundle) {
   return { predicateType: type, subjects };
 }
 export const bundlePredicateType = (bundle) => bundleInfo(bundle).predicateType;
+/** When the public log wrote the signature down. The site goes by it, and the same archive can be signed again. */
+const signedAt = (bundle) => Number(bundle.verificationMaterial?.tlogEntries?.[0]?.integratedTime ?? 0);
 
 function parseOctal(buf, off, len) {
   const raw = buf.subarray(off, off + len).toString('utf8');
@@ -453,7 +456,7 @@ export async function publishApp(opts) {
     const api = (opts.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '');
     const pattern = archiveRegex(site);
     let archive = null, manifestBytes = null, archiveName = null, origin = null;
-    let archiveBundles = null, manifestBundles = null;
+    let archiveBundles = [], manifestBundles = [];
     // GitHub can refuse (rate limit) or fail: fall through to the signed S3 copy.
     let releases = null, githubError = null;
     try { releases = await fetchJson(fetchFn, `${api}/repos/${site.repository}/releases?per_page=100`); } catch (e) { githubError = e; }
@@ -498,20 +501,20 @@ export async function publishApp(opts) {
     const actual = sha256(archive);
     if (actual !== digest) fail(`digest mismatch: expected ${digest}, got ${actual}`);
     const manifestDigest = sha256(manifestBytes);
-    if (!archiveBundles || !manifestBundles) {
-      const bundlesFor = async (subject) => {
+    // GitHub keeps every signature of a file. S3 holds the one published last, for when GitHub does not answer.
+    const bundlesFor = async (subject, saved) => {
+      try {
         const data = await fetchJson(fetchFn, `${api}/repos/${site.repository}/attestations/sha256:${subject}`);
-        if (!data) return null;
-        const list = data.attestations ?? [data];
-        return list.map((e) => bundleOf(e));
-      };
-      archiveBundles ??= await bundlesFor(digest);
-      manifestBundles ??= await bundlesFor(manifestDigest);
-    }
-    if (!archiveBundles?.length) fail('attestation not found on GitHub for the archive');
-    if (!manifestBundles?.length) fail('attestation not found on GitHub for the manifest');
+        return [...saved, ...(data ? data.attestations ?? [data] : []).map((e) => bundleOf(e))];
+      } catch (e) { if (saved.length) return saved; throw e; }
+    };
+    archiveBundles = await bundlesFor(digest, archiveBundles);
+    manifestBundles = await bundlesFor(manifestDigest, manifestBundles);
+    if (!archiveBundles.length) fail('attestation not found on GitHub for the archive');
+    if (!manifestBundles.length) fail('attestation not found on GitHub for the manifest');
     const verifyAny = (bundles, bytes, fileName, subjectDigest, label) => {
-      const usable = bundles.filter((b) => { const t = bundlePredicateType(b); return !t || t === SLSA_PREDICATE_TYPE; });
+      const usable = bundles.filter((b) => { const t = bundlePredicateType(b); return !t || t === SLSA_PREDICATE_TYPE; })
+        .sort((a, b) => signedAt(b) - signedAt(a));
       if (!usable.length) fail(`attestation predicate type refused for ${label} (slsaprovenance1 required)`);
       let last = null;
       for (const b of usable) {
@@ -571,9 +574,10 @@ export async function publishApp(opts) {
         fail(`concurrent publication detected ${stage} for ${site.app}: the lock is no longer ours, live/ may mix two versions; republish one digest at a time`);
     };
     await assertStillLocked('before writing live files');
-    await s3.put(`${folder}/releases/${digest}/${archiveName}`, archive, { contentType: 'application/gzip', cacheControl: 'no-store' });
-    await s3.put(`${folder}/releases/${digest}/${manifestNameFor(archiveName)}`, manifestBytes, { contentType: 'application/json', cacheControl: 'no-store' });
-    await s3.put(`${folder}/releases/${digest}/bundle.json`, Buffer.from(JSON.stringify(bundle)), { contentType: 'application/json', cacheControl: 'no-store' });
+    // Public, like the GitHub release: the site server reads and verifies these three by itself.
+    await s3.put(`${folder}/releases/${digest}/${archiveName}`, archive, { contentType: 'application/gzip', cacheControl: 'no-store', acl: 'public-read' });
+    await s3.put(`${folder}/releases/${digest}/${manifestNameFor(archiveName)}`, manifestBytes, { contentType: 'application/json', cacheControl: 'no-store', acl: 'public-read' });
+    await s3.put(`${folder}/releases/${digest}/bundle.json`, Buffer.from(JSON.stringify(bundle)), { contentType: 'application/json', cacheControl: 'no-store', acl: 'public-read' });
     await s3.put(`${folder}/releases/${digest}/manifest.bundle.json`, Buffer.from(JSON.stringify(manifestBundle)), { contentType: 'application/json', cacheControl: 'no-store' });
     const ordered = [...files].sort((x, y) => classify(x.path) - classify(y.path) || x.path.localeCompare(y.path));
     const written = [];
@@ -582,26 +586,27 @@ export async function publishApp(opts) {
       await s3.put(`${folder}/live/${f.path}`, f.bytes, { contentType: f.contentType, cacheControl: cacheControlFor(f.path), acl: 'public-read' });
       written.push(f.path);
     }
+    // Last: the release that the site server must now verify and serve, then the one before it, for a
+    // server that starts again and for the pages left open. A release that corrects a fault names none.
+    const [top, second = ''] = String((await s3.get(`${folder}/release.txt`)) ?? '').split('\n');
+    const former = manifest.alone ? '' : top === digest ? second : top;
+    await s3.put(`${folder}/release.txt`, Buffer.from(`${digest}\n${former && `${former}\n`}`), { contentType: 'text/plain; charset=utf-8', cacheControl: 'no-store', acl: 'public-read' });
     const publicBase = (opts.publicBaseUrl ?? `https://${site.host}`).replace(/\/+$/, '');
-    // Entry points outside assets/ may still be served stale by the edge
-    // cache for a few seconds after the switch: retry those for up to
-    // 30s. Immutable assets are checked once.
-    let readBackDeadline = null;
+    // The site changes some seconds later, when its server has verified the release or when
+    // its cache ends: a file that is not there yet is read again for up to 60 s.
+    const read = (url) => readPublic(fetchFn, url, site.host, opts.resolveIp);
     const retryDelay = opts.readBackRetryMs ?? 1000;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     for (const f of files) {
       const url = `${publicBase}/${f.path.split('/').map(rfc3986).join('/')}`;
-      const retryable = !f.path.startsWith('assets/');
-      if (retryable && readBackDeadline === null) readBackDeadline = Date.now() + (opts.readBackTimeoutMs ?? 30000);
-      let body = null;
+      const deadline = Date.now() + (opts.readBackTimeoutMs ?? 60000);
       for (;;) {
-        try { body = await readPublic(fetchFn, url, site.host, opts.resolveIp); }
-        catch (e) { if (!retryable || Date.now() >= readBackDeadline) throw e; await sleep(retryDelay); continue; }
-        if (sha256(body) === f.sha256) break;
-        if (!retryable || Date.now() >= readBackDeadline) {
+        const wrong = await read(url).then((body) => (sha256(body) === f.sha256 ? null : 'mismatch'), (e) => e.message);
+        if (!wrong) break;
+        if (Date.now() >= deadline) {
           receipt.results = written.map((p) => ({ path: p, readBack: p === f.path ? 'mismatch' : 'ok' }));
           await s3.put(`${folder}/releases/${digest}/receipt.json`, Buffer.from(JSON.stringify(receipt)), { contentType: 'application/json', cacheControl: 'no-store' }).catch(() => {});
-          fail(`read-back mismatch for ${f.path}`);
+          fail(`read-back ${wrong} for ${f.path}; the site says: ${await read(`${publicBase}/.release.json`).catch((e) => e.message)}`);
         }
         await sleep(retryDelay);
       }

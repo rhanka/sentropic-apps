@@ -38,10 +38,10 @@ team, then sentropic-apps applies `apps/spa/deploy/k8s/overlays/prod`.
 ## Bucket
 
 - One private bucket named `sentropic-apps-spa`, in the BHS region
-  (Quebec), with no public listing. Only the objects under
-  `<app>/live/` are made public one by one (`public-read` ACL per object)
-  by the publication command of sentropic-apps; `<app>/releases/` stays
-  private.
+  (Quebec), with no public listing. The publication command makes public,
+  one by one (`public-read` ACL per object), the objects under
+  `<app>/live/`, `<app>/release.txt`, and the signed archive, manifest and
+  bundle of each release; receipts and locks stay private.
 - S3 key on bucket `sentropic-apps-spa` only: ListBucket on the bucket;
   GetObject, PutObject, PutObjectAcl on its objects; no deletion. Without
   ListBucket a missing file answers 403 and the command stops.

@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spa
+spec:
+  template:
+    spec:
+      containers:
+        - name: spa
+          # The pod keeps its limit of 512Mi, shared between the two containers: the quota does not change.
+          resources:
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - name: site
+              mountPath: /site
+              readOnly: true
+          startupProbe: null
+          # No visitor before a verified release is in place: until then this page is missing.
+          readinessProbe:
+            httpGet:
+              path: /index.html
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: games.sent-tech.ca
+            periodSeconds: 2
+        - name: release-check
+          # ghcr.io/rhanka/base/node:26, the digest that packages/remote of sentropic runs.
+          image: ghcr.io/rhanka/base/node@sha256:5b1f222ce36091f57c82023e7c0b45ecdd24f28c72d40879e4f61c2f169ef5f5
+          args: [/check/check.mjs, /check/trust.json, /site]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 64Mi }
+            limits: { cpu: 100m, memory: 256Mi }
+          volumeMounts:
+            - name: release-check
+              mountPath: /check
+              readOnly: true
+            - name: site
+              mountPath: /site
+      volumes:
+        - name: release-check
+          configMap:
+            name: spa-release-check
+        - name: site
+          emptyDir:
+            sizeLimit: 512Mi
