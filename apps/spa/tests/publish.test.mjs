@@ -62,13 +62,13 @@ function manifestFor(entries, mutate) {
   if (mutate) mutate(m);
   return Buffer.from(JSON.stringify(m, null, 2) + '\n');
 }
-function setRelease(fx, entries, mutate) {
-  fx.state.archive = tar(entries); fx.state.digest = sha(fx.state.archive);
-  fx.state.manifestBytes = manifestFor(entries, mutate);
+function setRelease(fx, entries, mutate, version = VERSION) {
+  fx.state.archive = tar(entries); fx.state.digest = sha(fx.state.archive); fx.state.version = version;
+  fx.state.manifestBytes = manifestFor(entries, (m) => { m.version = version; mutate?.(m); });
 }
-function bundleFor(subjectDigest, predicateType = 'https://slsa.dev/provenance/v1', integratedTime = '100') {
+function bundleFor(subjectDigest, predicateType = 'https://slsa.dev/provenance/v1', integratedTime = '100', name = ARCHIVE_NAME) {
   const payload = Buffer.from(JSON.stringify({ _type: 'https://in-toto.io/Statement/v1',
-    subject: [{ name: 'subject', digest: { sha256: subjectDigest } }], predicateType, predicate: {} })).toString('base64');
+    subject: [{ name, digest: { sha256: subjectDigest } }], predicateType, predicate: {} })).toString('base64');
   return { mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', verificationMaterial: { tlogEntries: [{ integratedTime }] }, dsseEnvelope: { payload, payloadType: 'application/vnd.in-toto+json', signatures: [{ sig: 'Zm9v' }] } };
 }
 
@@ -93,7 +93,7 @@ process.exit(${failVerify ? '1' : '0'});
 
 async function fakeServers() {
   const objects = new Map(); const puts = [];
-  const state = { archive: null, digest: null, manifestBytes: null, releasesGone: false, releasesFail: false, failPut: null,
+  const state = { archive: null, digest: null, version: VERSION, manifestBytes: null, releasesGone: false, releasesFail: false, failPut: null,
     corruptPublic: false, staleIndexReads: 0, lateAssetReads: 0, manifestMissing: false, duplicateAsset: false, predicateType: undefined, signedAt: ['100'], stealLockAt: null };
   const s3 = createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
@@ -140,14 +140,14 @@ async function fakeServers() {
       if (!state.signedAt) return json({ message: 'API rate limit exceeded' }, 403);
       const known = d && (d === state.digest || (state.manifestBytes && d === sha(state.manifestBytes)));
       // Real GitHub shape: { repository_id, bundle_url, initiator, bundle }.
-      return known ? json({ attestations: state.signedAt.map((at) => ({ repository_id: 123456, bundle_url: 'https://example.invalid/bundle', initiator: 'user', bundle: bundleFor(d, state.predicateType, at) })) }) : json({}, 404);
+      return known ? json({ attestations: state.signedAt.map((at) => ({ repository_id: 123456, bundle_url: 'https://example.invalid/bundle', initiator: 'user', bundle: bundleFor(d, state.predicateType, at, `stp-games-${state.version}.tar.gz`) })) }) : json({}, 404);
     }
     if (u.pathname.endsWith('/releases')) {
       if (state.releasesFail) return json({ message: 'API rate limit exceeded' }, 403);
       if (state.releasesGone) return json([]);
       const base = `http://127.0.0.1:${gh.address().port}`;
-      const assets = [{ name: ARCHIVE_NAME, url: `${base}/asset`, digest: `sha256:${state.digest}` }];
-      if (!state.manifestMissing) assets.push({ name: MANIFEST_NAME, url: `${base}/manifestAsset`, digest: `sha256:${state.manifestBytes ? sha(state.manifestBytes) : '0'.repeat(64)}` });
+      const assets = [{ name: `stp-games-${state.version}.tar.gz`, url: `${base}/asset`, digest: `sha256:${state.digest}` }];
+      if (!state.manifestMissing) assets.push({ name: `stp-games-${state.version}.manifest.json`, url: `${base}/manifestAsset`, digest: `sha256:${state.manifestBytes ? sha(state.manifestBytes) : '0'.repeat(64)}` });
       const rels = [{ assets }];
       if (state.duplicateAsset) rels.push({ assets: [{ name: ARCHIVE_NAME, url: `${base}/asset`, digest: `sha256:${state.digest}` }] });
       return json(rels);
@@ -247,6 +247,7 @@ test('changed assets/ name stops before the switch; identical asset is skipped',
   const v1 = await setup(t, goodFiles()); const { fx, cosignBin } = v1;
   await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
   setRelease(fx, goodFiles({ index: '<html>v2</html>', asset: 'asset-v2-changed' }));
+  fx.state.signedAt = ['200'];
   const before = fx.puts.length;
   await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest })), /already published/);
   assert.equal(fx.puts.length, before);
@@ -272,9 +273,10 @@ test('way back: older digest from S3 releases when the GitHub release is gone', 
   const v1 = await setup(t, goodFiles()); const { fx, cosignBin } = v1;
   await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
   setRelease(fx, goodFiles({ index: '<html>v2</html>' }));
+  fx.state.signedAt = ['200'];
   const second = fx.state.digest; await publishApp(optsFor(fx, cosignBin, { digest: second }));
   assert.equal(keyBody(fx, 'stp-games/release.txt'), `${second}\n${v1.digest}\n`);
-  fx.state.releasesGone = true; fx.state.digest = v1.digest;
+  fx.state.releasesGone = true; fx.state.digest = v1.digest; fx.state.signedAt = ['100'];
   for (let times = 0; times < 2; times += 1) {       // the same command again does not forget the other release
     const r = await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
     assert.equal(r.ok, true); assert.equal(r.origin, 's3-releases');
@@ -286,11 +288,62 @@ test('way back: older digest from S3 releases when the GitHub release is gone', 
 test('a release that corrects a security fault names no release before it', async (t) => {
   const v1 = await setup(t, goodFiles()); const { fx, cosignBin } = v1;
   await publishApp(optsFor(fx, cosignBin, { digest: v1.digest }));
+  fx.state.signedAt = ['200'];
   setRelease(fx, goodFiles({ index: '<html>v2</html>' }), (m) => { m.alone = 'yes'; });
   await assert.rejects(publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest })), /bad alone/);
   setRelease(fx, goodFiles({ index: '<html>v2</html>' }), (m) => { m.alone = true; });
   await publishApp(optsFor(fx, cosignBin, { digest: fx.state.digest }));
   assert.equal(keyBody(fx, 'stp-games/release.txt'), `${fx.state.digest}\n`);
+});
+
+/** Releases of the games, signed `signedAt` seconds after 1970 and published `hours` after a first noon. */
+async function releases(t) {
+  const { fx, cosignBin } = await setup(t, goodFiles());
+  const make = (version, signedAt, alone) => {
+    setRelease(fx, goodFiles({ index: `<html>${version}</html>` }), alone && ((m) => { m.alone = true; }), version);
+    fx.state.signedAt = [signedAt];
+    return fx.state.digest;
+  };
+  const publish = (digest, hours = 0, over = {}) => publishApp(optsFor(fx, cosignBin, { digest,
+    now: () => new Date(Date.parse('2027-01-15T12:00:00Z') + hours * 3600000), ...over }));
+  const refused = async (digest, hours, message, over) => {
+    const written = fx.puts.length;
+    await assert.rejects(publish(digest, hours, over), { message });
+    assert.equal(fx.puts.length, written, 'nothing is written');
+  };
+  const pointer = () => keyBody(fx, 'stp-games/release.txt').trim().split('\n');
+  return { fx, make, publish, refused, pointer };
+}
+const OLDER = '0.2.74, signed on 1970-01-01T00:16:40.000Z, is not newer than 0.2.73: sign it again';
+const BACK = '0.2.73, signed on 1970-01-01T00:16:40.000Z, is not newer than 0.2.74: sign it again';
+
+test('a release signed before the one online is refused before anything is written', async (t) => {
+  const { fx, make, publish, refused, pointer } = await releases(t);
+  const online = make('0.2.73', '2000'); await publish(online);
+  const ahead = make('0.2.74', '1000'); // built before, published after
+  await refused(ahead, 0, OLDER); await refused(ahead, 0, OLDER, { dryRun: true });
+  fx.state.signedAt = ['1000', '3000']; await publish(ahead); // signed again
+  assert.deepEqual(pointer(), [ahead, online]);
+});
+
+test('the release just before comes back for a day, as the site allows it, and a return opens no other day', async (t) => {
+  const { fx, make, publish, refused, pointer } = await releases(t);
+  const one = make('0.2.73', '1000'); await publish(one);
+  const two = make('0.2.74', '2000'); await publish(two, 1);
+  await publish(one, 24); assert.deepEqual(pointer(), [one, two]);
+  const between = make('0.2.75', '1500'); // newer than the one online, older than the one it withdrew
+  await refused(between, 24, '0.2.75, signed on 1970-01-01T00:25:00.000Z, is not newer than 0.2.74: sign it again');
+  await publish(two, 24); assert.deepEqual(pointer(), [two, one]); // and forward again
+  await refused(one, 26, BACK);                                     // 25 h after 0.2.74 was first online
+  fx.objects.delete(`stp-games/releases/${two}/receipt.json`);    // that time unknown: the site decides
+  await publish(one, 26); assert.deepEqual(pointer(), [one, two]);
+});
+
+test('no return after a release marked alone', async (t) => {
+  const { make, publish, refused } = await releases(t);
+  const faulty = make('0.2.73', '1000'); await publish(faulty);
+  await publish(make('0.2.74', '2000', true), 1);
+  await refused(faulty, 1, BACK);
 });
 
 test('an archive signed again is published with its newest valid signature, in whatever order GitHub gives them', async (t) => {

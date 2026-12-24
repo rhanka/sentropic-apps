@@ -18,6 +18,15 @@ const base64 = (text) => Buffer.from(text, 'base64');
 const day = (time) => new Date(time).toISOString();
 const refuse = (why) => { throw new Error(why); };
 
+/** By date, never by number: version numbers went back once. publish.mjs asks the same before it writes. */
+export function mustFollow(version, time, than, limit) {
+  if (!(time > limit)) refuse(`${version}, signed on ${day(time)}, is not newer than ${than}`);
+}
+
+/** Whether `wanted` is the release served just before `now`, which comes back at once, for a day. */
+export const isReturn = (wanted, now, before, oldest, at = Date.now()) =>
+  wanted === before?.digest && before.time > oldest && (before.time > now.time || at < now.until);
+
 /** The values that a DER value holds, each with its tag. */
 function inside(der) {
   const values = [];
@@ -145,14 +154,14 @@ export async function look(folder, trust) {
   const now = placed(folder, 'current'), before = placed(folder, 'current/former'), oldest = Date.parse(trust.notBefore);
   const [wanted, former] = trust.asked ? [trust.asked] : String(await read('release.txt', KIB)).split('\n');
 
-  /** Checks all of a release and writes it on the disk. By date, never by number: version numbers went back once. */
+  /** Checks all of a release and writes it on the disk. */
   const take = async (digest, ...newer) => {
     if (!/^[0-9a-f]{64}$/.test(digest)) refuse('what is asked for is not the digest of a release');
     const { time, names } = readSigned(JSON.parse(await read(`releases/${digest}/bundle.json`, MIB)), trust);
     const archive = names.get(digest) ?? refuse('the signature is for another archive');
     const version = new RegExp(trust.archive).exec(archive)?.[1] ?? refuse(`${archive} is not a release`);
     for (const [than, limit] of [['the oldest release accepted', oldest], ...newer.map((one) => [`${one?.version}: sign it again`, one?.time ?? 0])])
-      if (!(time > limit)) refuse(`${version}, signed on ${day(time)}, is not newer than ${than}`);
+      mustFollow(version, time, than, limit);
     const listName = archive.replace(/\.tar\.gz$/, '.manifest.json');
     const signed = await read(`releases/${digest}/${listName}`, 4 * MIB);
     if (names.get(sha256(signed)) !== listName) refuse('the list is not the signed one');
@@ -167,9 +176,8 @@ export async function look(folder, trust) {
 
   try {
     if (wanted !== now?.digest) {
-      // The release that was served just before comes back at once, for a day. Any other one is newer than both, or `asked`.
-      const isBack = wanted === before?.digest && before.time > oldest && (before.time > now.time || Date.now() < now.until);
-      place(folder, isBack ? before : await take(wanted, ...(trust.asked ? [] : [now, before])), now);
+      // The release that was served just before comes back from the disk. Any other one is newer than both, or `asked`.
+      place(folder, isReturn(wanted, now, before, oldest) ? before : await take(wanted, ...(trust.asked ? [] : [now, before])), now);
     } else if (former && former !== wanted && !before && !now.alone) place(folder, now, await take(former)); // a new pod
   } finally { tidy(folder); }
 }
