@@ -171,7 +171,7 @@ test('the new files hold no Secret and no credential', () => {
 
 test('the runbook stops production first, prints no secret and names existing files', () => {
   const runbook = readFileSync(new URL('MOVE.md', deploy), 'utf8');
-  const stop = runbook.indexOf('## STOP: the production switch is not approved');
+  const stop = runbook.indexOf('## STOP: the production switch is approved on conditions');
   assert.ok(stop > 0 && stop < runbook.indexOf('```bash'));
   const commands = [...runbook.matchAll(/```bash\n(.*?)```/gs)].map(([, block]) => block).join('\n');
   assert.doesNotMatch(commands, /rollout undo|get secret[^\n]*-o (?:yaml|json\b|jsonpath)|base64|describe secret|printenv/);
@@ -219,7 +219,7 @@ function operator(tier: string, gates: Gates, line: string, answers = '') {
 }
 const prepared = { PREP_GO: 'today' };
 const approved = { ...prepared, SWITCH_GO: 'today', BACKUP: 'read back' };
-const image = 'sha256:845cb586b10e9eca55031ad3c7cee00f88756a756bb44b576e5c614c9f8e2f7a';
+const image = 'sha256:c86f72026bf45e57887abdd3f88cdc282fb65f785f5444d1dacb29dae1309d06';
 
 test('production needs one answer for the preparation and another for the switch', { skip }, () => {
   const freeze = 'set_mode "$OLD_NS" "$OLD" readonly';
@@ -284,7 +284,7 @@ test('a sign-out that cannot be repeated is reported, as with bash', { skip }, (
 });
 
 test('opening the old Pages undoes its freeze exactly', { skip }, () => {
-  assert.match(operator('preprod', {}, 'open_old').calls, /^-n sentropic-preprod set env deployment\/pages PAGES_ARTIFACTS-\n/);
+  assert.match(operator('preprod', {}, 'open_old').calls, /^-n sentropic-preprod set env deployment\/pages PAGES_ARTIFACTS=on\n/);
   assert.match(operator('prod', prepared, 'open_old').calls, /^-n sentropic set env deployment\/pages-static PAGES_ARTIFACTS=on\n/);
 });
 
