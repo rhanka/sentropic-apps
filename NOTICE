@@ -1,0 +1,35 @@
+sentropic-apps
+Copyright 2025-2026 Fabien Antoine
+
+Licensed under the Apache License, Version 2.0 (see LICENSE), except for the
+material listed below, which keeps its own license.
+
+Material that keeps the MIT license (text in LICENSES/MIT.txt)
+
+From rhanka/sentropic, mirrored or adapted:
+  - apps/remote/deploy/k8s/, apps/remote/deploy/sql/,
+    apps/remote/deploy/TRACEABILITY-r4.md and
+    apps/remote/scripts/render-activation.sh, at the commit recorded in
+    apps/remote/SENTROPIC_REF
+  - apps/sentropic-legacy/deploy/k8s/, at the commit recorded in
+    apps/sentropic-legacy/SENTROPIC_REF, including local adaptations
+  - scripts/qualify/test/fixtures/vulnerability-register-upstream.yaml
+  - the portions of apps/pages/tests/send.test.ts adapted from
+    packages/pages/tests/stream-bridge.test.ts
+
+From rhanka/dev-mtl-keynote-2026:
+  - deploy/keynote-feedbacks/server.mjs, a generated bundle
+
+Third-party components inside deploy/keynote-feedbacks/server.mjs
+
+  The bundle header names hono, jose and zod (MIT, copyright their respective
+  authors), and @sentropic/comments and @sentropic/contracts (MIT).
+
+Other
+
+  Dependencies installed from package registries are not part of this source
+  tree and keep their own licenses. This also applies to container base images
+  and to the dependencies contained in built images.
+
+  The Sentropic name and logo (apps/pages/shell/svelte/assets/) are not
+  licensed as trademarks (Apache License 2.0, section 6).
