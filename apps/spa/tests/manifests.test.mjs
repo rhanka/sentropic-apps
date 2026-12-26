@@ -73,7 +73,7 @@ test('rendered workload: one hardened pod on the pinned base/web digest', () => 
   assert.equal(mounts['nginx-conf'].readOnly, true);
   assert.equal(mounts.tmp.mountPath, '/tmp');
   const volumes = Object.fromEntries(pod.volumes.map((v) => [v.name, v]));
-  assert.equal(volumes.tmp.emptyDir.sizeLimit, '256Mi');
+  assert.equal(volumes.tmp.emptyDir.sizeLimit, '384Mi');
   assert.match(volumes['nginx-conf'].configMap.name, /^spa-nginx-/);
   assert.match(volumes['release-check'].configMap.name, /^spa-release-check-/);
   assert.deepEqual(volumes.site, { name: 'site', emptyDir: { sizeLimit: '512Mi' } });
