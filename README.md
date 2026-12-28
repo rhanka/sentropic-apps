@@ -76,6 +76,13 @@ configuration privately for a later return. The release uploads no artifacts.
 
 Run `make test-apps-release ENV=test-local` for the offline suite.
 
+## Check the Pages screen
+
+Run [Check Pages compatibility](.github/workflows/pages-compat.yml) with the server
+digest, server commit and screen commit. The read-only job prints a proposed row for
+review. See the [Pages instructions](apps/spa/scripts/README.md#check-a-server-and-screen-together)
+for PR runs, the server and worker setup, and the separate publication steps.
+
 ## Container Resource Caps
 
 `tools/lint-repo.mjs` requires explicit positive `--memory`, `--memory-swap`, and `--pids-limit` flags on every `docker run`, `docker create`, and `docker compose run` across Makefiles, shell scripts (including `tests/fixtures/**/*.sh`), `package.json` scripts, and YAML `run:` steps (workflows and composite `action.yml`). Bare or fallback variable values are accepted only for known root-Makefile cap variables (`TEST_*_MEMORY`, `TEST_PIDS_LIMIT`) defined with positive literals (and positive fallback literals for `${VAR:-DEFAULT}`).
