@@ -1,0 +1,34 @@
+# PROPOSAL for platform and sentropic only. Outside the overlays.
+# Add one route after its verified service is ready, preprod first.
+# To roll back, remove that IngressRoute. Leave both priority 1000 rules in place.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata: { name: pages-screen, namespace: sentropic-apps-remote-preprod }
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: >-
+        Host(`preprod.pages.sent-tech.ca`) && (Method(`GET`) || Method(`HEAD`)) &&
+        (Path(`/`) || Path(`/shell.js`) || Path(`/shell.css`) || Path(`/favicon.ico`) ||
+        Path(`/SENT-logo-squared.svg`) || Path(`/inter-latin-wght-normal.woff2`) ||
+        Path(`/Inter-LICENSE.txt`) || Path(`/.release.json`))
+      priority: 1100
+      services: [{ name: pages-preprod-spa, port: 80, passHostHeader: true }]
+  tls: { secretName: pages-site-tls }
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata: { name: pages-screen, namespace: sentropic-apps-remote-prod }
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      match: >-
+        Host(`pages.sent-tech.ca`) && (Method(`GET`) || Method(`HEAD`)) &&
+        (Path(`/`) || Path(`/shell.js`) || Path(`/shell.css`) || Path(`/favicon.ico`) ||
+        Path(`/SENT-logo-squared.svg`) || Path(`/inter-latin-wght-normal.woff2`) ||
+        Path(`/Inter-LICENSE.txt`) || Path(`/.release.json`))
+      priority: 1100
+      services: [{ name: pages-prod-spa, port: 80, passHostHeader: true }]
+  tls: { secretName: pages-site-tls }

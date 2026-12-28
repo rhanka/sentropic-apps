@@ -11,6 +11,30 @@
       "maxArchiveBytes": 104857600,
       "maxTotalBytes": 52428800,
       "maxFiles": 2000
+    },
+    {
+      "app": "pages-preprod",
+      "folder": "pages-preprod",
+      "host": "preprod.pages.sent-tech.ca",
+      "repository": "rhanka/sentropic-apps",
+      "workflowIdentity": "https://github.com/rhanka/sentropic-apps/.github/workflows/publish-spa.yml@refs/heads/main",
+      "oidcIssuer": "https://token.actions.githubusercontent.com",
+      "archivePattern": "^pages-(?:pr-)?([0-9]+\\.[0-9]+\\.[0-9]+)\\.tar\\.gz$",
+      "maxArchiveBytes": 16777216,
+      "maxTotalBytes": 16777216,
+      "maxFiles": 7
+    },
+    {
+      "app": "pages-prod",
+      "folder": "pages-prod",
+      "host": "pages.sent-tech.ca",
+      "repository": "rhanka/sentropic-apps",
+      "workflowIdentity": "https://github.com/rhanka/sentropic-apps/.github/workflows/publish-spa.yml@refs/heads/main",
+      "oidcIssuer": "https://token.actions.githubusercontent.com",
+      "archivePattern": "^pages-([0-9]+\\.[0-9]+\\.[0-9]+)\\.tar\\.gz$",
+      "maxArchiveBytes": 16777216,
+      "maxTotalBytes": 16777216,
+      "maxFiles": 7
     }
   ]
 }
