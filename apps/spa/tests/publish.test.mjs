@@ -180,6 +180,107 @@ async function setup(t, archiveEntries, { failVerify = false, manifestMutate, id
 }
 const keyBody = (fx, k) => fx.objects.get(k)?.body?.toString();
 
+// Mirror the files installed by stp-games and the public, redirected asset downloads.
+async function gamesCi(t) {
+  const { fx, cosignBin, digest, dir } = await setup(t, goodFiles());
+  for (const path of ['scripts/publish.mjs', 'release-check/check.mjs', 'sites.json'])
+    cpSync(join(here, '..', path), join(dir, path));
+  const api = 'https://api.github.com/repos/rhanka/stp-games', tag = 'v' + VERSION;
+  const token = 'test-read-token', app = 'stp-games-preprod';
+  const bodies = new Map([[ARCHIVE_NAME, fx.state.archive], [MANIFEST_NAME, fx.state.manifestBytes]]);
+  const assets = [...bodies].map(([name, bytes]) => ({
+    name, url: api + '/releases/assets/' + name, digest: 'sha256:' + sha(bytes),
+  }));
+  const release = { tag_name: tag, draft: false, assets };
+  const by = world();
+  const bundle = by.signs(Object.fromEntries(bodies), 1800000000);
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    const auth = new Headers(init.headers).get('authorization');
+    calls.push({ url, auth, redirect: init.redirect });
+    if (url.startsWith(fx.s3Url)) return fetch(url, init);
+    if (url === api + '/releases/tags/' + tag) return Response.json(release);
+    if (url.startsWith(api + '/attestations/')) return Response.json({ attestations: [{ bundle }] });
+    const asset = assets.find((a) => a.url === url);
+    if (asset) return new Response(null, { status: 302, headers: { location: 'https://cdn.example/' + asset.name + '?sig=opaque' } });
+    if (url.startsWith('https://cdn.example/')) return new Response(bodies.get(new URL(url).pathname.slice(1)));
+    return new Response(null, { status: 404 });
+  };
+  const opts = optsFor(fx, cosignBin, { app, digest, sites: loadSites(join(dir, 'sites.json')), fetchFn,
+    githubApiUrl: undefined, publicBaseUrl: fx.s3Url + '/bucket/' + app + '/live', readBackTimeoutMs: 0,
+    releaseTag: tag, expectedManifestDigest: sha(fx.state.manifestBytes) });
+  opts.env.SPA_GITHUB_READ_TOKEN = token;
+  return { fx, opts, calls, dir, api, token, release, by };
+}
+
+test('Games CI can publish the checked tag using just the pinned publisher files and the API read token', async (t) => {
+  const { fx, opts, calls, dir, api, token, by } = await gamesCi(t);
+  const publisher = await import(join(dir, 'scripts/publish.mjs'));
+  const result = await publisher.publishApp(opts);
+  const authenticated = calls.filter(({ auth }) => auth === 'Bearer ' + token);
+  assert.deepEqual(authenticated.map(({ url }) => url.slice(api.length)), [
+    '/releases/tags/v1.2.3', '/releases/assets/' + ARCHIVE_NAME, '/releases/assets/' + MANIFEST_NAME,
+    '/attestations/sha256:' + opts.digest, '/attestations/sha256:' + opts.expectedManifestDigest,
+  ]);
+  assert.ok(authenticated.every(({ redirect }) => redirect === 'manual'));
+  assert.equal(calls.filter(({ url, auth }) => url.includes('?sig=opaque') && !auth).length, 2);
+  assert.doesNotMatch(JSON.stringify(result), /test-read-token|sig=opaque/);
+  const disk = join(dir, 'site');
+  mkdirSync(disk);
+  const trust = JSON.parse(readFileSync(join(here, '../release-check/trust.json')));
+  await look(disk, { ...trust, ...by, bucket: fx.s3Url + '/bucket/' + opts.app });
+  assert.equal(readFileSync(join(disk, 'current/files/index.html'), 'utf8'), '<html>v1</html>');
+});
+
+test('Games CI refuses unpublished or different tags and redacts asset response failures', async (t) => {
+  const { fx, opts, release } = await gamesCi(t);
+  for (const invalid of [{ draft: true }, { tag_name: 'v1.2.4' }])
+    await assert.rejects(publishApp({ ...opts, fetchFn: async () => Response.json({ ...release, ...invalid }) }), /tag/);
+  await assert.rejects(publishApp({ ...opts, releaseTag: 'v0.0.0' }), /tag/);
+  for (const answer of [
+    () => new Response(null, { status: 500 }),
+    () => ({ ok: true, arrayBuffer: async () => { throw new Error('test-read-token ?sig=opaque'); } }),
+  ]) {
+    const fetchFn = (url, init) => url.includes('?sig=') ? answer() : opts.fetchFn(url, init);
+    await assert.rejects(publishApp({ ...opts, fetchFn }), (error) => {
+      assert.match(error.message, /GitHub download/);
+      assert.doesNotMatch(error.message, /token|sig=|https:/);
+      return true;
+    });
+  }
+  assert.equal(fx.puts.length, 0);
+});
+
+test('Games CI cannot turn a release tag into an accepted signer or target another folder', async (t) => {
+  const { fx, opts } = await gamesCi(t);
+  const pre = opts.sites.find((s) => s.app === opts.app);
+  for (const change of [{ workflowIdentity: pre.workflowIdentity.replace('heads/main', 'tags/v1.2.3') },
+    { folder: 'stp-games' }, { host: 'games.sent-tech.ca' }])
+    await assert.rejects(publishApp({ ...opts, sites: [{ ...pre, ...change }] }), /registered Games site/);
+  assert.equal(fx.puts.length, 0);
+});
+
+test('Games CI requires the public archive bundle to name the checked manifest as the pod does', async (t) => {
+  const { fx, opts, by } = await gamesCi(t);
+  const other = by.signs({ [ARCHIVE_NAME]: fx.state.archive, [MANIFEST_NAME]: 'different manifest' }, 1800000001);
+  const fetchFn = (url, init) => url.endsWith('sha256:' + opts.digest)
+    ? Response.json({ attestations: [{ bundle: other }] }) : opts.fetchFn(url, init);
+  await assert.rejects(publishApp({ ...opts, fetchFn }), /signed together/);
+  assert.equal(fx.puts.length, 0);
+});
+
+test('Games CI checks the manifest pin before any write, including when GitHub falls back to S3', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  const publish = (expectedManifestDigest) => publishApp(optsFor(fx, cosignBin, { digest, expectedManifestDigest }));
+  for (const expected of ['a'.repeat(64), '', 'invalid']) await assert.rejects(publish(expected), /manifest digest|bad digest/);
+  assert.equal(fx.puts.length, 0);
+  await publish();
+  fx.state.releasesGone = true;
+  fx.puts.length = 0;
+  await assert.rejects(publish('b'.repeat(64)), /manifest digest/);
+  assert.equal(fx.puts.length, 0);
+});
+
 test('sites.json: strict validation, duplicates refused', () => {
   const sites = loadSites(join(here, '..', 'sites.json'));
   assert.equal(sites[0].host, 'games.sent-tech.ca');
@@ -189,6 +290,18 @@ test('sites.json: strict validation, duplicates refused', () => {
   assert.throws(() => validateSites({ sites: [{ ...site(), extra: 1 }] }), /unknown field/);
   assert.throws(() => validateSites({ sites: [site(), site()] }), /duplicate/);
   assert.throws(() => validateSites({ sites: [site(), { ...site(), app: 'x2', folder: 'x2', host: 'games.sent-tech.ca' }] }), /duplicate host/);
+});
+
+test('Games preprod uses the same Release on main and confines all writes to its own folder', async (t) => {
+  const sites = loadSites(join(here, '..', 'sites.json'));
+  const app = 'stp-games-preprod', prod = sites.find((s) => s.app === 'stp-games');
+  assert.deepEqual(sites.find((s) => s.app === app), { ...prod, app, folder: app, host: 'games-preprod.sent-tech.ca' });
+  assert.equal(prod.workflowIdentity, 'https://github.com/rhanka/stp-games/.github/workflows/release.yml@refs/heads/main');
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  const receipt = await publishApp(optsFor(fx, cosignBin, { app, sites, digest, publicBaseUrl: `${fx.s3Url}/bucket/${app}/live` }));
+  assert.equal(receipt.ok, true);
+  assert.equal(keyBody(fx, app + '/release.txt'), digest + '\n');
+  assert.ok(fx.puts.every(({ key }) => key.startsWith(app + '/')));
 });
 
 test('tar content checks: outside, absolute, link, hidden, bomb, unknown type', () => {
@@ -246,6 +359,96 @@ test('dry-run writes nothing', async (t) => {
   const { fx, cosignBin, digest } = await setup(t, goodFiles());
   const r = await publishApp(optsFor(fx, cosignBin, { digest, dryRun: true }));
   assert.equal(r.dryRun, true); assert.equal(fx.puts.length, 0);
+});
+
+test('Games CI reports only dry-run 403s as unknown and still rejects every known conflict', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  const unknown = [];
+  const onUnknownRead = (error, asset) => unknown.push([error.message, asset]);
+  const deny = (status) => async (key) => { throw Object.assign(new Error(key), { status }); };
+  const run = (get, extra) => publishApp(optsFor(fx, cosignBin, { digest, s3: { get }, dryRun: true,
+    beforeWrite: assert.fail, readBack: assert.fail, onUnknownRead, ...extra }));
+  const pointer = 'stp-games/release.txt', asset = 'stp-games/live/assets/app-aaa.js';
+  const result = await run(deny(403));
+  assert.deepEqual(unknown, [[pointer, false], [asset, true]]);
+  assert.deepEqual(result.unknownReads, [pointer, asset]);
+  assert.equal(result.files.find((f) => f.path.startsWith('assets/')).action, 'unknown');
+  await assert.rejects(run(deny(403), { dryRun: false }), { status: 403 });
+  await assert.rejects(run(deny(403), { onUnknownRead: undefined }), { status: 403 });
+  await assert.rejects(run(deny(500)), { status: 500 });
+  await assert.rejects(run(async (key) => key === pointer ? null : deny(403)(key), { dryRun: false }), { status: 403 });
+  await assert.rejects(run(async (key) => key === pointer ? deny(403)(key) : Buffer.from('changed')), /already published/);
+  const top = 'a'.repeat(64);
+  await assert.rejects(run(async (key) => {
+    if (key === pointer) return Buffer.from(top + '\n');
+    if (key.endsWith('/bundle.json')) return Buffer.from(JSON.stringify(bundleFor(top, undefined, '200')));
+    return deny(403)(key);
+  }), /not newer/, 'a private receipt cannot hide a public signing time');
+  assert.equal(fx.puts.length, 0);
+});
+
+test('Games CI can stop before the first write and reads back under the lock before success', async (t) => {
+  const { fx, opts } = await gamesCi(t);
+  const lock = opts.app + '/publish.lock.json', pointer = opts.app + '/release.txt';
+  const receipt = opts.app + '/releases/' + opts.digest + '/receipt.json';
+  const held = () => JSON.parse(keyBody(fx, lock)).token;
+  const events = [];
+  const beforeWrite = async () => { assert.equal(fx.puts.length, 0); events.push('before'); };
+  const readBack = async () => {
+    assert.ok(held());
+    assert.equal(keyBody(fx, pointer), opts.digest + '\n');
+    assert.equal(keyBody(fx, receipt), undefined);
+    events.push('after');
+  };
+  await assert.rejects(publishApp({ ...opts, beforeWrite: async () => { throw new Error('baseline changed'); } }), /baseline changed/);
+  assert.equal(fx.puts.length, 0);
+  const result = await publishApp({ ...opts, beforeWrite, readBack, keepLockOnFailure: true });
+  assert.deepEqual(events, ['before', 'after']);
+  assert.equal(result.ok, true);
+  assert.equal(JSON.parse(keyBody(fx, receipt)).ok, true);
+  assert.equal(held(), null);
+});
+
+test('Games CI keeps a failed lock through expiry, even on failed receipt storage', async (t) => {
+  for (const failReceipt of [false, true]) {
+    const { fx, opts } = await gamesCi(t);
+    const now = () => new Date('2027-01-15T12:00:00Z');
+    const readBack = async () => { if (!failReceipt) throw new Error('CI read failed'); };
+    if (failReceipt) fx.state.failPut = 'receipt.json';
+    await assert.rejects(publishApp({ ...opts, readBack, keepLockOnFailure: true, now }),
+      failReceipt ? /receipt.json: HTTP 500/ : /CI read failed/);
+    const lock = JSON.parse(keyBody(fx, opts.app + '/publish.lock.json'));
+    assert.ok(lock.token);
+    assert.equal(lock.expiresAt, '2027-01-15T12:10:00.000Z');
+    await assert.rejects(publishApp({ ...opts, now }), /holds the lock/);
+    assert.equal(JSON.parse(keyBody(fx, opts.app + '/publish.lock.json')).token, lock.token);
+    assert.equal(fx.objects.has(opts.app + '/releases/' + opts.digest + '/receipt.json'), false);
+  }
+});
+
+test('Games CI cannot replace byte checks with a no-op or claim success after losing the lock', async (t) => {
+  const { fx, cosignBin, digest } = await setup(t, goodFiles());
+  const opts = optsFor(fx, cosignBin, { digest, readBackTimeoutMs: 0 });
+  fx.state.corruptPublic = true;
+  await assert.rejects(publishApp({ ...opts, readBack: async () => {} }), /read-back mismatch/);
+  const receipt = () => JSON.parse(keyBody(fx, 'stp-games/releases/' + digest + '/receipt.json'));
+  assert.equal(receipt().ok, false);
+  assert.deepEqual(receipt().results, [{ path: 'assets/app-aaa.js', readBack: 'mismatch' }],
+    'do not claim successful reads for the remaining files');
+  fx.state.corruptPublic = false;
+  const lock = 'stp-games/publish.lock.json';
+  const readBack = async () => fx.objects.set(lock, { body: Buffer.from('{"token":"other"}'), headers: {} });
+  await assert.rejects(publishApp({ ...opts, readBack }), /concurrent publication/);
+  assert.equal(receipt().ok, false);
+  assert.equal(JSON.parse(keyBody(fx, lock)).token, 'other');
+});
+
+test('Games CI cannot report success after read-back outlives its lock', async (t) => {
+  const { fx, opts } = await gamesCi(t);
+  let at = 0;
+  await assert.rejects(publishApp({ ...opts, now: () => new Date(at), readBack: async () => { at += 600_000; } }),
+    /lock expired/);
+  assert.equal(fx.objects.has(opts.app + '/releases/' + opts.digest + '/receipt.json'), false);
 });
 
 test('changed assets/ name stops before the switch; identical asset is skipped', async (t) => {
@@ -321,6 +524,22 @@ async function releases(t) {
 }
 const OLDER = '0.2.74, signed on 1970-01-01T00:16:40.000Z, is not newer than 0.2.73: sign it again';
 const BACK = '0.2.73, signed on 1970-01-01T00:16:40.000Z, is not newer than 0.2.74: sign it again';
+
+test('Games CI treats the reported baseline as a check, never a waiver or a way to rewrite history', async (t) => {
+  const { fx, make, publish, refused, pointer } = await releases(t);
+  const first = make('0.2.73', '1000'); await publish(first);
+  const top = make('0.2.74', '2000'); await publish(top, 1);
+  await refused(first, 26, BACK, { servedDigest: first });
+  const next = make('0.2.75', '3000'), count = fx.puts.length;
+  await assert.rejects(publish(next, 26, { servedDigest: 'a'.repeat(64) }), /baseline/);
+  await assert.rejects(publish(next, 26, { servedDigest: top, beforeWrite: async () => {
+    fx.objects.get('stp-games/release.txt').body = Buffer.from(first + '\n');
+  } }), /pointer changed/);
+  assert.equal(fx.puts.length, count);
+  fx.objects.get('stp-games/release.txt').body = Buffer.from(top + '\n' + first + '\n');
+  await publish(next, 26, { servedDigest: first });
+  assert.deepEqual(pointer(), [next, top]);
+});
 
 test('a release signed before the one online is refused before anything is written', async (t) => {
   const { fx, make, publish, refused, pointer } = await releases(t);
@@ -634,6 +853,24 @@ async function pagesSetup(t, { pr = false, files = screen, failVerify = false } 
   return { fx, pre, prod, state, production: routes['pages-prod'], activate, sign,
     receipt: () => JSON.parse(keyBody(fx, `pages-preprod/releases/${pre.digest}/receipt.json`)) };
 }
+
+test('Pages ignores Games options in both tiers and still fails closed on reads and mismatches', async (t) => {
+  const { fx, pre, prod, state, activate, receipt } = await pagesSetup(t);
+  const extra = { releaseTag: 'invalid', expectedManifestDigest: 'wrong', servedDigest: 'wrong',
+    beforeWrite: assert.fail, readBack: assert.fail, onUnknownRead: assert.fail, keepLockOnFailure: true };
+  const denied = { get: async () => { throw Object.assign(new Error('private'), { status: 403 }); } };
+  await assert.rejects(publishApp({ ...pre, ...extra, s3: denied, dryRun: true }), { status: 403 });
+  assert.equal(fx.puts.length, 0);
+  state.broken = '/pages-preprod/release.txt';
+  await assert.rejects(publishApp({ ...pre, ...extra }), /read-back/);
+  assert.equal(receipt().ok, false);
+  assert.equal(JSON.parse(keyBody(fx, 'pages-preprod/publish.lock.json')).token, null);
+  state.broken = null;
+  assert.equal((await publishApp({ ...pre, ...extra })).verification, 'staged-s3');
+  await activate();
+  assert.equal((await publishApp({ ...pre, ...extra })).verification, 'live-https');
+  assert.equal((await publishApp({ ...prod, ...extra })).verification, 'staged-s3');
+});
 
 test('Pages CLI refuses missing pairs and prints only the verified promotion digest', async (t) => {
   const { pre, prod } = await pagesSetup(t);

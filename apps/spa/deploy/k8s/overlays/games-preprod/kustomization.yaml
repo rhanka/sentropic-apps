@@ -1,0 +1,51 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Separate tenant, including its own quota, Service, TLS and verified disk.
+namespace: sentropic-apps-spa-preprod
+resources:
+  - ../prod
+
+replacements:
+  - sourceValue: games-preprod.sent-tech.ca
+    targets:
+      - select: { kind: Ingress, name: spa }
+        fieldPaths: [spec.rules.0.host, spec.tls.0.hosts.0]
+      - select: { kind: Deployment, name: spa }
+        fieldPaths:
+          - spec.template.spec.containers.[name=spa].readinessProbe.httpGet.httpHeaders.[name=Host].value
+  - sourceValue: spa-games-preprod-tls
+    targets:
+      - select: { kind: Ingress, name: spa }
+        fieldPaths: [spec.tls.0.secretName]
+
+  # ConfigMap files are strings. Replace only the bucket value and host
+  # lines. manifests.test.mjs compares the full render with production.
+  - sourceValue: https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net/stp-games-preprod
+    targets:
+      - select: { kind: ConfigMap, name: spa-release-check }
+        fieldPaths: ['data.[trust.json]']
+        options: { delimiter: '"', index: 3 }
+  - sourceValue: '    games-preprod.sent-tech.ca    stp-games-preprod/live;'
+    targets:
+      - select: { kind: ConfigMap, name: spa-nginx }
+        fieldPaths: ['data.[00-main.conf]']
+        options: { delimiter: "\n", index: 39 }
+  - sourceValue: '# games-preprod.sent-tech.ca -> stp-games-preprod/live/ in bucket sentropic-apps-spa.'
+    targets:
+      - select: { kind: ConfigMap, name: spa-nginx }
+        fieldPaths: ['data.[spa.conf]']
+        options: { delimiter: "\n", index: 28 }
+  - sourceValue: |2-
+          server_name games-preprod.sent-tech.ca;
+          add_header X-Robots-Tag "noindex, nofollow" always;
+    targets:
+      - select: { kind: ConfigMap, name: spa-nginx }
+        fieldPaths: ['data.[spa.conf]']
+        options: { delimiter: "\n", index: 31 }
+  # Each content location sets its own add_header and therefore does not
+  # inherit the server header. All of them include this verified disk file.
+  - sourceValue: 'add_header X-Robots-Tag "noindex, nofollow" always;'
+    targets:
+      - select: { kind: ConfigMap, name: spa-nginx }
+        fieldPaths: ['data.[proxy.inc]']
+        options: { delimiter: "\n", index: -1 }

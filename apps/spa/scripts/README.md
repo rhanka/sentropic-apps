@@ -48,9 +48,15 @@ reload. Submit the JSON row and log from a clean run together for review.
 ## Games
 
 Set the five `SPA_S3_` variables (`ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`)
-privately. Put cosign 3 on PATH or set `COSIGN_BIN`. No GitHub token is needed.
+privately. Use the key scoped to the target folder. Put cosign 3 on PATH or set `COSIGN_BIN`.
+Anonymous GitHub reads work for public releases. Games CI can supply the runner's short-lived
+`SPA_GITHUB_READ_TOKEN`. Only the initial HTTPS API request to `api.github.com` receives it.
+Redirected downloads, public site reads and S3 requests never receive this token.
 
 ```sh
+node apps/spa/scripts/publish.mjs stp-games-preprod <sha256> --dry-run
+node apps/spa/scripts/publish.mjs stp-games-preprod <sha256>
+# Switch to the production environment and key before using stp-games.
 node apps/spa/scripts/publish.mjs stp-games <sha256> --dry-run
 node apps/spa/scripts/publish.mjs stp-games <sha256>
 node apps/spa/scripts/publish.mjs stp-games <sha256> --resolve 51.79.100.177  # before DNS, keeps TLS name
@@ -61,6 +67,20 @@ archive SHA-256 of `stp-games-<version>.tar.gz`. The matching GitHub release mus
 sibling manifest. The publisher rejects ambiguous matches and uses the saved S3 copy if
 GitHub is unavailable or the release falls outside the last 100. It chooses the newest valid
 signature per subject, retaining both bundles. Only the joint bundle is public.
+
+The Games Deploy workflow uses `publishApp`. Its `releaseTag` selects a published GitHub
+release outside the recent list as well. A tagged request must match the registered host,
+folder, repository and main signer, and fails if the tag cannot supply the archive.
+`expectedManifestDigest` binds the checked manifest and requires the public archive bundle
+to sign both files. `servedDigest` must appear in the current pointer when readable. The
+usual order and return window still apply.
+
+For a public dry run, `onUnknownRead(error, asset)` reports HTTP 403 for order or immutable
+asset reads. Inspect `unknownReads` in the dry-run receipt. Authenticated publication checks
+these objects again before writing. `beforeWrite()` can abort before the lock. `readBack()`
+runs under the lock after all built-in hash checks and before the success receipt. Throw to
+abort either hook. With `keepLockOnFailure: true`, a failed Games publication leaves the
+lock to expire. These options have no effect on Pages.
 
 Immutable asset names cannot change contents. Identical assets are skipped. Games writes
 `live/` in order, starting with assets, then icons, manifest, index and finally the worker.
@@ -74,5 +94,6 @@ Republish the preceding digest within 24 hours to return to it unless the releas
 The ten-minute lock is advisory. Without conditional writes two publishers can interleave.
 The publisher checks ownership before uploading and after read-back. On conflict publish
 one digest again in isolation. Keep the lock and `releases/<digest>/receipt.json` private.
-A failed read-back leaves a failed receipt and exits nonzero. The pod keeps its last verified
-files if it cannot install a replacement.
+A failed built-in read-back writes a failed receipt when possible. A failing CI hook or
+lost lock can leave no new receipt. The pod keeps its last verified files if it cannot
+install a replacement.
