@@ -17,7 +17,7 @@ const digest = 'sha256:' + '8'.repeat(64);
 const before = 'sha256:' + '1'.repeat(64);
 const start = Date.parse('2026-12-27T18:00:00Z');
 const label = 'app.kubernetes.io/name';
-const backup = 'backup s3://private complete: 123 bytes, sha256 ' + 'f'.repeat(64) + '; 14 dump(s) under the prefix (keep 14)';
+const backup = 'backup s3://private-bucket/private-key complete: 123 bytes, sha256 ' + 'f'.repeat(64) + '; 14 dump(s) under the prefix (keep 14)';
 const key = o => o.kind.toLowerCase() + '/' + o.metadata.name;
 const resources = (cpu, memory = '256Mi', requestCpu = '50m', requestMemory = '64Mi') =>
   ({ limits: { cpu, memory }, requests: { cpu: requestCpu, memory: requestMemory } });
@@ -97,7 +97,10 @@ function rendered(f, map, old = false) {
     map.data = { 'config.json': text };
     const hash = createHash('sha256').update(text).digest('hex');
     map.metadata.name = volumes[0].configMap.name = 'remote-config-' + hash.slice(0, 16);
-    if (old) return;
+    if (old) {
+      f.savedHash = hash;
+      return;
+    }
     f.hash = hash;
     f.log = [line('control', 'locked', hash), line('site', 'serving', hash)].join('\n');
   };
@@ -259,7 +262,9 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
         if (id.startsWith('job/')) return f.backup;
         const name = args[args.indexOf('-c') + 1];
         f.events.push('container logs ' + name);
-        return name === 'pages' && id === 'pod/remote-1' ? f.workerLog ?? '' : f.log;
+        const log = name === 'remote' && !db['deployment/pages'] && f.moduleLog ? f.moduleLog(signal) :
+          name === 'pages' && id === 'pod/remote-1' ? f.workerLog ?? '' : f.log;
+        return args.includes('--tail=100') ? log.split('\n').slice(-100).join('\n') : log;
       }
       if (verb === 'exec') {
         if (input) return f.home ?? answers;
@@ -1083,7 +1088,7 @@ test('retained pod count blocks only the scheduled backup after a joint release'
   assert.deepEqual(f.writes, []);
 });
 
-for (const bad of ['', backup.replace('123 bytes', '0 bytes'), backup.replace('sha256', ''), backup.replace('14 dump', '13 dump')]) {
+for (const bad of ['', backup.replace('123 bytes', '0 bytes'), backup.replace('sha256', '')]) {
   test('incomplete backup proof prevents migration and removes the Job', async t => {
     const f = fixture(t);
     f.backup = bad;
@@ -1092,14 +1097,40 @@ for (const bad of ['', backup.replace('123 bytes', '0 bytes'), backup.replace('s
   });
 }
 
-test('production refuses a completed backup with a zero checksum before checkpoint or SQL', async t => {
-  const f = fixture(t, 'prod');
-  f.backup = backup.replace('f'.repeat(64), '0'.repeat(64));
-  await failed(f);
-  assert.match(f.output.join(' '), /Backup proof did not match/);
-  assert.deepEqual(f.writes, ['create ' + slot, 'delete ' + slot]);
-  sameForm(f);
-});
+for (const count of [1, 7, 13, 14]) {
+  test('production accepts a backup proof with keep 14 and ' + count + ' retained', async t => {
+    const f = fixture(t, 'prod');
+    f.backup = 'upload complete\n' + backup.replace('14 dump', count + ' dump') + '\n';
+    await f.go();
+    ordered(f.writes, 'create ' + slot, 'delete ' + slot, 'create ' + marker, 'create job/remote-migration');
+    assert.equal(f.writes.filter(e => e === 'create ' + slot).length, 1);
+  });
+}
+
+const partial = backup.replace('14 dump', '7 dump');
+for (const [reason, log, criterion, count = '7'] of [
+  ['no completion', '', 'completion', 'unknown'],
+  ['zero size', partial.replace('123 bytes', '0 bytes'), 'size'],
+  ['missing size', partial.replace('123 bytes, ', ''), 'size'],
+  ['zero digest', partial.replace('f'.repeat(64), '0'.repeat(64)), 'digest'],
+  ['missing digest', partial.replace(', sha256 ' + 'f'.repeat(64), ''), 'digest'],
+  ['short digest', partial.replace('f'.repeat(64), 'f'.repeat(63)), 'digest'],
+  ['invalid digest', partial.replace('f'.repeat(64), 'private-digest'), 'digest'],
+  ['zero dumps', partial.replace('7 dump', '0 dump'), 'dump count', '0'],
+  ['too many dumps', partial.replace('7 dump', '15 dump'), 'dump count', '15'],
+  ['another keep value', partial.replace('keep 14', 'keep 7'), 'keep'],
+  ['split lines', partial.replace('; ', ';\n'), 'dump count', 'unknown'],
+]) {
+  test('production refuses backup proof with ' + reason + ' before checkpoint or SQL', async t => {
+    const f = fixture(t, 'prod');
+    f.backup = log;
+    await failed(f);
+    assert.match(f.output.join('\n'), new RegExp('Backup proof.*' + criterion + '.*dumps ' + count + '\\b'));
+    assert.doesNotMatch(f.output.join('\n'), /private|[a-f0-9]{64}/);
+    assert.deepEqual(f.writes, ['create ' + slot, 'delete ' + slot]);
+    sameForm(f);
+  });
+}
 
 test('production requires a complete backup Job before reading its log', async t => {
   const f = fixture(t, 'prod');
@@ -1197,11 +1228,7 @@ for (const form of ['separate', 'generic']) {
     clockCheck(f);
     f.quota.status.used = quota(130, 464, 1300, 1312, 5);
     const split = form === 'separate';
-    if (!split) {
-      const ref = f.original['pod/remote'].spec.volumes[0].configMap.name;
-      const hash = createHash('sha256').update(f.db['configmap/' + ref].data['config.json']).digest('hex');
-      f.log = line('control', 'locked', hash) + '\n' + line('site', 'serving', hash);
-    }
+    if (!split) f.log = startupLog(f.savedHash, 12000);
     const restart = f.writes.length;
     const starts = [];
     f.before = (event, object) => {
@@ -1380,6 +1407,210 @@ for (const [reason, change] of Object.entries({
     await failed(f);
     assert.ok(!f.writes.some(event => event.includes('deployment/')));
     assert.ok(f.writes.includes('create job/remote-migration'));
+  });
+}
+
+function startupLog(hash, elapsed) {
+  const events = [line('control', 'locked', hash), line('site', 'unavailable', hash)];
+  if (elapsed >= 6000) events.push(line('site', 'starting', hash));
+  if (elapsed >= 12000) events.push(line('site', 'serving', hash));
+  return events.join('\n');
+}
+
+test('production logs follow a slow worker and stop at the first serving event with control still locked', async t => {
+  const f = fixture(t, 'prod');
+  const reads = [];
+  f.moduleLog = signal => {
+    reads.push({ at: f.clock - start, signal });
+    return startupLog(f.hash, f.clock - start);
+  };
+  await f.go();
+  assert.deepEqual(reads.map(r => r.at), [0, 3000, 6000, 9000, 12000]);
+  assert.ok(reads.every(r => r.signal && r.signal === reads[0].signal));
+  assert.equal(f.clock - start, 12000);
+  assert.ok(f.db['service/remote'].metadata.annotations['sentropic.dev/verified-release']);
+  ordered(f.events, 'replace deployment/remote', remoteUrl, 'container logs remote', 'container logs pages',
+    'get pods', 'container logs remote', 'container logs pages');
+  assert.equal(f.events.filter(e => e === remoteUrl).length, 2);
+});
+
+test('production logs allow a missing module to appear on the last poll', async t => {
+  const f = fixture(t, 'prod');
+  f.moduleLog = () => 'plain text\n{"event":"other"}\n' + line('site', 'serving', f.hash) +
+    (f.clock - start >= 87000 ? '\n' + line('control', 'serving', f.hash) : '');
+  await f.go();
+  assert.equal(f.clock - start, 87000);
+});
+
+test('production logs do not wait for an unlock or a workstation connection', async t => {
+  const f = fixture(t, 'prod');
+  f.log += '\n{"event":"trunk","state":"disconnected"}';
+  await f.go();
+  assert.equal(f.clock, start);
+  assert.equal(f.events.filter(e => e === 'container logs remote').length, 1);
+});
+
+test('production logs require the latest control state even after an earlier good sample', async t => {
+  const f = fixture(t, 'prod');
+  const history = f.log + '\n' + line('control', 'starting', f.hash) + '\n' + 'other output\n'.repeat(101);
+  f.moduleLog = () => history + (f.clock > start ? line('control', 'locked', f.hash) : '');
+  await f.go();
+  assert.equal(f.clock - start, 3000);
+});
+
+test('preproduction logs still need no module events after private readiness', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.log = 'other output';
+  await f.go();
+  assert.equal(f.clock, start);
+  ordered(f.events, 'exec remote-1', 'container logs remote', 'container logs pages');
+});
+
+test('production logs share a single deadline across both logs and all in-flight status reads', async t => {
+  const f = fixture(t, 'prod');
+  const timeout = new AbortController();
+  const original = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 90000 ? timeout.signal : original(ms));
+  const reads = [];
+  f.moduleLog = () => startupLog(f.hash, 0);
+  f.before = (event, _, scope, signal) => {
+    if (!reads.length && event !== 'logs pod/remote-1') return;
+    reads.push([event, signal]);
+    if (event === 'get deployment/pages' && f.clock > start) {
+      f.before = undefined;
+      timeout.abort();
+      signal.throwIfAborted();
+    }
+  };
+  await failed(f);
+  const poll = ['logs pod/remote-1', 'logs pod/remote-1', 'get deployment/remote', 'get pods', 'get deployment/pages'];
+  assert.deepEqual(reads.map(([event]) => event), [...poll, ...poll]);
+  assert.ok(reads.every(([, signal]) => signal?.aborted && signal === reads[0][1]));
+  assert.match(f.output.join(' '), /Module.*90 seconds.*Restoration verified/);
+  sameForm(f);
+});
+
+test('production logs reject a late success even when the last command resolves', async t => {
+  const f = fixture(t, 'prod');
+  f.moduleLog = () => {
+    if (f.clock - start < 87000) return '';
+    f.clock += 3001;
+    return f.log;
+  };
+  await failed(f);
+  assert.equal(f.clock - start, 90001);
+  assert.match(f.output.join(' '), /Module.*90 seconds.*Restoration verified/);
+  sameForm(f);
+});
+
+for (const state of ['unavailable', 'starting', 'missing']) {
+  test('production logs time out after 90 seconds with site ' + state + ' and verify the split return once', async t => {
+    const f = fixture(t, 'prod');
+    const reads = [];
+    f.log = 'standalone output';
+    f.moduleLog = () => {
+      reads.push(f.clock - start);
+      return line('control', 'locked', f.hash) + (state === 'missing' ? '' : '\n' + line('site', state, f.hash));
+    };
+    await failed(f);
+    assert.deepEqual(reads, Array.from({ length: 30 }, (_, i) => i * 3000));
+    assert.equal(f.clock - start, 90000);
+    assert.match(f.output.join(' '), /Module.*90 seconds.*Restoration verified/);
+    const returned = f.events.slice(f.events.lastIndexOf('create deployment/pages'));
+    assert.deepEqual(returned.filter(e => e.startsWith('logs ')), ['logs pod/remote-1', 'logs pod/pages-1']);
+    sameForm(f);
+  });
+}
+
+for (const [reason, change] of Object.entries({
+  'a server restart': (f, statuses) => { statuses[1].restartCount++; },
+  'a worker restart': (f, statuses) => { statuses[0].restartCount++; },
+  'a stopped worker': (f, statuses) => { statuses[0].state = { terminated: { exitCode: 1 } }; },
+  'an unready server': (f, statuses) => { statuses[1].ready = false; },
+  'a replaced pod': f => { f.db['pod/remote'].metadata.uid = 'replacement'; },
+  'a server fatal': () => 'FATAL private-error',
+  'a worker panic': f => { f.workerLog = 'panic private-error\n' + 'other output\n'.repeat(101); },
+  'a wrong hash even before a valid event': f => line('site', 'starting', '9'.repeat(64)) + '\n' + line('site', 'serving', f.hash),
+  'a malformed event': () => '{"event":"module","id":"site"}',
+  'an extra event field': f => JSON.stringify({ ...JSON.parse(line('site', 'starting', f.hash)), extra: 'private-error' }),
+  'a truncated event': () => '{"event":"module","id":',
+  'an unexpected module': f => line('other', 'serving', f.hash),
+  'a stopped module': f => line('control', 'stopped', f.hash),
+  'a locked site': f => line('site', 'locked', f.hash),
+})) {
+  test('production logs abort immediately on ' + reason + ' while starting', async t => {
+    const f = fixture(t, 'prod');
+    f.moduleLog = () => {
+      const extra = f.clock === start + 6000 && change(f, f.db['pod/remote'].status.containerStatuses);
+      return startupLog(f.hash, f.clock - start) + '\n' + (extra || '');
+    };
+    await failed(f);
+    assert.equal(f.clock - start, 6000);
+    assert.match(f.output.join(' '), /Restoration verified/);
+    assert.doesNotMatch(f.output.join(' '), /private release operation/);
+    sameForm(f);
+  });
+}
+
+test('production logs give the saved joint release its own deadline and require its own hash', async t => {
+  const f = fixture(t, 'prod', 'generic');
+  const ref = f.original['pod/remote'].spec.volumes[0].configMap.name;
+  assert.notEqual(f.savedHash, f.hash);
+  f.moduleLog = () => f.db['pod/remote'].spec.volumes[0].configMap.name === ref ?
+    startupLog(f.savedHash, f.clock - start - 90000) : startupLog(f.hash, 0);
+  await failed(f);
+  assert.equal(f.clock - start, 102000);
+  assert.match(f.output.join(' '), /90 seconds.*Restoration verified.*single/);
+  sameForm(f);
+});
+
+test('production logs cancel an in-flight forward read without cancelling a joint return', async t => {
+  const f = fixture(t, 'prod', 'generic');
+  let forward;
+  f.moduleLog = signal => {
+    if (!forward) {
+      forward = signal;
+      f.controller.abort();
+    }
+    signal.throwIfAborted();
+    return startupLog(f.savedHash, f.clock - start);
+  };
+  await failed(f);
+  assert.ok(forward.aborted);
+  assert.equal(f.clock - start, 12000);
+  assert.match(f.output.join(' '), /Release interrupted.*Restoration verified/);
+  sameForm(f);
+});
+
+test('production logs refuse a restart before checking the freshly restored joint pod', async t => {
+  const f = fixture(t, 'prod', 'generic');
+  once(f, 'replace deployment/remote', () => {
+    once(f, 'replace deployment/remote', () => {
+      f.db['pod/remote'].status.containerStatuses[0].restartCount++;
+      f.log = startupLog(f.savedHash, 12000);
+    });
+    interrupted();
+  });
+  await failed(f);
+  assert.equal(f.clock, start);
+  assert.match(f.output.join(' '), /no new restarts.*RESTORATION FAILED/);
+  assert.ok(f.db[marker]);
+});
+
+for (const restart of [false, true]) {
+  test('production logs recheck an unchanged joint pod with historical restarts' + (restart ? ' and a new one' : ''), async t => {
+    const f = fixture(t, 'prod', 'generic');
+    const worker = f.db['pod/remote'].status.containerStatuses[0];
+    worker.restartCount = 2;
+    once(f, 'create ' + key(f.bundle.rollout[1]), interrupted);
+    f.moduleLog = () => {
+      if (restart && f.clock === start + 6000) worker.restartCount++;
+      return startupLog(f.savedHash, f.clock - start);
+    };
+    await failed(f);
+    assert.equal(f.clock - start, restart ? 6000 : 12000);
+    assert.match(f.output.join(' '), restart ? /pods changed.*RESTORATION FAILED/ : /Restoration verified/);
+    assert.equal(!!f.db[marker], restart);
   });
 }
 

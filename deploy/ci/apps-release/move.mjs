@@ -27,8 +27,8 @@ export function fromExistingForms({ name, repository, copyJob, previous, combine
       return previous;
     },
 
-    async inspect({ get }, scope, primary, pods, tier, target, fresh) {
-      const other = await get(key, scope);
+    async inspect({ get }, scope, primary, pods, tier, target, fresh, signal) {
+      const other = await get(key, scope, signal);
       const repo = this.validate([primary, other], tier, target);
       const live = [observe(primary, primary.metadata.name, repo, pods, { fresh })];
       if (other) live.push(observe(other, name, repository, pods, { separate: true }));

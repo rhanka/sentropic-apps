@@ -110,10 +110,13 @@ export function validateHost({ deployment, services, configs }, instance, tier) 
 
 export function moduleEvent(line) {
   let event;
-  try { event = JSON.parse(line); } catch { return; }
+  try { event = JSON.parse(line); } catch {
+    need(!/"event"\s*:\s*"module\b/.test(line), 'Invalid module state event.');
+    return;
+  }
   if (event?.event !== 'module') return;
-  need(Object.keys(event).length === 4 && typeof event.id === 'string' && typeof event.state === 'string' &&
-    /^[a-f0-9]{64}$/.test(event.hash), 'Invalid module state event.');
+  need(fields(event, 'event id state hash') && typeof event.id === 'string' && typeof event.state === 'string' &&
+    typeof event.hash === 'string' && /^[a-f0-9]{64}$/.test(event.hash), 'Invalid module state event.');
   return event;
 }
 
@@ -123,10 +126,17 @@ export function checkModuleLog(log, { modules }, hash) {
   const latest = new Map();
   for (const line of log.split('\n')) {
     const event = moduleEvent(line);
-    if (event) latest.set(event.id, event);
+    if (!event) continue;
+    // A later transition cannot repair invalid evidence from this container.
+    const module = modules.find(m => m.id === event.id);
+    need(module, 'Unexpected module state event.');
+    need(event.hash === hash, 'Module configuration hash mismatch.');
+    const ready = serving(module, event.state);
+    need(ready || event.state === 'starting' || event.state === 'unavailable',
+      'Unhealthy module state for the released configuration.');
+    latest.set(event.id, ready);
   }
-  need(modules.every(m => latest.get(m.id)?.hash === hash && serving(m, latest.get(m.id).state)),
-    'Missing, stale or unhealthy module state for the released configuration.');
+  return modules.every(m => latest.get(m.id));
 }
 
 export async function checkPrivate(pod, { health, modules }, hash, exec, wait, now = Date.now) {
