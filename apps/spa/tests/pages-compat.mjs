@@ -94,40 +94,51 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
   assert.deepEqual(JSON.parse(contract.body), { id: 'site', contract: 1 });
   assert.equal((await call('/readyz')).status, 200);
   // Playwright routes miss redirect targets, including / on return from OIDC.
-  const files = new Map(pagesFiles.map(file => [sitePath(file), {
-    bytes: readFileSync(join(dir, 'screen', file)), type: CONTENT_TYPES[extname(file)], hits: 0, responses: [],
+  const screenFiles = new Map(pagesFiles.map(file => [sitePath(file), {
+    bytes: readFileSync(join(dir, 'screen', file)), type: CONTENT_TYPES[extname(file)],
   }]));
+  // All tabs share the proxy. Tag only the two checked pages, leaving screenshot tabs untracked.
+  const screenHeader = 'x-pages-test-screen';
+  const observations = new Map();
   const page = await openPagesBrowser(t, port, '', undefined, 'en', (path, res) => {
-    const file = files.get(path);
+    const file = screenFiles.get(path);
     if (!file) return false;
-    file.hits++;
+    const tracked = observations.get(res.req.headers[screenHeader]);
+    if (tracked) tracked.get(path).hits++;
     res.writeHead(200, { ...pagesHeaders(), 'content-type': file.type }).end(file.bytes);
     return true;
   });
-  page.on('response', res => {
-    const { origin, pathname } = new URL(res.url());
-    if (origin === site) files.get(pathname)?.responses.push(res);
-  });
-  async function checkScreen(url) {
-    assert.equal(page.url(), url);
-    const required = { '/shell.js': 'script', '/shell.css': 'stylesheet' };
-    if (url === site + '/') required['/'] = 'document'; // /p/<id> itself belongs to the server.
-    for (const [path, type] of Object.entries(required)) {
-      const file = files.get(path);
-      assert.equal(file?.hits, 1, `interceptions of ${path} on ${url}`);
-      assert.equal(file.responses.length, 1, `browser responses for ${path}`);
-      const request = file.responses[0].request();
-      assert.equal(request.frame(), page.mainFrame());
-      assert.equal(request.resourceType(), type);
-    }
-    for (const [path, file] of files) {
-      for (const response of file.responses.splice(0)) {
-        assert.equal(response.status(), 200, path);
-        assert.ok(file.bytes.equals(await response.body()), `wrong screen bytes for ${path}`);
+
+  async function trackScreen(page, name) {
+    const files = new Map(Array.from(screenFiles, ([path, file]) => [path, { ...file, hits: 0, responses: [] }]));
+    observations.set(name, files);
+    await page.setExtraHTTPHeaders({ [screenHeader]: name });
+    page.on('response', res => {
+      const { origin, pathname } = new URL(res.url());
+      if (origin === site) files.get(pathname)?.responses.push(res);
+    });
+    return async function checkScreen(url) {
+      assert.equal(page.url(), url);
+      const required = { '/shell.js': 'script', '/shell.css': 'stylesheet' };
+      if (url === site + '/') required['/'] = 'document'; // /p/<id> itself belongs to the server.
+      for (const [path, type] of Object.entries(required)) {
+        const file = files.get(path);
+        assert.equal(file?.hits, 1, `interceptions of ${path} on ${url}`);
+        assert.equal(file.responses.length, 1, `browser responses for ${path}`);
+        const request = file.responses[0].request();
+        assert.equal(request.frame(), page.mainFrame());
+        assert.equal(request.resourceType(), type);
       }
-      file.hits = 0;
-    }
+      for (const [path, file] of files) {
+        for (const response of file.responses.splice(0)) {
+          assert.equal(response.status(), 200, path);
+          assert.ok(file.bytes.equals(await response.body()), `wrong screen bytes for ${path}`);
+        }
+        file.hits = 0;
+      }
+    };
   }
+  const checkScreen = await trackScreen(page, 'desktop');
   const button = (name) => page.getByRole('button', { name, exact: true });
   const comments = page.getByRole('button', { name: /^Comments/ });
   const result = { server: digest, screen, plain: 'not run', selection: 'not run' };
@@ -202,7 +213,8 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
       const fixture = await publishFixture();
       const phone = await openPhone(page);
       try {
-        await checkPhoneComment(phone, fixture);
+        const checkPhoneScreen = await trackScreen(phone, 'phone');
+        await checkPhoneComment(phone, fixture, checkPhoneScreen);
       } finally {
         await phone.close();
       }
@@ -245,9 +257,10 @@ async function tapBlock(page, heading, save) {
   return dialog;
 }
 
-async function checkPhoneComment(page, { url, artifactId }) {
+async function checkPhoneComment(page, { url, artifactId }, checkScreen) {
   const comments = page.getByRole('button', { name: /^Comments/ });
   await page.goto(url);
+  await checkScreen(url);
   const heading = page.frameLocator('iframe.published-page').getByRole('heading');
   await heading.waitFor();
   await comments.tap();
@@ -261,6 +274,7 @@ async function checkPhoneComment(page, { url, artifactId }) {
   ]);
   assert.ok(response.ok(), `Phone comment HTTP ${response.status()}`);
   await page.reload();
+  await checkScreen(url);
   await comments.tap();
   await page.getByText(text, { exact: true }).first().waitFor();
 }
