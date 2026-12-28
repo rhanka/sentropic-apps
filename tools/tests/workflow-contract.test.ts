@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { checkCommits, checkPins, pagesInstance, verifyImage } from '../../apps/spa/tests/pages-compat-instance.mjs';
+import { generic } from '../../deploy/ci/apps-release/instances/pages-remote.mjs';
 
 const { parse } = createRequire(`${process.env.HOME}/repo-lint/package.json`)('yaml');
 const workflows = new URL('../../.github/workflows/', import.meta.url);
@@ -75,11 +77,171 @@ function lintWorkflows(directory: URL) {
   return result;
 }
 
-for (const name of ['ci.yml', 'deploy.yml', 'qualify-release.yml', 'publish-spa.yml', 'workflow-lint.yml']) {
+for (const name of ['ci.yml', 'deploy.yml', 'qualify-release.yml', 'publish-spa.yml', 'pages-compat.yml', 'workflow-lint.yml']) {
   test(`${name} satisfies the workflow contract`, () => {
     assert.deepEqual(violations(new URL(name, workflows), name === 'deploy.yml'), []);
   });
 }
+
+test('Pages compatibility runs on a disposable runner without publication rights or credentials', () => {
+  const w = parse(readFileSync(new URL('pages-compat.yml', workflows), 'utf8'));
+  assert.deepEqual(Object.keys(w.on), ['workflow_dispatch', 'pull_request']);
+  const inputs = w.on.workflow_dispatch.inputs;
+  assert.deepEqual(Object.keys(inputs), ['server_digest', 'server_commit', 'screen_commit']);
+  for (const key of Object.keys(inputs)) {
+    assert.equal(inputs[key].type, 'string');
+    assert.equal(inputs[key].required, true);
+  }
+  assert.deepEqual(w.on.pull_request, {
+    branches: ['main'], paths: ['.github/workflows/pages-compat.yml', 'apps/spa/tests/pages-compat*.mjs'],
+  });
+  assert.deepEqual(w.permissions, { contents: 'read' });
+  assert.deepEqual(Object.keys(w.jobs), ['compatibility']);
+  const job = w.jobs.compatibility;
+  assert.equal(job.if, "github.repository == 'rhanka/sentropic-apps' && (github.event_name == 'pull_request' || github.ref_type == 'branch')");
+  assert.equal(job['runs-on'], 'ubuntu-24.04');
+  assert.equal(job.permissions, undefined);
+  assert.doesNotMatch(JSON.stringify(w), /\bsecrets\b|"environment":|\.token\b|write|publish-spa|publish\.mjs|pages-compatibility\.json|kubectl/i);
+  const automatic = (value: string, input: string) => "${{ github.event_name == 'pull_request' && '" + value + "' || inputs." + input + " }}";
+  const commit = 'f94acc539f9c0938572e88e6f6625539cddc3ffa';
+  assert.deepEqual(job.env, {
+    SERVER_DIGEST: automatic('sha256:282172689f8f1a385a02ff2e1f01ec47a5126473cc261687ac2a8c7acd13a70f', 'server_digest'),
+    SERVER_COMMIT: automatic(commit, 'server_commit'), SCREEN_COMMIT: automatic(commit, 'screen_commit'),
+  });
+  const [apps, setup, guard, source, testPair, screenshots] = job.steps;
+  assert.equal(job.steps.length, 6);
+  assert.equal(screenshots.uses, 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02');
+  assert.equal(screenshots['continue-on-error'], true);
+  assert.deepEqual(screenshots.with, {
+    name: 'pages-screenshots', path: '.tmp/pages-screenshots/*.png',
+    'retention-days': 7, 'if-no-files-found': 'warn',
+  });
+  assert.equal(apps.uses, 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683');
+  assert.deepEqual(apps.with, { 'persist-credentials': false });
+  assert.equal(setup.uses, 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce');
+  assert.deepEqual(setup.with, { 'node-version': '22.22.1', 'package-manager-cache': false });
+  assert.equal(guard.shell, 'bash');
+  assert.equal(guard.run, '[[ "$SCREEN_COMMIT" =~ ^[a-f0-9]{40}$ ]]');
+  assert.equal(source.uses, apps.uses);
+  assert.deepEqual(source.with, { repository: 'rhanka/sentropic', ref: '${{ env.SCREEN_COMMIT }}', path: '.tmp/sentropic',
+    'fetch-depth': 0, 'persist-credentials': false });
+  for (const step of [apps, setup, guard, source, testPair]) {
+    assert.equal(step.if ?? step['continue-on-error'], undefined);
+    assert.doesNotMatch(step.run ?? '', /\$\{\{/);
+  }
+  // Exercise the actual argument order, abort on a different checkout, and propagate test failure.
+  const pins = { SERVER_DIGEST: 'sha256:' + 'a'.repeat(64), SERVER_COMMIT: 'b'.repeat(40), SCREEN_COMMIT: 'c'.repeat(40) };
+  const mocks = `
+    git() { test "$*" = '-C .tmp/sentropic rev-parse HEAD' && echo "$HEAD_SHA"; }
+    command() { test "$*" = '-v google-chrome' && echo /bin/chrome; }
+    npm() { test "$*" = 'ci --prefix apps/pages --no-audit --no-fund'; }
+    node() {
+      test "$TMPDIR" = "$PWD/.tmp" && test "$PAGES_TEST_CHROMIUM" = /bin/chrome || exit 2
+      echo "$@"
+      return "$RESULT"
+    }
+  `;
+  for (const [HEAD_SHA, RESULT, expected] of [[pins.SCREEN_COMMIT, '0', 0], [pins.SERVER_COMMIT, '0', 1], [pins.SCREEN_COMMIT, '7', 7]] as const) {
+    const run = spawnSync('sh', ['-ec', mocks + testPair.run], { encoding: 'utf8', env: { ...pins, HEAD_SHA, RESULT } });
+    assert.equal(run.status, expected, run.stderr);
+    assert.equal(run.stdout, expected === 1 ? '' :
+      `apps/spa/tests/pages-compat.mjs ${pins.SERVER_DIGEST} ${pins.SERVER_COMMIT} ${pins.SCREEN_COMMIT} .tmp/sentropic\n`);
+  }
+});
+
+test('Pages compatibility checks the published digest and exact open screen PR head', async () => {
+  const digest = 'sha256:' + 'a'.repeat(64), server = 'b'.repeat(40), screen = 'c'.repeat(40);
+  const runner = readFileSync(new URL('../../apps/spa/tests/pages-compat.mjs', import.meta.url), 'utf8');
+  assert.match(runner, /^checkPins\(digest, serverCommit, screen\);$/m);
+  assert.match(runner, /^  await checkCommits\(serverCommit, screen, sha => \{$/m);
+  assert.match(runner, /^  const image = await verifyImage\(digest, serverCommit, publicImage\);$/m);
+  checkPins(digest, server, screen);
+  for (const invalid of ['main', 'sha256:' + '0'.repeat(64), digest.toUpperCase(), digest + '\n', 'other@' + digest])
+    assert.throws(() => checkPins(invalid, server, screen));
+  for (const invalid of ['main', server.slice(1), '0'.repeat(40), screen.toUpperCase(), screen + '\n']) {
+    assert.throws(() => checkPins(digest, invalid, screen));
+    assert.throws(() => checkPins(digest, server, invalid));
+  }
+  const repository = 'ghcr.io/rhanka/sentropic-api';
+  assert.equal(await verifyImage(digest, server, async (ref: string) => {
+    assert.equal(ref, repository + ':commit-' + server);
+    return { digest };
+  }), repository + '@' + digest);
+  await assert.rejects(verifyImage(digest, server, async () => ({ digest: 'sha256:' + 'd'.repeat(64) })));
+  const pr = { state: 'open', head: { sha: screen }, base: { ref: 'main', repo: { full_name: 'rhanka/sentropic' } } };
+  const unexpected = () => assert.fail('No PR lookup expected');
+  await checkCommits(server, screen, () => true, unexpected);
+  await assert.rejects(checkCommits(server, screen, (sha: string) => sha === screen, unexpected), /Server commit/);
+  const check = (rows: unknown[], status = 200) => checkCommits(server, screen, (sha: string) => sha === server, async (url: string) => {
+    assert.equal(url, `https://api.github.com/repos/rhanka/sentropic/commits/${screen}/pulls?per_page=100`);
+    return Response.json(rows, { status });
+  });
+  await check([pr]);
+  await assert.rejects(check([pr], 403), /GitHub HTTP 403/);
+  await assert.rejects(check([{ ...pr, state: 'closed' }, { ...pr, head: { sha: server } },
+    { ...pr, base: { ...pr.base, ref: 'other' } }, { ...pr, base: { ref: 'main', repo: { full_name: 'other' } } }]),
+    /head of an open PR/);
+});
+
+test('Pages compatibility retries a GitHub rate limit once within a short budget', async () => {
+  const lookup = async (expected: number[], ...responses: Response[]) => {
+    const waits: number[] = [];
+    try {
+      await checkCommits('server', 'screen', (sha: string) => sha === 'server',
+        async () => responses.shift() ?? assert.fail('Unexpected retry'),
+        async (ms: number) => { waits.push(ms); });
+    } finally {
+      assert.deepEqual(responses, []);
+      assert.deepEqual(waits, expected);
+    }
+  };
+  const limited = () => new Response(null, { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+  const pr = { state: 'open', head: { sha: 'screen' }, base: { ref: 'main', repo: { full_name: 'rhanka/sentropic' } } };
+  const retry = (seconds: string) => new Response(null, { status: 429, headers: { 'retry-after': seconds } });
+  await lookup([2000], limited(), Response.json([pr]));
+  await assert.rejects(lookup([1000], retry('1'), limited()), /GitHub API rate limit/);
+  await assert.rejects(lookup([], retry('60')), /GitHub API rate limit/);
+  await assert.rejects(lookup([2000], new Response('secondary rate limit', { status: 403 }), Response.json([])), /head of an open PR/);
+});
+
+test('Pages compatibility gives only the site worker the five sets of synthetic files', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pages-instance-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const image = generic.image.repository + '@sha256:' + 'a'.repeat(64);
+  const { entry, modules: [control, site] } = generic.host;
+  const { id, use, port, keys, bindings } = site;
+  const worker = { id, use, port, bindings, mode: 'worker', limits: { memoryMi: 1088, oldMi: 768 },
+    options: { S3_PREFIX: 'preprod', PAGES_ARTIFACTS: 'on', OIDC_ISSUER: 'https://identity.example.org' } };
+  const example = { host: { memoryMi: 384, health: 9090 }, modules: [control, worker], migrations: [{ id: 'control' }] };
+  const fixtures = Object.fromEntries(Object.values(keys).flat().map(key => [key, 'fixture-' + key]));
+  fixtures.OIDC_ISSUER = 'http://127.0.0.1:1234';
+  fixtures.S3_ENDPOINT = 'unused';
+  const { serve, worker: run } = pagesInstance(dir, image, example, JSON.parse, keys, fixtures);
+  const file = '/run/instance/config.json';
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')), {
+    host: example.host, modules: [{ ...worker, options: { ...worker.options, OIDC_ISSUER: fixtures.OIDC_ISSUER } }], migrations: [],
+  });
+  assert.equal(readdirSync(join(dir, 'secrets')).length, 5);
+  assert.deepEqual(readdirSync(join(dir, 'secrets')).sort(), Object.values(bindings).sort());
+  for (const [binding, names] of Object.entries(keys)) {
+    const path = join(dir, 'secrets', bindings[binding]);
+    assert.deepEqual(readdirSync(path).sort(), [...names].sort());
+    for (const name of names) {
+      assert.equal(statSync(join(path, name)).mode & 0o777, 0o440);
+      assert.equal(readFileSync(join(path, name), 'utf8'), fixtures[name]);
+    }
+  }
+  assert.doesNotMatch(serve.join(' '), /\/secrets\b/);
+  for (const [args, role, heap] of [[serve, 'serve', 256], [run, 'worker', 768]] as const) {
+    assert.equal(args[args.indexOf('--entrypoint') + 1], 'node');
+    assert.deepEqual(args.slice(args.indexOf(image)), [image, entry, role, '--config', file, ...role === 'worker' ? ['--slot', 'site'] : []]);
+    assert.deepEqual(args.flatMap((arg: string, i: number) => arg === '-e' ? [args[i + 1]] : []),
+      ['INSTANCE_ROLE=core', `NODE_OPTIONS=--import=${entry} --max-old-space-size=${heap}`]);
+    assert.ok(args.includes(`type=bind,src=${dir}/config.json,dst=${file},readonly`));
+    assert.ok(args.includes(`type=bind,src=${dir}/site,dst=/run/instance/slots/site`));
+    assert.equal(args.includes(`type=bind,src=${dir}/secrets,dst=/run/instance/secrets,readonly`), role === 'worker');
+  }
+});
 
 test('Pages keeps credentials in the protected job and publishes once per dispatch', (t) => {
   const w = parse(readFileSync(new URL('publish-spa.yml', workflows), 'utf8'));
