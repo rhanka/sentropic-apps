@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { fromExistingForms } from '../move.mjs';
-import { requireRelease as need, serverImage } from '../verify.mjs';
+import { digestPattern, requireRelease as need, serverImage } from '../verify.mjs';
 
 const week = 7 * 86400000;
 const activation = /^remote-config-[a-z0-9]+$/;
@@ -80,8 +80,23 @@ export const generic = {
   services: ['remote', 'pages'],
   policies: ['remote', 'remote-migration'],
   routes: ['pages-site', 'pages-content'].map(name => ({ name, service: 'pages', priority: 1000 })),
-  backup: { name: 'remote-pgbackup', container: 'backup',
-    proof: /^backup [^\r\n]+ complete: [1-9]\d* bytes, sha256 (?!0{64};)[0-9a-f]{64}; 14 dump\(s\) under the prefix \(keep 14\)$/m },
+  backup: {
+    name: 'remote-pgbackup', container: 'backup',
+    verify(log) {
+      // The uploader counts the final listing. A new prefix can still be filling up.
+      const keep = 14;
+      const line = /^backup .+ complete: (.*)$/m.exec(log)?.[1];
+      const count = /(?:^| )(\d+) dump\(s\) under the prefix/.exec(line)?.[1] ?? 'unknown';
+      const check = (ok, field) => need(ok, `Backup proof failed ${field} check (dumps ${count}).`);
+      check(line, 'completion line');
+      const [, size, rest] = /^(\d+) bytes(.*)$/.exec(line) ?? [];
+      check(/^[1-9]\d*$/.test(size), 'size');
+      const [, digest, retention] = /^, sha256 ([^;]+);(.*)$/.exec(rest) ?? [];
+      check(digestPattern.test('sha256:' + digest), 'digest');
+      check(/^[1-9]\d*$/.test(count) && Number(count) <= keep, 'dump count');
+      check(retention === ` ${count} dump(s) under the prefix (keep ${keep})`, `retention (keep ${keep})`);
+    },
+  },
   migrations: [{
     id: 'control', name: 'remote-migration', command: ['sh', '-ec'],
     image: 'postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73',

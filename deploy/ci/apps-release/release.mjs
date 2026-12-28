@@ -15,12 +15,15 @@ import { checkRehearsal, digestPattern, loadInstance, ReleaseError, requireRelea
 const backupName = 'apps-release-backup';
 const checkpoint = 'apps-release-restore';
 const verification = 'sentropic.dev/verified-release';
-// Minutes before the 21:10 backup. Allow ~19 min for two slow rollouts,
-// private and public retries, rollback drain and cleanup, plus API overhead.
+// The host allows 45 s to start, backs off up to 30 s, then samples the relay every second.
+const moduleLogSeconds = 90;
+// Minutes before the 21:10 backup. After the last rollout guard, allow
+// ~19 min in preprod or 20 min 32 s for a production switch and split return, plus API overhead.
 const margins = { start: 50, pull: 47, backup: 43, migration: 36, stop: 25, rollout: 22 };
 const imageOf = deployment => podSpec(deployment).containers[0].image;
 const refs = deployment => maps(podSpec(deployment));
 const podIds = state => state.pods.map(p => p.metadata.uid);
+const restarts = pod => Object.fromEntries(pod.status.containerStatuses.map(s => [s.name, s.restartCount]));
 const sameNames = (objects, names) => equal(objects.map(nameOf).sort(), [...names].sort());
 
 function guardTime(now, margin, backupMinuteUTC) {
@@ -215,10 +218,10 @@ export async function release({
     return quota(quotas => guardAdmission(quotas, [podSpec(deployment)]),
       returning ? 60 : 5, returning && nameOf(deployment));
   };
-  const read = async (scope = ns, fresh = false) => {
-    const deployment = await get(primary, scope);
-    const pods = await list('pods', scope);
-    const live = move ? await move.inspect(api, scope, deployment, pods, scope === ns ? tier : 'preprod', repository, fresh) :
+  const read = async (scope = ns, fresh = false, limit) => {
+    const deployment = await get(primary, scope, limit);
+    const pods = await list('pods', scope, limit);
+    const live = move ? await move.inspect(api, scope, deployment, pods, scope === ns ? tier : 'preprod', repository, fresh, limit) :
       [observe(deployment, name, repository, pods, { fresh })];
     return { deployments: live.map(o => o.deployment), pods: live.map(o => o.pod), proof: proof(deployment, live[0].pod) };
   };
@@ -272,7 +275,10 @@ export async function release({
   const compare = (deployments = saved.deployments, services = saved.services) =>
     move?.compare(get, deployments, saved.writer, tier, deployment => readHost(deployment, services));
   const checks = async ({ deployments, services, host, node }, fresh = false) => {
-    const state = await read(ns, fresh);
+    const generic = instance.host && imageOf(deployments[0]).startsWith(repository + '@');
+    const joint = generic && tier === 'prod';
+    const freshPod = fresh || (joint && switching);
+    const state = await read(ns, freshPod);
     if (node && state.pods[0].spec.nodeName !== node) {
       print('Replacement scheduled on a different node. An image download may have been needed.');
     }
@@ -291,7 +297,6 @@ export async function release({
         'Restored Deployment or Service specifications differ from the checkpoint.');
     }
     const deployment = state.deployments[0];
-    const generic = instance.host && imageOf(deployment).startsWith(repository + '@');
     if (generic) {
       const live = await readHost(deployment, currentServices);
       need(!fresh || host.hash === live.hash, 'The live instance configuration changed.');
@@ -305,19 +310,38 @@ export async function release({
       else await instance.checkPreprod?.(state.pods, exec, wait, print, fresh);
     }
     await publicChecks(config, request, wait, restoring ? undefined : signal);
-    for (const pod of state.pods) {
-      for (const [index, container] of pod.spec.containers.entries()) {
-        const events = generic && tier === 'prod' && index === 0;
-        const log = await k(['logs', 'pod/' + nameOf(pod), '-c', container.name, events ? '--tail=-1' : '--tail=100']);
-        need(!/\b(fatal|panic)\b/i.test(log), 'Fatal backend log entry detected.');
-        if (events) checkModuleLog(log, instance.host, host.hash);
+    const checkLogs = async limit => {
+      let ready = true;
+      for (const pod of state.pods) {
+        for (const [index, container] of pod.spec.containers.entries()) {
+          const log = await k(['logs', 'pod/' + nameOf(pod), '-c', container.name, joint ? '--tail=-1' : '--tail=100'],
+            undefined, ns, limit);
+          need(!/\b(fatal|panic)\b/i.test(log), 'Fatal backend log entry detected.');
+          if (joint && index === 0) ready = checkModuleLog(log, instance.host, host.hash);
+        }
       }
-    }
-    const current = await read(ns, fresh);
-    need(current.proof === state.proof && equal(podIds(current), podIds(state)),
+      // Even pending samples must prove that both containers are still running.
+      const current = await read(ns, freshPod, limit);
+      need(current.proof === state.proof && equal(podIds(current), podIds(state)) &&
+        (!joint || equal(restarts(current.pods[0]), restarts(state.pods[0]))),
       'The checked pods changed during verification.');
+      return ready;
+    };
+    if (joint) {
+      const failure = 'Module state did not become ready within ' + moduleLogSeconds + ' seconds.';
+      const deadline = now() + moduleLogSeconds * 1000;
+      const timeout = AbortSignal.timeout(moduleLogSeconds * 1000);
+      const limit = restoring || !signal ? timeout : AbortSignal.any([signal, timeout]);
+      try {
+        await wait(moduleLogSeconds, async left => left > 0 && await checkLogs(limit) && now() <= deadline, failure);
+      } catch (error) {
+        interrupted();
+        need(!timeout.aborted, failure);
+        throw error;
+      }
+    } else await checkLogs();
     print('Backend health, readiness, pod digests and logs verified.');
-    return { proof: current.proof, service: currentServices.find(s => nameOf(s) === name) };
+    return { proof: state.proof, service: currentServices.find(s => nameOf(s) === name) };
   };
 
   const reportState = async () => {
@@ -517,7 +541,7 @@ export async function release({
     await recheck(margins.backup);
     await temporaryJob(backupJob, 300, async () => {
       const log = await k(['logs', 'job/' + backupName, '-c', instance.backup.container]);
-      need(instance.backup.proof.test(log), 'Backup proof did not match the required size, digest and retention.');
+      instance.backup.verify(log);
       print('Backup proof verified.');
     });
     manual = false;
