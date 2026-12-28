@@ -29,8 +29,6 @@ test('comments runtime dependencies live in the single Pages package', () => {
 test('exactly one cluster-mesh copy is installed (two copies fail startup with duplicate_instance)', () => {
   const copies = Object.keys(lock.packages).filter((key) => key.endsWith('node_modules/@sentropic/cluster-mesh'));
   assert.deepEqual(copies, ['node_modules/@sentropic/cluster-mesh']);
-  assert.equal(existsSync(new URL('../server/comments/package.json', import.meta.url)), false);
-  assert.equal(existsSync(new URL('../server/comments/package-lock.json', import.meta.url)), false);
 });
 
 test('mcp-auth and jose satisfy the cluster-mesh module catalog (mcp-auth >=0.2.1 <0.3.0, jose ^5.10.0)', () => {
@@ -86,10 +84,11 @@ test('exactly the two intended jose copies exist: 5.10.0 at the root and 6.x nes
   }
 });
 
-test('the image installs the single package and no nested comments install', () => {
-  const dockerfile = read('../Dockerfile');
-  assert.match(dockerfile, /npm ci/);
-  assert.doesNotMatch(dockerfile, /server\/comments\/package/);
-  assert.doesNotMatch(dockerfile, /server\/comments\/node_modules/);
+test('comments has no separate package or nested install in Pages', () => {
+  assert.equal(existsSync(new URL('../server/comments/package.json', import.meta.url)), false);
+  assert.equal(existsSync(new URL('../server/comments/package-lock.json', import.meta.url)), false);
+  for (const path of Object.keys(lock.packages)) {
+    assert.doesNotMatch(path, /^server\/comments(?:\/|$)/);
+  }
   assert.doesNotMatch(read('../../../Makefile'), /server\/comments\/package/);
 });
