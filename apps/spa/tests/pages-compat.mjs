@@ -141,9 +141,7 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
   await button('Account for Pages Tester').waitFor();
   await checkScreen(site + '/');
   assert.equal(idp.tokenRequests, 1);
-  let plainUrl;
-  for (const kind of ['plain', 'selection']) {
-    result[kind] = 'failed';
+  async function publishFixture() {
     const { url, artifactId } = await page.evaluate(async () => {
       const res = await fetch('/upload/publish?title=Fixture', { method: 'POST', headers: { 'Content-Type': 'text/html' },
         body: '<!doctype html><title>Fixture</title><h1 data-anchor-id="heading">Published page</h1>' });
@@ -151,6 +149,12 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
       return res.json();
     });
     assert.equal(url, site + '/p/' + artifactId);
+    return { url, artifactId };
+  }
+  let plainUrl;
+  for (const kind of ['plain', 'selection']) {
+    result[kind] = 'failed';
+    const { url, artifactId } = await publishFixture();
     await page.goto(url);
     await checkScreen(url);
     const frame = page.frameLocator('iframe.published-page'), heading = frame.getByRole('heading');
@@ -193,15 +197,24 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
       assert.equal(JSON.parse(shapeId.slice('pin:1:'.length)).kind, 'rect');
       await page.locator('.review-marks polygon').first().waitFor();
     }
+    if (kind === 'plain') {
+      plainUrl = url;
+      const fixture = await publishFixture();
+      const phone = await openPhone(page);
+      try {
+        await checkPhoneComment(phone, fixture);
+      } finally {
+        await phone.close();
+      }
+    }
     result[kind] = 'pass';
-    if (kind === 'plain') plainUrl = url;
   }
 
   // Only revisit the synthetic fixture once every compatibility assertion has passed.
   for (const width of [390, 1440]) {
     for (const theme of ['light', 'dark']) {
       try {
-        const tab = await page.context().newPage();
+        const tab = width === 390 ? await openPhone(page) : await page.context().newPage();
         try {
           await captureViews(tab, plainUrl, width, theme);
         } finally {
@@ -214,9 +227,47 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
   }
 });
 
+async function openPhone(page) {
+  const context = page.context();
+  return context.browser().newPage({
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+    ignoreHTTPSErrors: true, storageState: await context.storageState(),
+  });
+}
+
+async function tapBlock(page, heading, save) {
+  await heading.tap();
+  const dialog = page.getByRole('dialog', { name: 'New comment', exact: true });
+  const comment = dialog.getByRole('button', { name: 'Comment', exact: true });
+  await comment.waitFor();
+  await save?.('block-confirmation', comment);
+  await comment.tap();
+  return dialog;
+}
+
+async function checkPhoneComment(page, { url, artifactId }) {
+  const comments = page.getByRole('button', { name: /^Comments/ });
+  await page.goto(url);
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading');
+  await heading.waitFor();
+  await comments.tap();
+  await page.getByRole('button', { name: 'Block', exact: true, pressed: true }).waitFor();
+  const dialog = await tapBlock(page, heading);
+  const text = 'Phone block comment';
+  await dialog.getByRole('textbox').fill(text);
+  const [response] = await Promise.all([
+    page.waitForResponse(res => res.url() === `${site}/api/comments/${artifactId}/` && res.request().method() === 'POST'),
+    dialog.getByRole('button', { name: 'Post', exact: true }).tap(),
+  ]);
+  assert.ok(response.ok(), `Phone comment HTTP ${response.status()}`);
+  await page.reload();
+  await comments.tap();
+  await page.getByText(text, { exact: true }).first().waitFor();
+}
+
 async function captureViews(page, url, width, theme) {
   page.setDefaultTimeout(5000);
-  await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+  if (width !== 390) await page.setViewportSize({ width, height: 900 });
   await page.addInitScript(mode => {
     if (window === window.top) localStorage.setItem('colorMode', mode);
   }, theme);
@@ -243,7 +294,8 @@ async function captureViews(page, url, width, theme) {
   await page.getByRole('button', { name: 'Block', exact: true, pressed: true }).waitFor();
   await heading.hover();
   await save('selecting-block', page.locator('.review-marks text'));
-  await heading.click();
+  if (width === 390) await tapBlock(page, heading, theme === 'light' ? save : undefined);
+  else await heading.click();
   await page.getByRole('dialog').getByRole('textbox').fill('Could we add an example here?');
   await save('writing-comment', page.getByRole('dialog'));
 }
