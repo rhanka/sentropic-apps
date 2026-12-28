@@ -4,3 +4,4 @@ resources:
   - ../../../nginx
   - deployment.yaml
   - service.yaml
+  - network-policy.yaml

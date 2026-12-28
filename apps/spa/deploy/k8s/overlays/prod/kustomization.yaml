@@ -6,7 +6,6 @@ namespace: sentropic-apps-spa-prod
 resources:
   - ../../base
   - ingress.yaml
-  - network-policy.yaml
 # The site serves only what release-check/check.mjs has verified. Without this line it reads S3 directly.
 components:
   - ../../../../release-check

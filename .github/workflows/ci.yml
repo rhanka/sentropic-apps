@@ -47,7 +47,7 @@ jobs:
                 apps/spa/*) wave0=true spa=true ;;
               esac
               case "$path" in
-                apps/spa/*|.github/workflows/ci.yml|Makefile) spa=true ;;
+                apps/spa/*|.github/workflows/ci.yml|.github/workflows/publish-spa.yml|Makefile) spa=true ;;
               esac
               case "$path" in
                 Makefile) sentropic_legacy=true remote=true ;;
@@ -158,5 +158,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Read the reference Pages site contract from sentropic
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rhanka/sentropic
+          ref: 345b20ec974445a577012d1cb0e7bc652a911ab0 # #1388
+          path: .tmp/pages-source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            packages/pages/package.json
+            packages/pages/shell/svelte/host.ts
+            packages/pages/server/router.ts
       - name: Test SPA hosting with the real image
         run: make test-spa ENV=test-spa

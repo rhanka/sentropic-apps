@@ -75,11 +75,106 @@ function lintWorkflows(directory: URL) {
   return result;
 }
 
-for (const name of ['ci.yml', 'deploy.yml', 'qualify-release.yml', 'workflow-lint.yml']) {
+for (const name of ['ci.yml', 'deploy.yml', 'qualify-release.yml', 'publish-spa.yml', 'workflow-lint.yml']) {
   test(`${name} satisfies the workflow contract`, () => {
     assert.deepEqual(violations(new URL(name, workflows), name === 'deploy.yml'), []);
   });
 }
+
+test('Pages keeps credentials in the protected job and publishes once per dispatch', (t) => {
+  const w = parse(readFileSync(new URL('publish-spa.yml', workflows), 'utf8'));
+  assert.deepEqual(Object.keys(w.on), ['workflow_dispatch']);
+  const inputs = w.on.workflow_dispatch.inputs;
+  assert.deepEqual(Object.keys(inputs), ['app-tier', 'sentropic_sha', 'dry_run']);
+  assert.equal(inputs.dry_run.default, true);
+  assert.deepEqual(inputs['app-tier'].options, ['pages-preprod', 'pages-prod']);
+  assert.deepEqual(w.concurrency, { group: 'publish-pages-spa', 'cancel-in-progress': false });
+  assert.deepEqual(w.permissions, {});
+  assert.deepEqual(Object.keys(w.jobs).sort(), ['attest', 'build', 'publish', 'validate']);
+  const { validate, build, attest, publish } = w.jobs;
+  assert.equal(validate.if, "github.repository == 'rhanka/sentropic-apps' && github.ref == 'refs/heads/main'");
+  assert.equal(build.needs, 'validate');
+  assert.equal(build.if, "inputs['app-tier'] == 'pages-preprod'");
+  assert.deepEqual(attest.needs, ['validate', 'build']);
+  assert.deepEqual(publish.needs, ['validate', 'attest']);
+  assert.deepEqual(validate.permissions, { contents: 'read', actions: 'read' });
+  assert.deepEqual(build.permissions, { contents: 'read' });
+  assert.deepEqual(attest.permissions, { contents: 'read', 'id-token': 'write', attestations: 'write' });
+  assert.deepEqual(publish.permissions, { contents: 'read' });
+  assert.equal(validate.outputs.digest, '${{ steps.candidate.outputs.digest }}');
+  assert.equal(validate.outputs.source, '${{ steps.check.outputs.source }}');
+  assert.equal(attest.steps.find((s: { id: string }) => s.id === 'pack').env.SOURCE, '${{ needs.validate.outputs.source }}');
+  assert.equal(publish.environment, "spa-${{ inputs['app-tier'] }}");
+  assert.equal(publish.if, "${{ !cancelled() && needs.validate.result == 'success' && " +
+    "((inputs['app-tier'] == 'pages-preprod' && needs.attest.result == 'success') || " +
+    "(inputs['app-tier'] == 'pages-prod' && needs.attest.result == 'skipped' && needs.validate.outputs.source == 'main')) }}");
+  assert.doesNotMatch(JSON.stringify(w), /kubectl|ingressroute|kubeconfig/i);
+  const [stale, step] = publish.steps.slice(-2);
+  assert.deepEqual(step.env, {
+    DIGEST: '${{ needs.validate.outputs.digest || needs.attest.outputs.digest }}', DRY_RUN: '${{ inputs.dry_run }}',
+    SPA_S3_ENDPOINT: '${{ secrets.SPA_S3_ENDPOINT }}', SPA_S3_REGION: '${{ secrets.SPA_S3_REGION }}',
+    SPA_S3_BUCKET: '${{ secrets.SPA_S3_BUCKET }}', SPA_S3_ACCESS_KEY_ID: '${{ secrets.SPA_S3_ACCESS_KEY_ID }}',
+    SPA_S3_SECRET_ACCESS_KEY: '${{ secrets.SPA_S3_SECRET_ACCESS_KEY }}',
+  });
+  delete step.env;
+  delete publish.environment;
+  assert.doesNotMatch(JSON.stringify(w), /\bsecrets\b|"environment":/i);
+  const cwd = mkdtempSync(join(tmpdir(), 'pages-workflow-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const candidate = validate.steps.find((s: { id: string }) => s.id === 'candidate');
+  const check = validate.steps.find((s: { id: string }) => s.id === 'check');
+  for (const guard of [candidate, check, stale]) {
+    assert.deepEqual(guard.env, { GH_TOKEN: '${{ github.token }}' });
+    assert.equal(guard.if ?? guard['continue-on-error'], undefined);
+  }
+  const SHA = 'a'.repeat(40), GITHUB_SHA = 'b'.repeat(40), GITHUB_REPOSITORY = 'rhanka/sentropic-apps';
+  // The Alpine test image has no gh or jq. Only answer the exact API requests and filters.
+  const guard = (run: string, APP: string, overrides = {}) => {
+    const GITHUB_OUTPUT = join(cwd, 'output');
+    writeFileSync(GITHUB_OUTPUT, '');
+    const mocks = `
+      git() { case "$*" in
+        'rev-parse HEAD') echo "$SHA";;
+        "merge-base --is-ancestor $SHA refs/remotes/origin/main") test "$MAIN" = true;;
+        'show -s --format=%ct HEAD') echo 1798421792;;
+        *) exit 1;; esac; }
+      gh() { case "$2" in
+        "repos/$GITHUB_REPOSITORY/environments/spa-$APP")
+          [ "$# $1 $3" = '4 api --jq' ] && [ "$4" = "$REVIEWERS" ] && echo "$REVIEWED";;
+        "repos/rhanka/sentropic/commits/$SHA/pulls?per_page=100") [ "$# $1" = '2 api' ] && echo pulls;;
+        "repos/$GITHUB_REPOSITORY/commits/main") [ "$# $1 $3 $4" = '4 api --jq .sha' ] && echo "$HEAD_SHA";;
+        *) exit 1;; esac; }
+      node() { [ "$# $*" = "3 apps/spa/scripts/pages.mjs $APP $SHA" ] && [ "$PAIR" = pass ] && echo "$DIGEST"; }
+      jq() { [ "$# $1 $2 $3 $4" = "5 -er --arg sha $SHA" ] && [ "$5" = "$FILTER" ] && [ "$(cat)" = pulls ] && echo "$PR"; }
+    `;
+    const result = spawnSync('sh', ['-ec', mocks + run], { cwd, env: {
+      APP, SHA, GITHUB_SHA, GITHUB_REPOSITORY, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY: 'summary',
+      REVIEWERS: 'any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length > 0))',
+      FILTER: 'first(.[] | select(.state == "open" and .head.sha == $sha and\n' +
+        '      .base.repo.full_name == "rhanka/sentropic" and .base.ref == "main")) | .number',
+      DIGEST: APP === 'pages-prod' ? 'promoted' : '', REVIEWED: 'true', PAIR: 'pass',
+      MAIN: 'true', PR: '1388', HEAD_SHA: GITHUB_SHA, ...overrides } });
+    assert.ifError(result.error);
+    return result.status === 0 ? readFileSync(GITHUB_OUTPUT, 'utf8') : null;
+  };
+  for (const app of inputs['app-tier'].options) {
+    assert.equal(guard(candidate.run, app), app === 'pages-prod' ? 'digest=promoted\n' : 'digest=\n');
+    assert.equal(guard(candidate.run, app, { REVIEWED: 'false' }), null);
+    assert.equal(guard(candidate.run, app, { PAIR: 'missing' }), null);
+    assert.equal(guard(check.run, app), 'source=main\nepoch=1798421792\n');
+    assert.equal(guard(check.run, app, { MAIN: 'false' }), app === 'pages-preprod' ? 'source=PR-1388\nepoch=1798421792\n' : null);
+    assert.equal(guard(check.run, app, { MAIN: 'false', PR: '' }), null);
+    assert.equal(guard(stale.run, app), '');
+    assert.equal(guard(stale.run, app, { HEAD_SHA: SHA }), null);
+  }
+  for (const APP of inputs['app-tier'].options) for (const DRY_RUN of ['true', 'false', '']) {
+    const run = spawnSync('sh', ['-ec', 'node() { echo "$@" >&2; }; jq() { :; };\n' + step.run],
+      { cwd, encoding: 'utf8', env: { APP, DRY_RUN, SHA: 'sha', DIGEST: 'digest', GITHUB_STEP_SUMMARY: 'summary' } });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stderr, `apps/spa/scripts/publish.mjs ${APP} digest --commit sha` +
+      (APP === 'pages-preprod' ? ' --release-dir release' : '') + (DRY_RUN === 'false' ? '' : ' --dry-run') + '\n');
+  }
+});
 
 test('workflow shell commands pass repository policy', () => {
   const result = lintWorkflows(workflows);
