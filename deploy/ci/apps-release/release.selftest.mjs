@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import generic, { answers } from './instances/pages-remote.mjs';
 import { checkModuleLog, moduleEvent } from './host.mjs';
 import { checkApproval } from './approval.mjs';
+import { checkProduction } from './check-production.mjs';
 import { permissions } from './rbac.mjs';
 import { proof, release } from './release.mjs';
 import { monitor } from './interruption.mjs';
@@ -225,7 +226,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
       }
     }
   }
-  const run = async (args, input) => {
+  const run = async (args, input, signal) => {
     try {
       if (args[2] === 'config') return JSON.stringify(f.config);
       assert.deepEqual(args.slice(0, 7), ['--kubeconfig', 'fixture', '--context', 'apps', '--server', 'https://cluster:6443', '--namespace']);
@@ -247,7 +248,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
       const pulling = id === slot && (object ?? db[id])?.spec.template.spec.containers[0].name === 'pull';
       const event = (dry ? 'dry ' : '') + verb + ' ' + id + (pulling ? ' (pull)' : '');
       f.events.push(event);
-      f.before?.(event, object, target);
+      f.before?.(event, object, target, signal);
       if (verb === 'get') {
         if (name === 'pods' || name === 'resourcequotas') {
           return JSON.stringify({ items: Object.values(db).filter(o => o.kind.toLowerCase() + 's' === name) });
@@ -401,7 +402,8 @@ test('the first promotion rechecks the proof from the preproduction release befo
   f.preprod = preprod.db;
   await f.go({ preprodProof });
   const check = [generic.preprod.health, generic.preprod.readiness];
-  ordered(f.events, ...check, 'dry create deployment/pages-restore-preview', ...check, 'create ' + slot,
+  ordered(f.events, ...check, 'dry create deployment/pages-restore-preview', generic.prod.health, generic.prod.readiness,
+    remoteUrl, ...check, 'create ' + slot,
     ...check, 'create job/remote-migration', ...check, 'delete deployment/pages', 'get pods',
     'replace deployment/remote', 'get pods', 'replace service/remote', 'replace service/pages',
     'get deployment/pages', 'get pods', 'replace deployment/remote',
@@ -411,6 +413,23 @@ test('the first promotion rechecks the proof from the preproduction release befo
   for (const service of f.services) assert.deepEqual(f.db[key(service)].spec, service.spec);
   assert.ok(!f.db[marker] && !f.db['deployment/pages'] && !f.db['pod/pages']);
 });
+
+for (const [reason, address, reply] of [
+  ['Pages health', generic.prod.health, { status: 503 }],
+  ['Pages readiness', generic.prod.readiness, { headers: { get: () => 'text/html' } }],
+  ['Remote route', remoteUrl, { status: 404 }],
+  ['Remote session code', remoteUrl, { json: async () => ({ code: 'other' }) }],
+]) {
+  test('a failed production baseline for ' + reason + ' prevents every write', async t => {
+    const f = fixture(t, 'prod');
+    f.http = url => url === address && reply;
+    await failed(f);
+    assert.ok(f.events.includes(address));
+    assert.match(f.output.join(' '), /Public backend health or readiness failed|Remote public check failed/);
+    assert.deepEqual(f.writes, []);
+    sameForm(f);
+  });
+}
 
 test('even a matching preprod identity cannot promote a different running digest', async t => {
   const f = fixture(t, 'prod');
@@ -745,6 +764,13 @@ test('a completed SQL pod costs an object slot beside the later scheduled backup
   await f.go();
 });
 
+function clockCheck(f) {
+  f.put({ kind: 'Pod', metadata: { name: 'clock-check', labels: { [label]: 'clock-watch-check' },
+    ownerReferences: [{ kind: 'Job', name: 'clock-watch-check-123' }] },
+    spec: { containers: [{ name: 'check', image: 'example:check', resources: resources('100m', '96Mi', '10m', '48Mi') }] },
+    status: { phase: 'Running' } });
+}
+
 for (const phase of ['previews', 'backup', 'checkpoint', 'SQL', 'shutdown']) {
   test('waits for clock check quota before ' + phase + ' and never subtracts the checker', async t => {
     const f = fixture(t, 'prod');
@@ -756,16 +782,18 @@ for (const phase of ['previews', 'backup', 'checkpoint', 'SQL', 'shutdown']) {
     f.before = event => {
       if (event === trigger[phase] && !returned) {
         returned = true;
+        clockCheck(f);
         f.quota.status.used = quota(195, 528, 1500, 1568, 6);
       }
       // Even after the Pod is gone, status.used can take another poll.
-      if (event === 'get resourcequotas' && f.clock >= start + 3000 && f.db['pod/pages']) {
+      if (f.clock >= start + 9000) delete f.db['pod/clock-check'];
+      if (event === 'get resourcequotas' && f.clock >= start + 10000 && f.db['pod/pages']) {
         f.quota.status.used = { ...split };
       }
       if (event === next[phase]) admitted = f.clock;
     };
     await f.go();
-    assert.equal(admitted, start + 3000);
+    assert.equal(admitted, start + 10000);
     assert.equal(f.clock, admitted);
   });
 }
@@ -773,12 +801,11 @@ for (const phase of ['previews', 'backup', 'checkpoint', 'SQL', 'shutdown']) {
 test('a persistent checker charge has a short bound and stops even the first preview', async t => {
   const f = fixture(t, 'prod');
   f.quota.status.used = quota(195, 528, 1500, 1568, 6);
-  f.put({ kind: 'Pod', metadata: { name: 'clock-check', labels: { [label]: 'clock-watch-check' } },
-    spec: { containers: [{ name: 'check', image: 'example:check', resources: resources('100m', '96Mi', '10m', '48Mi') }] },
-    status: { phase: 'Running' } });
+  clockCheck(f);
   await failed(f);
   assert.equal(f.clock - start, 15000);
   assert.match(f.output.join(' '), /2100m against 2000m/);
+  assert.match(f.output.join(' '), /Namespace quota still full after 15 seconds/);
   assert.ok(!f.events.some(e => e.startsWith('dry ')));
   assert.deepEqual(f.writes, []);
 });
@@ -839,6 +866,63 @@ test('a cancelled capacity wait prevents all writes', async t => {
   } }));
   assert.match(f.output.join(' '), /Release interrupted/);
   assert.deepEqual(f.writes, []);
+});
+
+test('cancellation reaches an in-flight quota read before any write', async t => {
+  const f = fixture(t, 'prod');
+  f.quota.status.used = quota(195, 528, 1500, 1568, 6);
+  let aborted = false;
+  f.before = (event, _, scope, signal) => {
+    if (event !== 'get resourcequotas' || f.clock === start) return;
+    assert.equal(scope, f.ns);
+    assert.ok(signal && !signal.aborted);
+    signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+    f.controller.abort();
+    signal.throwIfAborted();
+  };
+  await failed(f);
+  assert.equal(aborted, true);
+  assert.match(f.output.join(' '), /Release interrupted/);
+  assert.deepEqual(f.writes, []);
+});
+
+for (const phase of ['previews', 'return']) {
+  test('a slow quota API is distinguished from a full namespace during ' + phase, async t => {
+    const f = fixture(t, 'prod');
+    const timeout = new AbortController();
+    t.mock.method(AbortSignal, 'timeout', () => timeout.signal);
+    const stall = (event, _, scope, signal) => {
+      if (event !== 'get resourcequotas') return;
+      timeout.abort();
+      assert.ok(signal.aborted);
+      interrupted(); // kubectl rejects without the cause
+    };
+    if (phase === 'return') once(f, 'replace deployment/remote', () => {
+      f.before = stall;
+      f.db['pod/remote'].status.containerStatuses[0].restartCount++;
+    });
+    else f.before = stall;
+    await failed(f);
+    assert.match(f.output.join(' '), /Timed out reading namespace quota/);
+    assert.doesNotMatch(f.output.join(' '), /quota still full|private release operation/);
+    if (phase === 'return') {
+      assert.match(f.output.join(' '), /RESTORATION FAILED/);
+      assert.ok(f.db[marker] && !f.db['pod/remote'] && !f.db['pod/pages']);
+    } else assert.deepEqual(f.writes, []);
+  });
+}
+
+test('the last poll can admit the new writer exactly at the deadline', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace service/pages', () => { f.quota.status.used = { ...split }; });
+  f.before = (event, _, scope, signal) => {
+    if (event === 'get resourcequotas' && f.clock === start + 5000) {
+      assert.ok(signal && !signal.aborted);
+      f.quota.status.used = quota(70, 288, 700, 704, 3);
+    }
+  };
+  await f.go();
+  assert.equal(f.clock, start + 5000);
 });
 
 test('a checker returning during the switch fits immediately beside the new pod', async t => {
@@ -968,10 +1052,6 @@ for (const [reason, change] of Object.entries({
   'backup init exceeds headroom': f => { f.db['cronjob/remote-pgbackup'].spec.jobTemplate.spec.template.spec.initContainers[0].resources = resources('3'); },
   'memory quota': f => { f.quota.spec.hard['limits.memory'] = '1900Mi'; },
   'memory request quota': f => { f.quota.spec.hard['requests.memory'] = '735Mi'; },
-  'retained pod count': f => {
-    f.quota.spec.hard['count/pods'] = '7';
-    f.quota.status.used['count/pods'] = '7';
-  },
   'missing usage': f => { delete f.quota.status.used['limits.cpu']; },
   'server dry run refused': f => { f.before = e => { if (e === 'dry create deployment/pages-restore-preview') interrupted(); }; },
 })) {
@@ -987,13 +1067,21 @@ for (const [reason, change] of Object.entries({
     if (reason === 'Pages Service already pointing at Remote') assert.match(f.output.join(' '), /Service and its live writer/);
     if (reason === 'memory quota') assert.match(f.output.join(' '), /2048Mi against 1900Mi/);
     if (reason === 'unexpected resource') assert.match(f.output.join(' '), /Unexpected resources/);
-    if (reason === 'retained pod count') assert.match(f.output.join(' '), /count\/pods is 8 against 7/);
     if (reason === 'memory request quota') assert.match(f.output.join(' '), /736Mi against 735Mi/);
     if (reason === 'copy pod') assert.match(f.output.join(' '), /data copy/);
     if (reason === 'second route at wrong priority') assert.match(f.output.join(' '), /route or priority/);
     if (reason === 'second migration container') assert.match(f.output.join(' '), /single container/);
   });
 }
+
+test('retained pod count blocks only the scheduled backup after a joint release', async t => {
+  const f = fixture(t, 'prod', 'generic');
+  f.quota.spec.hard['count/pods'] = '6';
+  f.quota.status.used['count/pods'] = '5';
+  await failed(f);
+  assert.match(f.output.join(' '), /count\/pods is 7 against 6 during scheduled backup/);
+  assert.deepEqual(f.writes, []);
+});
 
 for (const bad of ['', backup.replace('123 bytes', '0 bytes'), backup.replace('sha256', ''), backup.replace('14 dump', '13 dump')]) {
   test('incomplete backup proof prevents migration and removes the Job', async t => {
@@ -1086,9 +1174,67 @@ test('each split writer needs actual quota before being restarted on rollback', 
     });
     await failed(f);
     assert.match(f.output.join(' '), /2001m against 2000m during writer startup.*RESTORATION FAILED/);
+    assert.match(f.output.join(' '), /Namespace quota still full after 60 seconds/);
+    assert.equal(f.clock - start, 60000);
     assert.ok(f.db[marker] && !f.db['pod/' + blocked]);
     assert.ok(!f.writes.includes('create deployment/pages'));
   }
+});
+
+for (const form of ['separate', 'generic']) {
+  test('recovery of ' + form + ' waits for the checker without stopping the nightly backup', async t => {
+    const f = fixture(t, 'prod', form);
+    once(f, 'replace deployment/remote', () => { f.before = interrupted; interrupted(); }, 0);
+    await failed(f);
+    assert.ok(f.db[marker] && !f.db['pod/remote']);
+    const at = Date.parse('2026-12-28T02:30:00Z');
+    f.clock = at;
+    const cron = f.db['cronjob/remote-pgbackup'];
+    cron.status = { active: [{ name: 'remote-pgbackup-123' }] };
+    f.put({ kind: 'Pod', metadata: { name: 'nightly', labels: { [label]: 'remote-pgbackup' },
+      ownerReferences: [{ kind: 'Job', name: 'remote-pgbackup-123' }] },
+      spec: cron.spec.jobTemplate.spec.template.spec, status: { phase: 'Running' } });
+    clockCheck(f);
+    f.quota.status.used = quota(130, 464, 1300, 1312, 5);
+    const split = form === 'separate';
+    if (!split) {
+      const ref = f.original['pod/remote'].spec.volumes[0].configMap.name;
+      const hash = createHash('sha256').update(f.db['configmap/' + ref].data['config.json']).digest('hex');
+      f.log = line('control', 'locked', hash) + '\n' + line('site', 'serving', hash);
+    }
+    const restart = f.writes.length;
+    const starts = [];
+    f.before = (event, object) => {
+      if (f.clock >= at + 9000) delete f.db['pod/clock-check'];
+      if (event === 'get resourcequotas' && f.clock >= at + 10000) {
+        f.quota.status.used = split ? quota(220, 544, 1700, 1472, 5) : quota(120, 416, 1200, 1216, 4);
+      }
+      if (object?.kind === 'Deployment' && object.spec.replicas) starts.push([object.metadata.name, f.clock - at]);
+    };
+    await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+    assert.deepEqual(starts, split ? [['remote', 0], ['pages', 10000]] : [['remote', 10000]], f.output.join(' '));
+    assert.match(f.output.join(' '), split ? /2080Mi against 2048Mi/ : /2100m against 2000m/);
+    assert.match(f.output.join(' '), /remote-pgbackup.*clock-watch-check.*Restoration verified/);
+    assert.ok(!f.writes.slice(restart).some(e => e.includes('job/')));
+    assert.equal(f.db['pod/nightly'].status.phase, 'Running');
+    sameForm(f);
+  });
+}
+
+test('a blocked automatic return names the nightly backup and leaves it running at the bound', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace deployment/remote', () => {
+    once(f, 'replace service/pages', () => {
+      f.db['cronjob/remote-pgbackup'].status = { active: [{ name: 'remote-pgbackup-123' }] };
+      f.quota.status.used = quota(130, 464, 1300, 1312, 5);
+    });
+    interrupted();
+  });
+  await failed(f);
+  assert.match(f.output.join(' '), /pages.*remote-pgbackup.*Namespace quota still full after 60 seconds.*RESTORATION FAILED/);
+  assert.equal(f.clock - start, 60000);
+  assert.ok(f.db[marker] && !f.db['pod/pages']);
+  assert.ok(!f.writes.some(e => e.includes('pgbackup')));
 });
 
 test('a lost checkpoint response with no migration evidence leaves both Deployments untouched even on retry', async t => {
@@ -1147,19 +1293,76 @@ for (const action of ['signal', 'lost response', 'read error']) {
   });
 }
 
-test('failed cleanup leaves verified production live until a recovery rerun restores the pair', async t => {
+for (const form of ['separate', 'generic']) {
+  test('failed cleanup after a verified production move from ' + form + ' permits cleanup only', async t => {
+    const f = fixture(t, 'prod', form);
+    f.before = event => { if (event === 'delete ' + marker) interrupted(); };
+    await failed(f);
+    assert.match(f.output.join(' '), /Release verified. Check checkpoint cleanup/);
+    assert.ok(f.db[marker] && !f.db['deployment/pages']);
+    const live = clone(f.db['pod/remote']);
+    const restart = f.writes.length;
+    const retry = { prepareOnly: true, attempt: '2' };
+    for (const override of [{ runId: '456' }, { attempt: '1' }, { digest: before }, { dryRun: true }, {}]) {
+      await assert.rejects(f.go({ ...retry, ...override }));
+      assert.equal(f.writes.length, restart);
+      assert.ok(f.db[marker]);
+    }
+    f.before = undefined;
+    await assert.rejects(f.go({ ...retry, attempt: '3' }));
+    assert.deepEqual(f.writes.slice(restart), ['delete ' + marker]);
+    assert.ok(!f.db[marker]);
+    assert.deepEqual(f.db['pod/remote'], live);
+    assert.match(f.output.join(' '), /Verified production release unchanged. Checkpoint cleanup complete/);
+    assert.doesNotMatch(f.output.join(' '), /Restoration verified|RESTORATION FAILED/);
+  });
+}
+
+test('a changed verified pod blocks cleanup without falling through to rollback', async t => {
   const f = fixture(t, 'prod');
   f.before = event => { if (event === 'delete ' + marker) interrupted(); };
   await failed(f);
-  assert.match(f.output.join(' '), /Release verified. Check checkpoint cleanup/);
-  assert.ok(f.db[marker] && !f.db['deployment/pages']);
-  assert.deepEqual(f.db['deployment/remote'].spec, f.next.spec);
+  f.db['pod/remote'].metadata.uid += '-changed';
   f.before = undefined;
   const restart = f.writes.length;
   await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
-  assert.deepEqual(f.writes.slice(restart), ['replace deployment/remote', 'replace service/remote',
-    'replace service/pages', 'replace deployment/remote', 'create deployment/pages', 'delete ' + marker]);
-  sameForm(f);
+  assert.equal(f.writes.length, restart);
+  assert.ok(f.db[marker]);
+  assert.match(f.output.join(' '), /verified production.*changed/i);
+});
+
+test('a lost production checkpoint delete response cannot start a second release', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'delete ' + marker, interrupted);
+  await failed(f);
+  assert.ok(!f.db[marker]);
+  const restart = f.writes.length;
+  await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+  assert.match(f.output.join(' '), /Verified production release unchanged. Checkpoint cleanup complete/);
+  assert.equal(f.writes.length, restart);
+  assert.ok(!readdirSync(f.dir).includes('values.json'));
+});
+
+test('lost verification record response leaves only cleanup on the next production attempt', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace deployment/remote', () => once(f, 'replace service/remote', interrupted));
+  await failed(f);
+  assert.ok(f.db[marker] && !f.db['deployment/pages']);
+  const restart = f.writes.length;
+  await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+  assert.deepEqual(f.writes.slice(restart), ['delete ' + marker]);
+  assert.ok(!f.db[marker]);
+});
+
+test('production preserves the checkpoint if the verification record cannot be confirmed', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace deployment/remote', () => once(f, 'replace service/remote', () => {
+    delete f.db['service/remote'].metadata.annotations;
+  }));
+  await failed(f);
+  assert.match(f.output.join(' '), /Production verification record uncertain/);
+  assert.ok(f.db[marker] && !f.db['deployment/pages']);
+  assert.equal(f.writes.at(-1), 'replace service/remote');
 });
 
 for (const [reason, change] of Object.entries({
@@ -1651,7 +1854,7 @@ test('failed measurements cannot block release or restoration, but Remote must r
     once(f, 'replace deployment/remote', () => {
       f.sample = url => {
         if (url === generic.preprod.health) interrupted();
-        if (++remote === 1 || (rollback && remote <= 10)) return { status: 503 };
+        if (++remote === 1 || (rollback && f.clock <= start + 30000)) return { status: 503 };
       };
     });
     if (rollback) {
@@ -2011,6 +2214,30 @@ test('failed rendering or an ineligible image deletes the private values', async
       tier === 'prod' ? /Production is refused/ : /private-error/);
     assert.ok(!readdirSync(f.dir).includes('values.json'));
   }
+});
+
+test('offline production check renders without rehearsal and rejects an invalid bundle', async t => {
+  const f = fixture(t, 'prod');
+  const render = (cmd, args, { cwd, env }) => {
+    assert.equal(cwd, 'pinned-source');
+    assert.deepEqual(env, {});
+    assert.deepEqual(args.slice(0, 5), ['apps/instance/deploy/render.mjs', '--tier', 'prod', '--digest', digest]);
+    assert.ok(!args.includes('--rehearsal'));
+    const values = JSON.parse(readFileSync(args[args.indexOf('--values') + 1], 'utf8'));
+    assert.equal(values.REMOTE_UTC_ERROR_BOUND_MS, '200');
+    assert.equal(values.REMOTE_OWNER_USER_ID, values.REMOTE_AUTH_ALLOWED_USER_IDS);
+    f.setConfig(c => Object.assign(c.modules[0].options, values));
+    for (const [phase, objects] of Object.entries(f.bundle)) {
+      writeFileSync(join(args.at(-1), phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'), { mode: 0o600 });
+    }
+  };
+  const check = () => checkProduction(f.instance, digest, 'pinned-source', f.dir, render);
+  await check();
+  f.job.spec.template.spec.containers[0].image = 'wrong';
+  await assert.rejects(check(), /migration command and image/);
+  await assert.rejects(checkProduction(f.instance, digest, 'pinned-source', f.dir, interrupted));
+  assert.deepEqual(readdirSync(f.dir), ['config']);
+  assert.deepEqual(f.writes, []);
 });
 
 test('approval policy and approval history are both required for the exact production environment', () => {

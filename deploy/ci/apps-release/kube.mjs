@@ -100,8 +100,8 @@ export async function connect({ run, kubeconfig, ns, tier, wait, interrupted }) 
       'Refused a command outside the tier permissions.');
     return run([...flags, '--namespace', scope, ...args], input, signal);
   };
-  const get = async (key, scope = ns) => {
-    const out = await k(['get', key, '--ignore-not-found', '-o', 'json'], undefined, scope);
+  const get = async (key, scope = ns, signal) => {
+    const out = await k(['get', key, '--ignore-not-found', '-o', 'json'], undefined, scope, signal);
     if (!out.trim()) return undefined;
     const object = JSON.parse(out);
     need(object.metadata.namespace === scope && nameOf(object) === key.split('/')[1],

@@ -28,8 +28,10 @@ for both tiers. Leave the standalone inputs at their defaults.
    Keep private identifiers out of workflow inputs. The pinned Node renderer
    receives the existing owner and workstation, a fresh seven-day activation
    and the tier's clock bound through a private file.
-3. To promote, set `production=true` with both other switches false. This
-   releases preproduction first. Production rechecks the same run's proof,
+3. To promote, set `production=true` with both other switches false. The
+   verification job renders and validates production with synthetic settings
+   at the pinned commit and digest before releasing preproduction.
+   Production rechecks the same run's proof,
    live preproduction revision, pod and digest after owner approval. Only
    preproduction pre-pulls the image and samples interruption in the summary.
 
@@ -42,14 +44,18 @@ Pages, then stops Remote. Later updates drain the joint pod. A failed switch
 attempts to restore and verify the saved form. SQL is forward-only.
 
 Keep production at 500m CPU / 1Gi requested, 2 CPU / 2Gi in limits and nine
-pods. New configurations must keep both applications together below one CPU.
-Backup and SQL finish in sequence with the old writers still serving. Quota
+pods. Remote and Pages use limits of 500m / 256Mi and 300m / 576Mi respectively.
+Both tiers check public endpoints before any persistent write. Backup and SQL
+finish in sequence with the old writers still serving. Quota
 must cover each phase and the new pod alongside the nightly backup. Allow
 up to 15 seconds per production quota check before shutdown. After drain,
-the release checks actual room for each writer for up to five seconds.
+allow five seconds for forward startup and preproduction recovery. Production
+recovery waits up to 60 seconds per writer for actual room, including during
+the nightly backup. Leave the backup running. The final quota read has up
+to one additional second to respond.
 
-**Before promotion**, confirm the pinned Sentropic renderer accepts `--tier prod`
-without `--rehearsal`, and check quota, policies and public routes. Restrict
+**Before promotion**, confirm the production render passed without
+`--rehearsal`, and check quota, policies and public routes. Restrict
 `remote-preprod` and `remote-prod` to the branch `main`. The owner decides
 whether to require preproduction approval. Production requires the owner
 as sole reviewer with administrator bypass disabled. The workflow checks
@@ -66,11 +72,13 @@ binding for the production account. The platform owns grants, policies and route
 New releases pause from 20:20 through 21:49 Toronto time. Production also
 protects the 02:30 UTC backup, extending the pause through 22:49 Toronto
 in daylight time. An uncertain migration leaves the serving pods untouched.
-Preserve the Job and checkpoint for inspection. After runner loss with
-`apps-release-restore` present, use
-**Re-run failed jobs** on the original run once the old runner has stopped.
-Recovery stays failed and issues no new release. A cleanup error after
-verification leaves the verified pods serving. Success removes the checkpoint.
+Preserve the Job and checkpoint for inspection. After runner loss, confirm
+the checkpoint `apps-release-restore`, migration outcome and stopped runner
+before using **Re-run failed jobs** on the original run. Recovery stays
+failed and issues no new release. Production records the verified run and
+pod proof on Service `remote` before checkpoint deletion. On cleanup failure
+leave the verified release serving. A matching rerun only finishes cleanup.
+Success removes the checkpoint.
 Before the first move, retain the old Deployments, Services and referenced
 configuration privately for a later return. The release uploads no artifacts.
 

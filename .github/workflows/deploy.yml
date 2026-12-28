@@ -128,6 +128,21 @@ jobs:
           PREPROD: ${{ steps.verify.outputs.preprod_environment }}
           PRODUCTION: ${{ steps.verify.outputs.production_environment }}
         run: &owner-review node deploy/ci/apps-release/approval.mjs
+      - name: Prepare the verified source and the repository YAML parser
+        if: inputs.production
+        env:
+          MANIFEST_COMMIT: ${{ steps.verify.outputs.manifest_commit }}
+        run: |
+          git -C .tmp/sentropic checkout --detach "$MANIFEST_COMMIT"
+          npm install --prefix .tmp/repo-lint --ignore-scripts --no-audit --no-fund yaml@2.8.2
+      - name: Validate the pinned production render with synthetic settings
+        if: inputs.production
+        env:
+          INSTANCE: ${{ steps.verify.outputs.instance }}
+          VERIFIED_DIGEST: ${{ steps.verify.outputs.digest }}
+        run: |
+          node24=("$RUNNER_TOOL_CACHE"/node/24.*/x64/bin/node)
+          "${node24[0]}" deploy/ci/apps-release/check-production.mjs
 
   preprod:
     needs: verify

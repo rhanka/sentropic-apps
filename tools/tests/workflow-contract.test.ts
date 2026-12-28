@@ -460,6 +460,18 @@ test('instance dispatch pins the source, holds one lock through promotion and is
   assert.equal(verify.steps[3].env.PREPROD, '${{ steps.verify.outputs.preprod_environment }}');
   assert.equal(verify.steps[3].env.PRODUCTION, '${{ steps.verify.outputs.production_environment }}');
   assert.equal(verify.steps[3].run, 'node deploy/ci/apps-release/approval.mjs');
+  const [source, offline] = verify.steps.slice(4);
+  assert.equal(source.if, 'inputs.production');
+  assert.equal(source.env.MANIFEST_COMMIT, '${{ steps.verify.outputs.manifest_commit }}');
+  assert.match(source.run, /git -C \.tmp\/sentropic checkout --detach "\$MANIFEST_COMMIT"/);
+  assert.match(source.run, /--prefix \.tmp\/repo-lint .*--ignore-scripts .*yaml@2\.8\.2/);
+  assert.equal(offline.if, 'inputs.production');
+  assert.deepEqual(offline.env, {
+    INSTANCE: '${{ steps.verify.outputs.instance }}',
+    VERIFIED_DIGEST: '${{ steps.verify.outputs.digest }}',
+  });
+  assert.match(offline.run, /node\/24\..*deploy\/ci\/apps-release\/check-production\.mjs/s);
+  assert.doesNotMatch(offline.run, /--rehearsal|docker|kubectl|npm|curl/);
   assert.equal(production.steps[1].env.PRODUCTION, production.environment);
   assert.match(production.if, /!inputs.dry_run/);
   assert.match(production.if, /!inputs.rehearse_restore/);
