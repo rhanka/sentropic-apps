@@ -1,5 +1,5 @@
 // Platform-only, offline. Emit a Kubernetes List as JSON (valid YAML).
-import { loadInstance, requireRelease as need } from './verify.mjs';
+import { eligible, loadInstance, requireRelease as need } from './verify.mjs';
 
 const apiGroup = 'rbac.authorization.k8s.io';
 const apiVersion = apiGroup + '/v1';
@@ -11,7 +11,7 @@ export function permissions(instance, tier) {
   need(['preprod', 'prod'].includes(tier), 'Select preprod or prod.');
   const namespace = instance[tier].namespace;
   const name = 'apps-release';
-  const { deployment, services, policies, migration, backup, routes, move } = instance;
+  const { deployment, services, policies, migrations, backup, routes, move } = instance;
   const items = [{ apiVersion: 'v1', kind: 'ServiceAccount', metadata: { name, namespace }, automountServiceAccountToken: false }];
   function bind(role, subjectNamespace, rules) {
     const metadata = { name: role, namespace };
@@ -24,8 +24,8 @@ export function permissions(instance, tier) {
     rule('apps', 'deployments', 'get update', [deployment]),
     rule('', 'configmaps', 'get create'),
     rule('', 'configmaps', 'delete', ['apps-release-restore']),
-    rule('batch', 'cronjobs', 'get', [backup]),
-    rule('batch', 'jobs', 'get delete', [migration.name, 'apps-release-backup']),
+    rule('batch', 'cronjobs', 'get', [backup.name]),
+    rule('batch', 'jobs', 'get delete', [...migrations.map(m => m.name), 'apps-release-backup']),
     rule('batch', 'jobs', 'create'),
     rule('', 'resourcequotas', 'list'),
     rule('', 'pods', 'get list'),
@@ -34,11 +34,14 @@ export function permissions(instance, tier) {
   if (services.length) rules.push(rule('', 'services', 'get update', services));
   if (policies.length) rules.push(rule('networking.k8s.io', 'networkpolicies', 'get', policies));
   if (routes?.length) rules.push(rule('traefik.io', 'ingressroutes', 'get', routes.map(r => r.name)));
-  if (move) rules.push(rule('apps', 'deployments', 'get delete', [move.name]),
-    rule('apps', 'deployments', 'create'), rule('batch', 'jobs', 'get', [move.copyJob]));
-  if (tier === 'preprod' && instance.checkPreprod) rules.push(rule('', 'pods/exec', 'get create'));
+  if (move) {
+    rules.push(rule('apps', 'deployments', tier === 'prod' ? 'get delete' : 'get', [move.name]),
+      rule('batch', 'jobs', 'get', [move.copyJob]));
+    if (tier === 'prod') rules.push(rule('apps', 'deployments', 'create'));
+  }
+  if (tier === 'preprod' && (instance.checkPreprod || instance.host)) rules.push(rule('', 'pods/exec', 'get create'));
   bind(name, namespace, rules);
-  if (tier === 'preprod' && instance.prod) bind(name + '-proof', instance.prod.namespace, [
+  if (tier === 'preprod' && instance.prod && eligible(instance)) bind(name + '-proof', instance.prod.namespace, [
     rule('apps', 'deployments', 'get', move ? [deployment, move.name] : [deployment]),
     rule('', 'pods', 'list'),
   ]);

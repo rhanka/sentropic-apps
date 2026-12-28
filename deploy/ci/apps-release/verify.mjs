@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const digestPattern = /^sha256:(?!0{64}$)[a-f0-9]{64}$/;
+export const serverImage = { source: 'api', repository: 'ghcr.io/rhanka/sentropic-api' };
+export const eligible = instance => instance.image.production === true && instance.host?.logFormatConfirmed === true;
 const commitPattern = /^(?!0{40}$)[a-f0-9]{40}$/;
 const slug = /^[a-z][a-z0-9-]{0,62}$/;
 
@@ -25,7 +27,11 @@ export async function loadInstance(name) {
 // Check at source verification, rendering and release, including dry runs and recovery.
 export function target(instance, tier) {
   requireRelease(tier === 'preprod' || tier === 'prod', 'Invalid tier.');
-  requireRelease(tier !== 'prod' || instance.image.production === true,
+  requireRelease(!instance.host || instance.image.repository === serverImage.repository,
+    'Instances must use the shared server image.');
+  requireRelease(tier !== 'prod' || !instance.host || instance.host.logFormatConfirmed === true,
+    'Production is refused until the host module log format and configuration hash are confirmed.');
+  requireRelease(tier !== 'prod' || eligible(instance),
     'Production is refused for this image. It is preprod only.');
   const config = instance[tier];
   requireRelease(config && [config.namespace, config.environment].every(s => typeof s === 'string' && slug.test(s)) &&
@@ -50,6 +56,7 @@ export async function verify(inputs, git, resolveTag, load = loadInstance) {
   const instance = await load(name);
   const preprod = target(instance, 'preprod');
   const prod = production === 'true' || production === true ? target(instance, 'prod') : undefined;
+  requireRelease(!prod || ![true, 'true'].includes(inputs.dry_run), 'Dry runs are preprod only. No promotion proof is issued.');
   requireRelease(digestPattern.test(digest) && commitPattern.test(image) && commitPattern.test(manifests),
     'Supply a nonzero digest and two full lowercase Sentropic commits.');
   const fields = ['app', 'instance', 'env', 'digest', 'image_commit', 'sentropic_commit', 'production', 'dry_run'];
@@ -64,6 +71,7 @@ export async function verify(inputs, git, resolveTag, load = loadInstance) {
     throw new ReleaseError('Both commits must be on Sentropic main, with the image at or before the manifests.');
   }
   const { repository, tag, source } = instance.image;
+  requireRelease(typeof tag === 'string', 'The upstream image publication contract is not available.');
   const paths = runtimePaths(git, image, source);
   requireRelease(!git('diff', '--name-only', '--no-renames', image, manifests, '--', ...paths),
     'Image build inputs changed between the two commits.');

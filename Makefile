@@ -91,7 +91,7 @@ prepare-apps-release release-apps:
 	else \
 		trap 'rm -rf -- "$$work"' EXIT; \
 		$(RUN_NODE) node deploy/ci/apps-release/release.mjs "$$INSTANCE" "$$APP_TIER"; \
-		if [ "$$APP_TIER" = preprod ]; then cat "$$work/proof" >> "$$GITHUB_OUTPUT"; fi; \
+		if [ "$$APP_TIER" = preprod ] && [ "$$DRY_RUN" = false ]; then cat "$$work/proof" >> "$$GITHUB_OUTPUT"; fi; \
 	fi
 
 .PHONY: $(PACKAGE_TARGETS) $(TEST_TARGETS) $(MANIFEST_TARGETS)

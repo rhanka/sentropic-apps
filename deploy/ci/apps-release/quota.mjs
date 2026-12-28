@@ -12,7 +12,11 @@ function quantity(value) {
 function charge(pod, key) {
   if (key === 'pods' || key === 'count/pods') return 1;
   const [type, field] = key.includes('.') ? key.split('.') : ['requests', key];
-  const read = c => quantity(c.resources?.[type]?.[field] ?? (field === 'ephemeral-storage' ? 0 : undefined));
+  const read = c => {
+    const n = quantity(c.resources?.[type]?.[field] ?? (field === 'ephemeral-storage' ? 0 : undefined));
+    need(type !== 'limits' || field === 'ephemeral-storage' || n > 0, 'Every container needs positive CPU and memory limits.');
+    return n;
+  };
   const running = pod.containers.reduce((sum, c) => sum + read(c), 0);
   let sidecars = 0, init = 0;
   for (const c of pod.initContainers ?? []) {
@@ -22,12 +26,11 @@ function charge(pod, key) {
   return Math.max(running + sidecars, init) + quantity(pod.overhead?.[field] ?? 0);
 }
 
-// Admission of a Job or Deployment does not reserve quota for its pod.
-// Charge the live pods until stopped, and reserve migration headroom even
-// during the replacement. count/pods includes the completed migration.
-export function guardQuota(quotas, { old, next, migration, backup, newMaps, migrated }, print) {
+// Serial migrations need one running slot, but can leave one Job and
+// completed pod each. Keep space for a scheduled backup after the switch.
+export function guardQuota(quotas, { old, next, migrations, backup, newMaps, migrated }, print) {
   need(quotas.length, 'No namespace quota was available.');
-  let checkedCpu = false;
+  const required = new Set(['limits.cpu', 'limits.memory']);
   for (const { spec, status } of quotas) {
     need(status?.hard && status.used && !spec.scopes?.length && !spec.scopeSelector,
       'The namespace quota is not ready or has unsupported scopes.');
@@ -39,20 +42,22 @@ export function guardQuota(quotas, { old, next, migration, backup, newMaps, migr
       if (/^(?:(?:requests|limits)\.)?(cpu|memory|ephemeral-storage)$|^(count\/)?pods$/.test(key)) {
         const retiring = old.reduce((sum, pod) => sum + charge(pod, key), 0);
         need(used >= retiring - 1e-9, 'Quota usage does not account for the live pods.');
-        const reserve = migrated && key === 'count/pods' ? 0 : charge(migration, key);
-        peak = Math.max(used + (migrated ? 0 : charge(backup, key)),
-          used + reserve, used - retiring + charge(next, key) + reserve);
-        if (key === 'limits.cpu') checkedCpu = true;
+        const reserve = key === 'count/pods' ? (migrated ? 0 : migrations.length) :
+          Math.max(0, ...migrations.map(pod => charge(pod, key)));
+        peak = used + Math.max(0, charge(next, key) - retiring) + charge(backup, key) + reserve;
+        required.delete(key);
       } else if (['configmaps', 'count/configmaps'].includes(key)) {
         peak += newMaps;
-      } else if (!migrated && ['jobs.batch', 'count/jobs.batch'].includes(key)) {
-        peak += 1;
+      } else if (['jobs.batch', 'count/jobs.batch'].includes(key)) {
+        peak += 1 + (migrated ? 0 : migrations.length);
       }
       if (peak > limit + 1e-9) {
-        print('Quota demand ' + Number(peak.toFixed(6)) + ' exceeds ' + limit + ' in base units.');
-        need(false, 'Insufficient quota for the release.');
+        const unit = key.endsWith('memory') ? 1048576 : key.endsWith('cpu') ? 0.001 : 1;
+        const format = n => Math.ceil(n / unit - 1e-9) + (unit > 1 ? 'Mi' : unit < 1 ? 'm' : '');
+        print('Quota demand for ' + key + ' is ' + format(peak) + ' against ' + format(limit) + '.');
+        need(false, 'Raise namespace quota for the workload, backup and migrations before release.');
       }
     }
   }
-  need(checkedCpu, 'Namespace CPU limits could not be verified.');
+  need(!required.size, 'Namespace CPU and memory limits could not be verified.');
 }

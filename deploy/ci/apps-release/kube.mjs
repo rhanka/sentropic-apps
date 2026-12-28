@@ -6,12 +6,12 @@ export const label = 'app.kubernetes.io/name';
 export const nameOf = object => object.metadata.name;
 export const resource = object => object.kind.toLowerCase() + '/' + nameOf(object);
 export const podSpec = object => object.spec.template.spec;
-export const maps = spec => [
-  ...(spec.containers[0].envFrom ?? []).map(e => e.configMapRef?.name),
+export const maps = spec => [...new Set([
+  ...spec.containers.flatMap(c => (c.envFrom ?? []).map(e => e.configMapRef?.name)),
   ...(spec.volumes ?? []).map(v => v.configMap?.name),
-].filter(Boolean);
+].filter(Boolean))];
 export const finished = (job, type) => job?.status?.conditions?.some(c => c.type === type && c.status === 'True');
-export const running = job => job && !finished(job, 'Complete') && !finished(job, 'Failed');
+export const complete = job => finished(job, 'Complete') && !finished(job, 'Failed') && !job.status.active && !job.metadata.deletionTimestamp;
 
 export function command(args, input) {
   return new Promise((resolve, reject) => {
@@ -27,14 +27,16 @@ export function strip({ apiVersion, kind, metadata, status, ...body }) {
   return { apiVersion, kind, metadata: { name, namespace, annotations, labels, finalizers, ownerReferences }, ...body };
 }
 
-export function immutableImage(deployment, name, repo) {
-  const spec = podSpec(deployment);
-  const [container] = spec.containers;
-  const ref = container.image;
+export function immutableImage(deployment, name, repo, separate = false) {
+  const { containers, initContainers } = podSpec(deployment);
+  const ref = containers[0]?.image;
+  const { type, rollingUpdate } = deployment.spec.strategy;
   need(deployment.kind === 'Deployment' && nameOf(deployment) === name && deployment.spec.replicas === 1 &&
-    deployment.spec.strategy.type === 'Recreate' && spec.containers.length === 1 && container.name === name &&
-    ref.startsWith(repo + '@') && digestPattern.test(ref.slice(repo.length + 1)),
-  'Expected one Recreate replica pinned to an immutable image.');
+    (type === 'Recreate' || (separate && type === 'RollingUpdate' && rollingUpdate?.maxSurge === 0 && rollingUpdate.maxUnavailable === 1)) &&
+    !initContainers?.length && (!separate || containers.length === 1) && (containers.length !== 1 || containers[0].name === name) &&
+    new Set(containers.map(c => c.name)).size === containers.length && containers.every(c => c.name && c.image === ref) &&
+    ref?.startsWith(repo + '@') && digestPattern.test(ref.slice(repo.length + 1)),
+  'Expected one replica with every container pinned to the same immutable image.');
   return ref;
 }
 
@@ -48,19 +50,24 @@ function settled(deployment, replicas = 1) {
 export const podsFor = (pods, name, repo) => pods.filter(p => p.metadata.labels?.[label] === name ||
   (!p.metadata.ownerReferences?.some(o => o.kind === 'Job') && p.spec.containers.some(c => c.image.startsWith(repo + '@'))));
 
-export function observe(deployment, name, repo, pods) {
+export function observe(deployment, name, repo, pods, { fresh = false, separate = false } = {}) {
   need(settled(deployment), 'The live Deployment is missing or unsettled.');
-  const image = immutableImage(deployment, name, repo);
+  const image = immutableImage(deployment, name, repo, separate);
   const selected = podsFor(pods, name, repo);
   const pod = selected[0];
   const statuses = pod?.status?.containerStatuses;
-  const expected = podSpec(deployment).containers[0];
+  const expected = podSpec(deployment);
   need(selected.length === 1 && !pod.metadata.deletionTimestamp && pod.status?.phase === 'Running' &&
-    pod.spec.containers.length === 1 && pod.spec.containers[0].name === name && pod.spec.containers[0].image === image &&
-    equal(pod.spec.containers[0].env, expected.env) && equal(maps(pod.spec), maps(podSpec(deployment))) &&
-    statuses?.length === 1 && statuses[0].ready && statuses[0].restartCount === 0 &&
-    statuses[0].imageID?.split('@').at(-1) === image.split('@')[1],
-  'Expected one ready pod with the running digest, matching configuration and no restarts.');
+    !pod.spec.initContainers?.length && equal(pod.spec.volumes, expected.volumes) &&
+    pod.spec.containers.length === expected.containers.length && statuses?.length === expected.containers.length &&
+    expected.containers.every((c, i) => {
+      const actual = pod.spec.containers[i];
+      const status = statuses.find(s => s.name === c.name);
+      return ['name', 'image', 'env', 'envFrom', 'command', 'args', 'volumeMounts', 'readinessProbe'].every(k => equal(actual[k], c[k])) &&
+        status?.ready && status.state?.running && (!fresh || status.restartCount === 0) &&
+        status.imageID?.split('@').at(-1) === image.split('@')[1];
+    }),
+  'Expected one ready pod with running containers, matching configuration and digests, and no new restarts.');
   return { deployment, pod };
 }
 
@@ -119,7 +126,7 @@ export async function connect({ run, kubeconfig, ns, tier, wait, interrupted }) 
   const waitJob = (name, seconds) => wait(seconds, async () => {
     const job = await get('job/' + name);
     need(job && !finished(job, 'Failed'), 'Release Job failed or disappeared.');
-    return finished(job, 'Complete');
+    return complete(job);
   }, 'Release Job timed out.');
   const rollout = name => wait(180, async () => settled(await get('deployment/' + name)), 'Rollout timed out.');
   const drained = (name, repo) => wait(60, async () => {
