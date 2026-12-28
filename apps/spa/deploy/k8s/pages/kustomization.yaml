@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../base
+  - network-policy.yaml
+components:
+  - ../../../release-check
+# Keep proxy.inc from release-check (verified disk only). Replace both
+# Games configuration files, including its extensionless path fallback.
+configMapGenerator:
+  - name: spa-nginx
+    behavior: merge
+    files:
+      - spa.conf=pages.conf
+    literals:
+      - 00-main.conf=

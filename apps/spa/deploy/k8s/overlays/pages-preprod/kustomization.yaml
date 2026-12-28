@@ -1,0 +1,32 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sentropic-apps-remote-preprod
+namePrefix: pages-preprod-
+resources:
+  - ../../pages
+labels:
+  - pairs:
+      app.kubernetes.io/name: pages-preprod-spa
+    includeTemplates: true
+    # includeSelectors also labels the kube-dns peer, blocking DNS.
+    fields:
+      - { kind: Deployment, path: spec/selector/matchLabels }
+      - { kind: Service, path: spec/selector }
+      - { kind: NetworkPolicy, path: spec/podSelector/matchLabels }
+configMapGenerator:
+  - name: spa-release-check
+    behavior: merge
+    files: [trust.json]
+  - name: spa-nginx
+    behavior: merge
+    literals:
+      - host.inc=server_name preprod.pages.sent-tech.ca;
+patches:
+  - target: { kind: Deployment, name: spa }
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/readinessProbe/httpGet
+        value:
+          path: /
+          port: http
+          httpHeaders: [{ name: Host, value: preprod.pages.sent-tech.ca }]
