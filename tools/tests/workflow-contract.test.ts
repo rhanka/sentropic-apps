@@ -162,6 +162,84 @@ test('ci.yml path filter triggers sentropic-legacy and remote on root Makefile c
   assert.equal(lmsFlags.sentropic_legacy, false);
 });
 
+test('instance release and in-pod check changes exercise the offline release suite', () => {
+  const ci = new URL('ci.yml', workflows);
+  for (const path of ['deploy/ci/apps-release/release.mjs', 'deploy/ci/apps-release/instances/other.mjs', 'apps/other/deploy/check-home.mjs']) {
+    assert.equal(evaluateCiPathFilter(ci, [path]).wave0, true);
+  }
+  assert.match(readFileSync(ci, 'utf8'), /make test-apps-release ENV=test-wave0/);
+  const make = readFileSync(new URL('../../Makefile', import.meta.url), 'utf8');
+  assert.match(make, /test-apps-release: TEST_ENV := --network=none/);
+  assert.match(make, /node --test deploy\/ci\/apps-release\/release\.selftest\.mjs/);
+});
+
+test('instance dispatch pins the source, holds one lock through promotion and isolates the legacy artifacts', () => {
+  const workflow = parse(readFileSync(new URL('deploy.yml', workflows), 'utf8'));
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
+  const inputs = workflow.on.workflow_dispatch.inputs;
+  assert.ok(inputs.app.options.includes('instance'));
+  for (const name of ['production', 'dry_run']) {
+    assert.equal(inputs[name].type, 'boolean');
+    assert.equal(inputs[name].default, false);
+  }
+  for (const name of ['instance', 'digest', 'image_commit', 'sentropic_commit']) assert.equal(inputs[name].type, 'string');
+  assert.equal(workflow.concurrency['cancel-in-progress'], false);
+  assert.match(workflow.concurrency.group, /inputs.app == 'instance' && 'apps-release'/);
+  const { verify, preprod, production, validate, render } = workflow.jobs;
+  assert.match(verify.if, /inputs.app == 'instance'/);
+  assert.match(verify.if, /github.repository == 'rhanka\/sentropic-apps'/);
+  assert.doesNotMatch(JSON.stringify(verify), /secrets\.|KUBE_CONFIG|"environment":/);
+  assert.equal(verify.steps[1].with['fetch-depth'], 0);
+  assert.equal(verify.steps[1].with.ref, 'main');
+  assert.match(verify.steps[2].run, /deploy\/ci\/apps-release\/verify\.mjs/);
+  assert.equal(verify.steps[3].env.PREPROD, '${{ steps.verify.outputs.preprod_environment }}');
+  assert.equal(verify.steps[3].env.PRODUCTION, '${{ steps.verify.outputs.production_environment }}');
+  assert.match(verify.steps[3].run, /environments\/\$environment/);
+  assert.match(verify.steps[3].run, /required_reviewers/);
+  assert.match(verify.steps[3].run, /reviewer.login == \$owner/);
+  assert.equal(production.steps[0].run, verify.steps[3].run);
+  assert.equal(production.steps[0].env.PRODUCTION, '${{ needs.verify.outputs.production_environment }}');
+  assert.match(production.if, /needs.verify.outputs.production_environment && needs.preprod.outputs.proof/);
+  assert.equal(preprod.needs, 'verify');
+  assert.equal(preprod.outputs.proof, '${{ steps.release.outputs.proof }}');
+  assert.equal(production.env.PREPROD_PROOF, '${{ needs.preprod.outputs.proof }}');
+  assert.deepEqual(production.needs, ['verify', 'preprod']);
+  assert.match(production.if, /inputs.production .*needs.preprod.result == 'success'/);
+  assert.match(validate.if, /inputs.app != 'instance'/);
+  assert.match(render.if, /inputs.app != 'instance'/);
+  for (const job of [verify, preprod, production]) {
+    assert.match(job.if, /github.ref == 'refs\/heads\/main'/);
+    assert.deepEqual(job.permissions, { contents: 'read' });
+    assert.doesNotMatch(JSON.stringify(job), /upload-artifact|_owner_user_id|_pinned_node_id/);
+    for (const step of job.steps) {
+      if (step.uses) assert.equal(step.with['persist-credentials'], false);
+    }
+  }
+  for (const [job, tier] of [[preprod, 'preprod'], [production, 'prod']]) {
+    assert.equal(job.environment, tier === 'prod' ? '${{ needs.verify.outputs.production_environment }}' :
+      '${{ needs.verify.outputs.preprod_environment }}');
+    assert.equal(job.env.APP_TIER, tier);
+    const checkout = job.steps.find((s: { with?: { repository?: string } }) => s.with?.repository);
+    assert.equal(checkout.with.repository, 'rhanka/sentropic');
+    assert.equal(checkout.with.ref, '${{ needs.verify.outputs.manifests }}');
+    const step = job.steps.find((s: { run?: string }) => s.run === 'make release-apps');
+    const prepare = job.steps.at(-4);
+    const configure = job.steps.at(-3);
+    assert.equal(prepare.run, 'make prepare-apps-release');
+    assert.deepEqual(prepare.env, step.env);
+    assert.match(configure.run, /render\.mjs "\$INSTANCE" "\$APP_TIER"/);
+    assert.doesNotMatch(JSON.stringify(configure), /secrets\.|KUBE_CONFIG/);
+    assert.equal(configure.env.INSTANCE, step.env.INSTANCE);
+    assert.equal(configure.env.VERIFIED_DIGEST, step.env.VERIFIED_DIGEST);
+    assert.equal(step.env.INSTANCE, '${{ needs.verify.outputs.instance }}');
+    assert.equal(step.env.VERIFIED_DIGEST, '${{ needs.verify.outputs.digest }}');
+    assert.equal(step.env.KUBE_CONFIG_DATA_APPS, '${{ secrets.KUBE_CONFIG_DATA_APPS }}');
+    assert.equal(step.env.DRY_RUN, '${{ inputs.dry_run }}');
+    assert.equal(JSON.stringify(job).match(/secrets\./g)?.length, 2);
+    assert.equal(job.steps.at(-1).if, 'always()');
+  }
+});
+
 test('rejects an uncapped docker run in a workflow file with file:line', (context) => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-caps-'));
   context.after(() => rmSync(root, { recursive: true, force: true }));

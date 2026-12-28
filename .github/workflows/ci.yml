@@ -40,7 +40,7 @@ jobs:
           if git diff --no-renames --name-only -z "$range" -- > "$paths"; then
             while IFS= read -r -d '' path; do
               case "$path" in
-                .github/*|tools/*|scripts/qualify/*|Makefile|.gitignore|.dockerignore) wave0=true ;;
+                .github/*|tools/*|scripts/qualify/*|deploy/ci/apps-release/*|Makefile|.gitignore|.dockerignore) wave0=true ;;
                 apps/remote/*) remote=true ;;
                 apps/pages/*) pages=true ;;
                 apps/lms/*) lms=true ;;
@@ -53,6 +53,7 @@ jobs:
               esac
               case "$path" in
                 Makefile) sentropic_legacy=true remote=true ;;
+                apps/*/deploy/check-home.mjs) wave0=true ;;
               esac
             done < "$paths"
           else
@@ -86,6 +87,7 @@ jobs:
           make lint typecheck build test ENV=test-wave0
           make test-qualify ENV=test-wave0
           make test-repo-policy ENV=test-wave0
+          make test-apps-release ENV=test-wave0
           make test-spa-publish ENV=test-wave0
           make test-pages-manifests ENV=test-pages
       - name: App checks

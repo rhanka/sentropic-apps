@@ -1,23 +1,40 @@
-name: Deployment dry run
+name: Instance release and deployment dry runs
 
 on:
   workflow_dispatch:
     inputs:
       app:
-        description: Application to render
+        description: Select instance for backend releases. Other apps only render a dry run.
         required: true
         type: choice
-        options: [remote, pages, sentropic-legacy]
+        options: [remote, pages, sentropic-legacy, instance]
+      instance:
+        description: Versioned instance name for backend releases
+        type: string
       env:
-        description: Overlay to render
+        description: Dry-run overlay. Leave preprod for instance and use production below.
         required: true
         type: choice
         options: [preprod, prod]
       digest:
-        description: Candidate image digest for pages (sha256 + 64 lowercase hex). For sentropic-legacy and remote leave it as "keep" and use the app-specific inputs below.
+        description: Single image digest (sha256 + 64 lowercase hex). Otherwise leave "keep".
         required: true
         default: keep
         type: string
+      image_commit:
+        description: 'instance only: full Sentropic main commit used to build the image'
+        type: string
+      sentropic_commit:
+        description: 'instance only: full Sentropic main commit for manifests and renderer'
+        type: string
+      production:
+        description: 'instance only: promote the verified preprod digest after owner approval'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'instance only: stop after server dry runs in each selected tier'
+        type: boolean
+        default: false
       remote_digest:
         description: 'remote only: full lowercase nonzero sha256 image digest for ghcr.io/rhanka/sentropic-apps-remote'
         required: false
@@ -64,12 +81,131 @@ on:
 
 permissions: {}
 
+# Hold both tiers across the reviewer wait. Standalone renders stay independent.
+concurrency:
+  group: ${{ inputs.app == 'instance' && 'apps-release' || github.run_id }}
+  cancel-in-progress: false
+
 defaults:
   run:
     shell: bash
 
 jobs:
+  verify:
+    if: inputs.app == 'instance' && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    outputs:
+      instance: ${{ steps.verify.outputs.instance }}
+      preprod_environment: ${{ steps.verify.outputs.preprod_environment }}
+      production_environment: ${{ steps.verify.outputs.production_environment }}
+      digest: ${{ steps.verify.outputs.digest }}
+      manifests: ${{ steps.verify.outputs.manifest_commit }}
+    steps:
+      - &checkout-apps
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rhanka/sentropic
+          path: .tmp/sentropic
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: verify
+        run: node deploy/ci/apps-release/verify.mjs
+      - name: Require approval on each selected environment and the owner for production
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPROD: ${{ steps.verify.outputs.preprod_environment }}
+          PRODUCTION: ${{ steps.verify.outputs.production_environment }}
+        run: &owner-review |
+          for environment in "$PREPROD" "$PRODUCTION"; do
+            [[ -n "$environment" ]] || continue
+            gh api "repos/$GITHUB_REPOSITORY/environments/$environment" |
+              jq -e --arg owner "$GITHUB_REPOSITORY_OWNER" --arg tier "$environment" --arg prod "$PRODUCTION" '
+                any(.protection_rules[]; .type == "required_reviewers" and
+                  (.reviewers | length > 0) and ($tier != $prod or
+                    ((.reviewers | length == 1) and .reviewers[0].type == "User" and
+                    .reviewers[0].reviewer.login == $owner)))'
+          done
+
+  preprod:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    environment: ${{ needs.verify.outputs.preprod_environment }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    env:
+      APP_TIER: preprod
+    outputs:
+      proof: ${{ steps.release.outputs.proof }}
+    steps:
+      - *checkout-apps
+      - &checkout-sentropic
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rhanka/sentropic
+          path: .tmp/sentropic
+          ref: ${{ needs.verify.outputs.manifests }}
+          persist-credentials: false
+      - &prepare
+        name: Read current instance settings
+        env: &release-env
+          INSTANCE: ${{ needs.verify.outputs.instance }}
+          VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
+          MANIFEST_COMMIT: ${{ needs.verify.outputs.manifests }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          KUBE_CONFIG_DATA_APPS: ${{ secrets.KUBE_CONFIG_DATA_APPS }}
+        run: make prepare-apps-release
+      - &configure
+        name: Render private configuration without cluster credentials
+        env:
+          INSTANCE: ${{ needs.verify.outputs.instance }}
+          VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
+        run: node deploy/ci/apps-release/render.mjs "$INSTANCE" "$APP_TIER" "$GITHUB_WORKSPACE/.tmp/apps-release"
+      - &release
+        id: release
+        name: Release backend instance
+        env: *release-env
+        run: make release-apps
+      - &cleanup
+        name: Remove private release files
+        if: always()
+        run: rm -rf -- .tmp/apps-release .tmp/sentropic/tmp
+
+  production:
+    needs: [verify, preprod]
+    if: inputs.production && github.ref == 'refs/heads/main' && needs.preprod.result == 'success' && needs.verify.outputs.production_environment && needs.preprod.outputs.proof
+    environment: ${{ needs.verify.outputs.production_environment }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    env:
+      APP_TIER: prod
+      PREPROD_PROOF: ${{ needs.preprod.outputs.proof }}
+    steps:
+      - name: Recheck owner approval protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCTION: ${{ needs.verify.outputs.production_environment }}
+        run: *owner-review
+      - *checkout-apps
+      - *checkout-sentropic
+      - *prepare
+      - *configure
+      - *release
+      - *cleanup
+
+  # Existing standalone dry runs never receive an instance release or credential.
   validate:
+    if: inputs.app != 'instance'
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -201,7 +337,7 @@ jobs:
   render:
     needs: [validate, remote-production, pages-production, sentropic-legacy-production]
     if: >-
-      ${{ !cancelled() && needs.validate.result == 'success' && (
+      ${{ inputs.app != 'instance' && !cancelled() && needs.validate.result == 'success' && (
           inputs.env == 'preprod' ||
           (inputs.app == 'remote' && needs.remote-production.result == 'success') ||
           (inputs.app == 'pages' && needs.pages-production.result == 'success') ||
