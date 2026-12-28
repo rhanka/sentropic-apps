@@ -12,6 +12,7 @@ import { createPagesServer } from '../server/app.ts';
 import { createReaderGrant } from '../server/reader-grant.ts';
 import { inventoryV0Pages } from '../server/v1/import-v0/inventory.ts';
 import { openPagesBrowser } from './fixtures/v0/browser.ts';
+import { seedV0Page } from './fixtures/v0/page.ts';
 import { startFakeIdp } from './fixtures/v0/oidc.ts';
 import { createFakeS3Fetch, FakeS3Store } from './fixtures/v0/s3.ts';
 import { startStorage } from './fixtures/v0/storage-http.ts';
@@ -80,6 +81,30 @@ test('routes probes and shell by exact Host and redacts request data on storage 
   assert.equal((await call('/healthz')).status, 200);
   assert.ok(logs.length > 0);
   assert.doesNotMatch(logs.join('\n'), /code-value|state-value|cookie-value|secret-|[Cc]ookie/);
+});
+
+test('the default server reads an existing v0 page with reader credentials', async (t) => {
+  const { call, idp, s3, storage } = await start(t);
+  const pageId = '11111111-1111-4111-8111-111111111111';
+  const edition = '22222222-2222-4222-8222-222222222222';
+  const ownerSub = 'account-42';
+  const file = { path: 'index.html', mime: 'text/html', size: Buffer.byteLength(testHtml), bytes: Buffer.from(testHtml) };
+  await seedV0Page(storage, 'preprod', { id: pageId, releaseId: edition, ownerIss: idp.issuer, ownerSub,
+    title: 'Fixture', createdAt: '2026-12-03T00:00:00Z', ownerEmail: 'admin@example.test', ownerName: 'Owner',
+    files: [{ path: file.path, mime: file.mime, size: file.size }],
+  }, [file]);
+  await storage.put('preprod/pages/' + pageId + '/consents/' + edition + '/' + userKeyFor(idp.issuer, ownerSub) + '.json',
+    { contentType: 'application/json', bytes: Buffer.from('{}') });
+
+  assert.equal((await call('/healthz')).status, 200);
+  assert.equal((await call('/readyz')).status, 200);
+  assert.equal((await call('/favicon.ico')).headers['content-type'], 'image/x-icon');
+  assert.deepEqual(s3.requests, [{ op: 'LIST', key: 'preprod/pages/.readiness/', accessKey: 'writer' }]);
+  const session = await signIn(call, idp.authorize);
+  const { artifactId, releaseId } = await readPublishedPage(call, session, pageId, { documentStatus: 403 });
+  assert.deepEqual(s3.requests.filter(({ accessKey }) => accessKey === 'reader'), [
+    { op: 'GET', key: `preprod/pages/${artifactId}/releases/${releaseId}/files/index.html`, accessKey: 'reader' },
+  ]);
 });
 
 test('uses only its configured production hosts and readiness prefix', async (t) => {
