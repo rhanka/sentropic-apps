@@ -272,6 +272,8 @@ test('instance release and in-pod check changes exercise the offline release sui
   assert.match(make, /node --test deploy\/ci\/apps-release\/release\.selftest\.mjs/);
   assert.match(make, /cat "\$\$work\/summary\.md" >> "\$\$GITHUB_STEP_SUMMARY"/);
   assert.equal(make.match(/trap 'report_interruption;/g)?.length, 2);
+  assert.match(make, /--env REHEARSE_RESTORE/);
+  assert.match(make, /"\$\$REHEARSE_RESTORE" = false .*cat "\$\$work\/proof"/);
 });
 
 test('instance dispatch pins the source, holds one lock through promotion and isolates the legacy artifacts', () => {
@@ -279,7 +281,7 @@ test('instance dispatch pins the source, holds one lock through promotion and is
   assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
   const inputs = workflow.on.workflow_dispatch.inputs;
   assert.ok(inputs.app.options.includes('instance'));
-  for (const name of ['production', 'dry_run']) {
+  for (const name of ['production', 'dry_run', 'rehearse_restore']) {
     assert.equal(inputs[name].type, 'boolean');
     assert.equal(inputs[name].default, false);
   }
@@ -298,6 +300,7 @@ test('instance dispatch pins the source, holds one lock through promotion and is
   assert.equal(verify.steps[3].run, 'node deploy/ci/apps-release/approval.mjs');
   assert.equal(production.steps[1].env.PRODUCTION, production.environment);
   assert.match(production.if, /!inputs.dry_run/);
+  assert.match(production.if, /!inputs.rehearse_restore/);
   assert.match(production.if, /needs.verify.outputs.production_environment && needs.preprod.outputs.proof/);
   assert.equal(preprod.needs, 'verify');
   assert.equal(preprod.outputs.proof, '${{ steps.release.outputs.proof }}');
@@ -305,6 +308,8 @@ test('instance dispatch pins the source, holds one lock through promotion and is
   assert.deepEqual(production.needs, ['verify', 'preprod']);
   assert.match(production.if, /inputs.production .*needs.preprod.result == 'success'/);
   assert.match(validate.if, /inputs.app != 'instance'/);
+  assert.equal(validate.env.REHEARSE_RESTORE, '${{ inputs.rehearse_restore }}');
+  assert.match(deployJobScript('validate', 'Validate dispatch inputs'), /\$REHEARSE_RESTORE/);
   assert.match(render.if, /inputs.app != 'instance'/);
   for (const job of [verify, preprod, production]) {
     assert.match(job.if, /github.ref == 'refs\/heads\/main'/);
@@ -339,6 +344,7 @@ test('instance dispatch pins the source, holds one lock through promotion and is
     assert.equal(step.env.VERIFIED_DIGEST, '${{ needs.verify.outputs.digest }}');
     assert.equal(step.env.KUBE_CONFIG_DATA_APPS, '${{ secrets.KUBE_CONFIG_DATA_APPS }}');
     assert.equal(step.env.DRY_RUN, '${{ inputs.dry_run }}');
+    assert.equal(step.env.REHEARSE_RESTORE, '${{ inputs.rehearse_restore }}');
     assert.equal(JSON.stringify(job).match(/secrets\./g)?.length, 2);
     assert.equal(job.steps.at(-1).if, 'always()');
   }

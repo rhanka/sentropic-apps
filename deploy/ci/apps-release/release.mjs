@@ -7,12 +7,16 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { command, complete, connect, immutableImage, label, maps, nameOf, observe, podSpec, podsFor, resource, strip } from './kube.mjs';
 import { checkModuleLog, checkPrivate, validateHost } from './host.mjs';
 import { monitor } from './interruption.mjs';
+import { checkPull, placeAndPull } from './pull.mjs';
 import { guardQuota } from './quota.mjs';
 import { readBundle } from './render.mjs';
-import { digestPattern, loadInstance, ReleaseError, requireRelease as need, target } from './verify.mjs';
+import { checkRehearsal, digestPattern, loadInstance, ReleaseError, requireRelease as need, target } from './verify.mjs';
 
 const backupName = 'apps-release-backup';
 const checkpoint = 'apps-release-restore';
+// Minutes before the 21:10 backup. Allow ~19 min for two slow rollouts,
+// private and public retries, rollback drain and cleanup, plus API overhead.
+const margins = { start: 50, pull: 47, backup: 43, migration: 36, stop: 24, rollout: 22 };
 const imageOf = deployment => podSpec(deployment).containers[0].image;
 const refs = deployment => maps(podSpec(deployment));
 const podIds = state => state.pods.map(p => p.metadata.uid);
@@ -34,8 +38,11 @@ export function proof(deployment, pod) {
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
 
-async function publicChecks({ health, readiness, publicCheck, remote }, request, wait) {
-  const get = (url, options) => request(url, { redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10000), ...options });
+async function publicChecks({ health, readiness, publicCheck, remote }, request, wait, signal) {
+  const get = (url, options) => {
+    const timeout = AbortSignal.timeout(10000);
+    return request(url, { redirect: 'error', cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout, ...options });
+  };
   const check = async (probe, failure) => {
     const attempt = async () => {
       try { return await probe(); } catch { return false; }
@@ -107,9 +114,12 @@ async function platform(get, instance, policies, routes) {
 
 export async function release({
   instance, tier, digest, dir, kubeconfig, prepareOnly = false, dryRun = false, run = command, bundle = readBundle,
-  runId, attempt, preprodProof, now = Date.now, print = console.log, mask = () => {}, request = fetch, signal, pause = sleep,
+  runId, attempt, preprodProof, rehearseRestore = false, now = Date.now, print = console.log, mask = () => {},
+  request = fetch, signal, pause = sleep,
 }) {
   const config = target(instance, tier);
+  checkRehearsal(rehearseRestore, tier, dryRun);
+  const rehearsal = new ReleaseError('Forward checks passed. Rehearsing restoration of the saved version.');
   const ns = config.namespace;
   const { deployment: name, image: { repository }, migrations, move } = instance;
   const expected = repository + '@' + digest;
@@ -128,7 +138,10 @@ export async function release({
   const wait = async (seconds, check, failure) => {
     const deadline = now() + seconds * 1000;
     do {
-      if (await check()) return;
+      interrupted();
+      const result = await check();
+      interrupted(); // Probe retries must never swallow cancellation.
+      if (result) return result;
       await pause(3000);
     } while (now() < deadline);
     throw new ReleaseError(failure);
@@ -176,7 +189,7 @@ export async function release({
   const settings = async deployment => {
     const result = await instance.settings?.(get, refs(deployment), mask, tier, now());
     expiry = result?.expiry;
-    guard(40);
+    guard(margins.start);
     return result?.values ?? {};
   };
   const checkMap = async (object, dry = false) => {
@@ -192,8 +205,9 @@ export async function release({
   };
   const compare = (deployments = saved.deployments, services = saved.services) =>
     move?.compare(get, deployments, saved.writer, tier, deployment => readHost(deployment, services));
-  const checks = async ({ deployments, services, host }, fresh = false) => {
+  const checks = async ({ deployments, services, host, node }, fresh = false) => {
     const state = await read(ns, fresh);
+    if (node) need(state.pods[0].spec.nodeName === node, 'Replacement missed the prepared node.');
     const pins = objects => objects.map(o => [nameOf(o), podSpec(o).containers.map(c => [c.name, c.image]), refs(o)]);
     need(equal(pins(state.deployments), pins(deployments)), 'Live images or configuration differ from the expected form.');
     const currentServices = [];
@@ -202,6 +216,11 @@ export async function release({
       need(equal(current.spec.selector, service.spec.selector) &&
         !!current.spec.publishNotReadyAddresses === !!service.spec.publishNotReadyAddresses, 'Service routing changed.');
       currentServices.push(current);
+    }
+    if (!fresh) {
+      const specs = objects => objects.map(o => o.spec);
+      need(equal(specs(state.deployments), specs(deployments)) && equal(specs(currentServices), specs(services)),
+        'Restored Deployment or Service specifications differ from the checkpoint.');
     }
     const deployment = state.deployments[0];
     const generic = instance.host && imageOf(deployment).startsWith(repository + '@');
@@ -212,11 +231,12 @@ export async function release({
     }
     await platform(get, instance, saved.policies, saved.routes);
     if (tier === 'preprod') {
-      const exec = (pod, args, input) => k(['exec', '-i', nameOf(pod), '-c', pod.spec.containers[0].name, '--', ...args], input);
+      const exec = (pod, args, input) => k(['exec', '-i', nameOf(pod), '-c', pod.spec.containers[0].name, '--', ...args],
+        input, ns, restoring ? undefined : signal);
       if (generic) await checkPrivate(state.pods[0], instance.host, host.hash, exec, wait, now);
       else await instance.checkPreprod?.(state.pods, exec, wait, print, fresh);
     }
-    await publicChecks(config, request, wait);
+    await publicChecks(config, request, wait, restoring ? undefined : signal);
     for (const pod of state.pods) {
       for (const [index, container] of pod.spec.containers.entries()) {
         const events = generic && tier === 'prod' && index === 0;
@@ -248,19 +268,19 @@ export async function release({
     } catch { print('Live state unknown.'); }
     print('Operator check: kubectl -n ' + ns + ' get deployments,pods -o wide');
   };
-  const backup = async job => {
+  const temporaryJob = async (job, seconds, verify) => {
+    const owned = current => current?.metadata.annotations?.release === job.metadata.annotations.release;
     try {
       await write('create', job);
-      await waitJob(backupName, 300);
-      const log = await k(['logs', 'job/' + backupName, '-c', instance.backup.container]);
-      need(instance.backup.proof.test(log), 'Backup proof did not match the required size, digest and retention.');
-      print('Backup proof verified.');
+      const current = await waitJob(backupName, seconds);
+      need(owned(current), 'The temporary release Job changed.');
+      await verify(current);
     } finally {
       // A lost create response is ambiguous. Never delete a different Job.
       restoring = true;
       try {
         const current = await get('job/' + backupName);
-        if (current?.metadata.annotations?.release === job.metadata.annotations.release) await remove('job/' + backupName);
+        if (owned(current)) await remove('job/' + backupName);
       } finally { restoring = false; }
     }
   };
@@ -322,7 +342,7 @@ export async function release({
       throw new ReleaseError('Recovering an interrupted run. This attempt will remain failed.');
     }
 
-    guard(40);
+    guard(margins.start);
     await provePreprod();
     const template = await work();
     const live = await read();
@@ -334,10 +354,13 @@ export async function release({
     const { policies, jobs, configs, services, deployment, host } =
       validateBundle(await bundle(join(dir, 'config'), k, migrations), instance, tier, expected, values, now());
     const routes = await platform(get, instance, policies);
-    const backupJob = {
-      apiVersion: 'batch/v1', kind: 'Job', spec: template.spec,
-      metadata: { name: backupName, namespace: ns, labels: template.metadata?.labels, annotations: { release: randomUUID() } },
-    };
+    const jobInSlot = (spec, labels) => ({
+      apiVersion: 'batch/v1', kind: 'Job', spec,
+      metadata: { name: backupName, namespace: ns, labels, annotations: { release: randomUUID() } },
+    });
+    const node = live.pods[0].spec.nodeName;
+    const pullJob = tier === 'preprod' && jobInSlot(placeAndPull(deployment, node));
+    const backupJob = jobInSlot(template.spec, template.metadata?.labels);
     saved = { routes, policies, deployments: live.deployments.map(strip), services: [], configs: [],
       writer: move?.destination(host), candidateServices: services };
     for (const service of services) {
@@ -361,11 +384,12 @@ export async function release({
     const capacity = async () => guardQuota(await list('resourcequotas'), {
       old: live.pods.map(p => p.spec),
       next: podSpec(deployment), migrations: jobs.map(podSpec), backup: podSpec(backupJob),
+      pull: pullJob && podSpec(pullJob),
       newMaps: newMaps.size + (marked ? 0 : 1), migrated,
     }, print);
     const recheck = async margin => {
       const current = await read();
-      need(current.proof === live.proof && equal(podIds(current), podIds(live)) &&
+      need(current.proof === live.proof && equal(podIds(current), podIds(live)) && current.pods[0].spec.nodeName === node &&
         equal(current.deployments.map(strip), saved.deployments),
       'The live deployment changed during preparation.');
       need(equal(await work(), template), 'The backup template changed.');
@@ -381,6 +405,7 @@ export async function release({
       return current.deployments[0];
     };
     await capacity();
+    if (pullJob) await write('create', pullJob, true);
     await write('create', backupJob, true);
     await write('create', marker, true);
     for (const object of configs) await checkMap(object, true);
@@ -390,13 +415,22 @@ export async function release({
     for (const object of [...services, deployment, ...saved.services, saved.deployments[0]]) await replace(object, true);
     await stop(live.deployments[0], true);
     await move?.preview(api, saved.deployments);
-    print('Server dry runs passed for backup, migration, rollout and restoration.');
+    print('Server dry runs passed for release and restoration.');
+    if (config.samples) await publicChecks(config, request, wait, signal);
     if (dryRun) return;
 
-    if (config.samples) await publicChecks(config, request, wait);
-    await recheck(38);
-    await backup(backupJob);
-    await recheck(30);
+    if (pullJob) {
+      await recheck(margins.pull);
+      await temporaryJob(pullJob, 180, async job => checkPull(await list('pods'), job.metadata.uid, node, digest));
+      print('Released image verified on the serving node.');
+    }
+    await recheck(margins.backup);
+    await temporaryJob(backupJob, 300, async () => {
+      const log = await k(['logs', 'job/' + backupName, '-c', instance.backup.container]);
+      need(instance.backup.proof.test(log), 'Backup proof did not match the required size, digest and retention.');
+      print('Backup proof verified.');
+    });
+    await recheck(margins.migration);
     await write('create', marker);
     marked = true;
     for (const object of configs) {
@@ -404,7 +438,7 @@ export async function release({
       newMaps.delete(nameOf(object));
     }
     for (const job of jobs) {
-      guard(30);
+      guard(margins.migration);
       const key = resource(job);
       if (await migrationReady(key)) await remove(key);
       // A lost create response may mean the database is already changing.
@@ -420,18 +454,19 @@ export async function release({
     }
     // Use the checked resourceVersion so concurrent edits cannot slip
     // between the final reference comparison and scale-down.
-    const checkedPrimary = await recheck(18);
+    const checkedPrimary = await recheck(margins.stop);
     switching = true;
     await move?.stop(api, saved.deployments);
     await stop(checkedPrimary);
     await platform(get, instance, policies, routes);
-    guard(15);
+    guard(margins.rollout);
     for (const object of services) await replace(object);
     await move?.ensureSingle(api);
     await replace(deployment);
     await rollout(name);
-    const checked = await checks({ deployments: [deployment], services, host }, true);
+    const checked = await checks({ deployments: [deployment], services, host, node: pullJob && node }, true);
     interrupted();
+    if (rehearseRestore) throw rehearsal;
     verified = true;
     await remove('configmap/' + checkpoint);
     print('Instance release verified. Database migrations are forward-only.');
@@ -450,6 +485,10 @@ export async function release({
         await restore();
         await remove('configmap/' + checkpoint);
         print('Restoration verified. The saved ' + (saved.deployments.length > 1 ? 'separate' : 'single') + ' form is live.');
+        if (error === rehearsal && !signal?.aborted) {
+          print('Restore rehearsal succeeded. No promotion proof issued.');
+          return;
+        }
       } catch {
         print('RESTORATION FAILED. Preserve ' + checkpoint + ' for the operator.');
         await reportState();
@@ -460,7 +499,7 @@ export async function release({
     if (sampling) {
       try {
         await sampling.sample();
-        writeFileSync(join(dir, 'summary.md'), await sampling.finish(), { mode: 0o600 });
+        writeFileSync(join(dir, 'summary.md'), await sampling.finish(print), { mode: 0o600 });
       } catch { print('Interruption summary unavailable.'); }
     }
   }
@@ -477,18 +516,18 @@ async function main() {
   process.umask(0o077);
   const scratch = mkdtempSync(join(tmpdir(), 'apps-release-'));
   try {
-    const { VERIFIED_DIGEST: digest, DRY_RUN: dry } = process.env;
+    const { VERIFIED_DIGEST: digest, DRY_RUN: dry, REHEARSE_RESTORE: rehearse } = process.env;
     const encoded = process.env.KUBE_CONFIG_DATA_APPS?.replace(/\s/g, '');
     delete process.env.KUBE_CONFIG_DATA_APPS;
-    need(/^[a-zA-Z0-9+/]+={0,2}$/.test(encoded ?? '') && ['true', 'false'].includes(dry),
-      'Missing kubeconfig or dry-run setting.');
+    need(/^[a-zA-Z0-9+/]+={0,2}$/.test(encoded ?? '') && [dry, rehearse].every(v => ['true', 'false'].includes(v)),
+      'Missing kubeconfig or release mode.');
     const kubeconfig = join(scratch, 'kubeconfig');
     writeFileSync(kubeconfig, Buffer.from(encoded, 'base64'), { mode: 0o600 });
     const checked = await release({ instance, tier, prepareOnly: phase === 'prepare', dir: '/release',
       runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, preprodProof: process.env.PREPROD_PROOF,
-      digest, dryRun: dry === 'true', kubeconfig, signal: controller.signal,
+      digest, dryRun: dry === 'true', rehearseRestore: rehearse === 'true', kubeconfig, signal: controller.signal,
       mask: value => console.log('::add-mask::' + value) });
-    if (checked && tier === 'preprod') writeFileSync('/release/proof', 'proof=' + checked + '\n');
+    if (checked && tier === 'preprod' && rehearse === 'false') writeFileSync('/release/proof', 'proof=' + checked + '\n');
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

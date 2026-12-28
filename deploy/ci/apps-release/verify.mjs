@@ -14,6 +14,11 @@ export function requireRelease(condition, message) {
   if (!condition) throw new ReleaseError(message);
 }
 
+export function checkRehearsal(rehearse, tier, dryRun) {
+  requireRelease(!rehearse || (tier === 'preprod' && !dryRun),
+    'Restore rehearsal requires preproduction with dry_run disabled.');
+}
+
 export async function loadInstance(name) {
   requireRelease(typeof name === 'string' && slug.test(name), 'Supply a valid instance name.');
   try {
@@ -46,10 +51,11 @@ export async function verify(inputs, git, resolveTag, load = loadInstance) {
   const instance = await load(name);
   const preprod = target(instance, 'preprod');
   const prod = production === 'true' || production === true ? target(instance, 'prod') : undefined;
+  checkRehearsal([true, 'true'].includes(inputs.rehearse_restore), prod ? 'prod' : 'preprod', [true, 'true'].includes(inputs.dry_run));
   requireRelease(!prod || ![true, 'true'].includes(inputs.dry_run), 'Dry runs are preprod only. No promotion proof is issued.');
   requireRelease(digestPattern.test(digest) && commitPattern.test(image) && commitPattern.test(manifests),
     'Supply a nonzero digest and two full lowercase Sentropic commits.');
-  const fields = ['app', 'instance', 'env', 'digest', 'image_commit', 'sentropic_commit', 'production', 'dry_run'];
+  const fields = ['app', 'instance', 'env', 'digest', 'image_commit', 'sentropic_commit', 'production', 'dry_run', 'rehearse_restore'];
   const keep = ['api_digest', 'ui_digest', 'identity_export_digest', 'artifact_content_digest'];
   requireRelease(inputs.app === 'instance' && inputs.env === 'preprod' && Object.entries(inputs).every(([key, value]) =>
     fields.includes(key) || !value || (keep.includes(key) && value === 'keep')),

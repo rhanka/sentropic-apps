@@ -13,9 +13,9 @@ export const maps = spec => [...new Set([
 export const finished = (job, type) => job?.status?.conditions?.some(c => c.type === type && c.status === 'True');
 export const complete = job => finished(job, 'Complete') && !finished(job, 'Failed') && !job.status.active && !job.metadata.deletionTimestamp;
 
-export function command(args, input) {
+export function command(args, input, signal) {
   return new Promise((resolve, reject) => {
-    const child = execFile('kubectl', args, { timeout: 30000, maxBuffer: 8 * 1024 * 1024 },
+    const child = execFile('kubectl', args, { signal, timeout: 30000, maxBuffer: 8 * 1024 * 1024 },
       (error, stdout) => error ? reject(new ReleaseError('A private kubectl command failed.')) : resolve(stdout));
     child.stdin.on('error', () => {});
     child.stdin.end(input);
@@ -83,11 +83,11 @@ export async function connect({ run, kubeconfig, ns, tier, wait, interrupted }) 
     !cluster['insecure-skip-tls-verify'] && !cluster['proxy-url'],
   'Expected the tier namespace and a TLS API server in the active kubeconfig context.');
   const flags = [...base, '--context', config['current-context'], '--server', cluster.server];
-  const k = (args, input, scope = ns) => {
+  const k = (args, input, scope = ns, signal) => {
     interrupted();
     need((scope === ns || args[0] === 'get') && (args[0] !== 'exec' || tier === 'preprod'),
       'Refused a command outside the tier permissions.');
-    return run([...flags, '--namespace', scope, ...args], input);
+    return run([...flags, '--namespace', scope, ...args], input, signal);
   };
   const get = async (key, scope = ns) => {
     const out = await k(['get', key, '--ignore-not-found', '-o', 'json'], undefined, scope);
@@ -127,7 +127,7 @@ export async function connect({ run, kubeconfig, ns, tier, wait, interrupted }) 
   const waitJob = (name, seconds) => wait(seconds, async () => {
     const job = await get('job/' + name);
     need(job && !finished(job, 'Failed'), 'Release Job failed or disappeared.');
-    return complete(job);
+    return complete(job) && job;
   }, 'Release Job timed out.');
   const rollout = name => wait(180, async () => settled(await get('deployment/' + name)), 'Rollout timed out.');
   const drained = (name, repo) => wait(60, async () => {

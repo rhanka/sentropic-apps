@@ -19,12 +19,10 @@ export function monitor(endpoints, request, now = () => performance.now()) {
   const timer = setInterval(sample, cadence);
   return {
     sample,
-    async finish() {
+    async finish(print = () => {}) {
       clearInterval(timer);
       const answers = await Promise.all(rounds.map(r => r.result));
-      const lines = ['### Preproduction interruption', '',
-        'Sampled every 0.5 s. Failures count until the next successful reply. Replies taking at least 0.5 s count for their full duration. Overlaps count once.', '',
-        '| Endpoint | Total interruption | Failed samples |', '| --- | ---: | ---: |'];
+      const lines = ['| Endpoint | Total interruption | Failed samples |', '| --- | ---: | ---: |'];
       for (const [i, { url }] of endpoints.entries()) {
         const replies = answers.map(row => row[i]).filter(time => time !== null).sort((a, b) => a - b);
         let end = -Infinity, elapsed = 0, failures = 0, down = false, next = 0;
@@ -41,11 +39,14 @@ export function monitor(endpoints, request, now = () => performance.now()) {
           end = Math.max(end, received);
         }
         const seconds = (elapsed / 1000).toFixed(2) + ' s';
-        const total = down ? 'at least ' + seconds + ' (still unavailable)' :
-          answers[0]?.[i] === null ? 'at least ' + seconds + ' (down at first sample)' : seconds;
+        const total = down || answers[0]?.[i] === null ? '≥ ' + seconds : seconds;
         lines.push('| ' + url + ' | ' + total + ' | ' + failures + ' / ' + rounds.length + ' |');
       }
-      return lines.join('\n') + '\n';
+      const table = lines.join('\n');
+      print(table);
+      return ['### Preproduction interruption', '',
+        'Sampled every 0.5 s. Failures count until the next successful reply. Replies taking at least 0.5 s count for their full duration. Overlaps count once. ≥ indicates an incomplete window.', '',
+        table, ''].join('\n');
     },
   };
 }
