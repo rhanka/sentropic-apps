@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const digestPattern = /^sha256:(?!0{64}$)[a-f0-9]{64}$/;
-export const serverImage = { source: 'api', repository: 'ghcr.io/rhanka/sentropic-api' };
+export const serverImage = { repository: 'ghcr.io/rhanka/sentropic-api', tag: 'commit-' };
 export const eligible = instance => instance.image.production === true && instance.host?.logFormatConfirmed === true;
 const commitPattern = /^(?!0{40}$)[a-f0-9]{40}$/;
 const slug = /^[a-z][a-z0-9-]{0,62}$/;
@@ -41,16 +41,6 @@ export function target(instance, tier) {
   return config;
 }
 
-function runtimePaths(git, commit, source) {
-  const dockerfile = source + '/Dockerfile';
-  const ignore = git('show', commit + ':' + dockerfile + '.dockerignore');
-  const lines = ignore.split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#'));
-  requireRelease(lines.shift() === '*' && lines.pop() === '**/node_modules' && lines.length &&
-    lines.every(line => /^![a-zA-Z0-9_][\w./-]*$/.test(line) && !line.includes('..')),
-  'Review the changed Docker build context rules.');
-  return [dockerfile, dockerfile + '.dockerignore', ...lines.map(line => line.slice(1))];
-}
-
 export async function verify(inputs, git, resolveTag, load = loadInstance) {
   const { instance: name, digest, image_commit: image, sentropic_commit: manifests, production } = inputs;
   const instance = await load(name);
@@ -64,19 +54,20 @@ export async function verify(inputs, git, resolveTag, load = loadInstance) {
   requireRelease(inputs.app === 'instance' && inputs.env === 'preprod' && Object.entries(inputs).every(([key, value]) =>
     fields.includes(key) || !value || (keep.includes(key) && value === 'keep')),
   'Leave standalone dry-run fields at their defaults.');
+  requireRelease(image === manifests, 'Use the same Sentropic commit for the image and renderer.');
   try {
-    git('merge-base', '--is-ancestor', manifests, 'origin/main');
-    git('merge-base', '--is-ancestor', image, manifests);
+    git('merge-base', '--is-ancestor', image, 'origin/main');
   } catch {
-    throw new ReleaseError('Both commits must be on Sentropic main, with the image at or before the manifests.');
+    throw new ReleaseError('The image and renderer commit must be on Sentropic main.');
   }
-  const { repository, tag, source } = instance.image;
-  requireRelease(typeof tag === 'string', 'The upstream image publication contract is not available.');
-  const paths = runtimePaths(git, image, source);
-  requireRelease(!git('diff', '--name-only', '--no-renames', image, manifests, '--', ...paths),
-    'Image build inputs changed between the two commits.');
-  const result = await resolveTag(repository + ':' + tag + image);
-  requireRelease(result.digest === digest, 'The public image tag resolves to a different digest.');
+  const { repository, tag } = instance.image;
+  requireRelease(repository === serverImage.repository && tag === serverImage.tag, 'Unexpected publication contract.');
+  const ref = repository + ':' + tag + image;
+  let result;
+  try { result = await resolveTag(ref); } catch {
+    throw new ReleaseError('Cannot verify the published commit tag ' + ref + '.');
+  }
+  requireRelease(result?.digest === digest, 'The public commit tag is missing or resolves to a different digest.');
   return 'instance=' + name + '\ndigest=' + digest + '\nmanifest_commit=' + manifests +
     '\npreprod_environment=' + preprod.environment + '\nproduction_environment=' + (prod?.environment ?? '') + '\n';
 }

@@ -1,6 +1,4 @@
-import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { fromExistingForms } from '../move.mjs';
 import { requireRelease as need, serverImage } from '../verify.mjs';
@@ -21,7 +19,8 @@ const storage = {
     const imports = envFrom.filter(e => e.secretRef).map(e => e.secretRef.name);
     const session = env.filter(e => e.name === 'PAGES_SESSION_DATABASE_URL');
     const ref = session[0]?.valueFrom?.secretKeyRef;
-    const keys = ['DATABASE_URL', 'PAGES_V1_S3_BUCKET', 'S3_PREFIX', 'PUBLIC_URL', 'PAGES_ARTIFACTS'];
+    const secretKeys = ['DATABASE_URL', 'PAGES_V1_S3_BUCKET', 'PAGES_V1_S3_ENDPOINT', 'PAGES_V1_S3_REGION'];
+    const keys = [...secretKeys, 'S3_PREFIX', 'PUBLIC_URL', 'PAGES_ARTIFACTS'];
     need(equal(imports, ['pages-session', 'pages-admin', 'pages-v1-s3', 'pages-db', 'pages-comments']) &&
       !envFrom.some(e => e.prefix) && session.length === 1 && ref?.name && ref.key &&
       !env.some(e => keys.includes(e.name)), 'Unrecognized writer Secret imports or overrides.');
@@ -33,28 +32,43 @@ const storage = {
     }
     const source = maps.find(m => m.S3_PREFIX);
     need(source?.PAGES_ARTIFACTS === 'on' && maps.every(m => m === source || !keys.some(k => k in m)) &&
-      !keys.slice(0, 2).some(k => k in source), 'Unknown or ambiguous writer configuration.');
+      !secretKeys.some(k => k in source), 'Unknown or ambiguous writer configuration.');
     return { db: imports[3] + '/DATABASE_URL', session: ref.name + '/' + ref.key,
       bucket: imports[2] + '/PAGES_V1_S3_BUCKET', prefix: source.S3_PREFIX, origin: source.PUBLIC_URL };
   },
   next({ modules, files: { site } }) {
     const { options, hosts } = modules.find(m => m.id === 'site');
-    need(options?.artifacts === 'on' && !('bucket' in options) && hosts?.[0], 'Unreadable target writer settings.');
-    return { db: site.DATABASE_URL, session: site.PAGES_SESSION_DATABASE_URL, bucket: site.PAGES_V1_S3_BUCKET,
-      prefix: options.prefix, origin: 'https://' + hosts[0] };
+    need(options.PAGES_ARTIFACTS === 'on', 'Unreadable target writer settings.');
+    // Pages v1 derives its storage scope from the site origin. The worker
+    // reuses the database binding for its session registry.
+    const origin = 'https://' + hosts[0];
+    const prefix = options.S3_PREFIX;
+    need(prefix && generic[prefix]?.origin === origin, 'Unexpected writer storage scope.');
+    return { db: site.DATABASE_URL, session: site.DATABASE_URL, bucket: site.PAGES_V1_S3_BUCKET, prefix, origin };
   },
 };
 
-function tier(name, host) {
+function tier(name) {
+  const prefix = name === 'preprod' ? 'preprod.' : '';
+  const site = prefix + 'pages.sent-tech.ca';
+  const origin = 'https://' + site;
   return {
     namespace: 'sentropic-apps-remote-' + name, environment: 'remote-' + name,
-    health: host + '/healthz', readiness: host + '/readyz',
+    space: name === 'preprod' ? 'preproduction' : 'production',
+    hosts: { control: [prefix + 'remote.sent-tech.ca'], site: [site, '{uuid}.' + site] },
+    origin, health: origin + '/healthz', readiness: origin + '/readyz',
   };
 }
 
-const common = {
-  preprod: tier('preprod', 'https://preprod.pages.sent-tech.ca'),
-  prod: { ...tier('prod', 'https://pages.sent-tech.ca'),
+const preprod = tier('preprod');
+const home = 'https://' + preprod.hosts.control[0] + '/';
+export const generic = {
+  preprod: { ...preprod, samples: [
+    { url: preprod.health, ok: r => r.status === 200 && !/text\/html/i.test(r.headers.get('content-type')) },
+    { url: home, accept: 'text/html', ok: r => r.status === 302 &&
+      new URL(r.headers.get('location'), home).href === home + 'auth/login' },
+  ] },
+  prod: { ...tier('prod'),
     async publicCheck(get) {
       const response = await get('https://remote.sent-tech.ca/api/v1/enrollment/site-connection');
       need(response.status === 401 && (await response.json()).code === 'session-required',
@@ -81,15 +95,16 @@ const common = {
     previous, storage, combined, plain: spec => !functions(spec),
   }),
 
-  async settings(get, refs, mask, tier) {
+  async settings(get, refs, mask, tier, now = Date.now()) {
     const names = refs.filter(name => activation.test(name));
     need(names.length === 1, 'Expected one live activation.');
     const config = await get('configmap/' + names[0]);
-    const data = config?.data;
+    const text = config?.data?.['config.json'];
+    const data = text ? JSON.parse(text).modules.find(m => m.id === 'control')?.options : config?.data;
     const owner = data?.REMOTE_OWNER_USER_ID;
     const node = data?.REMOTE_PINNED_NODE_ID;
     const expiry = Date.parse(data?.REMOTE_V1_EXPIRES_AT);
-    need(config?.immutable === true && /^[\w][\w.:@-]{0,63}$/.test(owner ?? '') &&
+    need(config?.immutable === true && !config.metadata.deletionTimestamp && /^[\w][\w.:@-]{0,63}$/.test(owner ?? '') &&
       /^[\w.-]{1,36}$/.test(node ?? '') && data.REMOTE_AUTH_ALLOWED_USER_IDS === owner &&
       [owner, node].every(value => !/^(staged-|gate-)|-from-the-receipt$/.test(value)) && Number.isFinite(expiry),
     'Expected an immutable activation with one allowed owner, pinned node and expiry.');
@@ -97,11 +112,19 @@ const common = {
     mask(node);
     return { expiry, values: {
       REMOTE_OWNER_USER_ID: owner, REMOTE_AUTH_ALLOWED_USER_IDS: owner, REMOTE_PINNED_NODE_ID: node,
-      ...(tier === 'preprod' && { REMOTE_UTC_ERROR_BOUND_MS: '100' }),
+      REMOTE_UTC_ERROR_BOUND_MS: tier === 'preprod' ? '100' : '200',
+      REMOTE_V1_EXPIRES_AT: new Date(now + week).toISOString(),
     } };
   },
 
-  // Also used when restoring the previous joint pod.
+  validate({ host }, values, now) {
+    const options = host.modules.find(m => m.id === 'control').options;
+    const lifetime = Date.parse(options.REMOTE_V1_EXPIRES_AT) - now;
+    need(Object.entries(values).every(([k, v]) => k === 'REMOTE_V1_EXPIRES_AT' || options[k] === v) &&
+      lifetime > week - 3600000 && lifetime <= week, 'Unexpected owner, workstation, clock bound or activation.');
+  },
+
+  // Only the joint form uses the legacy health port and environment.
   async checkPreprod([pod], exec, wait, print, fresh) {
     const probe = "fetch('http://127.0.0.1:9091/functions',{signal:AbortSignal.timeout(5000)})" +
       ".then(async r=>{if(!r.ok)throw Error();console.log(await r.text())})";
@@ -115,60 +138,36 @@ const common = {
     const output = await exec(pod, ['node', '--input-type=module', '-', 'on', 'remote'], readFileSync(homeCheck));
     need(output.trim() === answers, 'Backend storage checks failed.');
   },
-};
-
-// Keep only this adapter dispatchable until the shared image and renderer ship.
-export default {
-  ...common,
-  image: { source: 'apps/joint', repository: previous, tag: 'joint-', production: false },
-  render({ source, values, digest, env, tier, run = execFileSync }) {
-    need(tier === 'preprod', 'The apps/joint image is preprod only.');
-    run('make', ['-f', 'packages/remote/Makefile', 'render-remote-preprod', 'TIER=joint-preprod',
-      'API_PORT=8768', 'UI_PORT=5168', 'MAILDEV_UI_PORT=1068', 'ENV=test-remote-joint'], {
-      cwd: source, stdio: 'ignore', env: { ...env, ...values, REMOTE_DIGEST: digest,
-        REMOTE_V1_EXPIRES_AT: new Date(Date.now() + week).toISOString().replace(/\.\d{3}Z$/, 'Z') },
-    });
-    const tmp = join(source, 'tmp');
-    const dirs = readdirSync(tmp).filter(s => /^remote-preprod\.\w{8}$/.test(s));
-    need(dirs.length === 1, 'Expected one private render.');
-    return join('tmp', dirs[0]);
-  },
-
-  validate({ deployment, configs }, values, now) {
-    const spec = deployment.spec.template.spec;
-    const [config, pages] = spec.containers[0].envFrom.filter(e => e.configMapRef).map(e => e.configMapRef.name);
-    const map = configs.find(o => o.metadata.name === config);
-    const lifetime = Date.parse(map?.data.REMOTE_V1_EXPIRES_AT) - now;
-    need(spec.containers.length === 1 && combined(spec) && configs.length === 3 && activation.test(config) && /^pages-v0-[a-z0-9]+$/.test(pages) &&
-      map.immutable && Object.entries(values).every(([k, v]) => map.data[k] === v) &&
-      lifetime > week - 3600000 && lifetime <= week, 'Unexpected functions, migration, configuration or activation.');
-  },
-};
-
-// Provisional first cutover, exercised only with fixtures until upstream ships.
-const keys = (name, ...names) => Object.fromEntries(names.map(key => [key, name + '/' + key]));
-const control = { db: 'remote-db-app', audit: 'remote-audit', oidc: 'remote-oidc', session: 'remote-session',
-  refresh: 'remote-refresh', node: 'remote-pinned-node' };
-const site = { db: 'pages-db', storage: 'pages-v1-s3', session: 'pages-session', admin: 'pages-admin', comments: 'pages-comments' };
-export const generic = {
-  ...common,
   image: { ...serverImage, production: false },
   host: {
-    logFormatConfirmed: false, entry: '/workspace/apps/instance/dist/main.mjs', health: 9091, socket: '/run/slots/site',
+    logFormatConfirmed: true, entry: '/workspace/host/main.mjs', health: 9090, configPrefix: 'remote-config-',
     modules: [
-      { id: 'control', service: 'remote', use: 'remote', port: 8080, allowLocked: true, refs: control, secrets: {
-        ...keys(control.db, 'REMOTE_DB_URL'), ...keys(control.audit, 'REMOTE_AUDIT_DB_URL'),
-        ...keys(control.oidc, 'REMOTE_OIDC_CLIENT_SECRET'), ...keys(control.session, 'REMOTE_SESSION_KEY'),
-        ...keys(control.refresh, 'REMOTE_REFRESH_NONCE_KEY'), ...keys(control.node, 'REMOTE_PINNED_NODE_PUBLIC_KEY'),
-      } },
-      { id: 'site', service: 'pages', use: 'pages', port: 8081, refs: site, secrets: {
-        ...keys(site.db, 'DATABASE_URL', 'PAGES_V0_IMPORT_DIGEST', 'PAGES_V0_IMPORT_COMPLETION_ID'),
-        PAGES_SESSION_DATABASE_URL: site.db + '/DATABASE_URL',
-        ...keys(site.storage, ...['ENDPOINT', 'REGION', 'BUCKET', 'WRITER_ACCESS_KEY', 'WRITER_SECRET_KEY',
-          'READER_ACCESS_KEY', 'READER_SECRET_KEY'].map(s => 'PAGES_V1_S3_' + s)),
-        ...keys(site.session, 'SESSION_ENCRYPTION_KEY', 'READER_TICKET_HMAC_KEY'),
-        ...keys(site.admin, 'ADMIN_EMAILS'), ...keys(site.comments, 'COMMENTS_CURSOR_KEY'),
-      } },
+      { id: 'control', service: 'remote', use: 'remote', port: 8080, allowLocked: true,
+        bindings: { oidc: 'remote-oidc', session: 'remote-session', refresh: 'remote-refresh',
+          database: 'remote-db-app', audit: 'remote-audit', node: 'remote-pinned-node' },
+        keys: { oidc: ['REMOTE_OIDC_CLIENT_SECRET'], session: ['REMOTE_SESSION_KEY'], refresh: ['REMOTE_REFRESH_NONCE_KEY'],
+          database: ['REMOTE_DB_URL'], audit: ['REMOTE_AUDIT_DB_URL'], node: ['REMOTE_PINNED_NODE_PUBLIC_KEY'] },
+        options: ['REMOTE_CLUSTER_PROFILE', 'REMOTE_MESH_ID', 'REMOTE_TENANT_ID', 'REMOTE_UTC_ERROR_BOUND_MS',
+          'REMOTE_OIDC_ISSUER', 'REMOTE_OIDC_CLIENT_ID', 'REMOTE_MAX_ENROLMENT_AGE_DAYS', 'REMOTE_ENROLMENT_USAGES_ENABLED',
+          'REMOTE_MAX_STEP_UP_PROOF_AGE', 'REMOTE_TRUNK_LINK_QUERY', 'REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS',
+          'REMOTE_OWNER_USER_ID', 'REMOTE_AUTH_ALLOWED_USER_IDS', 'REMOTE_PINNED_NODE_ID', 'REMOTE_V1_EXPIRES_AT'],
+      },
+      { id: 'site', service: 'pages', use: 'pages', port: 8081,
+        bindings: { database: 'pages-db', storage: 'pages-v1-s3', session: 'pages-session',
+          admin: 'pages-admin', comments: 'pages-comments' },
+        keys: {
+          database: ['DATABASE_URL', 'PAGES_V0_IMPORT_DIGEST', 'PAGES_V0_IMPORT_COMPLETION_ID'],
+          storage: ['ENDPOINT', 'REGION', 'BUCKET', 'WRITER_ACCESS_KEY', 'WRITER_SECRET_KEY',
+            'READER_ACCESS_KEY', 'READER_SECRET_KEY'].map(s => 'PAGES_V1_S3_' + s),
+          session: ['SESSION_ENCRYPTION_KEY', 'READER_TICKET_HMAC_KEY'],
+          admin: ['ADMIN_EMAILS'], comments: ['COMMENTS_CURSOR_KEY'],
+        },
+        options: ['OIDC_ISSUER', 'PAGES_ARTIFACTS', 'S3_PREFIX', 'PAGES_ARTIFACTS_BROWSER_UPLOAD', 'PAGES_MCP_ISSUER',
+          'PAGES_MCP_RESOURCE', 'PAGES_MCP_JWKS_URI', 'PAGES_MAX_PAGES_PER_USER',
+          'PAGES_UPLOAD_ATTEMPTS_PER_HOUR', 'PAGES_LOOKUP_ATTEMPTS_PER_HOUR'],
+      },
     ],
   },
 };
+
+export default generic;

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
-import joint, { generic, answers } from './instances/pages-remote.mjs';
+import generic, { answers } from './instances/pages-remote.mjs';
 import { checkModuleLog, moduleEvent } from './host.mjs';
 import { checkApproval } from './approval.mjs';
 import { permissions } from './rbac.mjs';
 import { proof, release } from './release.mjs';
+import { monitor } from './interruption.mjs';
 import { stage } from './render.mjs';
 import { loadInstance, verify } from './verify.mjs';
 
@@ -21,11 +22,10 @@ const resources = (cpu, memory = '256Mi') => ({ limits: { cpu, memory }, request
 const condition = type => ({ conditions: [{ type, status: 'True' }] });
 const clone = structuredClone;
 const interrupted = () => { throw Error('private-error'); };
-// Provisional renderer, log and status fixtures. Only tests simulate approval.
-const sample = {
-  ...generic, image: { ...generic.image, production: true, tag: 'build-' },
-  host: { ...generic.host, logFormatConfirmed: true },
-};
+// Production eligibility exists only in these simulations.
+const sample = { ...generic, image: { ...generic.image, production: true } };
+const previous = 'ghcr.io/rhanka/sentropic-apps-remote';
+const installed = 'sha256:64f1be4fa464b0a00a3e9d5a0bd2579fad8e26857c3a6226c411c04405d29f2d';
 const remoteUrl = 'https://remote.sent-tech.ca/api/v1/enrollment/site-connection';
 const marker = 'configmap/apps-release-restore';
 const activation = { REMOTE_OWNER_USER_ID: 'private-owner', REMOTE_AUTH_ALLOWED_USER_IDS: 'private-owner',
@@ -33,46 +33,63 @@ const activation = { REMOTE_OWNER_USER_ID: 'private-owner', REMOTE_AUTH_ALLOWED_
   REMOTE_V1_EXPIRES_AT: new Date(start + 7 * 86400000).toISOString() };
 const line = (id, state, hash) => JSON.stringify({ event: 'module', id, state, hash });
 
-function provisional(f, map) {
+function rendered(f, map, old = false) {
   const { host, migrations } = f.instance;
-  const files = { version: 1, tier: f.tier, mesh: { health: 9091 },
+  const target = f.instance[f.tier];
+  const requests = { cpuMilli: 100, memoryMi: 256 };
+  const config = { version: 1, instance: target.space, replicas: 1,
+    host: { health: 9090, cpuMilli: 500, memoryMi: 384, requests },
     migrations: migrations.map(({ id, name }) => ({ id, target: name })), modules: [] };
-  const volumes = [{ name: 'instance', configMap: { name: 'remote-config-new' } }, { name: 'socket', emptyDir: {} }];
+  const volumes = [{ name: 'instance', configMap: {} }, { name: 'socket', emptyDir: {} }];
   const live = { httpGet: { path: '/livez', port: 'health' } };
-  const containers = host.modules.map(({ id, use, port, refs, secrets }, index) => {
-    const sources = Object.entries(secrets).map(([path, ref]) => {
-      const [name, key] = ref.split('/');
-      return { secret: { name, items: [{ key, path }] } };
-    });
-    volumes.push({ name: id, projected: { sources } });
-    files.modules.push({ id, use, enabled: true, mode: index ? 'worker' : 'local', port,
-      refs: clone(refs), hosts: [(f.tier === 'prod' ? '' : 'preprod.') + use + '.sent-tech.ca'],
-      options: index ? { prefix: f.tier, artifacts: 'on' } : {} });
-    const limits = index ? { cpu: '1000m', memory: '1088Mi' } : { cpu: '500m', memory: '384Mi' };
-    return { name: id, image: sample.image.repository + '@' + digest, command: ['node'],
-      args: index ? [host.entry, 'worker', id] : [host.entry, 'serve'], env: [{ name: 'INSTANCE_ROLE', value: 'core' }],
-      volumeMounts: [{ name: 'instance', mountPath: '/run/instance', readOnly: true },
-        { name: id, mountPath: '/run/credentials', readOnly: true }, { name: 'socket', mountPath: '/run/slots/site' }],
-      resources: { limits, requests: clone(limits) },
+  const quantities = b => ({ cpu: b.cpuMilli + 'm', memory: b.memoryMi + 'Mi' });
+  const containers = host.modules.map(({ id, use, port, bindings, keys }, index) => {
+    const volumeMounts = [
+      { name: 'instance', mountPath: '/run/instance/config.json', readOnly: true, subPath: 'config.json' },
+      { name: 'socket', mountPath: '/run/instance/slots/site' },
+    ];
+    for (const [purpose, name] of Object.entries(bindings)) {
+      const items = keys[purpose].map(key => ({ key, path: key }));
+      volumes.push({ name, projected: { defaultMode: 0o440, sources: [{ secret: { name, items } }] } });
+      volumeMounts.push({ name, mountPath: '/run/instance/secrets/' + name, readOnly: true });
+    }
+    const limits = index ? { cpuMilli: 1000, memoryMi: 1088, oldMi: 768, connections: 64, bufferKiB: 32 } :
+      { cpuMilli: 500, memoryMi: 384, oldMi: 256 };
+    const req = index ? { cpuMilli: 200, memoryMi: 384 } : requests;
+    const options = index ? { S3_PREFIX: f.tier, PAGES_ARTIFACTS: 'on', OIDC_ISSUER: 'https://identity.example.org' } :
+      { REMOTE_CLUSTER_PROFILE: 'qualification', REMOTE_MESH_ID: 'remote-' + f.tier, REMOTE_TENANT_ID: 'sentropic',
+        REMOTE_OIDC_CLIENT_ID: 'remote', REMOTE_OIDC_ISSUER: 'https://identity.example.org', ...activation,
+        REMOTE_UTC_ERROR_BOUND_MS: f.tier === 'preprod' ? '100' : '200',
+        ...old && { REMOTE_V1_EXPIRES_AT: new Date(start + 86400000).toISOString() } };
+    config.modules.push({ id, use, mode: index ? 'worker' : 'local', port, bindings: clone(bindings),
+      hosts: clone(target.hosts[id]), mount: '/', options, limits, requests: clone(req) });
+    return { name: use, image: sample.image.repository + '@' + digest, command: ['node'],
+      args: [host.entry, index ? 'worker' : 'serve', '--config', '/run/instance/config.json', ...index ? ['--slot', id] : []],
+      env: [{ name: 'INSTANCE_ROLE', value: 'core' },
+        { name: 'NODE_OPTIONS', value: '--import=/workspace/host/main.mjs --max-old-space-size=' + limits.oldMi }],
+      volumeMounts, resources: { limits: quantities(limits), requests: quantities(req) },
       ...index ? {} : { livenessProbe: live, readinessProbe: clone(live),
-        ports: [{ name: 'health', containerPort: 9091 }, { name: 'http', containerPort: 8080 }, { name: 'pages', containerPort: 8081 }] } };
+        ports: [{ name: 'health', containerPort: 9090 }, { name: 'http', containerPort: 8080 }, { name: 'pages', containerPort: 8081 }] } };
   });
-  f.setConfig = change => {
-    change(files);
-    const text = JSON.stringify(files);
+  const update = change => {
+    change(config);
+    const text = JSON.stringify(config);
     map.data = { 'config.json': text };
-    f.hash = createHash('sha256').update(text).digest('hex');
-    f.log = [line('control', 'locked', f.hash), line('site', 'serving', f.hash)].join('\n');
+    const hash = createHash('sha256').update(text).digest('hex');
+    map.metadata.name = volumes[0].configMap.name = 'remote-config-' + hash.slice(0, 16);
+    if (old) return;
+    f.hash = hash;
+    f.log = [line('control', 'locked', hash), line('site', 'serving', hash)].join('\n');
   };
-  f.setConfig(() => {});
-  return { volumes, containers };
+  update(() => {});
+  if (!old) f.setConfig = update;
+  return { volumes, containers, automountServiceAccountToken: false };
 }
 
 function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'combined') {
-  const instance = { ...(form === 'joint' ? joint : sample), [tier]: { ...sample[tier], folder: 'configs/' + tier } };
+  const instance = { ...tier === 'prod' ? sample : generic };
   const dir = mkdtempSync(join(process.env.TMPDIR ?? '.tmp', 'apps-release-'));
-  const source = join(dir, 'source');
-  mkdirSync(join(source, instance[tier].folder), { recursive: true });
+  mkdirSync(join(dir, 'config'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const ns = instance[tier].namespace;
   const controller = new AbortController();
@@ -87,34 +104,34 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
   const next = { ...map('remote-config-new'), immutable: true, data: activation };
   const deployment = (name, both, candidate = false) => {
     const old = name === 'pages';
-    const repo = old ? instance.move.repository : joint.image.repository;
-    const envFrom = old ? [] : [{ configMapRef: { name: candidate ? 'remote-config-new' : 'remote-config-live' } }];
+    const repo = old ? instance.move.repository : previous;
+    const envFrom = old ? [] : [{ configMapRef: { name: 'remote-config-live' } }];
     const env = both ? [{ name: 'JOINT_FUNCTIONS', value: 'pages,remote' }] : [];
     if (old || both) {
       env.push({ name: 'PAGES_SESSION_DATABASE_URL', valueFrom: { secretKeyRef: { name: 'pages-db', key: 'DATABASE_URL' } } });
       envFrom.push({ configMapRef: { name: 'pages-v0-live' } },
         ...['pages-session', 'pages-admin', 'pages-v1-s3', 'pages-db', 'pages-comments'].map(name => ({ secretRef: { name } })));
     }
-    const container = { name, env, envFrom, image: repo + '@' + (candidate ? digest : before),
+    const container = { name, env, envFrom, image: repo + '@' + (both ? installed : before),
       resources: old ? resources('200m', '512Mi') : both ? resources('1500m', '1280Mi') : resources('500m') };
-    const spec = candidate && instance.host ? provisional(f, next) : { containers: [container] };
+    const spec = candidate ? rendered(f, next) : { containers: [container] };
     return object('Deployment', name, { replicas: 1, strategy: old ?
       { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } } : { type: 'Recreate' },
       template: { metadata: { labels: { [label]: name } }, spec } });
   };
   const service = (name, target, candidate = false) => object('Service', name, { selector: { [label]: target },
-    ports: [{ port: name === 'remote' ? 8080 : 8081 }], publishNotReadyAddresses: candidate && !!instance.host && name === 'remote' });
+    ports: [{ port: name === 'remote' ? 8080 : 8081 }], publishNotReadyAddresses: candidate && name === 'remote' });
   const network = name => object('NetworkPolicy', name, { policyTypes: ['Egress'] });
   const job = object('Job', 'remote-migration', { template: { spec: {
     containers: [{ name: 'migrate', command: ['sh', '-ec'], args: ['psql -f /sql/schema.sql'],
-      image: joint.migrations[0].image, resources: resources('250m', '128Mi') }],
+      image: generic.migrations[0].image, resources: resources('250m', '128Mi') }],
     volumes: [{ name: 'sql', configMap: { name: 'remote-sql-new' } }],
   } } });
   f.job = job;
   f.next = deployment('remote', true, true);
   f.services = instance.services.map(name => service(name, 'remote', true));
   f.bundle = { migration: [network('remote-migration'), map('remote-sql-new'), job], rollout: [
-    network('remote'), next, ...form === 'joint' ? [site] : [], ...f.services, f.next,
+    network('remote'), next, ...f.services, f.next,
   ] };
   let version = 0;
   function put(obj, db = f.db) {
@@ -139,13 +156,19 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
     db[id] = o;
   }
   f.put = put;
-  put(deployment('remote', form !== 'separate'));
+  if (form === 'generic') {
+    const config = { ...map('remote-config-live'), immutable: true };
+    const live = clone(f.next);
+    live.spec.template.spec = rendered(f, config, true);
+    put(config);
+    put(live);
+  } else put(deployment('remote', form !== 'separate'));
   if (form === 'separate') put(deployment('pages', false));
   put(f.next, f.preprod);
   const preprodProof = proof(f.preprod['deployment/remote'], f.preprod['pod/remote']);
   put({ ...map('remote-config-live'), immutable: true, data: activation });
   put(site);
-  put(service('remote', 'remote'));
+  put(service('remote', 'remote', form === 'generic'));
   if (instance.move) {
     put(service('pages', form === 'separate' ? 'pages' : 'remote'));
     for (const { name } of instance.routes) put(object('IngressRoute', name, { routes: [{ priority: 1000, services: [{ name: 'pages' }] }] }));
@@ -158,7 +181,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
   put({ ...job, status: condition('Complete') });
   const hard = { 'limits.cpu': '4', 'limits.memory': '3Gi', 'requests.memory': '3Gi', 'count/pods': '7' };
   const used = { 'limits.cpu': form === 'separate' ? '1200m' : '2', 'limits.memory': form === 'separate' ? '1280Mi' : '1792Mi',
-    'requests.memory': '512Mi', 'count/pods': '4' };
+    'requests.memory': form === 'generic' ? '832Mi' : '512Mi', 'count/pods': '4' };
   put({ ...object('ResourceQuota', 'tenant', { hard }), status: { hard, used } });
   f.config = {
     'current-context': 'apps', contexts: [{ name: 'apps', context: { namespace: ns, user: 'apps', cluster: 'shared' } }],
@@ -198,13 +221,18 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
         if (id.startsWith('job/')) return f.backup;
         const name = args[args.indexOf('-c') + 1];
         f.events.push('container logs ' + name);
-        return name === 'site' ? f.workerLog ?? '' : f.log;
+        return name === 'pages' && id === 'pod/remote-1' ? f.workerLog ?? '' : f.log;
       }
       if (verb === 'exec') {
         if (input) return f.home ?? answers;
         if (args.at(-1).includes('readyz')) {
-          assert.match(args.at(-1), /127\.0\.0\.1:9091.*functions/s);
-          return JSON.stringify({ functions: f.functions ?? { control: { state: 'locked' }, site: { state: 'serving' } } });
+          assert.match(args.at(-1), /127\.0\.0\.1:9090.*functions/s);
+          assert.equal(args[args.indexOf('--') + 1], 'node');
+          const text = db['configmap/' + db['pod/remote'].spec.volumes[0].configMap.name].data['config.json'];
+          const hash = createHash('sha256').update(text).digest('hex');
+          return JSON.stringify({ version: 1, hash, functions: [
+            { id: 'control', state: 'locked', ready: true }, { id: 'site', state: 'serving', ready: true },
+          ], ...f.state });
         }
         return JSON.stringify({ functions: { remote: { state: 'locked', restarts: 0 }, pages: { state: 'serving', restarts: 0 } } });
       }
@@ -232,14 +260,19 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
   };
   const request = async (url, options) => {
     f.events.push(url);
+    if (options.redirect === 'manual') {
+      f.events.push('sample ' + url);
+      const home = url === generic.preprod.samples[1].url;
+      return { status: home ? 302 : 200, headers: { get: () => home ? '/auth/login' : 'application/json' },
+        ...f.sample?.(url, options) };
+    }
     if (options.redirect !== 'error') interrupted();
     return { status: url === remoteUrl ? 401 : 200, json: async () => ({ code: 'session-required' }), headers: { get: () => 'application/json' }, ...f.http?.(url) };
   };
   f.go = async (options = {}) => {
     for (const [phase, objects] of Object.entries(f.bundle)) {
-      writeFileSync(join(source, instance[tier].folder, phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'));
+      writeFileSync(join(dir, 'config', phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'));
     }
-    await stage(instance, tier, digest, source, dir);
     return release({ instance, tier, digest, dir, kubeconfig: 'fixture', run, request, signal: controller.signal,
       runId: '123', attempt: '1', preprodProof,
       now: () => f.clock, pause: async ms => { f.clock += ms; }, print: line => f.output.push(line), ...options });
@@ -278,7 +311,7 @@ function once(f, event, action) {
   };
 }
 
-for (const form of ['joint', 'combined', 'separate']) {
+for (const form of ['generic', 'combined', 'separate']) {
   test('release from ' + form + ' follows the backup, migration and verification order', async t => {
     const f = fixture(t, form === 'separate' ? 'prod' : 'preprod', form);
     const { instance } = f;
@@ -293,14 +326,13 @@ for (const form of ['joint', 'combined', 'separate']) {
     assert.ok(!f.db['deployment/pages']);
     assert.equal(f.db['pod/remote'].spec.containers[0].image, instance.image.repository + '@' + digest);
     assert.equal(result, proof(f.db['deployment/remote'], f.db['pod/remote']));
-    if (form !== 'joint') ordered(f.events, 'container logs control', 'container logs site');
-    else assert.ok(f.output.some(s => s.includes('locked')));
+    ordered(f.events, 'container logs remote', 'container logs pages');
   });
 
-  for (const cut of ['create configmap/remote-config-new', 'replace service/remote', 'replace deployment/remote']) {
+  for (const cut of ['create instance ConfigMap', 'replace service/remote', 'replace deployment/remote']) {
     test(form + ' restores after a lost response to ' + cut, async t => {
       const f = fixture(t, form === 'separate' ? 'prod' : 'preprod', form);
-      once(f, cut, interrupted);
+      once(f, cut === 'create instance ConfigMap' ? 'create ' + key(f.bundle.rollout[1]) : cut, interrupted);
       await failed(f);
       sameForm(f);
       assert.ok(f.output.some(s => s.includes('Restoration verified')));
@@ -333,6 +365,43 @@ test('a policy change during backup blocks migration without a policy write', as
   assert.deepEqual(f.writes, ['create job/apps-release-backup', 'delete job/apps-release-backup']);
 });
 
+test('the joint writer must use the same session database before any backup', async t => {
+  const f = fixture(t);
+  const old = f.db['deployment/remote'];
+  old.spec.template.spec.containers[0].env.find(e => e.name === 'PAGES_SESSION_DATABASE_URL')
+    .valueFrom.secretKeyRef.key = 'OTHER';
+  f.put(old);
+  await failed(f);
+  assert.match(f.output.join(' '), /Writer database/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('the preproduction writer prefix is rechecked after SQL and before the first stop', async t => {
+  const f = fixture(t);
+  once(f, 'create job/remote-migration', () => { f.db['configmap/pages-v0-live'].data.S3_PREFIX = 'other'; });
+  await failed(f);
+  assert.match(f.output.join(' '), /Writer database/);
+  assert.ok(!f.writes.some(e => e.includes('deployment/')));
+});
+
+for (const form of ['saved', 'replacement']) {
+  test('refuses a rollback stop if ' + form + ' writer references changed', async t => {
+    const f = fixture(t);
+    once(f, 'replace deployment/remote', () => {
+      if (form === 'saved') f.db['configmap/pages-v0-live'].data.S3_PREFIX = 'other';
+      else {
+        const spec = f.db['deployment/remote'].spec.template.spec;
+        spec.volumes.find(v => v.name === 'pages-db').projected.sources[0].secret.name = 'other';
+      }
+      interrupted();
+    });
+    await failed(f);
+    assert.match(f.output.join(' '), /RESTORATION FAILED/);
+    assert.ok(f.db[marker]);
+    assert.equal(f.writes.filter(e => e === 'replace deployment/remote').length, 2);
+  });
+}
+
 test('dry run checks the reverse direction without writes, disk snapshot or promotion proof', async t => {
   const f = fixture(t, 'prod');
   assert.equal(await f.go({ dryRun: true }), undefined);
@@ -340,16 +409,31 @@ test('dry run checks the reverse direction without writes, disk snapshot or prom
   ordered(f.events, 'dry create job/apps-release-backup', 'dry create job/remote-migration-preview',
     'dry replace service/pages', 'dry replace deployment/remote', 'dry create deployment/pages-restore-preview');
   assert.ok(!readdirSync(f.dir).includes('restore.json'));
-  assert.equal(await fixture(t).go({ dryRun: true }), undefined);
+  const preprod = fixture(t);
+  assert.equal(await preprod.go({ dryRun: true }), undefined);
+  assert.ok(!preprod.events.some(e => e.startsWith('sample ')));
+  assert.ok(!readdirSync(preprod.dir).includes('summary.md'));
 });
 
 test('an unchanged digest can refresh configuration', async t => {
-  const f = fixture(t, 'preprod', 'joint');
-  const live = f.db['deployment/remote'];
-  live.spec.template.spec.containers[0].image = joint.image.repository + '@' + digest;
-  f.put(live);
+  const f = fixture(t, 'preprod', 'generic');
+  const ref = () => f.db['pod/remote'].spec.volumes[0].configMap.name;
+  const live = ref();
   await f.go();
-  assert.equal(f.db['pod/remote'].spec.containers[0].envFrom[0].configMapRef.name, 'remote-config-new');
+  assert.notEqual(ref(), live);
+  assert.equal(ref(), 'remote-config-' + f.hash.slice(0, 16));
+});
+
+test('Job requests missing before Pod admission reserve their limits, including init containers', async t => {
+  const f = fixture(t);
+  const spec = f.db['cronjob/remote-pgbackup'].spec.jobTemplate.spec.template.spec;
+  delete spec.initContainers[0].resources.requests;
+  delete f.job.spec.template.spec.containers[0].resources.requests;
+  await f.go({ dryRun: true });
+  f.quota.spec.hard['requests.memory'] = '1600Mi';
+  await failed(f);
+  assert.match(f.output.join(' '), /requests.memory is 1728Mi against 1600Mi/);
+  assert.deepEqual(f.writes, []);
 });
 
 for (const [reason, change] of Object.entries({
@@ -379,7 +463,7 @@ for (const [reason, change] of Object.entries({
   'migration policy drift': f => { f.db['networkpolicy/remote-migration'].spec.egress = []; },
   'missing policy in render': f => { f.bundle.migration.shift(); },
   'wrong renderer namespace': f => { f.job.metadata.namespace = sample.preprod.namespace; },
-  'unexpected resource': f => { f.bundle.rollout.push(clone(f.job)); },
+  'unexpected resource': f => { f.bundle.rollout.push({ kind: 'Secret', metadata: { name: 'unexpected', namespace: f.ns } }); },
   'wrong candidate digest': f => { f.next.spec.template.spec.containers[0].image = sample.image.repository + '@' + before; },
   'wrong worker digest': f => { f.next.spec.template.spec.containers[1].image = sample.image.repository + '@' + before; },
   'missing migration': f => { f.bundle.migration.pop(); },
@@ -394,8 +478,8 @@ for (const [reason, change] of Object.entries({
   'migration exceeds headroom': f => { f.job.spec.template.spec.containers[0].resources = resources('3'); },
   'backup init exceeds headroom': f => { f.db['cronjob/remote-pgbackup'].spec.jobTemplate.spec.template.spec.initContainers[0].resources = resources('3'); },
   'memory quota': f => { f.quota.spec.hard['limits.memory'] = '1900Mi'; },
-  'memory request quota': f => { f.quota.spec.hard['requests.memory'] = '1280Mi'; },
-  'retained pod count': f => { f.quota.status.used['count/pods'] = '7'; },
+  'memory request quota': f => { f.quota.spec.hard['requests.memory'] = '1088Mi'; },
+  'retained pod count': f => { f.quota.status.used['count/pods'] = '6'; },
   'missing usage': f => { delete f.quota.status.used['limits.cpu']; },
   'server dry run refused': f => { f.before = e => { if (e === 'dry create deployment/pages-restore-preview') interrupted(); }; },
 })) {
@@ -406,6 +490,9 @@ for (const [reason, change] of Object.entries({
     assert.deepEqual(f.writes, []);
     if (reason === 'production 2 CPU') assert.match(f.output.join(' '), /2750m against 2000m/);
     if (reason === 'memory quota') assert.match(f.output.join(' '), /2624Mi against 1900Mi/);
+    if (reason === 'unexpected resource') assert.match(f.output.join(' '), /Unexpected resources/);
+    if (reason === 'retained pod count') assert.match(f.output.join(' '), /count\/pods is 8 against 7/);
+    if (reason === 'memory request quota') assert.match(f.output.join(' '), /1152Mi against 1088Mi/);
     if (reason === 'copy pod') assert.match(f.output.join(' '), /data copy/);
     if (reason === 'second route at wrong priority') assert.match(f.output.join(' '), /route or priority/);
     if (reason === 'second migration container') assert.match(f.output.join(' '), /single container/);
@@ -528,6 +615,25 @@ test('an interrupted deletion waits for the old writer before recreating it', as
   assert.ok(f.clock > start);
 });
 
+test('recovery waits for the restored joint template to become ready without stopping it again', async t => {
+  const f = fixture(t);
+  once(f, 'replace deployment/remote', () => {
+    once(f, 'replace deployment/remote', () => {
+      f.db['deployment/remote'].status.readyReplicas = 0;
+      interrupted();
+    });
+    interrupted();
+  });
+  await failed(f);
+  assert.ok(f.db[marker]);
+  const writes = f.writes.length;
+  f.before = () => { if (f.clock > start) f.db['deployment/remote'].status.readyReplicas = 1; };
+  await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+  assert.ok(f.clock > start);
+  assert.deepEqual(f.writes.slice(writes), ['delete ' + marker]);
+  sameForm(f);
+});
+
 test('a lingering pod prevents a second writer and retains the checkpoint', async t => {
   const f = fixture(t, 'prod');
   once(f, 'delete deployment/pages', () => { f.db['pod/pages'] = f.original['pod/pages']; });
@@ -591,40 +697,119 @@ test('a check error on preprod restores a combined writer without leaking privat
   await failed(f);
   sameForm(f);
   assert.ok(f.output.some(s => s.includes('Restoration verified')));
+  ordered(f.events, 'sample ' + generic.preprod.health, 'replace deployment/remote',
+    'exec remote-1', 'replace deployment/remote', 'sample ' + generic.preprod.health, 'exec remote-1');
+  assert.match(readFileSync(join(f.dir, 'summary.md'), 'utf8'), /preprod.remote.sent-tech.ca/);
+});
+
+test('independent half-second samples include outages and recovery even while an earlier request hangs', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const [pages, home] = generic.preprod.samples;
+  let now = 0, resume;
+  const times = [];
+  const http = async (url, options) => {
+    times.push(now);
+    assert.equal(options.redirect, 'manual');
+    assert.equal(options.cache, 'no-store');
+    assert.ok(options.signal);
+    if (url === pages.url) {
+      if (now === 500) await new Promise(resolve => { resume = resolve; });
+      if (now === 1000) throw Error('private-connection');
+      return { status: now === 1500 ? 503 : 200, headers: { get: () => 'application/json' } };
+    }
+    assert.equal(url, home.url);
+    assert.equal(options.headers.Accept, 'text/html');
+    const path = now === 1000 ? 'https://other.example/auth/login' : '/auth/login';
+    return { status: 302, headers: { get: () => path } };
+  };
+  const samples = monitor(generic.preprod.samples, http, () => now);
+  assert.ok(await samples.sample());
+  for (now = 500; now <= 2000; now += 500) t.mock.timers.tick(500);
+  resume();
+  const report = await samples.finish();
+  t.mock.timers.tick(500);
+  assert.deepEqual(times, [0, 0, 500, 500, 1000, 1000, 1500, 1500, 2000, 2000]);
+  assert.ok(report.includes(pages.url + ' | 1.00 s | 2 / 5'));
+  assert.ok(report.includes(home.url + ' | 0.50 s | 1 / 5'));
+  assert.doesNotMatch(report, /private-|other.example/);
+});
+
+test('both public baselines precede scale-down and both endpoints are in the release summary', async t => {
+  const f = fixture(t);
+  const [pages, home] = generic.preprod.samples;
+  await f.go();
+  ordered(f.events, 'sample ' + pages.url, 'sample ' + home.url, 'replace deployment/remote',
+    'replace deployment/remote', 'sample ' + pages.url, 'sample ' + home.url);
+  const report = readFileSync(join(f.dir, 'summary.md'), 'utf8');
+  for (const { url } of [pages, home]) assert.ok(report.includes(url + ' | 0.00 s'));
+  assert.doesNotMatch(report, /private-/);
+});
+
+test('a wrong Remote redirect triggers rollback and shows an unresolved interruption', async t => {
+  const f = fixture(t);
+  f.sample = url => url === generic.preprod.samples[1].url && { headers: { get: () => '/other' } };
+  await failed(f);
+  assert.equal(f.db['pod/remote'].spec.containers[0].image, previous + '@' + installed);
+  assert.match(f.output.join(' '), /Public endpoints did not recover/);
+  assert.match(readFileSync(join(f.dir, 'summary.md'), 'utf8'), /still unavailable/);
 });
 
 test('an unhealthy private module restores the joint pod even when Kubernetes is ready', async t => {
   const f = fixture(t);
-  f.functions = { control: { state: 'serving' }, site: { state: 'locked' } };
+  f.state = { functions: [{ id: 'control', state: 'serving', ready: true }, { id: 'site', state: 'locked', ready: true }] };
   await failed(f);
   sameForm(f);
   assert.match(f.output.join(' '), /modules did not become ready/);
   assert.equal(f.events.filter(e => e.startsWith('exec ')).length > 2, true);
 });
 
-test('joint preproduction still requires all in-pod storage checks', async t => {
-  const f = fixture(t, 'preprod', 'joint');
-  f.home = answers.replace('yes', 'no');
-  once(f, 'replace deployment/remote', () => {
-    once(f, 'replace deployment/remote', () => { f.home = answers; });
+const ready = id => ({ id, state: 'serving', ready: true });
+for (const [reason, state] of Object.entries({
+  'wrong version': { version: 2 },
+  'stale hash': { hash: 'a'.repeat(64) },
+  'missing hash': { hash: undefined },
+  'old object shape': { functions: { control: ready('control'), site: ready('site') } },
+  'missing worker': { functions: [ready('control')] },
+  'duplicate worker': { functions: [ready('site'), ready('site')] },
+  'worker unready': { functions: [ready('control'), { ...ready('site'), ready: false }] },
+  'locked control unready': { functions: [{ id: 'control', state: 'locked', ready: false }, ready('site')] },
+})) {
+  test('preproduction restores the joint writer on ' + reason + ' in /functions', async t => {
+    const f = fixture(t);
+    f.state = state;
+    await failed(f);
+    sameForm(f);
+    assert.match(f.output.join(' '), /modules did not become ready.*Restoration verified/);
   });
+}
+
+test('the exact UTF-8 config text is hashed, including whitespace, and module order in /functions is immaterial', async t => {
+  const f = fixture(t);
+  const map = f.bundle.rollout[1];
+  const text = map.data['config.json'] += '\n';
+  const hash = createHash('sha256').update(text).digest('hex');
+  assert.notEqual(hash, f.hash);
+  map.metadata.name = f.next.spec.template.spec.volumes[0].configMap.name = 'remote-config-' + hash.slice(0, 16);
+  f.state = { hash, functions: [{ ...ready('site'), contract: 1 }, ready('control')] };
+  await f.go();
+});
+
+test('joint restoration still requires all in-pod storage checks', async t => {
+  const f = fixture(t);
+  f.home = answers.replace('yes', 'no');
+  once(f, 'replace deployment/remote', interrupted);
   await failed(f);
-  sameForm(f);
-  assert.match(f.output.join(' '), /storage checks failed/);
+  assert.ok(f.db[marker]);
+  assert.match(f.output.join(' '), /RESTORATION FAILED/);
 });
 
 const inputs = { app: 'instance', instance: 'sample', env: 'preprod', production: 'true',
-  image_commit: 'a'.repeat(40), sentropic_commit: 'b'.repeat(40), digest };
+  image_commit: 'a'.repeat(40), sentropic_commit: 'a'.repeat(40), digest };
 test('verified outputs bind the instance, both environments, commits and public digest', async () => {
   const calls = [];
-  let changed = '';
-  const git = (...args) => {
-    calls.push(args);
-    if (args[0] === 'diff') return changed;
-    if (args[0] === 'show') return '*\n!apps/example/src\n!packages/library\n**/node_modules';
-  };
+  const git = (...args) => calls.push(args);
   const registry = async ref => {
-    assert.equal(ref, sample.image.repository + ':build-' + inputs.image_commit);
+    assert.equal(ref, 'ghcr.io/rhanka/sentropic-api:commit-' + inputs.image_commit);
     return { digest };
   };
   const check = changes => verify({ ...inputs, ...changes }, git, registry, async () => sample);
@@ -632,27 +817,19 @@ test('verified outputs bind the instance, both environments, commits and public 
   assert.equal(await check({}), 'instance=sample\ndigest=' + digest + '\nmanifest_commit=' + inputs.sentropic_commit +
     '\npreprod_environment=remote-preprod\nproduction_environment=remote-prod\n');
   assert.deepEqual(calls[0], ['merge-base', '--is-ancestor', inputs.sentropic_commit, 'origin/main']);
-  assert.deepEqual(calls[1], ['merge-base', '--is-ancestor', inputs.image_commit, inputs.sentropic_commit]);
-  assert.ok(calls.find(args => args[0] === 'diff').includes('packages/library'));
+  assert.equal(calls.length, 1);
   for (const invalid of [{ digest: before }, { digest: 'sha256:' + '0'.repeat(64) }, { image_commit: 'dev' },
     { sentropic_commit: 'abc' }, { env: 'prod' }, { other_id: 'private' }]) await assert.rejects(check(invalid));
   await assert.rejects(verify(inputs, interrupted, registry, async () => sample), /on Sentropic main/);
-  changed = 'apps/example/src/main.ts';
-  await assert.rejects(check({}), /build inputs/);
+  await assert.rejects(check({ sentropic_commit: 'b'.repeat(40) }), /same Sentropic commit/);
+  await assert.rejects(verify(inputs, git, interrupted, async () => sample), /published commit tag/);
+  await assert.rejects(verify(inputs, git, () => undefined, async () => sample), /missing or resolves/);
 });
 
 test('only a known instance file can be selected', async () => {
   for (const name of [undefined, '', '../release', 'other/file', 'x.mjs', 'absent', '\n', 'x?data']) {
     await assert.rejects(loadInstance(name));
   }
-});
-
-test('a versioned folder must stay inside the pinned checkout', async t => {
-  const f = fixture(t);
-  const source = join(f.dir, 'source');
-  writeFileSync(join(f.dir, 'migration.yaml'), 'outside');
-  const instance = { ...sample, preprod: { ...sample.preprod, folder: '..' } };
-  await assert.rejects(stage(instance, 'preprod', digest, source, f.dir), /verified checkout/);
 });
 
 test('the current image refuses production before verification, approval or any kubeconfig access', async () => {
@@ -667,7 +844,7 @@ test('the current image refuses production before verification, approval or any 
     await assert.rejects(release({ tier: 'prod', instance, run: interrupted, ...options }), /Production is refused/);
   }
   const info = await verify({ ...inputs, instance: name, production: 'false' },
-    verb => verb === 'show' ? '*\n!src\n**/node_modules' : '', async ref => {
+    () => '', async ref => {
       assert.equal(ref, instance.image.repository + ':' + instance.image.tag + inputs.image_commit);
       return { digest };
     });
@@ -734,7 +911,7 @@ test('migration order comes from the instance even when the manifest order is re
   const second = clone(f.job);
   second.metadata.name = 'another';
   f.bundle.migration.unshift(second);
-  f.instance.migrations = [...joint.migrations, { ...joint.migrations[0], id: 'site', name: 'another' }];
+  f.instance.migrations = [...generic.migrations, { ...generic.migrations[0], id: 'site', name: 'another' }];
   f.setConfig(config => { config.migrations.push({ id: 'site', target: 'another' }); });
   await f.go();
   ordered(f.events, 'create job/remote-migration', 'get job/remote-migration', 'create job/another',
@@ -790,6 +967,7 @@ for (const [reason, mutate] of Object.entries({
 }
 
 for (const [reason, mutate] of Object.entries({
+  'automatic token mount': spec => { delete spec.automountServiceAccountToken; },
   'worker absent': ({ containers }) => { containers.pop(); },
   'wrong readiness': ({ containers }) => { containers[0].readinessProbe.httpGet.path = '/readyz'; },
   'public probe port': ({ containers }) => { containers[0].readinessProbe.httpGet.port = 8080; },
@@ -805,24 +983,45 @@ for (const [reason, mutate] of Object.entries({
   'other configuration file': ({ containers }) => { containers[1].volumeMounts[0].name = 'other'; },
   'mutable configuration': (_, f) => { f.bundle.rollout[1].immutable = false; },
   'wrong projected bucket key': ({ volumes }) => {
-    volumes[3].projected.sources.find(s => s.secret.items[0].path === 'PAGES_V1_S3_BUCKET').secret.items[0].key = 'OTHER';
+    volumes.find(v => v.name === 'pages-v1-s3').projected.sources[0].secret.items[2].key = 'OTHER';
   },
-  'wrong projected database': ({ volumes }) => { volumes[3].projected.sources[0].secret.name = 'wrong-db'; },
-  'wrong prefix': (_, f) => f.setConfig(c => { c.modules[1].options.prefix = 'other'; }),
-  'wrong database reference': (_, f) => f.setConfig(c => { c.modules[1].refs.db = 'pages-session'; }),
+  'wrong projected database': ({ volumes }) => {
+    volumes.find(v => v.name === 'pages-db').projected.sources[0].secret.name = 'wrong-db';
+  },
+  'extra projected key': ({ volumes }) => {
+    volumes[2].projected.sources[0].secret.items.push({ key: 'OTHER', path: 'OTHER' });
+  },
+  'optional binding': ({ volumes }) => { volumes[2].projected.sources[0].secret.optional = true; },
+  'whole Secret': ({ volumes }) => { delete volumes[2].projected.sources[0].secret.items; },
+  'shadow projection': ({ volumes }) => { volumes[2].projected.sources.push({ secret: { name: 'other' } }); },
+  'writable binding': ({ containers }) => { containers[1].volumeMounts[2].readOnly = false; },
+  'wrong directory': ({ containers }) => { containers[0].volumeMounts[2].mountPath = '/run/instance/secrets/other'; },
+  'missing slot': ({ containers }) => { containers[1].args.pop(); },
+  'wrong socket': ({ containers }) => { containers[1].volumeMounts[1].mountPath = '/run/slots/site'; },
+  'secret passed in options': (_, f) => f.setConfig(c => { c.modules[1].options.DATABASE_URL = 'private-url'; }),
+  'wrong prefix': (_, f) => f.setConfig(c => { c.modules[1].options.S3_PREFIX = 'other'; }),
+  'missing prefix': (_, f) => f.setConfig(c => { delete c.modules[1].options.S3_PREFIX; }),
+  'wrong database binding': (_, f) => f.setConfig(c => { c.modules[1].bindings.database = 'pages-session'; }),
+  'wrong space': (_, f) => f.setConfig(c => { c.instance = 'other'; }),
+  'wrong health port': (_, f) => f.setConfig(c => { c.host.health = 9091; }),
+  'disabled entry': (_, f) => f.setConfig(c => { c.modules[0].enabled = true; }),
+  'tier field': (_, f) => f.setConfig(c => { c.tier = 'prod'; }),
+  'request mismatch': (_, f) => f.setConfig(c => { c.modules[1].requests.memoryMi++; }),
+  'old activation': (_, f) => f.setConfig(c => { c.modules[0].options.REMOTE_V1_EXPIRES_AT = new Date(start).toISOString(); }),
   'missing module': (_, f) => f.setConfig(c => { c.modules.pop(); }),
   'unlisted migration': (_, f) => f.setConfig(c => { c.migrations.push({ id: 'site', target: 'another' }); }),
 })) {
-  test('provisional generic render refuses ' + reason, async t => {
+  test('generic render refuses ' + reason, async t => {
     const f = fixture(t, 'prod');
     mutate(f.next.spec.template.spec, f);
     await failed(f);
+    if (reason === 'worker absent') assert.match(f.output.join(' '), /immutable instance file/);
     assert.deepEqual(f.writes, []);
     assert.doesNotMatch(f.output.join(' '), /private release operation/);
   });
 }
 
-test('provisional module events bind the final state of each module to the exact configuration', () => {
+test('module events bind the final state of each module to the exact configuration', () => {
   const hash = '1'.repeat(64);
   const control = line('control', 'locked', hash);
   assert.deepEqual(moduleEvent(control), { id: 'control', state: 'locked', hash, event: 'module' });
@@ -835,34 +1034,51 @@ test('provisional module events bind the final state of each module to the exact
 });
 
 test('production stays blocked even if the candidate image is enabled before the log format', async () => {
-  const instance = { ...generic, image: sample.image };
+  const instance = { ...sample, host: { ...generic.host, logFormatConfirmed: false } };
   await assert.rejects(verify(inputs, interrupted, interrupted, async () => instance), /log format/);
   await assert.rejects(release({ instance, tier: 'prod', run: interrupted }), /log format/);
   assert.equal(permissions(instance, 'preprod').items.length, 3);
-  await assert.rejects(release({ instance: { ...sample, image: joint.image }, tier: 'preprod', run: interrupted }),
+  await assert.rejects(release({ instance: { ...sample, image: { repository: previous } }, tier: 'preprod', run: interrupted }),
     /shared server image/);
 });
 
-test('joint activation is masked and supplied only to the preprod renderer', async t => {
-  const f = fixture(t, 'preprod', 'joint');
-  const masked = [];
-  await f.go({ prepareOnly: true, mask: value => masked.push(value) });
-  assert.deepEqual(masked, ['private-owner', 'private-node']);
-  const source = join(f.dir, 'source');
-  const run = (cmd, args, options) => {
-    assert.equal(cmd, 'make');
-    assert.ok(args.includes('TIER=joint-preprod'));
-    assert.equal(options.env.REMOTE_OWNER_USER_ID, masked[0]);
-    assert.equal(options.env.REMOTE_DIGEST, digest);
-    assert.equal(options.env.KUBE_CONFIG_DATA_APPS, undefined);
-    mkdirSync(join(source, 'tmp/remote-preprod.12345678'), { recursive: true });
-  };
-  const values = JSON.parse(readFileSync(join(f.dir, 'values.json'), 'utf8'));
-  assert.equal(joint.render({ tier: 'preprod', source, values, digest, run }), 'tmp/remote-preprod.12345678');
-  assert.throws(() => joint.render({ tier: 'prod', run: interrupted }), /preprod only/);
-  f.bundle.rollout[1].data = { ...activation, REMOTE_OWNER_USER_ID: 'other' };
-  await failed(f);
-  assert.deepEqual(f.writes, []);
+for (const form of ['combined', 'generic']) {
+  test(form + ' activation is masked and passed privately to the pinned renderer', async t => {
+    const f = fixture(t, 'preprod', form);
+    const masked = [];
+    await f.go({ prepareOnly: true, mask: value => masked.push(value) });
+    assert.deepEqual(masked, ['private-owner', 'private-node']);
+    const source = join(f.dir, 'source');
+    const input = resolve(f.dir, 'values.json');
+    const output = resolve(f.dir, 'config');
+    rmSync(output, { recursive: true });
+    stage(generic, 'preprod', digest, source, f.dir, (cmd, args, options) => {
+      assert.equal(cmd, process.execPath);
+      assert.deepEqual(args, ['apps/instance/deploy/render.mjs', '--tier', 'preprod', '--digest', digest,
+        '--values', input, '--out', output]);
+      assert.deepEqual(options, { cwd: source, stdio: 'ignore', env: {} });
+      assert.deepEqual(JSON.parse(readFileSync(input, 'utf8')), activation);
+      assert.equal(statSync(input).mode & 0o777, 0o600);
+      assert.equal(statSync(output).mode & 0o777, 0o700);
+      assert.deepEqual(readdirSync(output), []);
+      for (const name of ['migration', 'rollout']) writeFileSync(join(output, name + '.yaml'), '{}', { mode: 0o600 });
+    });
+    assert.ok(!readdirSync(f.dir).includes('values.json'));
+    f.setConfig(c => { c.modules[0].options.REMOTE_OWNER_USER_ID = 'other'; });
+    await failed(f);
+    assert.deepEqual(f.writes, []);
+  });
+}
+
+test('failed rendering deletes the private values and cannot render production', async t => {
+  for (const tier of ['prod', 'preprod']) {
+    const f = fixture(t);
+    await f.go({ prepareOnly: true });
+    rmSync(join(f.dir, 'config'), { recursive: true });
+    assert.throws(() => stage(generic, tier, digest, 'source', f.dir, interrupted),
+      tier === 'prod' ? /Production is refused/ : /private-error/);
+    assert.ok(!readdirSync(f.dir).includes('values.json'));
+  }
 });
 
 test('approval policy and approval history are both required for the exact production environment', () => {
@@ -896,4 +1112,11 @@ test('approval policy and approval history are both required for the exact produ
   preprod['environments/production'].protection_rules[0].reviewers = [{ type: 'Team' }];
   check(preprod, false);
   assert.throws(() => check(preprod));
+  delete preprod['actions/runs/7/approvals'];
+  assert.throws(() => check(preprod, false));
+  preprod['environments/production'].protection_rules = [];
+  check(preprod, false);
+  assert.throws(() => check(preprod));
+  preprod['environments/production/deployment-branch-policies'].branch_policies[0].type = 'tag';
+  assert.throws(() => check(preprod, false));
 });

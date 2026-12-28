@@ -25,7 +25,7 @@ on:
         description: 'instance only: full Sentropic main commit used to build the image'
         type: string
       sentropic_commit:
-        description: 'instance only: full Sentropic main commit for manifests and renderer'
+        description: 'instance only: use the same full Sentropic main commit as image_commit'
         type: string
       production:
         description: 'instance only: promote the verified preprod digest after owner approval'
@@ -118,7 +118,7 @@ jobs:
           persist-credentials: false
       - id: verify
         run: node deploy/ci/apps-release/verify.mjs
-      - name: Require approval on each selected environment and the owner for production
+      - name: Check main-only environments and require the production owner
         env:
           GH_TOKEN: ${{ github.token }}
           PREPROD: ${{ steps.verify.outputs.preprod_environment }}
@@ -140,7 +140,7 @@ jobs:
       proof: ${{ steps.release.outputs.proof }}
     steps:
       - *checkout-apps
-      - name: Verify preprod approval for this run
+      - name: Check main and any configured preprod approval for this run
         env:
           GH_TOKEN: ${{ github.token }}
           SELECTED: ${{ needs.verify.outputs.preprod_environment }}
@@ -166,7 +166,10 @@ jobs:
         env:
           INSTANCE: ${{ needs.verify.outputs.instance }}
           VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
-        run: node deploy/ci/apps-release/render.mjs "$INSTANCE" "$APP_TIER" "$GITHUB_WORKSPACE/.tmp/apps-release"
+        run: |
+          # The renderer imports erasable TypeScript. Use the runner's local Node 24.
+          node24=("$RUNNER_TOOL_CACHE"/node/24.*/x64/bin/node)
+          "${node24[0]}" deploy/ci/apps-release/render.mjs "$INSTANCE" "$APP_TIER" "$GITHUB_WORKSPACE/.tmp/apps-release"
       - &release
         id: release
         name: Release backend instance
@@ -175,7 +178,7 @@ jobs:
       - &cleanup
         name: Remove private release files
         if: always()
-        run: rm -rf -- .tmp/apps-release .tmp/sentropic/tmp
+        run: rm -rf -- .tmp/apps-release
 
   production:
     needs: [verify, preprod]

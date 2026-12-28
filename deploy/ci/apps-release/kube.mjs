@@ -63,7 +63,8 @@ export function observe(deployment, name, repo, pods, { fresh = false, separate 
     expected.containers.every((c, i) => {
       const actual = pod.spec.containers[i];
       const status = statuses.find(s => s.name === c.name);
-      return ['name', 'image', 'env', 'envFrom', 'command', 'args', 'volumeMounts', 'readinessProbe'].every(k => equal(actual[k], c[k])) &&
+      return ['name', 'image', 'env', 'envFrom', 'command', 'args', 'volumeMounts', 'ports',
+        'livenessProbe', 'readinessProbe', 'startupProbe'].every(k => equal(actual[k], c[k])) &&
         status?.ready && status.state?.running && (!fresh || status.restartCount === 0) &&
         status.imageID?.split('@').at(-1) === image.split('@')[1];
     }),

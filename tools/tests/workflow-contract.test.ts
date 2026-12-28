@@ -175,6 +175,8 @@ test('instance release and in-pod check changes exercise the offline release sui
   const make = readFileSync(new URL('../../Makefile', import.meta.url), 'utf8');
   assert.match(make, /test-apps-release: TEST_ENV := --network=none/);
   assert.match(make, /node --test deploy\/ci\/apps-release\/release\.selftest\.mjs/);
+  assert.match(make, /cat "\$\$work\/summary\.md" >> "\$\$GITHUB_STEP_SUMMARY"/);
+  assert.equal(make.match(/trap 'report_interruption;/g)?.length, 2);
 });
 
 test('instance dispatch pins the source, holds one lock through promotion and isolates the legacy artifacts', () => {
@@ -233,6 +235,8 @@ test('instance dispatch pins the source, holds one lock through promotion and is
     assert.equal(prepare.run, 'make prepare-apps-release');
     assert.deepEqual(prepare.env, step.env);
     assert.match(configure.run, /render\.mjs "\$INSTANCE" "\$APP_TIER"/);
+    assert.match(configure.run, /RUNNER_TOOL_CACHE.*node\/24\./);
+    assert.doesNotMatch(configure.run, /docker|kubectl|curl|npm/);
     assert.doesNotMatch(JSON.stringify(configure), /secrets\.|KUBE_CONFIG/);
     assert.equal(configure.env.INSTANCE, step.env.INSTANCE);
     assert.equal(configure.env.VERIFIED_DIGEST, step.env.VERIFIED_DIGEST);

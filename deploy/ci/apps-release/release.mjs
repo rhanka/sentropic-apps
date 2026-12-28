@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { command, complete, connect, immutableImage, label, maps, nameOf, observe, podSpec, podsFor, resource, strip } from './kube.mjs';
 import { checkModuleLog, checkPrivate, validateHost } from './host.mjs';
+import { monitor } from './interruption.mjs';
 import { guardQuota } from './quota.mjs';
 import { readBundle } from './render.mjs';
 import { digestPattern, loadInstance, ReleaseError, requireRelease as need, target } from './verify.mjs';
@@ -43,7 +44,7 @@ async function publicChecks({ health, readiness, publicCheck }, request) {
   await publicCheck?.(get);
 }
 
-function validateBundle(objects, instance, tier, expected, values, now) {
+export function validateBundle(objects, instance, tier, expected, values, now) {
   const { migrations, image } = instance;
   const byKind = kind => objects.filter(o => o.kind === kind);
   const configs = byKind('ConfigMap'), policies = byKind('NetworkPolicy'), services = byKind('Service');
@@ -70,8 +71,8 @@ function validateBundle(objects, instance, tier, expected, values, now) {
     sameNames(configs, [...new Set([deployment, ...jobs].flatMap(refs))]),
   'Unexpected resources, namespace, configuration or backend image.');
   const bundle = { policies, configs, services, deployment, jobs };
-  instance.validate?.(bundle, values, now);
   if (instance.host) bundle.host = validateHost(bundle, instance, tier);
+  instance.validate?.(bundle, values, now);
   return bundle;
 }
 
@@ -102,7 +103,7 @@ export async function release({
   const { deployment: name, image: { repository }, migrations, move } = instance;
   const expected = repository + '@' + digest;
   const primary = 'deployment/' + name;
-  let saved, expiry;
+  let saved, expiry, sampling;
   let restoring = false, migrating = false, migrated = false, switching = false, marked = false, verified = false;
   const interrupted = () => need(restoring || !signal?.aborted, 'Release interrupted.');
   const guard = margin => {
@@ -162,7 +163,7 @@ export async function release({
     return cron.spec.jobTemplate;
   };
   const settings = async deployment => {
-    const result = await instance.settings?.(get, refs(deployment), mask, tier);
+    const result = await instance.settings?.(get, refs(deployment), mask, tier, now());
     expiry = result?.expiry;
     guard(40);
     return result?.values ?? {};
@@ -173,6 +174,13 @@ export async function release({
     need(equal(current.data, object.data) && equal(current.binaryData, object.binaryData) && !!current.immutable === !!object.immutable,
       'A content-addressed ConfigMap differs from the expected data.');
   };
+  const readHost = async (deployment, services) => {
+    const configs = await Promise.all(refs(deployment).map(ref => get('configmap/' + ref)));
+    need(configs.every(Boolean), 'Missing live instance configuration.');
+    return validateHost({ deployment, services, configs }, instance, tier);
+  };
+  const compare = (deployments = saved.deployments, services = saved.services) =>
+    move?.compare(get, deployments, saved.writer, tier, deployment => readHost(deployment, services));
   const checks = async ({ deployments, services, host }, fresh = false) => {
     const state = await read(ns, fresh);
     const pins = objects => objects.map(o => [nameOf(o), podSpec(o).containers.map(c => [c.name, c.image]), refs(o)]);
@@ -187,12 +195,12 @@ export async function release({
     const deployment = state.deployments[0];
     const generic = instance.host && imageOf(deployment).startsWith(repository + '@');
     if (generic) {
-      const configs = await Promise.all(refs(deployment).map(ref => get('configmap/' + ref)));
-      const live = validateHost({ deployment, services: currentServices, configs }, instance, tier);
+      const live = await readHost(deployment, currentServices);
       need(!fresh || host.hash === live.hash, 'The live instance configuration changed.');
       host = live;
     }
     await platform(get, instance, saved.policies, saved.routes);
+    if (sampling) await wait(30, sampling.sample, 'Public endpoints did not recover.');
     await publicChecks(config, request);
     for (const pod of state.pods) {
       for (const [index, container] of pod.spec.containers.entries()) {
@@ -204,7 +212,7 @@ export async function release({
     }
     if (tier === 'preprod') {
       const exec = (pod, args, input) => k(['exec', '-i', nameOf(pod), '-c', pod.spec.containers[0].name, '--', ...args], input);
-      if (generic) await checkPrivate(state.pods[0], instance.host, exec, wait);
+      if (generic) await checkPrivate(state.pods[0], instance.host, host.hash, exec, wait);
       else await instance.checkPreprod?.(state.pods, exec, wait, print, fresh);
     }
     const current = await read(ns, fresh);
@@ -248,14 +256,29 @@ export async function release({
   };
   const restore = async () => {
     if (switching) {
-      await stop(await get(primary));
+      if (config.samples && !sampling) {
+        sampling = monitor(config.samples, request);
+        await sampling.sample();
+      }
       for (const object of saved.configs) await checkMap(object);
+      await compare();
+      const current = await get(primary);
+      // Recheck the actual replacement's storage before draining it. A
+      // partially restored Service does not change where the pod writes.
+      if (current.spec.replicas && imageOf(current).startsWith(repository + '@')) {
+        await compare([current], saved.candidateServices);
+      }
+      await stop(current);
       for (const object of saved.services) await replace(object);
       if (move) await move.restore(api, saved.deployments, print);
       else {
         await replace(saved.deployments[0]);
         await rollout(name);
       }
+    } else {
+      // A previous attempt can have put the old template back just before
+      // losing the runner. The matching spec does not prove pod readiness.
+      for (const deployment of saved.deployments) await rollout(nameOf(deployment));
     }
     await checks(saved);
   };
@@ -300,19 +323,20 @@ export async function release({
     }
     const { policies, jobs, configs, services, deployment, host } =
       validateBundle(await bundle(join(dir, 'config'), k, migrations), instance, tier, expected, values, now());
-    await move?.compare(get, live.deployments, host, tier);
     const routes = await platform(get, instance, policies);
     const backupJob = {
       apiVersion: 'batch/v1', kind: 'Job', spec: template.spec,
       metadata: { name: backupName, namespace: ns, labels: template.metadata?.labels, annotations: { release: randomUUID() } },
     };
-    saved = { routes, policies, deployments: live.deployments.map(strip), services: [], configs: [] };
+    saved = { routes, policies, deployments: live.deployments.map(strip), services: [], configs: [],
+      writer: move?.destination(host), candidateServices: services };
     for (const service of services) {
       const current = await get(resource(service));
       const selector = saved.deployments.some(d => nameOf(d) === nameOf(service)) ? nameOf(service) : name;
       need(current?.spec.selector[label] === selector, 'A Service and its live writer disagree.');
       saved.services.push(strip(current));
     }
+    await compare();
     const liveMaps = saved.deployments.flatMap(refs);
     const newMaps = new Set();
     for (const ref of new Set([...liveMaps, ...configs.map(nameOf)])) {
@@ -341,8 +365,10 @@ export async function release({
       await capacity();
       await provePreprod();
       await platform(get, instance, policies, routes);
-      await move?.compare(get, current.deployments, host, tier);
+      await compare();
+      if (migrated && host) need((await readHost(deployment, services)).hash === host.hash, 'Candidate configuration changed.');
       guard(margin);
+      return current.deployments[0];
     };
     await capacity();
     await write('create', backupJob, true);
@@ -377,11 +403,16 @@ export async function release({
       migrating = false;
     }
     migrated = true;
-    await recheck(18);
-
+    if (config.samples) {
+      sampling = monitor(config.samples, request);
+      await sampling.sample();
+    }
+    // Use the checked resourceVersion so concurrent edits cannot slip
+    // between the final reference comparison and scale-down.
+    const checkedPrimary = await recheck(18);
     switching = true;
     await move?.stop(api, saved.deployments);
-    await stop(await get(primary));
+    await stop(checkedPrimary);
     await platform(get, instance, policies, routes);
     guard(15);
     for (const object of services) await replace(object);
@@ -414,6 +445,8 @@ export async function release({
       }
     }
     throw new ReleaseError('Instance release failed.');
+  } finally {
+    if (sampling) writeFileSync(join(dir, 'summary.md'), await sampling.finish(), { mode: 0o600 });
   }
 }
 

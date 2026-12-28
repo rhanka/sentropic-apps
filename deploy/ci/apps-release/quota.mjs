@@ -1,6 +1,6 @@
 import { requireRelease as need } from './verify.mjs';
 
-function quantity(value) {
+export function quantity(value) {
   const match = /^(\d+(?:\.\d+)?|\.\d+)([eE][+-]?\d+|[numkKMGTPE]|[KMGTPE]i)?$/.exec(String(value));
   need(match, 'Missing or unsupported Kubernetes quota quantity.');
   const [, number, unit = ''] = match;
@@ -13,7 +13,10 @@ function charge(pod, key) {
   if (key === 'pods' || key === 'count/pods') return 1;
   const [type, field] = key.includes('.') ? key.split('.') : ['requests', key];
   const read = c => {
-    const n = quantity(c.resources?.[type]?.[field] ?? (field === 'ephemeral-storage' ? 0 : undefined));
+    // Job templates have not passed Pod admission. A missing request can
+    // default up to the limit. Reserve that much without assuming a LimitRange.
+    const n = quantity(c.resources?.[type]?.[field] ?? c.resources?.limits?.[field] ??
+      (field === 'ephemeral-storage' ? 0 : undefined));
     need(type !== 'limits' || field === 'ephemeral-storage' || n > 0, 'Every container needs positive CPU and memory limits.');
     return n;
   };

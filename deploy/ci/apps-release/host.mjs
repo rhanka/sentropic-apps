@@ -1,71 +1,113 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { nameOf, podSpec } from './kube.mjs';
+import { quantity } from './quota.mjs';
 import { requireRelease as need } from './verify.mjs';
 
-// Provisional renderer contract. Bind each file to a named Secret and key,
-// never to the contents. A second projection cannot shadow an earlier file.
-function bindings(volume) {
+const configPath = '/run/instance/config.json';
+const fields = (object, keys) => object && equal(Object.keys(object).sort(), keys.split(' ').sort());
+const positive = n => Number.isSafeInteger(n) && n > 0;
+
+function budget(limits, requests, resources) {
+  const matches = (value, spec) => positive(value.cpuMilli) && positive(value.memoryMi) &&
+    Math.abs(quantity(spec?.cpu) * 1000 - value.cpuMilli) < 1e-8 && quantity(spec?.memory) === value.memoryMi * 1048576;
+  return fields(requests, 'cpuMilli memoryMi') && requests.cpuMilli <= limits.cpuMilli && requests.memoryMi <= limits.memoryMi &&
+    matches(limits, resources?.limits) && matches(requests, resources?.requests);
+}
+
+// Each binding owns an entire directory. Accept neither a whole Secret nor
+// additional sources that could overwrite a key. Keep only references.
+function bindings(mounts, volumes, expected, used) {
   const files = {};
-  for (const { secret } of volume.projected.sources) {
-    need(secret?.name && !secret.optional && secret.items?.length, 'Expected an explicit Secret projection.');
-    for (const { key, path } of secret.items) {
-      need(key && path && !Object.hasOwn(files, path), 'Ambiguous Secret file.');
-      files[path] = secret.name + '/' + key;
-    }
+  for (const [purpose, name] of Object.entries(expected.bindings)) {
+    const mount = mounts.find(m => m.mountPath === '/run/instance/secrets/' + name);
+    const projection = volumes.get(mount?.name)?.projected;
+    const secret = projection?.sources?.[0]?.secret;
+    const keys = expected.keys[purpose];
+    need(mount?.readOnly === true && !mount.subPath && !mount.subPathExpr && !used.has(mount.name) &&
+      projection?.defaultMode === 0o440 && projection.sources?.length === 1 && secret?.name === name && !secret.optional &&
+      secret.items?.length === keys.length && keys.every(k => secret.items.some(i => i.key === k && i.path === k)),
+    'Unexpected Secret mount, name or key selection.');
+    used.add(mount.name);
+    for (const key of keys) files[key] = name + '/' + key;
   }
   return files;
 }
 
-export function validateHost({ deployment, services, configs }, { host, migrations }, tier) {
-  const { containers, volumes, hostNetwork } = podSpec(deployment);
+export function validateHost({ deployment, services, configs }, instance, tier) {
+  const { host, migrations } = instance;
+  const { containers, volumes, hostNetwork, automountServiceAccountToken } = podSpec(deployment);
+  need(automountServiceAccountToken === false, 'The instance must disable automatic service account token mounts.');
   const [server, worker] = containers;
-  const volume = name => volumes.find(v => v.name === name);
-  const file = volume('instance')?.configMap;
+  const byName = new Map(volumes?.map(v => [v.name, v]));
+  const file = byName.get('instance')?.configMap;
   const map = configs.find(c => nameOf(c) === file?.name);
   const text = map?.data?.['config.json'];
-  need(map?.immutable === true && !file.items && !file.optional && !map.binaryData && text &&
-    Object.keys(map.data).length === 1 && containers.length === host.modules.length &&
-    volumes.length === containers.length + 2 && volume('socket')?.emptyDir,
+  need(map?.immutable === true && !map.metadata.deletionTimestamp && !file.optional && !map.binaryData &&
+    (!file.items || equal(file.items, [{ key: 'config.json', path: 'config.json' }])) &&
+    typeof text === 'string' && fields(map.data, 'config.json') && containers.length === host.modules.length &&
+    byName.size === volumes.length && byName.get('socket')?.emptyDir,
   'Expected one immutable instance file and a shared socket volume.');
-  const config = JSON.parse(text);
-  const modules = config.modules.filter(m => m.enabled !== false);
-  const health = config.mesh.health;
-  need(config.version === 1 && config.tier === tier && health === host.health && modules.length === host.modules.length &&
-    equal(config.migrations, migrations.map(({ id, name }) => ({ id, target: name }))),
-  'Unexpected tier, modules, health port or migration order.');
+  const hash = createHash('sha256').update(text).digest('hex');
+  let config;
+  try { config = JSON.parse(text); } catch { need(false, 'Invalid instance JSON.'); }
+  need(fields(config, 'version instance replicas host modules migrations') && config.version === 1 &&
+    config.instance === instance[tier].space && config.replicas === 1 && deployment.spec.replicas === 1 &&
+    fields(config.host, 'health cpuMilli memoryMi requests') && config.host.health === host.health &&
+    Array.isArray(config.modules) && config.modules.length === host.modules.length &&
+    equal(config.migrations, migrations.map(({ id, name }) => ({ id, target: name }))) &&
+    nameOf(map) === host.configPrefix + hash.slice(0, 16),
+  'Unexpected instance, configuration hash, modules, health port or migration order.');
+  const { modules } = config;
   const port = value => typeof value === 'number' ? value : server.ports.find(p => p.name === value)?.containerPort;
-  const live = probe => probe?.httpGet?.path === '/livez' && !probe.httpGet.host && port(probe.httpGet.port) === health;
-  need(!hostNetwork && !server.ports.some(p => p.hostPort) &&
+  const live = probe => probe?.httpGet?.path === '/livez' && !probe.httpGet.host && port(probe.httpGet.port) === host.health;
+  need(!hostNetwork && server.ports?.every(p => !p.hostPort) &&
     live(server.readinessProbe) && live(server.livenessProbe) && !worker.readinessProbe && !worker.ports?.length &&
     !worker.livenessProbe?.httpGet && containers.every(c => !c.startupProbe),
   'Private liveness and readiness must use /livez on the server only.');
   const files = {};
-  for (const [i, { id, use, service, port: listener, refs, secrets }] of host.modules.entries()) {
+  const used = new Set(['instance', 'socket']);
+  for (const [i, expected] of host.modules.entries()) {
+    const { id, use, service, port: listener } = expected;
     const c = containers[i], m = modules[i];
-    const role = i === 0 ? ['serve'] : ['worker', id];
+    const keys = 'id use mode port hosts mount limits options bindings';
+    need(fields(m, keys + (i || m?.requests ? ' requests' : '')) &&
+      m.id === id && m.use === use && m.mode === (i ? 'worker' : 'local') && m.port === listener &&
+      equal(m.hosts, instance[tier].hosts[id]) && m.mount === '/' && equal(m.bindings, expected.bindings) &&
+      m.options && Object.entries(m.options).every(([k, v]) => expected.options.includes(k) && typeof v === 'string' && v.trim()),
+    'Unexpected module identity, hosts, options or Secret bindings.');
+    const limits = m.limits;
+    need(fields(limits, 'cpuMilli memoryMi oldMi' + (i ? ' connections bufferKiB' : '')) &&
+      positive(limits.oldMi) && limits.oldMi < limits.memoryMi &&
+      (i ? positive(limits.connections) && limits.connections <= 96 && positive(limits.bufferKiB) && limits.bufferKiB <= 64 :
+        limits.cpuMilli === config.host.cpuMilli && limits.memoryMi === config.host.memoryMi &&
+        (!m.requests || equal(m.requests, config.host.requests))) &&
+      budget(i ? limits : config.host, i ? m.requests : config.host.requests, c.resources),
+    'Invalid module budget or container resources.');
     const mounts = c.volumeMounts;
-    const mounted = (name, path, readOnly) => mounts.some(v => v.name === name && v.mountPath === path &&
-      !!v.readOnly === readOnly && !v.subPath && !v.subPathExpr);
-    need(m.enabled === true && m.id === id && m.use === use && m.mode === (i ? 'worker' : 'local') && m.port === listener &&
-      equal(c.command, ['node']) && equal(c.args, [host.entry, ...role]) && !c.envFrom?.length &&
-      equal(c.env, [{ name: 'INSTANCE_ROLE', value: 'core' }]) && mounts.length === 3 &&
-      mounted('instance', '/run/instance', true) && mounted('socket', host.socket, false) &&
-      mounted(id, '/run/credentials', true) && c.resources?.limits?.memory && c.resources.limits.cpu,
-    'Unexpected instance role, command, mounts or limits.');
-    files[id] = bindings(volume(id));
-    need(equal(files[id], secrets) && equal(m.refs, refs),
-    'Unexpected module Secret references.');
+    const args = [host.entry, i ? 'worker' : 'serve', '--config', configPath, ...i ? ['--slot', id] : []];
+    const env = { INSTANCE_ROLE: 'core', NODE_OPTIONS: '--import=' + host.entry + ' --max-old-space-size=' + limits.oldMi };
+    need(c.name === service && equal(c.command, ['node']) && equal(c.args, args) && !c.envFrom?.length &&
+      c.env?.length === Object.keys(env).length && Object.entries(env).every(([k, v]) =>
+        c.env.some(e => e.name === k && e.value === v && !e.valueFrom)) &&
+      mounts?.length === 2 + Object.keys(expected.bindings).length &&
+      mounts.some(v => v.name === 'instance' && v.mountPath === configPath && v.readOnly === true &&
+        v.subPath === 'config.json' && !v.subPathExpr) &&
+      mounts.some(v => v.name === 'socket' && v.mountPath === '/run/instance/slots/' + host.modules[1].id &&
+        !v.readOnly && !v.subPath && !v.subPathExpr),
+    'Unexpected instance command, environment or mounts.');
+    files[id] = bindings(mounts, byName, expected, used);
     const spec = services.find(s => nameOf(s) === service)?.spec;
-    need(Object.entries(spec.selector).every(([key, value]) => deployment.spec.template.metadata.labels[key] === value) &&
+    need(spec?.selector && Object.keys(spec.selector).length &&
+      Object.entries(spec.selector).every(([key, value]) => deployment.spec.template.metadata.labels[key] === value) &&
       (spec.publishNotReadyAddresses ?? false) === (i === 0) && spec.ports.length === 1 &&
-      spec.ports[0].port === listener && port(spec.ports[0].targetPort ?? listener) === listener && listener !== health,
+      spec.ports[0].port === listener && port(spec.ports[0].targetPort ?? listener) === listener && listener !== host.health,
     'Only the local Service must publish unready addresses. Keep the health port private.');
   }
-  return { modules, files, hash: createHash('sha256').update(text).digest('hex') };
+  need(used.size === byName.size, 'Unexpected instance volume.');
+  return { modules, files, hash };
 }
 
-// Provisional until the host confirms the encoding of the event and hash.
 export function moduleEvent(line) {
   let event;
   try { event = JSON.parse(line); } catch { return; }
@@ -87,12 +129,14 @@ export function checkModuleLog(log, { modules }, hash) {
     'Missing, stale or unhealthy module state for the released configuration.');
 }
 
-export async function checkPrivate(pod, { health, modules }, exec, wait) {
+export async function checkPrivate(pod, { health, modules }, hash, exec, wait) {
   const probe = `const get=path=>fetch('http://127.0.0.1:${health}/'+path,{redirect:'error',signal:AbortSignal.timeout(5000)});
     const [ready, state]=await Promise.all([get('readyz'),get('functions')]);
     console.log(ready.ok && state.ok ? await state.text() : '{}')`;
   await wait(30, async () => {
-    const { functions } = JSON.parse(await exec(pod, ['node', '--input-type=module', '-e', probe]));
-    return modules.every(m => serving(m, functions?.[m.id]?.state));
-  }, 'Instance modules did not become ready.');
+    const result = JSON.parse(await exec(pod, ['node', '--input-type=module', '-e', probe]));
+    const { functions } = result;
+    return result.version === 1 && result.hash === hash && Array.isArray(functions) && functions.length === modules.length &&
+      modules.every(m => functions.some(f => f.id === m.id && f.ready === true && serving(m, f.state)));
+  }, 'Instance modules did not become ready for the expected configuration.');
 }

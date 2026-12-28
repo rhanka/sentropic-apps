@@ -36,13 +36,12 @@ export function fromExistingForms({ name, repository, copyJob, previous, combine
       return live;
     },
 
-    async compare(get, [primary, other], host, tier) {
-      if (!legacy(primary)) return;
-      need(host || !other, 'No generic target for the separate writer.');
-      if (!host) return;
-      const [writer] = podSpec(other ?? primary).containers;
-      const current = await storage.current(writer, get);
-      const next = storage.next(host);
+    destination: storage.next,
+
+    async compare(get, [primary, other], next, tier, readHost) {
+      const current = legacy(primary) ?
+        await storage.current(podSpec(other ?? primary).containers[0], get) :
+        storage.next(await readHost(primary));
       need(current.prefix === tier && Object.values(current).every(Boolean) && equal(current, next),
         'Writer database, bucket or prefix is different or unreadable.');
     },
