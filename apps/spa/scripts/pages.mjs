@@ -1,20 +1,35 @@
-// The archive is tier independent. The status file belongs to release-check.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { readSigned, mustFollow } from '../release-check/check.mjs';
 
-export const pagesFiles = [
-  'index.html', 'shell.js', 'shell.css', 'favicon.ico', 'SENT-logo-squared.svg',
-  'inter-latin-wght-normal.woff2', 'Inter-LICENSE.txt',
-];
+export const pagesFiles = ['index.html', 'shell.js', 'shell.css', 'favicon.ico', 'SENT-logo-squared.svg',
+  'inter-latin-wght-normal.woff2', 'Inter-LICENSE.txt'];
 export const sitePath = (name) => name === 'index.html' ? '/' : `/${name}`;
-export const pagesTrust = (app) => JSON.parse(readFileSync(new URL(`../deploy/k8s/overlays/${app}/trust.json`, import.meta.url)));
+const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+export const pagesTrust = (app) => JSON.parse(read(`../deploy/k8s/overlays/${app}/trust.json`));
+export const pagesHeaders = () => Object.fromEntries([...read('../deploy/k8s/pages/pages.conf')
+  .matchAll(/add_header ([\w-]+) "([^"]+)" always;/g)].map(([, name, value]) => [name.toLowerCase(), value]));
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const preprod = 'pages-preprod';
+const find = (app) => JSON.parse(read('../sites.json')).sites.find((s) => s.app === app);
 
-export async function publicBytes(fetchFn, url, limit = 16 * 1024 * 1024) {
+// Only reviewed, exact pairs. Production also depends on the active preprod pair.
+export function compatible(app, commit, { inService, tested } = JSON.parse(read('../pages-compatibility.json'))) {
+  for (const tier of new Set([preprod, app])) {
+    const digest = inService[tier];
+    const rows = tested.filter((r) => r.server === digest && r.screen === commit);
+    if (typeof digest !== 'string' || !/^sha256:(?!0{64}$)[a-f0-9]{64}$/.test(digest) || !/^[a-f0-9]{40}$/.test(commit) ||
+        rows.length !== 1 || rows[0].plain !== 'pass' || rows[0].selection !== 'pass')
+      throw new Error(`No passing Pages pair for ${tier}: server ${digest}, screen ${commit}`);
+  }
+  return inService[app];
+}
+
+async function get(fetchFn, url, limit, inspect = false) {
   const res = await fetchFn(url, { redirect: 'error', signal: AbortSignal.timeout(15000) });
-  if (res.status !== 200) throw new Error(`GET ${url}: HTTP ${res.status}`);
+  if (res.status !== 200 && !(inspect && res.status === 404)) throw new Error(`GET ${url}: HTTP ${res.status}`);
   const chunks = [];
   let size = 0;
   for await (const chunk of res.body) {
@@ -22,49 +37,85 @@ export async function publicBytes(fetchFn, url, limit = 16 * 1024 * 1024) {
     if (size > limit) throw new Error(`response too large for ${url}`);
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks);
+  const bytes = Buffer.concat(chunks);
+  return inspect ? { bytes, status: res.status, headers: res.headers } : bytes;
 }
 
-export function checkStatus(bytes, digest) {
-  const status = JSON.parse(bytes);
-  if (status.digest !== digest || status.problem || status.asked) throw new Error('site has not verified the expected release');
+// The backend's JSON refusal is distinct from a missing file on nginx or an edge error.
+const backend404 = ({ bytes, status, headers }) => status === 404 && headers.get('cache-control') === 'no-store' &&
+  headers.get('content-type') === 'application/json' && String(bytes) === '{"code":"not_found"}';
+const statusOf = (fetchFn, site) => get(fetchFn, `https://${site.host}/.release.json`, 4096, true);
+export const offRoute = async (fetchFn, site) => backend404(await statusOf(fetchFn, site));
+
+function verified({ bytes, status }, expected) {
+  const { digest, problem, asked } = JSON.parse(bytes);
+  if (status !== 200 || !/^[a-f0-9]{64}$/.test(digest) || (expected && digest !== expected) || problem || asked)
+    throw new Error('site has not verified the expected release');
+  return digest;
 }
 
-// Preprod takes the exact pair signed in this run. Prod can only take the
-// pair currently verified on preprod, using public reads with no S3 key.
-export async function pagesRelease({ site, digest, dir, fetchFn, trust = pagesTrust(site.app) }) {
+// Check all eight GETs after the switch. A live check can never fall back to staging.
+export function screenChecks(fetchFn, site, files, digest, stage = false) {
+  const expected = Object.entries(pagesHeaders());
+  return [...files, { path: '.release.json', contentType: 'application/json' }].map(({ path, contentType, sha256: hash }) => ({
+    path: sitePath(path), run: async () => {
+      const res = await get(fetchFn, 'https://' + site.host + sitePath(path), hash ? site.maxTotalBytes : 4096, true);
+      const { headers, bytes, status } = res;
+      if (stage) {
+        if (backend404(res) && (!hash || path === 'Inter-LICENSE.txt' || path.endsWith('.woff2'))) return;
+        if (hash && status === 200 && headers.get('cache-control') === 'no-store' && headers.get('content-type') === contentType &&
+            (path !== 'index.html' || String(bytes).includes('<body data-mode="site">'))) return;
+        throw new Error(`expected the Pages backend at ${path}`);
+      }
+      if (!hash) verified(res, digest);
+      if (status !== 200 || (hash && sha256(bytes) !== hash) || headers.get('content-type') !== contentType ||
+          headers.has('set-cookie') || expected.some(([name, value]) => headers.get(name) !== value))
+        throw new Error(`${site.host} mismatch for ${path}`);
+    },
+  }));
+}
+
+// Both validation and publication authenticate the manifest with the target pod's policy.
+export async function pagesRelease({ site, digest, dir, commit, fetchFn, trust = pagesTrust(site.app) }) {
   const promote = site.app === 'pages-prod';
   if (promote === Boolean(dir)) throw new Error('only preprod takes a local Pages release');
-  const preprod = pagesTrust('pages-preprod').bucket;
-  const read = (name, limit) => promote
-    ? publicBytes(fetchFn, `${preprod}/releases/${digest}/${name}`, limit)
+  const bucket = pagesTrust(preprod).bucket;
+  const load = (name, limit) => promote
+    ? get(fetchFn, `${bucket}/releases/${digest}/${name}`, limit)
     : readFileSync(join(dir, name));
-  const bundle = JSON.parse(await read('bundle.json', 1024 * 1024));
-  // Apply the target pod's trust policy before writing anything, including
-  // the numeric repository ID, runner, workflow and joint signature.
+  const bundle = JSON.parse(await load('bundle.json', 1024 * 1024));
   const { names, time } = readSigned(bundle, trust);
   const archiveName = names.get(digest);
   if (!new RegExp(trust.archive).test(archiveName)) throw new Error('signed archive refused for this tier');
   mustFollow(archiveName, time, 'the oldest release accepted', Date.parse(trust.notBefore));
   const manifestName = archiveName.replace(/\.tar\.gz$/, '.manifest.json');
-  const manifestBytes = await read(manifestName, 4 * 1024 * 1024);
+  const manifestBytes = await load(manifestName, 4 * 1024 * 1024);
   if (names.size !== 2 || names.get(sha256(manifestBytes)) !== manifestName)
     throw new Error('Pages manifest and archive must be signed together');
-  return { archiveName, archive: await read(archiveName, site.maxArchiveBytes), manifestBytes, bundle,
-    origin: promote ? 'pages-preprod' : 'workflow-artifact' };
+  if (JSON.parse(manifestBytes).commit !== commit) throw new Error('Pages source commit mismatch');
+  if (promote && String(await get(fetchFn, bucket + '/release.txt', 1024)).split('\n')[0] !== digest)
+    throw new Error('preprod release changed');
+  return { archiveName, archive: await load(archiveName, site.maxArchiveBytes), manifestBytes, bundle,
+    origin: promote ? preprod : 'workflow-artifact' };
 }
 
-export async function checkPagesRelease({ site, sites, manifest, commit, digest, fetchFn }) {
-  if (!/^[a-f0-9]{40}$/.test(commit) || manifest.commit !== commit) throw new Error('Pages source commit mismatch');
-  if (manifest.files.length !== pagesFiles.length || manifest.files.some((f) =>
+export async function checkPagesRelease(site, files, manifest, digest, fetchFn) {
+  if (files.length !== pagesFiles.length || manifest.files.some((f) =>
     !pagesFiles.includes(f.path) || !f.size || f.cache !== 'no-cache')) throw new Error('unexpected Pages file list');
-  if (site.app !== 'pages-prod') return;
-  const base = `https://${sites.find((s) => s.app === 'pages-preprod').host}`;
-  for (const file of manifest.files) {
-    const body = await publicBytes(fetchFn, base + sitePath(file.path), file.size);
-    if (sha256(body) !== file.sha256) throw new Error(`preprod mismatch for ${file.path}`);
+  if (site.app === 'pages-prod') for (const check of screenChecks(fetchFn, find(preprod), files, digest)) await check.run();
+}
+
+export async function checkObject(fetchFn, url, bytes) {
+  if (!bytes.equals(await get(fetchFn, url, bytes.length))) throw new Error('S3 mismatch');
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [, , app, commit] = process.argv;
+  compatible(app, commit);
+  if (app === 'pages-prod') {
+    const digest = verified(await statusOf(fetch, find(preprod)));
+    const { archive } = await pagesRelease({ site: find(app), commit, digest, fetchFn: fetch });
+    if (sha256(archive) !== digest) throw new Error('preprod digest mismatch');
+    console.log(digest);
   }
-  checkStatus(await publicBytes(fetchFn, `${base}/.release.json`, 4096), digest);
-  const marker = await publicBytes(fetchFn, `${pagesTrust('pages-preprod').bucket}/release.txt`, 1024);
-  if (String(marker).split('\n')[0] !== digest) throw new Error('preprod release changed');
 }
