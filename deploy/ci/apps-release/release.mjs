@@ -16,7 +16,7 @@ const backupName = 'apps-release-backup';
 const checkpoint = 'apps-release-restore';
 // Minutes before the 21:10 backup. Allow ~19 min for two slow rollouts,
 // private and public retries, rollback drain and cleanup, plus API overhead.
-const margins = { start: 50, pull: 47, backup: 43, migration: 36, stop: 24, rollout: 22 };
+const margins = { start: 50, pull: 47, backup: 43, migration: 36, stop: 25, rollout: 22 };
 const imageOf = deployment => podSpec(deployment).containers[0].image;
 const refs = deployment => maps(podSpec(deployment));
 const podIds = state => state.pods.map(p => p.metadata.uid);
@@ -142,7 +142,12 @@ export async function release({
       const result = await check();
       interrupted(); // Probe retries must never swallow cancellation.
       if (result) return result;
-      await pause(3000);
+      try {
+        await pause(3000, undefined, { signal: restoring ? undefined : signal });
+      } catch (error) {
+        interrupted();
+        throw error;
+      }
     } while (now() < deadline);
     throw new ReleaseError(failure);
   };
@@ -207,7 +212,9 @@ export async function release({
     move?.compare(get, deployments, saved.writer, tier, deployment => readHost(deployment, services));
   const checks = async ({ deployments, services, host, node }, fresh = false) => {
     const state = await read(ns, fresh);
-    if (node) need(state.pods[0].spec.nodeName === node, 'Replacement missed the prepared node.');
+    if (node && state.pods[0].spec.nodeName !== node) {
+      print('Replacement scheduled on a different node. An image download may have been needed.');
+    }
     const pins = objects => objects.map(o => [nameOf(o), podSpec(o).containers.map(c => [c.name, c.image]), refs(o)]);
     need(equal(pins(state.deployments), pins(deployments)), 'Live images or configuration differ from the expected form.');
     const currentServices = [];

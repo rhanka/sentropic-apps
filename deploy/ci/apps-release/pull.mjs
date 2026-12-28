@@ -1,16 +1,14 @@
 import { podSpec } from './kube.mjs';
 import { requireRelease as need } from './verify.mjs';
 
-// The Postgres PVC constrains Postgres alone. Let the scheduler place both
-// pods by exact node name without assuming a matching hostname label.
+// Only the temporary Job needs the exact node. Leave server placement to the scheduler.
 export function placeAndPull(deployment, node) {
   const spec = podSpec(deployment);
   need(node && !spec.nodeName && !spec.nodeSelector && !spec.affinity && !spec.runtimeClassName &&
     (spec.schedulerName ?? 'default-scheduler') === 'default-scheduler',
-  'Cannot place the pull and the replacement on the serving node.');
+  'Cannot prepare the image on the serving node.');
   const matchFields = [{ key: 'metadata.name', operator: 'In', values: [node] }];
   const affinity = { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchFields }] } } };
-  spec.affinity = affinity;
   for (const container of spec.containers) container.imagePullPolicy = 'IfNotPresent';
 
   // The published Alpine runtime includes BusyBox. Override both entrypoint

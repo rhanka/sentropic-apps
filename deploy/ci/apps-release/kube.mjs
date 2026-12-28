@@ -27,7 +27,14 @@ export function strip({ apiVersion, kind, metadata, status, ...body }) {
   return { apiVersion, kind, metadata: { name, namespace, annotations, labels, finalizers, ownerReferences }, ...body };
 }
 
+function checkPlacement(deployment) {
+  const { nodeName, nodeSelector, affinity } = podSpec(deployment);
+  need(!nodeName && !nodeSelector && !affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution,
+    'Refused a Deployment with hard node placement.');
+}
+
 export function immutableImage(deployment, name, repo, separate = false) {
+  checkPlacement(deployment);
   const { containers, initContainers } = podSpec(deployment);
   const ref = containers[0]?.image;
   const { type, rollingUpdate } = deployment.spec.strategy;
@@ -135,6 +142,7 @@ export async function connect({ run, kubeconfig, ns, tier, wait, interrupted }) 
     return (!deployment || settled(deployment, 0)) && !podsFor(await list('pods'), name, repo).length;
   }, 'A previous writer did not stop.');
   const stop = async (deployment, dry = false) => {
+    checkPlacement(deployment);
     await replace({ ...strip(deployment), spec: { ...deployment.spec, replicas: 0 } }, dry, deployment);
     if (!dry) await drained(nameOf(deployment), podSpec(deployment).containers[0].image.split('@')[0]);
   };

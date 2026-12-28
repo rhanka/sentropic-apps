@@ -31,6 +31,10 @@ const marker = 'configmap/apps-release-restore';
 const slot = 'job/apps-release-backup';
 const pull = slot + ' (pull)';
 const serverNode = 'private-server-node';
+const pin = { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: {
+  nodeSelectorTerms: [{ matchFields: [{ key: 'metadata.name', operator: 'In', values: [serverNode] }] }],
+} } };
+
 const scheduledNode = spec => spec.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution
   .nodeSelectorTerms[0].matchFields[0].values[0];
 const activation = { REMOTE_OWNER_USER_ID: 'private-owner', REMOTE_AUTH_ALLOWED_USER_IDS: 'private-owner',
@@ -442,7 +446,7 @@ test('an unchanged digest can refresh configuration', async t => {
   assert.equal(ref(), 'remote-config-' + f.hash.slice(0, 16));
 });
 
-test('pull and replacement use the serving node, with a single temporary Job slot and no server or credentials', async t => {
+test('only the pull requires the serving node, with a single temporary Job slot and no server or credentials', async t => {
   const f = fixture(t, 'preprod', 'generic');
   f.put({ kind: 'Pod', metadata: { name: 'remote-postgres-0' },
     spec: { nodeName: 'other-node', containers: [{ image: generic.migrations[0].image }] } });
@@ -461,10 +465,10 @@ test('pull and replacement use the serving node, with a single temporary Job slo
   const next = f.db['deployment/remote'].spec.template.spec;
   for (const s of [pod, next]) {
     assert.ok(!s.nodeName);
-    assert.deepEqual(s.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms,
-      [{ matchFields: [{ key: 'metadata.name', operator: 'In', values: [serverNode] }] }]);
     for (const c of s.containers) assert.equal(c.imagePullPolicy, 'IfNotPresent');
   }
+  assert.deepEqual(pod.affinity, pin);
+  assert.ok(!next.affinity && !next.nodeSelector);
   assert.equal(pod.restartPolicy, 'Never');
   assert.equal(pod.automountServiceAccountToken, false);
   assert.equal(pod.enableServiceLinks, false);
@@ -510,12 +514,52 @@ test('a foreign Job in the pull slot is never accepted or deleted', async t => {
   assert.ok(f.db[slot]);
 });
 
-test('a replacement on a different node fails verification and restores the saved placement', async t => {
+test('a different replacement node is reported without rollback', async t => {
   const f = fixture(t, 'preprod', 'generic');
-  once(f, 'replace deployment/remote', () => { f.db['pod/remote'].spec.nodeName = 'other-node'; });
-  await failed(f);
+  once(f, 'replace deployment/remote', () => { f.db['pod/remote'].spec.nodeName = 'private-other'; });
+  await f.go();
+  assert.match(f.output.join(' '), /different node.*download/);
+  assert.equal(f.writes.filter(e => e === 'replace deployment/remote').length, 2);
+});
+
+test('restoration accepts a different node', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  once(f, 'replace deployment/remote', () => once(f, 'replace deployment/remote', () => {
+    f.db['pod/remote'].spec.nodeName = 'private-other';
+  }));
+  await f.go({ rehearseRestore: true });
   sameForm(f);
-  assert.match(f.output.join(' '), /prepared node.*Restoration verified/);
+});
+
+test('a live node pin is refused before writes', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.db['deployment/remote'].spec.template.spec.affinity = pin;
+  await failed(f);
+  assert.deepEqual(f.writes, []);
+});
+
+test('a pin introduced during rollout is never copied into a scale-down', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  once(f, 'replace deployment/remote', () => {
+    f.db['deployment/remote'].spec.template.spec.affinity = pin;
+  });
+  await failed(f);
+  assert.equal(f.writes.filter(e => e === 'replace deployment/remote').length, 2);
+  assert.ok(f.db[marker]);
+  assert.match(f.output.join(' '), /RESTORATION FAILED/);
+});
+
+test('recovery never replays a pinned checkpoint', async t => {
+  const f = fixture(t);
+  f.home = 'failed';
+  await assert.rejects(f.go({ rehearseRestore: true }));
+  const data = f.db[marker].data;
+  const saved = JSON.parse(data['restore.json']);
+  saved.deployments[0].spec.template.spec.affinity = pin;
+  data['restore.json'] = JSON.stringify(saved);
+  const writes = f.writes.length;
+  await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+  assert.equal(f.writes.length, writes);
 });
 
 test('missing serving node or conflicting candidate placement refuses before writes', async t => {
@@ -966,6 +1010,35 @@ for (const phase of ['private', 'public']) {
     sameForm(f);
   });
 }
+
+test('cancellation wakes a forward pause and leaves the restoration pause alone', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const failOnce = () => { f.probe = undefined; interrupted(); };
+  once(f, 'replace deployment/remote', () => {
+    f.probe = failOnce;
+    once(f, 'replace deployment/remote', () => { f.probe = failOnce; });
+  });
+  const signals = [];
+  const pause = async (ms, value, options) => {
+    signals.push(options?.signal);
+    f.controller.abort();
+    options?.signal?.throwIfAborted();
+    f.clock += ms;
+  };
+  await assert.rejects(f.go({ pause }));
+  assert.deepEqual(signals, [f.controller.signal, undefined]);
+  assert.equal(f.clock - start, 3000);
+  assert.match(f.output.join(' '), /Release interrupted.*Restoration verified/);
+  sameForm(f);
+});
+
+test('reserve three minutes for both drains before the rollout margin', async t => {
+  const f = fixture(t, 'prod', 'separate');
+  once(f, 'create job/remote-migration', () => { f.clock = Date.parse('2026-12-28T01:45:30Z'); });
+  await failed(f);
+  assert.match(f.output.join(' '), /backup window/);
+  assert.ok(!f.writes.includes('delete deployment/pages'));
+});
 
 for (const stopped of [false, true]) {
   test('reserve both directions ' + (stopped ? 'after draining' : 'before stopping') + ' near the Toronto backup', async t => {
