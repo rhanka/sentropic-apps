@@ -75,11 +75,38 @@ function lintWorkflows(directory: URL) {
   return result;
 }
 
-for (const name of ['ci.yml', 'deploy.yml', 'qualify-release.yml', 'workflow-lint.yml']) {
+for (const name of ['ci.yml', 'deploy.yml', 'qualify-release.yml', 'publish-spa.yml', 'workflow-lint.yml']) {
   test(`${name} satisfies the workflow contract`, () => {
     assert.deepEqual(violations(new URL(name, workflows), name === 'deploy.yml'), []);
   });
 }
+
+test('Pages publish protects both tiers, isolates the build and promotes without rebuilding', () => {
+  const workflow = parse(readFileSync(new URL('publish-spa.yml', workflows), 'utf8'));
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
+  assert.equal(workflow.on.workflow_dispatch.inputs.dry_run.default, true);
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs['app-tier'].options, ['pages-preprod', 'pages-prod']);
+  assert.equal(workflow.concurrency['cancel-in-progress'], false);
+  const { validate, build, attest, publish } = workflow.jobs;
+  assert.match(validate.if, /github.ref == 'refs\/heads\/main'/);
+  assert.match(JSON.stringify(validate.steps), /required_reviewers/);
+  const source = validate.steps.find((step: { id: string }) => step.id === 'check').run;
+  assert.match(source, /git merge-base --is-ancestor "\$SHA" refs\/remotes\/origin\/main/);
+  assert.match(source, /APP" == pages-preprod/);
+  assert.match(source, /\.head\.sha == \$sha/);
+  assert.match(source, /source="PR-\$pr"/);
+  assert.deepEqual(build.permissions, { contents: 'read' });
+  assert.equal(build.if, "inputs['app-tier'] == 'pages-preprod'");
+  assert.match(JSON.stringify(build.steps), /npm ci .*npm run build/);
+  assert.deepEqual(attest.needs, ['validate', 'build']);
+  assert.equal(attest.permissions['id-token'], 'write');
+  assert.equal(attest.permissions.attestations, 'write');
+  assert.doesNotMatch(JSON.stringify([build, attest]), /secrets\./);
+  assert.equal(publish.environment, "spa-${{ inputs['app-tier'] }}");
+  assert.match(publish.if, /needs.validate.outputs.source == 'main'/);
+  assert.doesNotMatch(JSON.stringify(publish.steps), /npm |pages-build|pages-pack/);
+  assert.match(publish.steps.at(-1).run, /publish\.mjs .*--dry-run[\s\S]*DRY_RUN" == false[\s\S]*publish\.mjs/);
+});
 
 test('workflow shell commands pass repository policy', () => {
   const result = lintWorkflows(workflows);

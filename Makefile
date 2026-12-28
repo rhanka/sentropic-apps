@@ -381,8 +381,11 @@ $(PAGES_V0_IMPORT_TARGETS):
 # checks (it refuses path-style anonymous reads with 400, like OVH).
 # apps/spa/tests/manifests.test.mjs pins the production form of every line.
 SPA_WEB_IMAGE := ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70
+SPA_PAGES_SOURCE ?= $(REPO_ROOT)/.tmp/pages-source/packages/pages
 .PHONY: test-spa
 test-spa: MOUNT_MODE := ,readonly
+test-spa: TEST_ENV = --network "sentropic-apps-$(ENV)-spa-net" --env PAGES_SOURCE=/pages-source \
+	--mount "type=bind,source=$(SPA_PAGES_SOURCE),target=/pages-source,readonly"
 test-spa: check-env
 	@set -e; cd "$(REPO_ROOT)"; \
 	net="sentropic-apps-$(ENV)-spa-net"; fake_c="sentropic-apps-$(ENV)-spa-fake-s3"; spa_c="sentropic-apps-$(ENV)-spa"; \
@@ -403,16 +406,31 @@ test-spa: check-env
 	echo '<h1>games v1</h1>' > "$$site/index.html"; echo '/* sw */' > "$$site/sw.js"; echo '{"name":"games"}' > "$$site/manifest.webmanifest"; \
 	for i in $$(seq 64); do echo 'console.log("sentropic-apps-spa");'; done > "$$site/assets/app-abc123.js"; \
 	$(RUN_KUSTOMIZE) apps/spa/deploy/k8s/overlays/prod > .tmp/spa-test/render/prod.yaml; \
+	: "Pages listeners share the existing gzip settings. Each uses the verified disk include."; \
+	mkdir -p .tmp/spa-test/pages/current/files; \
+	for file in index.html shell.js shell.css favicon.ico SENT-logo-squared.svg inter-latin-wght-normal.woff2 Inter-LICENSE.txt .release.json; do \
+		echo "$$file" > ".tmp/spa-test/pages/current/files/$$file"; \
+	done; \
+	sed 's|root /site/current;|root /pages/current;|' apps/spa/release-check/static.inc > .tmp/spa-test/nginx/pages-static.inc; \
+	for tier in preprod prod; do \
+		overlay=apps/spa/deploy/k8s/overlays/pages-$$tier; \
+		$(RUN_KUSTOMIZE) "$$overlay" > ".tmp/spa-test/render/pages-$$tier.yaml"; \
+		port=8082; [ "$$tier" = preprod ] || port=8083; \
+		host=$$(sed -n 's/^ *- host.inc=//p' "$$overlay/kustomization.yaml"); \
+		sed -e '/^gzip/d' -e "s|listen 8080|listen $$port|" -e "s|include /etc/nginx/conf.d/host.inc;|$$host|" \
+			-e 's|proxy.inc;|pages-static.inc;|g' apps/spa/deploy/k8s/pages/pages.conf > ".tmp/spa-test/nginx/pages-$$tier.conf"; \
+	done; \
 	docker network create "$$net" >/dev/null; \
 	docker run -d --name "$$fake_c" --network "$$net" --network-alias=fake-s3 --hostname fake-s3 \
 		--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 		--mount "type=bind,source=$(REPO_ROOT)/apps/spa/tests,target=/test,readonly" \
 		--env FAKE_S3_PORT=9000 "$(NODE_IMAGE)" node /test/fake-s3.mjs >/dev/null; \
-	docker run -d --name "$$spa_c" --network "$$net" --hostname spa \
+	docker run -d --name "$$spa_c" --network "$$net" --network-alias=spa --hostname spa \
 		--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 		--read-only --tmpfs /tmp:size=256m,mode=1777 \
 		--mount "type=bind,source=$(REPO_ROOT)/.tmp/spa-test/nginx,target=/etc/nginx/conf.d,readonly" \
 		--mount "type=bind,source=$(REPO_ROOT)/.tmp/spa-test/site,target=/site,readonly" \
+		--mount "type=bind,source=$(REPO_ROOT)/.tmp/spa-test/pages,target=/pages,readonly" \
 		"$(SPA_WEB_IMAGE)" >/dev/null; \
 	ready=; for i in $$(seq 1 30); do \
 		if docker run --rm --network "$$net" \
@@ -430,8 +448,8 @@ test-spa: check-env
 		--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 		--env SPA_BASE=http://spa:8081 --mount "type=bind,source=$(REPO_ROOT)/apps/spa/tests,target=/test,readonly" \
 		"$(NODE_IMAGE)" node --test --test-name-pattern='index.html|long cache|immutable|types|gzipped|real 404|HEAD|methods|unknown Host|answer 304|left open' /test/spa.test.mjs; \
+	$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); SPA_RENDERED_MANIFESTS=/repo/.tmp/spa-test/render node --test apps/spa/tests/manifests.test.mjs apps/spa/tests/pages.test.mjs'; \
 	docker logs "$$spa_c" > .tmp/spa-test/spa.log 2>&1 || true; \
 	if grep -E '"(GET|HEAD|POST|PUT|DELETE|OPTIONS) ' .tmp/spa-test/spa.log >/dev/null; then \
 		echo "spa access log is not empty" >&2; cat .tmp/spa-test/spa.log >&2; exit 1; \
-	fi; \
-	$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); SPA_RENDERED_MANIFESTS=/repo/.tmp/spa-test/render node --test apps/spa/tests/manifests.test.mjs'
+	fi

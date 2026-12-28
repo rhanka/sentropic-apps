@@ -17,10 +17,10 @@ const WEB_DIGEST =
 const NODE_DIGEST =
   'ghcr.io/rhanka/base/node@sha256:5b1f222ce36091f57c82023e7c0b45ecdd24f28c72d40879e4f61c2f169ef5f5';
 
-function rendered() {
+function rendered(overlay = 'prod') {
   const dir = process.env.SPA_RENDERED_MANIFESTS;
   assert.ok(dir, 'SPA_RENDERED_MANIFESTS must point at the render directory');
-  const yaml = readFileSync(join(dir, 'prod.yaml'), 'utf8');
+  const yaml = readFileSync(join(dir, `${overlay}.yaml`), 'utf8');
   return parseAllDocuments(yaml).map((doc) => {
     assert.deepEqual(doc.errors, []);
     return doc.toJS();
@@ -203,4 +203,48 @@ test('nginx rules carry the production contract', () => {
   // Unknown host answers 404 from the default server.
   assert.match(spa, /listen 8080 default_server;/);
   assert.match(spa, /location = \/healthz \{/);
+});
+
+for (const tier of ['preprod', 'prod']) test(`Pages ${tier} keeps routing separate and serves only the verified disk`, () => {
+  const app = `pages-${tier}`, name = `${app}-spa`;
+  const docs = rendered(app);
+  const site = JSON.parse(readFileSync('apps/spa/sites.json')).sites.find((s) => s.app === app);
+  assert.deepEqual(docs.map((d) => d.kind).sort(), ['ConfigMap', 'ConfigMap', 'Deployment', 'NetworkPolicy', 'Service']);
+  for (const doc of docs) assert.equal(doc.metadata.namespace, `sentropic-apps-remote-${tier}`);
+  const labels = { 'app.kubernetes.io/name': name };
+  const deployment = find(docs, 'Deployment', name).spec;
+  const service = find(docs, 'Service', name).spec;
+  const policy = find(docs, 'NetworkPolicy', name).spec;
+  assert.deepEqual(service.selector, labels);
+  assert.equal(service.ports[0].port, 80);
+  assert.deepEqual(deployment.selector.matchLabels, labels);
+  assert.deepEqual(deployment.template.metadata.labels, labels);
+  assert.deepEqual(policy.podSelector.matchLabels, labels);
+  assert.deepEqual(policy.ingress, find(rendered(), 'NetworkPolicy', 'spa').spec.ingress);
+  assert.deepEqual(policy.egress, find(rendered(), 'NetworkPolicy', 'spa').spec.egress);
+  const pod = deployment.template.spec;
+  const [web, check] = pod.containers;
+  assert.equal(pod.automountServiceAccountToken, false);
+  assert.deepEqual([web.image, check.image], [WEB_DIGEST, NODE_DIGEST]);
+  assert.equal(web.volumeMounts.find((m) => m.name === 'site').readOnly, true);
+  assert.deepEqual(web.readinessProbe.httpGet, { path: '/', port: 'http', httpHeaders: [{ name: 'Host', value: site.host }] });
+  assert.deepEqual(check.args, ['/check/check.mjs', '/check/trust.json', '/site']);
+  assert.doesNotMatch(JSON.stringify(pod), /secretKeyRef|SPA_S3_|games\.sent-tech/);
+
+  const config = (volume) => find(docs, 'ConfigMap', pod.volumes.find((v) => v.name === volume).configMap.name).data;
+  const nginx = config('nginx-conf');
+  assert.equal(nginx['00-main.conf'], '');
+  assert.equal(nginx['host.inc'], `server_name ${site.host};`);
+  assert.equal(nginx['spa.conf'], readFileSync('apps/spa/deploy/k8s/pages/pages.conf', 'utf8'));
+  assert.equal(nginx['proxy.inc'], readFileSync('apps/spa/release-check/static.inc', 'utf8'));
+  assert.doesNotMatch(Object.values(nginx).join('\n'), /proxy_pass|Report-Only|games\.sent-tech/);
+  const trust = JSON.parse(config('release-check')['trust.json']);
+  assert.equal(trust.bucket, `https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net/${app}`);
+  assert.equal(site.folder, app);
+  assert.equal(trust.archive, site.archivePattern);
+  assert.equal(new RegExp(trust.archive).test('pages-pr-0.0.1.tar.gz'), tier === 'preprod');
+  assert.deepEqual(trust.workflows, [site.workflowIdentity]);
+  assert.equal(site.workflowIdentity, 'https://github.com/rhanka/sentropic-apps/.github/workflows/publish-spa.yml@refs/heads/main');
+  assert.deepEqual(trust.claims, { 8: site.oidcIssuer, 11: 'github-hosted', 15: '1459405410' });
+  assert.equal(trust.asked, null);
 });
