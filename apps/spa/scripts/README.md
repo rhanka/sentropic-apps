@@ -3,7 +3,24 @@
 `publish.mjs` puts one signed release archive on S3 and switches the live
 files. It never deletes anything and never changes Kubernetes or Git.
 
-## Run
+## Pages
+
+Use **Publish Pages SPA** on sentropic-apps `main` for every publication.
+Select `pages-preprod`, enter the full sentropic SHA and leave `dry_run`
+on for the first check. Dispatch again with it off after review. An open
+PR head produces a preprod-only `pages-pr-` archive. After merge, run
+preprod again with the main commit before promoting that SHA to `pages-prod`.
+Production reads the same signed bytes and checks every public preprod
+file, the checker status and the S3 pointer. It never rebuilds.
+
+The first receipt per prefix says `staged-s3`. Have the platform verify
+readiness and enable just that tier's proposed route, then compare
+`/.release.json` and the public files to the signed release. Later writes
+require `live-https` verification. The backend owns `/index.html`, so the
+publisher checks the index at `/`. For immediate recovery remove the new
+route. Keep both priority 1000 routes.
+
+## Games
 
 ```sh
 export SPA_S3_ENDPOINT=... SPA_S3_REGION=... SPA_S3_BUCKET=...

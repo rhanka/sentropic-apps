@@ -1,0 +1,207 @@
+name: Publish Pages SPA
+run-name: Pages SPA • ${{ inputs['app-tier'] }} • ${{ inputs.sentropic_sha }} • dry run ${{ inputs.dry_run }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      app-tier:
+        description: Build for preprod or promote the current preprod archive
+        required: true
+        type: choice
+        options: [pages-preprod, pages-prod]
+      sentropic_sha:
+        description: Full lowercase rhanka/sentropic commit (main, or an open PR head for preprod)
+        required: true
+        type: string
+      dry_run:
+        description: Verify without writing to S3
+        type: boolean
+        default: true
+
+permissions: {}
+# Keep preprod fixed while its digest is being approved and promoted.
+concurrency:
+  group: publish-pages-spa
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  APP: ${{ inputs['app-tier'] }}
+  SHA: ${{ inputs.sentropic_sha }}
+
+jobs:
+  validate:
+    if: github.repository == 'rhanka/sentropic-apps' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      source: ${{ steps.check.outputs.source }}
+      epoch: ${{ steps.check.outputs.epoch }}
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - name: Validate dispatch and require a protected environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$APP" =~ ^pages-(preprod|prod)$ && "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/environments/spa-$APP" |
+            jq -e 'any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length > 0))'
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rhanka/sentropic
+          ref: ${{ inputs.sentropic_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check source history and identify the candidate
+        id: check
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$SHA" ]]
+          source=main
+          if ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
+            [[ "$APP" == pages-preprod ]] || { echo "::error::Production requires sentropic main"; exit 1; }
+            pr=$(curl -fsS "https://api.github.com/repos/rhanka/sentropic/commits/$SHA/pulls?per_page=100" |
+              jq -er --arg sha "$SHA" 'first(.[] | select(.state == "open" and .head.sha == $sha and
+                .base.repo.full_name == "rhanka/sentropic" and .base.ref == "main")) | .number')
+            [[ "$pr" =~ ^[1-9][0-9]*$ ]]
+            source="PR-$pr"
+            echo "::warning::Pull request #$pr, preprod only"
+          fi
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Source rhanka/sentropic $SHA ($source) for $APP" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$APP" == pages-prod ]]; then
+            digest=$(curl -fsS https://preprod.pages.sent-tech.ca/.release.json |
+              jq -er 'select((.problem or .asked) | not) | .digest')
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "Promote preprod SHA-256 $digest" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  build:
+    needs: validate
+    if: inputs['app-tier'] == 'pages-preprod'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rhanka/sentropic
+          ref: ${{ inputs.sentropic_sha }}
+          path: sentropic
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.22.1'
+          package-manager-cache: false
+      - name: Build from the Pages lock outside the root npm workspace
+        run: |
+          [[ "$(git -C sentropic rev-parse HEAD)" == "$SHA" ]]
+          mkdir packages
+          cp -R sentropic/packages/{pages,site-header} packages/
+          (cd packages/pages && npm ci --no-audit --no-fund && npm run build)
+          node apps/spa/scripts/pages-build.mjs packages/pages screen
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: screen-${{ github.run_attempt }}
+          path: screen/
+          if-no-files-found: error
+          retention-days: 1
+
+  attest:
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: screen
+          merge-multiple: true
+      - name: Pack the seven public files with trusted source metadata
+        id: pack
+        env:
+          EPOCH: ${{ needs.validate.outputs.epoch }}
+          SOURCE: ${{ needs.validate.outputs.source }}
+        run: |
+          digest=$(node apps/spa/scripts/pages-pack.mjs screen release "$SHA" "$EPOCH" "$SOURCE")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$SOURCE archive SHA-256 $digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: sign
+        with:
+          subject-path: |
+            release/*.tar.gz
+            release/*.manifest.json
+      - name: Keep the joint SLSA bundle with its subjects
+        env:
+          BUNDLE: ${{ steps.sign.outputs.bundle-path }}
+        run: cp "$BUNDLE" release/bundle.json
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-pages-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [validate, attest]
+    if: >-
+      ${{ !cancelled() && needs.validate.result == 'success' &&
+      ((inputs['app-tier'] == 'pages-preprod' && needs.attest.result == 'success') ||
+       (inputs['app-tier'] == 'pages-prod' && needs.attest.result == 'skipped' && needs.validate.outputs.source == 'main')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: spa-${{ inputs['app-tier'] }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - if: inputs['app-tier'] == 'pages-preprod'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.attest.outputs.artifact }}
+          path: release
+          merge-multiple: true
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v3.0.6
+      - name: Verify first, then publish only on explicit request
+        env:
+          DIGEST: ${{ needs.validate.outputs.digest || needs.attest.outputs.digest }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SPA_S3_ENDPOINT: ${{ secrets.SPA_S3_ENDPOINT }}
+          SPA_S3_REGION: ${{ secrets.SPA_S3_REGION }}
+          SPA_S3_BUCKET: ${{ secrets.SPA_S3_BUCKET }}
+          SPA_S3_ACCESS_KEY_ID: ${{ secrets.SPA_S3_ACCESS_KEY_ID }}
+          SPA_S3_SECRET_ACCESS_KEY: ${{ secrets.SPA_S3_SECRET_ACCESS_KEY }}
+        run: |
+          args=("$APP" "$DIGEST" --commit "$SHA")
+          if [[ "$APP" == pages-preprod ]]; then args+=(--release-dir release); fi
+          node apps/spa/scripts/publish.mjs "${args[@]}" --dry-run > receipt.json
+          if [[ "$DRY_RUN" == false ]]; then
+            node apps/spa/scripts/publish.mjs "${args[@]}" > receipt.json
+          fi
+          jq -er '"\(.app) \(.source) \(.commit) SHA-256 \(.digest) \(.verification // "dry run")"' receipt.json >> "$GITHUB_STEP_SUMMARY"
