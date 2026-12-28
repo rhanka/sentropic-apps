@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { digestPattern, serverImage } from '../../../deploy/ci/apps-release/verify.mjs';
 
 export function checkPins(digest, serverCommit, screen) {
@@ -15,11 +16,22 @@ export async function verifyImage(digest, serverCommit, publicImage) {
   return serverImage.repository + '@' + digest;
 }
 
-export async function checkCommits(serverCommit, screen, onMain, get = fetch) {
+export async function checkCommits(serverCommit, screen, onMain, get = fetch, wait = pause) {
   assert.ok(onMain(serverCommit), 'Server commit must be on Sentropic main');
   if (onMain(screen)) return;
-  const response = await get('https://api.github.com/repos/rhanka/sentropic/commits/' + screen + '/pulls?per_page=100');
-  assert.equal(response.status, 200, 'Cannot check the screen pull request');
+  const url = 'https://api.github.com/repos/rhanka/sentropic/commits/' + screen + '/pulls?per_page=100';
+  let response;
+  for (let attempt = 0; ; attempt++) {
+    response = await get(url, { signal: AbortSignal.timeout(10000) });
+    if (response.status === 200) break;
+    const limited = response.status === 429 || (response.status === 403 &&
+      (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after') ||
+       /rate limit/i.test(await response.text())));
+    if (!limited) throw new Error('Cannot check the screen pull request, GitHub HTTP ' + response.status);
+    const seconds = Number(response.headers.get('retry-after') ?? 2);
+    if (attempt || !(seconds >= 0 && seconds <= 5)) throw new Error('GitHub API rate limit, retry the screen check later');
+    await wait(seconds * 1000);
+  }
   const pulls = await response.json();
   const open = pulls.some(pr => pr.state === 'open' && pr.head.sha === screen &&
     pr.base.repo.full_name === 'rhanka/sentropic' && pr.base.ref === 'main');

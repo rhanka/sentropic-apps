@@ -120,6 +120,7 @@ test('Pages compatibility runs on a disposable runner without publication rights
   assert.deepEqual(apps.with, { 'persist-credentials': false });
   assert.equal(setup.uses, 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce');
   assert.deepEqual(setup.with, { 'node-version': '22.22.1', 'package-manager-cache': false });
+  assert.equal(guard.shell, 'bash');
   assert.equal(guard.run, '[[ "$SCREEN_COMMIT" =~ ^[a-f0-9]{40}$ ]]');
   assert.equal(source.uses, apps.uses);
   assert.deepEqual(source.with, { repository: 'rhanka/sentropic', ref: '${{ env.SCREEN_COMMIT }}', path: '.tmp/sentropic',
@@ -150,6 +151,10 @@ test('Pages compatibility runs on a disposable runner without publication rights
 
 test('Pages compatibility checks the published digest and exact open screen PR head', async () => {
   const digest = 'sha256:' + 'a'.repeat(64), server = 'b'.repeat(40), screen = 'c'.repeat(40);
+  const runner = readFileSync(new URL('../../apps/spa/tests/pages-compat.mjs', import.meta.url), 'utf8');
+  assert.match(runner, /^checkPins\(digest, serverCommit, screen\);$/m);
+  assert.match(runner, /^  await checkCommits\(serverCommit, screen, sha => \{$/m);
+  assert.match(runner, /^  const image = await verifyImage\(digest, serverCommit, publicImage\);$/m);
   checkPins(digest, server, screen);
   for (const invalid of ['main', 'sha256:' + '0'.repeat(64), digest.toUpperCase(), digest + '\n', 'other@' + digest])
     assert.throws(() => checkPins(invalid, server, screen));
@@ -172,9 +177,31 @@ test('Pages compatibility checks the published digest and exact open screen PR h
     return Response.json(rows, { status });
   });
   await check([pr]);
-  await assert.rejects(check([pr], 403));
+  await assert.rejects(check([pr], 403), /GitHub HTTP 403/);
   await assert.rejects(check([{ ...pr, state: 'closed' }, { ...pr, head: { sha: server } },
-    { ...pr, base: { ...pr.base, ref: 'other' } }, { ...pr, base: { ref: 'main', repo: { full_name: 'other' } } }]));
+    { ...pr, base: { ...pr.base, ref: 'other' } }, { ...pr, base: { ref: 'main', repo: { full_name: 'other' } } }]),
+    /head of an open PR/);
+});
+
+test('Pages compatibility retries a GitHub rate limit once within a short budget', async () => {
+  const lookup = async (expected: number[], ...responses: Response[]) => {
+    const waits: number[] = [];
+    try {
+      await checkCommits('server', 'screen', (sha: string) => sha === 'server',
+        async () => responses.shift() ?? assert.fail('Unexpected retry'),
+        async (ms: number) => { waits.push(ms); });
+    } finally {
+      assert.deepEqual(responses, []);
+      assert.deepEqual(waits, expected);
+    }
+  };
+  const limited = () => new Response(null, { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+  const pr = { state: 'open', head: { sha: 'screen' }, base: { ref: 'main', repo: { full_name: 'rhanka/sentropic' } } };
+  const retry = (seconds: string) => new Response(null, { status: 429, headers: { 'retry-after': seconds } });
+  await lookup([2000], limited(), Response.json([pr]));
+  await assert.rejects(lookup([1000], retry('1'), limited()), /GitHub API rate limit/);
+  await assert.rejects(lookup([], retry('60')), /GitHub API rate limit/);
+  await assert.rejects(lookup([2000], new Response('secondary rate limit', { status: 403 }), Response.json([])), /head of an open PR/);
 });
 
 test('Pages compatibility gives only the site worker the five sets of synthetic files', t => {
@@ -194,6 +221,7 @@ test('Pages compatibility gives only the site worker the five sets of synthetic 
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')), {
     host: example.host, modules: [{ ...worker, options: { ...worker.options, OIDC_ISSUER: fixtures.OIDC_ISSUER } }], migrations: [],
   });
+  assert.equal(readdirSync(join(dir, 'secrets')).length, 5);
   assert.deepEqual(readdirSync(join(dir, 'secrets')).sort(), Object.values(bindings).sort());
   for (const [binding, names] of Object.entries(keys)) {
     const path = join(dir, 'secrets', bindings[binding]);
@@ -203,6 +231,7 @@ test('Pages compatibility gives only the site worker the five sets of synthetic 
       assert.equal(readFileSync(join(path, name), 'utf8'), fixtures[name]);
     }
   }
+  assert.doesNotMatch(serve.join(' '), /\/secrets\b/);
   for (const [args, role, heap] of [[serve, 'serve', 256], [run, 'worker', 768]] as const) {
     assert.equal(args[args.indexOf('--entrypoint') + 1], 'node');
     assert.deepEqual(args.slice(args.indexOf(image)), [image, entry, role, '--config', file, ...role === 'worker' ? ['--slot', 'site'] : []]);

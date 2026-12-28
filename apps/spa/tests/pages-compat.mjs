@@ -1,8 +1,8 @@
 // Only on a disposable Linux runner. See scripts/README.md.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { basename, extname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -49,15 +49,26 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
   const example = JSON.parse(readFileSync(join(dir, 'apps/instance/examples/preproduction.json'), 'utf8'));
 
   extract(screen, 'packages/pages', 'packages/site-header');
-  const run = (name, args) => execFileSync(name, args, { cwd: dir, stdio: 'inherit' });
-  run('npm', ['ci', '--prefix', 'packages/pages', '--no-audit', '--no-fund']);
-  run('npm', ['--prefix', 'packages/pages', 'run', 'build']);
-  run(process.execPath, ['../../apps/spa/scripts/pages-build.mjs', 'packages/pages', 'screen']);
   const start = (memory, ...args) => {
-    const id = docker('run', '-d', '--memory', memory, '--memory-swap', memory, '--pids-limit', '512', ...args);
-    containers.unshift(id);
-    return id;
+    // A failed run can leave a created container without returning its ID.
+    const name = basename(dir) + '-' + containers.length;
+    containers.unshift(name);
+    docker('run', '-d', '--name', name, '--memory', memory, '--memory-swap', memory, '--pids-limit', '512', ...args);
+    return name;
   };
+  // Rendering imports the tested host.ts, so keep it inside the build container too.
+  const packages = join(dir, 'packages');
+  assert.ok(lstatSync(packages).isDirectory());
+  const build = start('2g', '--user', process.getuid() + ':' + process.getgid(), '--cap-drop', 'ALL',
+    '--security-opt', 'no-new-privileges', '-e', 'HOME=/tmp', '--workdir', '/packages',
+    '--mount', `type=bind,src=${packages},dst=/packages`,
+    '--mount', `type=bind,src=${resolve('apps/spa')},dst=/spa,readonly`,
+    'node:22.22.1-alpine3.23@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00',
+    'sh', '-ec', 'npm ci --prefix pages --no-audit --no-fund && npm --prefix pages run build && node /spa/scripts/pages-build.mjs pages screen');
+  assert.equal(docker('wait', build), '0', 'Screen build failed');
+  const output = join(packages, 'screen');
+  assert.ok(lstatSync(output).isDirectory());
+  for (const file of pagesFiles) assert.ok(lstatSync(join(output, file)).isFile());
   const pg = start('2g', '-p', '127.0.0.1::5432', '-e', 'POSTGRES_USER=pages', '-e', 'POSTGRES_PASSWORD=pages', PG_IMAGE);
   for (let i = 0; ; i++) {
     if (spawnSync('docker', ['exec', pg, 'pg_isready', '-h', '127.0.0.1', '-U', 'pages']).status === 0) break;
@@ -95,7 +106,7 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
   assert.equal((await call('/readyz')).status, 200);
   // Playwright routes miss redirect targets, including / on return from OIDC.
   const screenFiles = new Map(pagesFiles.map(file => [sitePath(file), {
-    bytes: readFileSync(join(dir, 'screen', file)), type: CONTENT_TYPES[extname(file)],
+    bytes: readFileSync(join(output, file)), type: CONTENT_TYPES[extname(file)],
   }]));
   // All tabs share the proxy. Tag only the two checked pages, leaving screenshot tabs untracked.
   const screenHeader = 'x-pages-test-screen';
@@ -109,7 +120,9 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
     return true;
   });
 
+  const pageErrors = [];
   async function trackScreen(page, name) {
+    page.on('pageerror', error => pageErrors.push(name + ': ' + error.message));
     const files = new Map(Array.from(screenFiles, ([path, file]) => [path, { ...file, hits: 0, responses: [] }]));
     observations.set(name, files);
     await page.setExtraHTTPHeaders({ [screenHeader]: name });
@@ -166,7 +179,15 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
   for (const kind of ['plain', 'selection']) {
     result[kind] = 'failed';
     const { url, artifactId } = await publishFixture();
-    await page.goto(url);
+    if (kind === 'plain') {
+      await page.goto(site);
+      await checkScreen(site + '/');
+      const link = page.locator(`a[href="/p/${artifactId}"]`).filter({ hasText: 'Fixture' });
+      await link.click();
+      await page.waitForURL(url, { waitUntil: 'load' });
+    } else {
+      await page.goto(url);
+    }
     await checkScreen(url);
     const frame = page.frameLocator('iframe.published-page'), heading = frame.getByRole('heading');
     await heading.waitFor();
@@ -219,6 +240,7 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
         await phone.close();
       }
     }
+    assert.deepEqual(pageErrors, []);
     result[kind] = 'pass';
   }
 
