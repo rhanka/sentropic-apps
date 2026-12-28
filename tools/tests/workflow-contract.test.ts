@@ -176,7 +176,7 @@ function evaluateCiPathFilter(ciYamlPath: URL, changedPaths: string[]): Record<s
     pages: false,
     lms: false,
     sentropic_legacy: false,
-    pages_image: false,
+    spa: false,
   };
   const globToRegex = (glob: string) =>
     new RegExp('^' + glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.') + '$');
@@ -203,7 +203,11 @@ test('ci.yml path filter triggers sentropic-legacy and remote on root Makefile c
   assert.equal(makefileFlags.wave0, true);
   assert.equal(makefileFlags.sentropic_legacy, true);
   assert.equal(makefileFlags.remote, true);
-  assert.equal(makefileFlags.pages_image, true);
+  assert.equal(makefileFlags.spa, true);
+
+  const pagesFlags = evaluateCiPathFilter(ci, ['apps/pages/server/app.ts']);
+  assert.equal(pagesFlags.pages, true);
+  assert.equal(pagesFlags.spa, false);
 
   const legacyFlags = evaluateCiPathFilter(ci, ['apps/sentropic-legacy/SENTROPIC_REF']);
   assert.equal(legacyFlags.sentropic_legacy, true);

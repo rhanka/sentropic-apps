@@ -57,7 +57,7 @@ reference names and versions in the platform receipt.
   `pages-api:8080` and `pages-content:8080` to the tier's API and dedicated raw
   content workloads. Confirm these bindings, ports, the content image digest,
   the raw base domain and reader configuration with their owners. The staged
-  `pages-shell:8080` Service uses the existing Pages Dockerfile build. Confirm
+  `pages-shell:8080` Service uses the published Pages image. Confirm
   quota fit for the shell's 50m CPU and 64Mi memory requests plus the content
   workload's separate budget. Step-2 static drafts reuse that content workload.
 - Replay the three-family routing matrix after binding Services and TLS.
