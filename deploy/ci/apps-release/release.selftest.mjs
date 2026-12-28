@@ -228,6 +228,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
         if (args.at(-1).includes('readyz')) {
           assert.match(args.at(-1), /127\.0\.0\.1:9090.*functions/s);
           assert.equal(args[args.indexOf('--') + 1], 'node');
+          if (f.probe) return f.probe();
           const text = db['configmap/' + db['pod/remote'].spec.volumes[0].configMap.name].data['config.json'];
           const hash = createHash('sha256').update(text).digest('hex');
           return JSON.stringify({ version: 1, hash, functions: [
@@ -321,8 +322,8 @@ for (const form of ['generic', 'combined', 'separate']) {
       'create configmap/apps-release-restore', 'delete job/remote-migration', 'create job/remote-migration',
       ...(form === 'separate' ? ['delete deployment/pages', 'get pods'] : []),
       'replace deployment/remote', 'get pods', 'replace deployment/remote',
-      instance[f.tier].health, instance[f.tier].readiness, 'logs pod/remote-1',
-      ...f.tier === 'prod' ? [] : ['exec remote-1'], 'delete configmap/apps-release-restore');
+      ...f.tier === 'prod' ? [] : ['exec remote-1'],
+      instance[f.tier].health, instance[f.tier].readiness, 'logs pod/remote-1', 'delete configmap/apps-release-restore');
     assert.ok(!f.db['deployment/pages']);
     assert.equal(f.db['pod/remote'].spec.containers[0].image, instance.image.repository + '@' + digest);
     assert.equal(result, proof(f.db['deployment/remote'], f.db['pod/remote']));
@@ -693,12 +694,13 @@ test('route drift after the switch blocks recovery until platform repair', async
 
 test('a check error on preprod restores a combined writer without leaking private text', async t => {
   const f = fixture(t, 'preprod', 'combined');
-  f.before = event => { if (event.startsWith('exec ')) { f.before = undefined; interrupted(); } };
+  f.probe = interrupted;
   await failed(f);
   sameForm(f);
   assert.ok(f.output.some(s => s.includes('Restoration verified')));
   ordered(f.events, 'sample ' + generic.preprod.health, 'replace deployment/remote',
-    'exec remote-1', 'replace deployment/remote', 'sample ' + generic.preprod.health, 'exec remote-1');
+    'exec remote-1', 'replace deployment/remote', 'exec remote-1', generic.preprod.readiness);
+  assert.equal(f.clock - start, 30000);
   assert.match(readFileSync(join(f.dir, 'summary.md'), 'utf8'), /preprod.remote.sent-tech.ca/);
 });
 
@@ -724,12 +726,12 @@ test('independent half-second samples include outages and recovery even while an
   };
   const samples = monitor(generic.preprod.samples, http, () => now);
   assert.ok(await samples.sample());
-  for (now = 500; now <= 2000; now += 500) t.mock.timers.tick(500);
+  for (now = 500; now <= 2000; now += 500) { t.mock.timers.tick(500); await Promise.resolve(); }
   resume();
   const report = await samples.finish();
   t.mock.timers.tick(500);
   assert.deepEqual(times, [0, 0, 500, 500, 1000, 1000, 1500, 1500, 2000, 2000]);
-  assert.ok(report.includes(pages.url + ' | 1.00 s | 2 / 5'));
+  assert.ok(report.includes(pages.url + ' | 2.00 s | 2 / 5'));
   assert.ok(report.includes(home.url + ' | 0.50 s | 1 / 5'));
   assert.doesNotMatch(report, /private-|other.example/);
 });
@@ -745,13 +747,78 @@ test('both public baselines precede scale-down and both endpoints are in the rel
   assert.doesNotMatch(report, /private-/);
 });
 
-test('a wrong Remote redirect triggers rollback and shows an unresolved interruption', async t => {
+test('a wrong Remote baseline prevents any stop', async t => {
   const f = fixture(t);
   f.sample = url => url === generic.preprod.samples[1].url && { headers: { get: () => '/other' } };
   await failed(f);
   assert.equal(f.db['pod/remote'].spec.containers[0].image, previous + '@' + installed);
-  assert.match(f.output.join(' '), /Public endpoints did not recover/);
-  assert.match(readFileSync(join(f.dir, 'summary.md'), 'utf8'), /still unavailable/);
+  assert.ok(!f.writes.includes('replace deployment/remote'));
+  assert.ok(!f.writes.includes('create job/remote-migration'));
+});
+
+test('slow private startup precedes independent public retries', async t => {
+  const f = fixture(t);
+  let attempts = 0;
+  f.probe = () => {
+    if (++attempts === 12) f.probe = undefined;
+    return '{}';
+  };
+  const counts = new Map();
+  once(f, 'replace deployment/remote', () => {
+    f.http = url => {
+      assert.equal(attempts, 12);
+      counts.set(url, (counts.get(url) ?? 0) + 1);
+      return { status: counts.get(url) < 8 ? 503 : 200 };
+    };
+  });
+  await f.go();
+  assert.deepEqual([...counts.values()], [8, 8]);
+});
+
+test('private exec, loopback fetch and parse failures recover within 30 seconds', async t => {
+  const f = fixture(t);
+  let attempts = 0;
+  f.probe = () => {
+    if (++attempts < 3) interrupted();
+    f.probe = undefined;
+    return '{';
+  };
+  await f.go();
+  assert.equal(f.clock - start, 9000);
+});
+
+test('failed measurements cannot block release or restoration, but Remote must recover', async t => {
+  for (const rollback of [false, true]) {
+    const f = fixture(t, 'preprod', 'generic');
+    let remote = 0;
+    once(f, 'replace deployment/remote', () => {
+      f.sample = url => {
+        if (url === generic.preprod.health) interrupted();
+        if (++remote === 1 || (rollback && remote <= 10)) return { status: 503 };
+      };
+    });
+    if (rollback) {
+      await failed(f);
+      sameForm(f);
+      assert.ok(f.output.includes('Restoration verified. The saved single form is live.'));
+    } else await f.go();
+    assert.ok(remote >= 2);
+  }
+});
+
+test('a delayed success closes the interruption on receipt and counts even alone', async () => {
+  let now = 0;
+  const sampler = monitor([{ url: 'test', ok: r => r }], async () => {
+    if (!now) return false;
+    now += 1600;
+    return true;
+  }, () => now);
+  await sampler.sample();
+  now = 500;
+  await sampler.sample();
+  now = 3000;
+  await sampler.sample();
+  assert.match(await sampler.finish(), /3\.70 s/);
 });
 
 test('an unhealthy private module restores the joint pod even when Kubernetes is ready', async t => {
@@ -973,6 +1040,7 @@ for (const [reason, mutate] of Object.entries({
   'public probe port': ({ containers }) => { containers[0].readinessProbe.httpGet.port = 8080; },
   'startup endpoint': ({ containers }) => { containers[0].startupProbe = { httpGet: { path: '/startupz', port: 9091 } }; },
   'worker readiness': ({ containers }) => { containers[1].readinessProbe = containers[0].readinessProbe; },
+  'NodePort Service': (_, f) => { f.services[0].spec.type = 'NodePort'; },
   'public health port': (_, f) => { f.services[0].spec.ports[0].targetPort = 'health'; },
   'unpublished Remote': (_, f) => { delete f.services[0].spec.publishNotReadyAddresses; },
   'unready Pages published': (_, f) => { f.services[1].spec.publishNotReadyAddresses = true; },

@@ -1,5 +1,5 @@
 // Start each pair on a timer independent of HTTP latency and kubectl waits.
-// Record request start times, then evaluate in that order even on timeout.
+const cadence = 500;
 export function monitor(endpoints, request, now = () => performance.now()) {
   const rounds = [];
   const sample = async () => {
@@ -8,37 +8,41 @@ export function monitor(endpoints, request, now = () => performance.now()) {
       try {
         const response = await request(url, { cache: 'no-store', redirect: 'manual',
           headers: { Accept: accept ?? '*/*' }, signal: AbortSignal.timeout(3000) });
-        await response.body?.cancel();
-        return ok(response);
-      } catch { return false; }
+        const received = now();
+        response.body?.cancel().catch(() => {});
+        return ok(response) ? received : null;
+      } catch { return null; }
     }));
     rounds.push({ at, result });
-    return (await result).every(Boolean);
+    return (await result).every(time => time !== null);
   };
-  const timer = setInterval(sample, 500);
+  const timer = setInterval(sample, cadence);
   return {
     sample,
     async finish() {
       clearInterval(timer);
       const answers = await Promise.all(rounds.map(r => r.result));
       const lines = ['### Preproduction interruption', '',
-        'Sampled every 0.5 s. Each interval runs from the first failed request to the next success.', '',
+        'Sampled every 0.5 s. Failures count until the next successful reply. Replies taking at least 0.5 s count for their full duration. Overlaps count once.', '',
         '| Endpoint | Total interruption | Failed samples |', '| --- | ---: | ---: |'];
       for (const [i, { url }] of endpoints.entries()) {
-        let since, elapsed = 0, failures = 0;
+        const replies = answers.map(row => row[i]).filter(time => time !== null).sort((a, b) => a - b);
+        let end = -Infinity, elapsed = 0, failures = 0, down = false, next = 0;
         for (const [j, { at }] of rounds.entries()) {
-          if (!answers[j][i]) {
-            since ??= at;
+          let received = answers[j][i];
+          if (received === null) {
             failures++;
-          } else if (since !== undefined) {
-            elapsed += at - since;
-            since = undefined;
-          }
+            while (replies[next] <= at) next++;
+            received = replies[next] ?? now();
+            down = next === replies.length;
+          } else if (received - at < cadence) continue;
+          // Merge overlapping intervals in request order.
+          elapsed += Math.max(0, received - Math.max(at, end));
+          end = Math.max(end, received);
         }
-        if (since !== undefined) elapsed += now() - since;
         const seconds = (elapsed / 1000).toFixed(2) + ' s';
-        const total = since !== undefined ? 'at least ' + seconds + ' (still unavailable)' :
-          !answers[0][i] ? 'at least ' + seconds + ' (down at first sample)' : seconds;
+        const total = down ? 'at least ' + seconds + ' (still unavailable)' :
+          answers[0]?.[i] === null ? 'at least ' + seconds + ' (down at first sample)' : seconds;
         lines.push('| ' + url + ' | ' + total + ' | ' + failures + ' / ' + rounds.length + ' |');
       }
       return lines.join('\n') + '\n';

@@ -34,14 +34,25 @@ export function proof(deployment, pod) {
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
 
-async function publicChecks({ health, readiness, publicCheck }, request) {
-  const get = url => request(url, { redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10000) });
+async function publicChecks({ health, readiness, publicCheck, remote }, request, wait) {
+  const get = (url, options) => request(url, { redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10000), ...options });
+  const check = async (probe, failure) => {
+    const attempt = async () => {
+      try { return await probe(); } catch { return false; }
+    };
+    if (wait) await wait(30, attempt, failure);
+    else need(await attempt(), failure);
+  };
   for (const url of [health, readiness]) {
-    const response = await get(url);
-    need(response.status === 200 && !/text\/html/i.test(response.headers.get('content-type')),
-      'Public backend health or readiness failed.');
+    await check(async () => {
+      const response = await get(url);
+      return response.status === 200 && !/text\/html/i.test(response.headers.get('content-type'));
+    }, 'Public backend health or readiness failed.');
   }
-  await publicCheck?.(get);
+  if (remote && wait) await check(async () => remote.ok(await get(remote.url, {
+    redirect: 'manual', headers: { Accept: remote.accept },
+  })), 'Remote did not redirect to login.');
+  if (publicCheck) await check(async () => { await publicCheck(get); return true; }, 'Remote public check failed.');
 }
 
 export function validateBundle(objects, instance, tier, expected, values, now) {
@@ -200,8 +211,12 @@ export async function release({
       host = live;
     }
     await platform(get, instance, saved.policies, saved.routes);
-    if (sampling) await wait(30, sampling.sample, 'Public endpoints did not recover.');
-    await publicChecks(config, request);
+    if (tier === 'preprod') {
+      const exec = (pod, args, input) => k(['exec', '-i', nameOf(pod), '-c', pod.spec.containers[0].name, '--', ...args], input);
+      if (generic) await checkPrivate(state.pods[0], instance.host, host.hash, exec, wait, now);
+      else await instance.checkPreprod?.(state.pods, exec, wait, print, fresh);
+    }
+    await publicChecks(config, request, wait);
     for (const pod of state.pods) {
       for (const [index, container] of pod.spec.containers.entries()) {
         const events = generic && tier === 'prod' && index === 0;
@@ -209,11 +224,6 @@ export async function release({
         need(!/\b(fatal|panic)\b/i.test(log), 'Fatal backend log entry detected.');
         if (events) checkModuleLog(log, instance.host, host.hash);
       }
-    }
-    if (tier === 'preprod') {
-      const exec = (pod, args, input) => k(['exec', '-i', nameOf(pod), '-c', pod.spec.containers[0].name, '--', ...args], input);
-      if (generic) await checkPrivate(state.pods[0], instance.host, host.hash, exec, wait);
-      else await instance.checkPreprod?.(state.pods, exec, wait, print, fresh);
     }
     const current = await read(ns, fresh);
     need(current.proof === state.proof && equal(podIds(current), podIds(state)),
@@ -383,6 +393,7 @@ export async function release({
     print('Server dry runs passed for backup, migration, rollout and restoration.');
     if (dryRun) return;
 
+    if (config.samples) await publicChecks(config, request, wait);
     await recheck(38);
     await backup(backupJob);
     await recheck(30);
@@ -446,7 +457,12 @@ export async function release({
     }
     throw new ReleaseError('Instance release failed.');
   } finally {
-    if (sampling) writeFileSync(join(dir, 'summary.md'), await sampling.finish(), { mode: 0o600 });
+    if (sampling) {
+      try {
+        await sampling.sample();
+        writeFileSync(join(dir, 'summary.md'), await sampling.finish(), { mode: 0o600 });
+      } catch { print('Interruption summary unavailable.'); }
+    }
   }
 }
 

@@ -98,7 +98,7 @@ export function validateHost({ deployment, services, configs }, instance, tier) 
     'Unexpected instance command, environment or mounts.');
     files[id] = bindings(mounts, byName, expected, used);
     const spec = services.find(s => nameOf(s) === service)?.spec;
-    need(spec?.selector && Object.keys(spec.selector).length &&
+    need(spec?.selector && (spec.type === undefined || spec.type === 'ClusterIP') && Object.keys(spec.selector).length &&
       Object.entries(spec.selector).every(([key, value]) => deployment.spec.template.metadata.labels[key] === value) &&
       (spec.publishNotReadyAddresses ?? false) === (i === 0) && spec.ports.length === 1 &&
       spec.ports[0].port === listener && port(spec.ports[0].targetPort ?? listener) === listener && listener !== host.health,
@@ -129,12 +129,20 @@ export function checkModuleLog(log, { modules }, hash) {
     'Missing, stale or unhealthy module state for the released configuration.');
 }
 
-export async function checkPrivate(pod, { health, modules }, hash, exec, wait) {
+export async function checkPrivate(pod, { health, modules }, hash, exec, wait, now = Date.now) {
   const probe = `const get=path=>fetch('http://127.0.0.1:${health}/'+path,{redirect:'error',signal:AbortSignal.timeout(5000)});
     const [ready, state]=await Promise.all([get('readyz'),get('functions')]);
     console.log(ready.ok && state.ok ? await state.text() : '{}')`;
-  await wait(30, async () => {
-    const result = JSON.parse(await exec(pod, ['node', '--input-type=module', '-e', probe]));
+  let lastReply = now();
+  await wait(180, async () => {
+    let result;
+    try {
+      result = JSON.parse(await exec(pod, ['node', '--input-type=module', '-e', probe]));
+    } catch {
+      need(now() - lastReply < 30000, 'Private instance probe failed repeatedly.');
+      return false;
+    }
+    lastReply = now();
     const { functions } = result;
     return result.version === 1 && result.hash === hash && Array.isArray(functions) && functions.length === modules.length &&
       modules.every(m => functions.some(f => f.id === m.id && f.ready === true && serving(m, f.state)));
