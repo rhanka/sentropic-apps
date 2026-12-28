@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { get as httpsGet, Agent as HttpsAgent } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { isReturn, mustFollow } from '../release-check/check.mjs';
@@ -528,7 +529,7 @@ export async function publishApp(opts) {
         // Deploy constructs its site from environment settings and a discovered
         // signing ref. The pinned registry remains authoritative for both.
         const registered = loadSites(new URL('../sites.json', import.meta.url)).find((s) => s.app === site.app);
-        if (!registered || ['host', 'folder', 'repository', 'workflowIdentity', 'oidcIssuer'].some((k) => site[k] !== registered[k]))
+        if (!isDeepStrictEqual(site, registered))
           fail('target or signer differs from the registered Games site');
         const release = await fetchJson(readGitHub, `${endpoint}/tags/${tag}`);
         if (release?.tag_name !== tag || release.draft) fail('published GitHub release tag not found');
@@ -679,9 +680,9 @@ export async function publishApp(opts) {
       receipt.ok = true; receipt.dryRun = true; return receipt;
     }
     if (pages) receipt.verification = stage ? 'staged-s3' : 'live-https';
-    const readPointer = async () => {
+    const readPointer = async (requireUnchanged = games) => {
       const current = String((await s3.get(pointerKey)) ?? '');
-      if (games && current !== pointer) fail('release pointer changed during publication');
+      if (requireUnchanged && current !== pointer) fail('release pointer changed during publication');
       return current;
     };
     if (games && opts.beforeWrite) {
@@ -707,6 +708,7 @@ export async function publishApp(opts) {
       if (games && !(new Date(lock.expiresAt) > now())) fail(`publication lock expired ${stage} for ${site.app}`);
     };
     await assertStillLocked('before writing live files');
+    await readPointer(true);
     const checks = [], bucket = pages && pagesTrust(site.app).bucket;
     const putPublic = async (path, bytes, contentType) => {
       await s3.put(`${folder}/${path}`, bytes, { contentType, cacheControl: 'no-store', acl: 'public-read' });

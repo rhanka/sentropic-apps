@@ -35,12 +35,12 @@ test('refuses insecure destinations, embedded credentials and redirect loops wit
   for (const target of ['http://api.github.com/', 'https://user:password@api.github.com/', 'file:///tmp/file']) {
     let calls = 0;
     const read = githubRead(async () => { calls++; return redirect(target); }, token);
-    await assert.rejects(read(target), /redirect refused/);
-    await assert.rejects(read(api), /redirect refused/);
+    await assert.rejects(read(target), { message: 'GitHub download redirect refused' });
+    await assert.rejects(read(api), { message: 'GitHub download redirect refused' });
     assert.equal(calls, 1);
   }
   let hops = 0;
-  await assert.rejects(githubRead(async () => { hops++; return redirect('/again'); }, token)(api), /redirect refused/);
+  await assert.rejects(githubRead(async () => { hops++; return redirect(signed); }, token)(api), { message: 'GitHub download redirect refused' });
   assert.equal(hops, 6);
   const request = async (url) => {
     if (url === api) return redirect(signed);

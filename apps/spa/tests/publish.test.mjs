@@ -108,6 +108,8 @@ async function fakeServers() {
         puts.push({ key, headers: { ...req.headers } });
         if (state.failPut && key.includes(state.failPut)) { res.writeHead(500); return res.end('boom'); }
         objects.set(key, { body, headers: { ...req.headers } });
+        if (key === state.changePointerOnLock && JSON.parse(body).token)
+          objects.set(key.replace('publish.lock.json', 'release.txt'), { body: Buffer.from('a'.repeat(64) + '\n'), headers: {} });
         if (state.stealLockAt && key.includes(state.stealLockAt)) {
           state.stealLockAt = null;
           objects.set('stp-games/publish.lock.json', { body: Buffer.from(JSON.stringify({ token: 'competitor', expiresAt: '2999-01-01T00:00:00.000Z' })), headers: {} });
@@ -199,7 +201,7 @@ async function gamesCi(t) {
     const auth = new Headers(init.headers).get('authorization');
     calls.push({ url, auth, redirect: init.redirect });
     if (url.startsWith(fx.s3Url)) return fetch(url, init);
-    if (url === api + '/releases/tags/' + tag) return Response.json(release);
+    if (url === api + '/releases/tags/' + release.tag_name) return Response.json(release);
     if (url.startsWith(api + '/attestations/')) return Response.json({ attestations: [{ bundle }] });
     const asset = assets.find((a) => a.url === url);
     if (asset) return new Response(null, { status: 302, headers: { location: 'https://cdn.example/' + asset.name + '?sig=opaque' } });
@@ -232,6 +234,22 @@ test('Games CI can publish the checked tag using just the pinned publisher files
   assert.equal(readFileSync(join(disk, 'current/files/index.html'), 'utf8'), '<html>v1</html>');
 });
 
+test('Games CI rejects malformed tags before contacting GitHub', async (t) => {
+  const { opts, calls } = await gamesCi(t);
+  await assert.rejects(publishApp({ ...opts, releaseTag: 'v1.2.3-rc1' }), { message: 'invalid Games release tag' });
+  assert.deepEqual(calls, []);
+});
+
+for (const reason of ['wrong archive version', 'missing archive']) {
+  test('Games CI refuses a published tag with a ' + reason, async (t) => {
+    const { opts, release, calls } = await gamesCi(t);
+    if (reason === 'wrong archive version') release.tag_name = opts.releaseTag = 'v1.2.4';
+    else release.assets = release.assets.filter(({ name }) => name !== ARCHIVE_NAME);
+    await assert.rejects(publishApp(opts), { message: 'release tag does not contain the checked archive' });
+    assert.equal(calls.length, 1);
+  });
+}
+
 test('Games CI refuses unpublished or different tags and redacts asset response failures', async (t) => {
   const { fx, opts, release } = await gamesCi(t);
   for (const invalid of [{ draft: true }, { tag_name: 'v1.2.4' }])
@@ -251,11 +269,13 @@ test('Games CI refuses unpublished or different tags and redacts asset response 
   assert.equal(fx.puts.length, 0);
 });
 
-test('Games CI cannot turn a release tag into an accepted signer or target another folder', async (t) => {
+test('Games CI requires the entire registered site for tagged publication', async (t) => {
   const { fx, opts } = await gamesCi(t);
   const pre = opts.sites.find((s) => s.app === opts.app);
   for (const change of [{ workflowIdentity: pre.workflowIdentity.replace('heads/main', 'tags/v1.2.3') },
-    { folder: 'stp-games' }, { host: 'games.sent-tech.ca' }])
+    { folder: 'stp-games' }, { host: 'games.sent-tech.ca' }, { repository: 'other/games' },
+    { oidcIssuer: 'https://other.example' }, { archivePattern: '^(.+)$' }, { archiveName: ARCHIVE_NAME },
+    { maxArchiveBytes: pre.maxArchiveBytes + 1 }, { maxTotalBytes: pre.maxTotalBytes + 1 }, { maxFiles: pre.maxFiles + 1 }])
     await assert.rejects(publishApp({ ...opts, sites: [{ ...pre, ...change }] }), /registered Games site/);
   assert.equal(fx.puts.length, 0);
 });
@@ -853,6 +873,27 @@ async function pagesSetup(t, { pr = false, files = screen, failVerify = false } 
   return { fx, pre, prod, state, production: routes['pages-prod'], activate, sign,
     receipt: () => JSON.parse(keyBody(fx, `pages-preprod/releases/${pre.digest}/receipt.json`)) };
 }
+
+test('lock handover with a changed pointer stops every site before public writes', async (t) => {
+  async function check(fx, opts) {
+    const start = fx.puts.length;
+    fx.state.changePointerOnLock = opts.app + '/publish.lock.json';
+    await assert.rejects(publishApp(opts), /release pointer changed/);
+    assert.ok(fx.puts.slice(start).every(({ headers }) => !headers['x-amz-acl']));
+    assert.equal(keyBody(fx, opts.app + '/release.txt'), 'a'.repeat(64) + '\n');
+  }
+  const games = await setup(t, goodFiles());
+  await check(games.fx, optsFor(games.fx, games.cosignBin, { digest: games.digest }));
+  const ci = await gamesCi(t);
+  await check(ci.fx, ci.opts);
+  const { fx, pre, prod, activate } = await pagesSetup(t);
+  await check(fx, pre);
+  fx.state.changePointerOnLock = null;
+  fx.objects.delete(pre.app + '/release.txt');
+  await publishApp(pre);
+  await activate();
+  await check(fx, prod);
+});
 
 test('Pages ignores Games options in both tiers and still fails closed on reads and mismatches', async (t) => {
   const { fx, pre, prod, state, activate, receipt } = await pagesSetup(t);
