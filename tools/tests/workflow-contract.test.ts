@@ -103,9 +103,9 @@ test('Pages compatibility runs on a disposable runner without publication rights
   assert.equal(job.permissions, undefined);
   assert.doesNotMatch(JSON.stringify(w), /\bsecrets\b|"environment":|\.token\b|write|publish-spa|publish\.mjs|pages-compatibility\.json|kubectl/i);
   const automatic = (value: string, input: string) => "${{ github.event_name == 'pull_request' && '" + value + "' || inputs." + input + " }}";
-  const commit = '49af425bc2351d31c91da4e9b87d0df6db71822d';
+  const commit = 'f94acc539f9c0938572e88e6f6625539cddc3ffa';
   assert.deepEqual(job.env, {
-    SERVER_DIGEST: automatic('sha256:2ca57b78958300aafb6571b8f681ff1d5f3588796d6dbbbe4ec46cc111b0aefa', 'server_digest'),
+    SERVER_DIGEST: automatic('sha256:282172689f8f1a385a02ff2e1f01ec47a5126473cc261687ac2a8c7acd13a70f', 'server_digest'),
     SERVER_COMMIT: automatic(commit, 'server_commit'), SCREEN_COMMIT: automatic(commit, 'screen_commit'),
   });
   const [apps, setup, guard, source, testPair, screenshots] = job.steps;

@@ -28,8 +28,8 @@ with only `contents: read`, no environment and no repository secrets. Supply thr
 
 GitHub enables manual dispatch once the workflow is on the default branch. Before merge,
 PRs to main changing the workflow or compatibility scripts run the supplied reference pair
-automatically. Both commits are `49af425bc2351d31c91da4e9b87d0df6db71822d` and the server
-digest is `sha256:2ca57b78958300aafb6571b8f681ff1d5f3588796d6dbbbe4ec46cc111b0aefa`.
+automatically. Both commits are `f94acc539f9c0938572e88e6f6625539cddc3ffa` and the server
+digest is `sha256:282172689f8f1a385a02ff2e1f01ec47a5126473cc261687ac2a8c7acd13a70f`.
 
 The released Pages adapter requires a worker. Two containers run the same image by digest.
 `serve` accepts the site and UUID hosts and forwards requests over the shared
