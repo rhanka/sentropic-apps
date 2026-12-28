@@ -31,7 +31,7 @@ test('Pages nginx HTTP serves exactly the eight files with all site headers', as
   for (const [method, gzip] of [['GET', false], ['HEAD', false], ['GET', true]]) for (const file of [...pagesFiles, '.release.json']) {
     const { status, headers, body } = await send(sitePath(file) + '?client', method, site.host, gzip);
     assert.equal(status, 200, file);
-    const vary = method === 'GET' && ['.html', '.css', '.js', '.json', '.svg'].includes(extname(file));
+    const vary = ['.html', '.css', '.js', '.json', '.svg'].includes(extname(file));
     const compressed = gzip && vary;
     for (const key of ['server', 'date', 'connection', 'content-length', 'transfer-encoding', 'last-modified', 'etag', 'accept-ranges'])
       delete headers[key];

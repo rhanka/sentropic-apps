@@ -763,6 +763,28 @@ test('Pages preserves the last successful release across a failed publish and a 
   assert.equal(keyBody(fx, 'pages-preprod/release.txt'), `${fixed.digest}\n${good.digest}\n`);
 });
 
+for (const action of ['fix', 'return']) test(`Pages can ${action} while the routed target reports a problem`, async (t) => {
+  const { fx, pre, prod, state, production, activate, sign } = await pagesSetup(t);
+  await publishApp(pre);
+  await activate();
+  await publishApp(prod);
+  await activate(prod);
+  sign(screen.map((f) => ({ ...f, body: f.body + ' rejected' })));
+  await assert.rejects(publishApp(pre), /read-back/);
+  state.status.problem = 'install refused';
+  sign(action === 'return' ? screen : screen.map((f) => ({ ...f, body: f.body + ' fixed' })));
+  const recover = (opts) => publishApp({ ...opts, async fetchFn(url, options) {
+    const response = await opts.fetchFn(url, options);
+    if (options.method === 'PUT' && url.endsWith('/release.txt')) await activate(opts);
+    return response;
+  } });
+  assert.equal((await recover(pre)).verification, 'live-https');
+  production.status.problem = 'install refused';
+  assert.equal((await recover(prod)).verification, 'live-https');
+  for (const app of [pre.app, prod.app])
+    assert.equal(keyBody(fx, app + '/release.txt').split('\n')[0], pre.digest);
+});
+
 test('Pages never treats missing, mixed, stale or unhealthy public responses as verified', async (t) => {
   const { fx, pre, prod, state, activate, receipt } = await pagesSetup(t);
   await publishApp(pre);

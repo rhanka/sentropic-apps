@@ -45,9 +45,9 @@ async function get(fetchFn, url, limit, inspect = false) {
 const backend404 = ({ bytes, status, headers }) => status === 404 && headers.get('cache-control') === 'no-store' &&
   headers.get('content-type') === 'application/json' && String(bytes) === '{"code":"not_found"}';
 
-function verified({ bytes, status }, expected) {
+function verified({ bytes, status }, expected, { allowProblem = false } = {}) {
   const { digest, problem, asked } = JSON.parse(bytes);
-  if (status !== 200 || !/^[a-f0-9]{64}$/.test(digest) || (expected && digest !== expected) || problem || asked)
+  if (status !== 200 || !/^[a-f0-9]{64}$/.test(digest) || (expected && digest !== expected) || (problem && !allowProblem) || asked)
     throw new Error('site has not verified the expected release');
   return digest;
 }
@@ -69,7 +69,8 @@ export function screenChecks(fetchFn, site, files, digest, stage = false) {
       if (!served || headers.has('set-cookie') || expected.some(([name, value]) => headers.get(name) !== value) ||
           (digest && hash && sha256(bytes) !== hash))
         throw new Error(`${site.host} mismatch for ${path}`);
-      if (!hash) verified(res, digest);
+      // Only target preflight omits the digest here. A failed install can leave the previous release serving.
+      if (!hash) verified(res, digest, { allowProblem: digest === undefined });
       return 'screen';
     },
   }));
