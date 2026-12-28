@@ -1,7 +1,7 @@
 // Opt-in only, on a disposable Linux runner. See scripts/README.md.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -45,43 +45,68 @@ test('Pages screen against ' + image, async (t) => {
   for (let i = 0; i < 60 && !await call('/readyz').then(r => r.status === 200, () => false); i++) await pause(500);
   assert.equal(docker('inspect', '-f', '{{.State.Running}}', app), 'true');
   assert.equal((await call('/readyz')).status, 200);
-  const page = await openPagesBrowser(t, 8080, '');
-  for (const file of pagesFiles) await page.route(url => url.origin === site && url.pathname === sitePath(file),
-    route => route.fulfill({ path: join(dir, 'screen', file), headers: pagesHeaders(), contentType: CONTENT_TYPES[extname(file)] }));
+  // Playwright routes miss redirect targets, including / on return from OIDC.
+  const files = new Map(pagesFiles.map(file => [sitePath(file), {
+    bytes: readFileSync(join(dir, 'screen', file)), type: CONTENT_TYPES[extname(file)], hits: 0, responses: [],
+  }]));
+  const page = await openPagesBrowser(t, 8080, '', undefined, 'en', (path, res) => {
+    const file = files.get(path);
+    if (!file) return false;
+    file.hits++;
+    res.writeHead(200, { ...pagesHeaders(), 'content-type': file.type }).end(file.bytes);
+    return true;
+  });
+  page.on('response', res => {
+    const { origin, pathname } = new URL(res.url());
+    if (origin === site) files.get(pathname)?.responses.push(res);
+  });
+  async function checkScreen(url) {
+    assert.equal(page.url(), url);
+    const required = { '/shell.js': 'script', '/shell.css': 'stylesheet' };
+    if (url === site + '/') required['/'] = 'document'; // /p/<id> itself belongs to the server.
+    for (const [path, type] of Object.entries(required)) {
+      const file = files.get(path);
+      assert.equal(file?.hits, 1, `interceptions of ${path} on ${url}`);
+      assert.equal(file.responses.length, 1, `browser responses for ${path}`);
+      const request = file.responses[0].request();
+      assert.equal(request.frame(), page.mainFrame());
+      assert.equal(request.resourceType(), type);
+    }
+    for (const [path, file] of files) {
+      for (const response of file.responses.splice(0)) {
+        assert.equal(response.status(), 200, path);
+        assert.ok(file.bytes.equals(await response.body()), `wrong screen bytes for ${path}`);
+      }
+      file.hits = 0;
+    }
+  }
   const button = (name) => page.getByRole('button', { name, exact: true });
+  const comments = page.getByRole('button', { name: /^Comments/ });
   const result = { server: image.split('@')[1], screen, plain: 'not run', selection: 'not run' };
   t.after(() => t.diagnostic(JSON.stringify(result)));
-  await t.test('sign-in through the screen and OIDC callback', async () => {
-    await page.goto(site);
-    await button('Sign in').click();
-    await button('Account for Pages Tester').waitFor();
-    assert.equal(idp.tokenRequests, 1);
-    result.plain = result.selection = 'failed';
-  });
-  if (result.plain === 'not run') return;
-  let shapeId;
-  page.on('response', res => {
-    const req = res.request(), path = new URL(res.url()).pathname;
-    if (path === '/_reader/selection.js' || (path.startsWith('/api/comments/') && req.method() === 'POST'))
-      t.diagnostic(`${path} HTTP ${res.status()}`);
-    if (path.endsWith('/annotations') && req.method() === 'POST' && res.ok())
-      shapeId = req.postDataJSON().content.visualAnchors[0].shapeId;
-  });
-  for (const kind of ['plain', 'selection']) await t.test(kind + ' comment', async () => {
-    shapeId = undefined;
-    const url = await page.evaluate(async () => {
+  await page.goto(site);
+  await checkScreen(site + '/');
+  await button('Sign in').click();
+  await button('Account for Pages Tester').waitFor();
+  await checkScreen(site + '/');
+  assert.equal(idp.tokenRequests, 1);
+  for (const kind of ['plain', 'selection']) {
+    result[kind] = 'failed';
+    const { url, artifactId } = await page.evaluate(async () => {
       const res = await fetch('/upload/publish?title=Fixture', { method: 'POST', headers: { 'Content-Type': 'text/html' },
         body: '<!doctype html><title>Fixture</title><h1 data-anchor-id="heading">Published page</h1>' });
       if (res.status !== 201) throw new Error('upload HTTP ' + res.status);
-      return (await res.json()).url;
+      return res.json();
     });
+    assert.equal(url, site + '/p/' + artifactId);
     await page.goto(url);
+    await checkScreen(url);
     const frame = page.frameLocator('iframe.published-page'), heading = frame.getByRole('heading');
     await heading.waitFor();
-    await page.getByRole('button', { name: /^Comments/ }).click();
+    await comments.click();
     await button('Block').waitFor();
     if (kind === 'plain') {
-      if (await button('Block').getAttribute('aria-pressed') === null) await button('Block').click();
+      if (await button('Block').getAttribute('aria-pressed') !== 'true') await button('Block').click();
       await heading.click();
     } else {
       if (!await button('Rectangle').waitFor({ timeout: 5000 }).then(() => true, () => false)) {
@@ -99,17 +124,23 @@ test('Pages screen against ' + image, async (t) => {
     const draft = page.getByRole('dialog').getByRole('textbox');
     const text = kind + ' comment';
     await draft.fill(text);
-    await draft.press('Control+Enter');
-    const pin = page.locator('button.st-review-pin');
-    await pin.waitFor();
+    const posted = tail => page.waitForResponse(res => res.url() === `${site}/api/comments/${artifactId}/${tail}` &&
+      res.request().method() === 'POST' && res.ok());
+    const [comment, annotation] = await Promise.all([
+      posted(''), kind === 'selection' && posted('annotations'), draft.press('Control+Enter'),
+    ]);
+    assert.equal(comment.request().postDataJSON().content.body.text, text);
     await page.reload();
-    await pin.click();
+    await checkScreen(url);
+    if (kind === 'plain') await comments.click();
+    else await page.locator('button.st-review-pin').click();
     await page.getByText(text, { exact: true }).first().waitFor();
     if (kind === 'selection') {
+      const shapeId = annotation.request().postDataJSON()?.content?.visualAnchors?.[0]?.shapeId;
       assert.match(shapeId, /^pin:1:/);
       assert.equal(JSON.parse(shapeId.slice('pin:1:'.length)).kind, 'rect');
       await page.locator('.review-marks polygon').first().waitFor();
     }
     result[kind] = 'pass';
-  });
+  }
 });

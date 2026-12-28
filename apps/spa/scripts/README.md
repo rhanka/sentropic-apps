@@ -26,12 +26,15 @@ npm ci --prefix apps/pages
 node apps/spa/tests/pages-compat.mjs "$IMAGE" "$SENTROPIC_REPO" "$SHA"
 ```
 
-The test builds the selected tree, runs the image with host networking against disposable
-Postgres, storage and OIDC, and checks sign-in and both comments after reload. Review its
-JSON row and test log together. Only a clean run qualifies. Submit evidence by reviewed PR.
+The test builds the selected tree and runs the image against disposable Postgres, storage
+and OIDC. It counts requests served by the test proxy and compares the browser's responses
+with the build at sign-in, on return and on each reader load. Both comments must survive
+reload. Submit the JSON row and log from a clean run together for review.
 
 1. Dispatch `pages-preprod` with that SHA. An open PR head gets a preprod-only `pages-pr-` name.
-   Leave `dry_run` on to inspect the result. Turn it off for publication after review.
+   Leave `dry_run` on to inspect the result. All eight GETs must identify the same service
+   before the publisher takes the lock. If mixed, finish installing or removing the route
+   and retry. Turn off `dry_run` for publication after review.
 2. The publisher uploads the archive, manifest and joint `bundle.json` under `releases/<digest>/`,
    then `release.txt`. It checks all four anonymously. A `staged-s3` receipt confirms storage
    while the backend still answers all eight paths. Platform installs the overlay, checks the

@@ -17,8 +17,8 @@ export async function siteDocument(pages) {
     const root = await shell.render('/');
     assert.equal(root.status, 200);
     assert.deepEqual({ ...pagesHeaders(), 'content-type': 'text/html; charset=utf-8' },
-      { ...Object.fromEntries(root.headers), 'permissions-policy': permissions,
-        'strict-transport-security': 'max-age=31536000', 'cache-control': 'no-cache' });
+      { 'strict-transport-security': 'max-age=31536000', ...Object.fromEntries(root.headers),
+        'permissions-policy': permissions, 'cache-control': 'no-cache' });
     const body = await root.text();
     assert.match(body, /<body data-mode="site">/);
     assert.doesNotMatch(body, /data-artifact-id/);

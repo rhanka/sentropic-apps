@@ -179,7 +179,7 @@ jobs:
           cosign-release: v3.0.6
       - name: Refuse a stale policy after approval
         env: { GH_TOKEN: "${{ github.token }}" }
-        run: '[[ $(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha) == "$GITHUB_SHA" ]]'
+        run: '[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA" ]'
       - name: Verify and publish
         env:
           DIGEST: ${{ needs.validate.outputs.digest || needs.attest.outputs.digest }}

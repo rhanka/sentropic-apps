@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { request } from 'node:http';
+import { request, type ServerResponse } from 'node:http';
 import { createServer } from 'node:https';
 import type { Duplex } from 'node:stream';
 import type { TestContext } from 'node:test';
@@ -9,9 +9,11 @@ import selfsigned from 'selfsigned';
 import { browserOptions } from '../static-page/browser.ts';
 import { rawBase, site } from './server-http.ts';
 
-export async function openPagesBrowser(t: TestContext, port: number, session: string, viewport?: { width: number; height: number }, locale = 'en') {
+export async function openPagesBrowser(t: TestContext, port: number, session: string, viewport?: { width: number; height: number },
+  locale = 'en', serveSite?: (path: string, response: ServerResponse) => boolean) {
   const cert = await selfsigned.generate([{ name: 'commonName', value: rawBase }], { keySize: 2048 });
   const proxy = createServer({ key: cert.private, cert: cert.cert }, (req, res) => {
+    if (req.method === 'GET' && req.headers.host === rawBase && serveSite?.(req.url!.split('?')[0], res)) return;
     const upstream = request({ hostname: '127.0.0.1', port, path: req.url, method: req.method, headers: req.headers }, (response) => {
       res.writeHead(response.statusCode!, response.headers);
       response.pipe(res);

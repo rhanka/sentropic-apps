@@ -44,8 +44,6 @@ async function get(fetchFn, url, limit, inspect = false) {
 // The backend's JSON refusal is distinct from a missing file on nginx or an edge error.
 const backend404 = ({ bytes, status, headers }) => status === 404 && headers.get('cache-control') === 'no-store' &&
   headers.get('content-type') === 'application/json' && String(bytes) === '{"code":"not_found"}';
-const statusOf = (fetchFn, site) => get(fetchFn, `https://${site.host}/.release.json`, 4096, true);
-export const offRoute = async (fetchFn, site) => backend404(await statusOf(fetchFn, site));
 
 function verified({ bytes, status }, expected) {
   const { digest, problem, asked } = JSON.parse(bytes);
@@ -54,23 +52,25 @@ function verified({ bytes, status }, expected) {
   return digest;
 }
 
-// Check all eight GETs after the switch. A live check can never fall back to staging.
+// Before the switch the screen can still serve the previous release. Afterwards
+// require the observed route and, on the screen, the exact new bytes and digest.
 export function screenChecks(fetchFn, site, files, digest, stage = false) {
   const expected = Object.entries(pagesHeaders());
   return [...files, { path: '.release.json', contentType: 'application/json' }].map(({ path, contentType, sha256: hash }) => ({
     path: sitePath(path), run: async () => {
       const res = await get(fetchFn, 'https://' + site.host + sitePath(path), hash ? site.maxTotalBytes : 4096, true);
       const { headers, bytes, status } = res;
-      if (stage) {
-        if (backend404(res) && (!hash || path === 'Inter-LICENSE.txt' || path.endsWith('.woff2'))) return;
-        if (hash && status === 200 && headers.get('cache-control') === 'no-store' && headers.get('content-type') === contentType &&
-            (path !== 'index.html' || String(bytes).includes('<body data-mode="site">'))) return;
-        throw new Error(`expected the Pages backend at ${path}`);
-      }
-      if (!hash) verified(res, digest);
-      if (status !== 200 || (hash && sha256(bytes) !== hash) || headers.get('content-type') !== contentType ||
-          headers.has('set-cookie') || expected.some(([name, value]) => headers.get(name) !== value))
+      const served = status === 200 && bytes.length > 0 && headers.get('content-type') === contentType;
+      const backend = backend404(res) ? !hash || path === 'Inter-LICENSE.txt' || path.endsWith('.woff2') :
+        served && Boolean(hash) && headers.get('cache-control') === 'no-store' &&
+          (path !== 'index.html' || String(bytes).includes('<body data-mode="site">'));
+      if (digest && stage !== backend) throw new Error(`${site.host} route mismatch for ${path}`);
+      if (backend) return 'backend';
+      if (!served || headers.has('set-cookie') || expected.some(([name, value]) => headers.get(name) !== value) ||
+          (digest && hash && sha256(bytes) !== hash))
         throw new Error(`${site.host} mismatch for ${path}`);
+      if (!hash) verified(res, digest);
+      return 'screen';
     },
   }));
 }
@@ -102,7 +102,11 @@ export async function pagesRelease({ site, digest, dir, commit, fetchFn, trust =
 export async function checkPagesRelease(site, files, manifest, digest, fetchFn) {
   if (files.length !== pagesFiles.length || manifest.files.some((f) =>
     !pagesFiles.includes(f.path) || !f.size || f.cache !== 'no-cache')) throw new Error('unexpected Pages file list');
-  if (site.app === 'pages-prod') for (const check of screenChecks(fetchFn, find(preprod), files, digest)) await check.run();
+  const observe = (target, expected) => Promise.all(screenChecks(fetchFn, target, files, expected).map((check) => check.run()));
+  if (site.app === 'pages-prod') await observe(find(preprod), digest);
+  const routes = await observe(site);
+  if (new Set(routes).size !== 1) throw new Error(`mixed Pages routes on ${site.host}`);
+  return routes[0] === 'backend';
 }
 
 export async function checkObject(fetchFn, url, bytes) {
@@ -113,7 +117,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [, , app, commit] = process.argv;
   compatible(app, commit);
   if (app === 'pages-prod') {
-    const digest = verified(await statusOf(fetch, find(preprod)));
+    const digest = verified(await get(fetch, `https://${find(preprod).host}/.release.json`, 4096, true));
     const { archive } = await pagesRelease({ site: find(app), commit, digest, fetchFn: fetch });
     if (sha256(archive) !== digest) throw new Error('preprod digest mismatch');
     console.log(digest);

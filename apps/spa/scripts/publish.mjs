@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { isReturn, mustFollow } from '../release-check/check.mjs';
-import { checkObject, checkPagesRelease, compatible, offRoute, pagesRelease, pagesTrust, screenChecks } from './pages.mjs';
+import { checkObject, checkPagesRelease, compatible, pagesRelease, pagesTrust, screenChecks } from './pages.mjs';
 
 export const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -566,7 +566,6 @@ export async function publishApp(opts) {
     if (manifest.version !== version) fail(`manifest: version ${manifest.version} does not match the archive name ${archiveName} (${version})`);
     const files = parseTarGzip(archive, site).sort((x, y) => x.path.localeCompare(y.path));
     checkManifestAgainstFiles(manifest, files);
-    if (pages) await checkPagesRelease(site, files, manifest, digest, fetchFn);
     let previousDigest = opts.previousDigest ?? null;
     let previousDigestTime = '';
     if (!pages && !opts.dryRun) {
@@ -596,8 +595,8 @@ export async function publishApp(opts) {
       time, since: since ?? time, ok: false, origin, archive: archiveName, version, manifest: manifestNameFor(archiveName),
       files: files.map((f) => ({ path: f.path, sha256: f.sha256, size: f.size, contentType: f.contentType,
         cacheControl: cacheControlFor(f.path), action: pages ? 'archive' : skipped.has(f.path) ? 'skipped-identical' : 'publish' })) };
+    const stage = pages && await checkPagesRelease(site, files, manifest, digest, fetchFn);
     if (opts.dryRun) { receipt.ok = true; receipt.dryRun = true; return receipt; }
-    const stage = pages && await offRoute(fetchFn, site);
     if (pages) receipt.verification = stage ? 'staged-s3' : 'live-https';
     // Best-effort lock: refuse when a fresh lock is held; verify we own it after writing.
     lockToken = randomUUID();
@@ -633,14 +632,18 @@ export async function publishApp(opts) {
         written.push(f.path);
       }
     }
-    // Never make a cold pod depend on a failed first installation.
+    // A failed Pages read-back can leave the last good release on the second line.
     const [top, second = ''] = String((await s3.get(`${folder}/release.txt`)) ?? '').split('\n');
-    let former = manifest.alone ? '' : top === digest ? second : top;
-    if (pages && former) {
-      const prior = JSON.parse(await s3.get(`${folder}/releases/${former}/receipt.json`));
-      if (!prior?.ok || prior.digest !== former) former = '';
-      receipt.previousDigest = former || null;
+    let former = '';
+    if (!manifest.alone) {
+      if (!pages) former = top === digest ? second : top;
+      else for (const candidate of [top, second]) {
+        if (!candidate || candidate === digest) continue;
+        const prior = JSON.parse(await s3.get(`${folder}/releases/${candidate}/receipt.json`));
+        if (prior?.ok === true && prior.digest === candidate) { former = candidate; break; }
+      }
     }
+    if (pages) receipt.previousDigest = former || null;
     await putPublic('release.txt', Buffer.from(`${digest}\n${former && `${former}\n`}`), 'text/plain; charset=utf-8');
     const publicBase = (opts.publicBaseUrl ?? `https://${site.host}`).replace(/\/+$/, '');
     const read = (url) => readPublic(fetchFn, url, site.host, opts.resolveIp);

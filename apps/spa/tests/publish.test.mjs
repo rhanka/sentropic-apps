@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -105,8 +105,8 @@ async function fakeServers() {
     const chunks = []; req.on('data', (c) => chunks.push(c)); req.on('end', () => {
       const body = Buffer.concat(chunks);
       if (req.method === 'PUT') {
-        if (state.failPut && key.includes(state.failPut)) { res.writeHead(500); return res.end('boom'); }
         puts.push({ key, headers: { ...req.headers } });
+        if (state.failPut && key.includes(state.failPut)) { res.writeHead(500); return res.end('boom'); }
         objects.set(key, { body, headers: { ...req.headers } });
         if (state.stealLockAt && key.includes(state.stealLockAt)) {
           state.stealLockAt = null;
@@ -584,30 +584,33 @@ async function pagesSetup(t, { pr = false, files = screen, failVerify = false } 
   const { workflows: [identity], claims } = pagesTrust('pages-preprod');
   const by = world({ workflow: identity, claims });
   const { fx, cosignBin, dir } = await setup(t, files, { identity, failVerify });
-  const disk = join(dir, 'site');
-  mkdirSync(disk);
-  const state = { live: false, status: {}, broken: null };
+  const routes = { 'pages-preprod': { reads: [] }, 'pages-prod': { reads: [] } };
+  const state = routes['pages-preprod'];
   const fetchFn = async (url, options) => {
     if (url.startsWith(fx.s3Url)) return fetch(url, options);
     assert.equal(options.headers, undefined);
     assert.equal(options.redirect, 'error');
     const { host, pathname } = new URL(url);
-    if (pathname === state.broken) return new Response('missing', { status: 404 });
     if (host === new URL(pagesTrust('pages-preprod').bucket).host) {
+      if (pathname === state.broken) return new Response('missing', { status: 404 });
       const obj = fx.objects.get(pathname.slice(1));
       assert.equal(obj?.headers['x-amz-acl'], 'public-read', pathname);
       return new Response(obj.body);
     }
+    const { app } = sites.find((s) => s.host === host);
+    const route = routes[app];
+    route.reads.push(pathname);
+    if (pathname === route.broken) return new Response('missing', { status: 404 });
     const name = pagesFiles.find((f) => sitePath(f) === pathname);
     const type = name && CONTENT_TYPES[extname(name)];
-    if (!state.live || host === 'pages.sent-tech.ca' || pathname === state.backend) {
+    if (route.live ? pathname === route.backend : pathname !== route.screen) {
       const headers = { 'cache-control': 'no-store' };
       if (pathname === '/.release.json' || pathname.endsWith('.woff2') || pathname.endsWith('.txt'))
         return Response.json({ code: 'not_found' }, { status: 404, headers });
       return new Response('<body data-mode="site">', { headers: { ...headers, 'content-type': type } });
     }
-    if (pathname === '/.release.json') return Response.json(state.status, { headers: pagesHeaders() });
-    return new Response(state.corrupt === pathname ? 'wrong' : readFileSync(join(disk, 'current/files', name)), { headers: { ...pagesHeaders(), 'content-type': type } });
+    if (pathname === '/.release.json') return Response.json(route.status, { headers: pagesHeaders() });
+    return new Response(route.corrupt === pathname ? 'wrong' : readFileSync(join(dir, app, 'current/files', name)), { headers: { ...pagesHeaders(), 'content-type': type } });
   };
   const opts = (app) => optsFor(fx, cosignBin, { app, sites, commit: COMMIT, fetchFn, publicBaseUrl: undefined,
     compatibility: { inService, tested: [passing] }, readBackTimeoutMs: 0, trust: { ...pagesTrust(app), ...by } });
@@ -621,13 +624,49 @@ async function pagesSetup(t, { pr = false, files = screen, failVerify = false } 
     pre.digest = prod.digest = sha(subjects[stem + '.tar.gz']);
   }
   sign(files);
-  async function activate() {
-    await look(disk, { ...pre.trust, bucket: fx.s3Url + '/bucket/pages-preprod' });
-    state.status = JSON.parse(readFileSync(join(disk, 'current/about.json')));
-    state.live = true;
+  async function activate({ app, trust } = pre) {
+    const disk = join(dir, app);
+    mkdirSync(disk, { recursive: true });
+    await look(disk, { ...trust, bucket: fx.s3Url + '/bucket/' + app });
+    routes[app].status = JSON.parse(readFileSync(join(disk, 'current/about.json')));
+    routes[app].live = true;
   }
-  return { fx, pre, prod, state, activate, sign, receipt: () => JSON.parse(keyBody(fx, `pages-preprod/releases/${pre.digest}/receipt.json`)) };
+  return { fx, pre, prod, state, production: routes['pages-prod'], activate, sign,
+    receipt: () => JSON.parse(keyBody(fx, `pages-preprod/releases/${pre.digest}/receipt.json`)) };
 }
+
+test('Pages CLI refuses missing pairs and prints only the verified promotion digest', async (t) => {
+  const { pre, prod } = await pagesSetup(t);
+  const cwd = pre.releaseDir;
+  for (const path of ['scripts/pages.mjs', 'release-check/check.mjs', 'sites.json'])
+    cpSync(join(here, '..', path), join(cwd, path));
+  for (const { app, trust } of [pre, prod]) {
+    const dir = join(cwd, 'deploy/k8s/overlays', app);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'trust.json'), JSON.stringify(trust));
+  }
+  writeFileSync(join(cwd, 'pages-compatibility.json'), JSON.stringify(pre.compatibility));
+  writeFileSync(join(cwd, 'offline.mjs'), `
+    import { readFileSync } from 'node:fs';
+    globalThis.fetch = async url => {
+      if (url === 'https://preprod.pages.sent-tech.ca/.release.json') return Response.json({ digest: '${pre.digest}' });
+      if (url === '${pre.trust.bucket}/release.txt') return new Response('${pre.digest}\\n');
+      if (!url.startsWith('${pre.trust.bucket}/releases/${pre.digest}/')) throw new Error(url);
+      return new Response(readFileSync(url.split('/').at(-1)));
+    };`);
+  const cli = (app, sha = COMMIT, error) => {
+    const run = spawnSync(process.execPath, ['--import', './offline.mjs', 'scripts/pages.mjs', app, sha], { cwd, encoding: 'utf8' });
+    assert.equal(run.status, error ? 1 : 0, run.stderr);
+    if (error) assert.match(run.stderr, error);
+    assert.equal(run.stdout, error || app === pre.app ? '' : pre.digest + '\n');
+  };
+  for (const { app } of [pre, prod]) {
+    cli(app, 'f'.repeat(40), /No passing Pages pair/);
+    cli(app);
+  }
+  writeFileSync(join(cwd, `pages-${VERSION}.tar.gz`), 'wrong');
+  cli(prod.app, COMMIT, /preprod digest mismatch/);
+});
 
 test('Pages requires a unique tested pair before the lock and again for both servers at promotion', async (t) => {
   const { fx, pre, prod, activate } = await pagesSetup(t);
@@ -645,7 +684,7 @@ test('Pages requires a unique tested pair before the lock and again for both ser
 });
 
 test('Pages recovers after failed staging and route removal, then promotes only verified disk bytes', async (t) => {
-  const { fx, pre, prod, state, activate, sign, receipt } = await pagesSetup(t);
+  const { fx, pre, prod, state, production, activate, sign, receipt } = await pagesSetup(t);
   state.broken = '/pages-preprod/release.txt';
   await assert.rejects(publishApp(pre), /read-back/);
   assert.equal(receipt().ok, false);
@@ -669,6 +708,12 @@ test('Pages recovers after failed staging and route removal, then promotes only 
   const promoted = await publishApp(prod);
   assert.equal(promoted.digest, fixed.digest);
   assert.equal(promoted.verification, 'staged-s3');
+  await activate(prod);
+  const live = await publishApp(prod);
+  assert.equal(live.verification, 'live-https');
+  assert.equal(live.results.filter((r) => r.path.startsWith('/') && r.readBack === 'ok').length, 8);
+  production.corrupt = '/shell.js';
+  await assert.rejects(publishApp(prod), /read-back pages\.sent-tech\.ca mismatch for shell\.js/);
   for (const name of [fixed.archive, fixed.manifest, 'bundle.json']) {
     const key = `releases/${fixed.digest}/${name}`;
     assert.deepEqual(fx.objects.get('pages-prod/' + key).body, fx.objects.get('pages-preprod/' + key).body);
@@ -679,19 +724,62 @@ test('Pages recovers after failed staging and route removal, then promotes only 
   }
 });
 
+test('Pages observes all eight paths and makes zero S3 writes for a split route, including the lock', async (t) => {
+  const { fx, pre, prod, state, production, activate } = await pagesSetup(t);
+  await publishApp(pre);
+  await activate();
+  await publishApp(prod);
+  await activate(prod);
+  const paths = [...pagesFiles.map(sitePath), '/.release.json'].sort();
+  assert.equal(paths.length, 8);
+  assert.ok(fx.puts.some(({ key }) => key.endsWith('/publish.lock.json')));
+  const before = fx.puts.length;
+  for (const [opts, route] of [[prod, production], [pre, state]]) {
+    for (const path of paths) for (const live of [true, false]) {
+      Object.assign(route, { live, backend: live && path, screen: !live && path, reads: [] });
+      await assert.rejects(publishApp(opts), /mixed Pages routes/);
+      assert.equal(fx.puts.length, before, opts.app + path);
+      assert.deepEqual(route.reads.sort(), paths);
+    }
+    Object.assign(route, { live: false, screen: null, broken: '/.release.json' });
+    await assert.rejects(publishApp(opts), /mismatch for .release.json/);
+    assert.equal(fx.puts.length, before);
+  }
+});
+
+test('Pages preserves the last successful release across a failed publish and a correction', async (t) => {
+  const { fx, pre, state, activate, sign, receipt } = await pagesSetup(t);
+  const good = await publishApp(pre);
+  await activate();
+  sign(screen.map((f) => ({ ...f, body: f.body + ' bad' })));
+  // The live site keeps serving the old release after the marker changes.
+  await assert.rejects(publishApp(pre), /read-back/);
+  assert.equal(receipt().ok, false);
+  assert.equal(keyBody(fx, 'pages-preprod/release.txt'), `${pre.digest}\n${good.digest}\n`);
+  state.live = false;
+  sign(screen.map((f) => ({ ...f, body: f.body + ' fixed' })));
+  const fixed = await publishApp(pre);
+  assert.equal(fixed.previousDigest, good.digest);
+  assert.equal(keyBody(fx, 'pages-preprod/release.txt'), `${fixed.digest}\n${good.digest}\n`);
+});
+
 test('Pages never treats missing, mixed, stale or unhealthy public responses as verified', async (t) => {
   const { fx, pre, prod, state, activate, receipt } = await pagesSetup(t);
   await publishApp(pre);
   await activate();
   for (const fault of [{ broken: '/.release.json' }, { broken: '/shell.js' }, { corrupt: '/shell.css' }, { backend: '/.release.json' },
     { status: { digest: 'b'.repeat(64) } }, { status: { digest: pre.digest, problem: 'refused' } }, { status: { digest: pre.digest, asked: true } }]) {
-    Object.assign(state, { broken: null, corrupt: null, backend: null, status: { digest: pre.digest } }, fault);
-    await assert.rejects(publishApp(pre), /read-back/);
+    Object.assign(state, { broken: null, corrupt: null, backend: null, status: { digest: pre.digest } });
+    // Change the site between preflight and read-back.
+    await assert.rejects(publishApp({ ...pre, fetchFn(url, options) {
+      if (options.method === 'PUT' && url.endsWith('/release.txt')) Object.assign(state, fault);
+      return pre.fetchFn(url, options);
+    } }), /read-back/);
     assert.equal(receipt().ok, false);
     assert.equal(receipt().results.at(-1).readBack, 'mismatch');
-    fx.puts.length = 0;
+    const before = fx.puts.length;
     await assert.rejects(publishApp(prod));
-    assert.equal(fx.puts.length, 0);
+    assert.equal(fx.puts.length, before);
   }
   fx.objects.get('pages-preprod/release.txt').body = Buffer.from('a'.repeat(64) + '\n');
   await assert.rejects(publishApp(prod), /preprod release changed/);
