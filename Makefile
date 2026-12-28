@@ -63,6 +63,40 @@ test-repo-policy: check-env
 
 lint-workflows: test-qualify test-repo-policy
 
+.PHONY: test-apps-release prepare-apps-release release-apps
+test-apps-release: MOUNT_MODE := ,readonly
+test-apps-release: TEST_ENV := --network=none
+test-apps-release: check-env
+	@$(RUN_NODE) node --test deploy/ci/apps-release/release.selftest.mjs
+
+# Reuse takeover-proof's pinned kubectl and RUN_NODE. Only these two containers
+# get the environment credential. The offline Node renderer runs between them.
+prepare-apps-release release-apps: MOUNT_MODE := ,readonly
+prepare-apps-release release-apps: TEST_ENV = --env KUBE_CONFIG_DATA_APPS --env VERIFIED_DIGEST --env DRY_RUN \
+	--env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT --env PREPROD_PROOF \
+	--mount "type=bind,source=$$work,target=/release" \
+	--mount "type=bind,source=$$work/kubectl,target=/usr/local/bin/kubectl,readonly"
+prepare-apps-release release-apps:
+	@set -eu; umask 077; \
+	test "$$GITHUB_REPOSITORY:$$GITHUB_EVENT_NAME:$$GITHUB_REF" = 'rhanka/sentropic-apps:workflow_dispatch:refs/heads/main'; \
+	test "$$(git -C .tmp/sentropic rev-parse HEAD)" = "$$MANIFEST_COMMIT"; \
+	work="$(REPO_ROOT)/.tmp/apps-release"; \
+	report_interruption() { \
+		if [ -f "$$work/summary.md" ]; then cat "$$work/summary.md" >> "$$GITHUB_STEP_SUMMARY"; fi; \
+	}; \
+	if [ "$@" = prepare-apps-release ]; then \
+		mkdir -m 700 "$$work"; \
+		id=$$(docker create --network=none --memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) \
+			--pids-limit $(TEST_PIDS_LIMIT) "$(KUBECTL_IMAGE)"); \
+		trap 'report_interruption; docker rm -f "$$id" >/dev/null' EXIT; \
+		docker cp "$$id:/bin/kubectl" "$$work/kubectl"; chmod 0555 "$$work/kubectl"; \
+		$(RUN_NODE) node deploy/ci/apps-release/release.mjs "$$INSTANCE" "$$APP_TIER" prepare; \
+	else \
+		trap 'report_interruption; rm -rf -- "$$work"' EXIT; \
+		$(RUN_NODE) node deploy/ci/apps-release/release.mjs "$$INSTANCE" "$$APP_TIER"; \
+		if [ "$$APP_TIER" = preprod ] && [ "$$DRY_RUN" = false ]; then cat "$$work/proof" >> "$$GITHUB_OUTPUT"; fi; \
+	fi
+
 .PHONY: $(PACKAGE_TARGETS) $(TEST_TARGETS) $(MANIFEST_TARGETS)
 $(PACKAGE_TARGETS): check-env
 	@$(RUN_NODE) sh -ec '\

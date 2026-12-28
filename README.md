@@ -10,6 +10,56 @@ Design reference: `spec/SPEC_EVOL_SENTROPIC_APPS_MONOREPO.md` in `rhanka/sentrop
 
 Rules: Make-only, Docker-first, one deploy pipeline, one owner approval per production promotion. No secret is ever committed.
 
+## Release a backend instance
+
+Run [Instance release and deployment dry runs](.github/workflows/deploy.yml)
+from `main`. Choose `app=instance`, `instance=pages-remote`, `env=preprod` and
+leave `production=false`. Leave the standalone inputs at their defaults.
+
+1. Put the **same full Sentropic main commit** in `image_commit` and
+   `sentropic_commit`. Use the digest of
+   `ghcr.io/rhanka/sentropic-api:commit-<40-hex-commit>` in `digest`,
+   including `sha256:`. Missing tags, a digest mismatch or a commit outside
+   main stop the run before environment access.
+2. Use `dry_run=true` for admission previews only. The normal release runs
+   the previews, backup, migration, switch and checks in one dispatch.
+   Keep private identifiers out of workflow inputs. The pinned Node renderer
+   receives the existing owner and workstation, a fresh seven-day activation
+   and the preproduction clock bound through a private file.
+3. Read the run summary for sampled interruption of Pages health and the
+   Remote home page. Sampling starts before scale-down and covers automatic
+   rollback. A dry run changes nothing and issues no promotion proof.
+
+The [versioned instance](deploy/ci/apps-release/instances/pages-remote.mjs)
+moves the existing joint pod to two containers using the same API digest,
+one immutable configuration and separate read-only Secret projections. It
+also supports subsequent generic updates. The Remote SQL Job retains its
+pinned PostgreSQL image. The release compares writer database, bucket,
+prefix and origin references, drains the old pod, then starts one writer.
+A failed switch restores the saved form and verifies it. SQL is forward-only.
+
+**Production is refused.** It still needs capacity, successful preproduction
+qualification and owner approval. Both GitHub environments must restrict
+deployment to the branch `main`. The owner chooses whether preproduction
+requires approval. Production requires the owner as sole reviewer with
+administrator bypass disabled. The workflow checks any required approval
+for this run before using the environment's `KUBE_CONFIG_DATA_APPS`.
+
+Creating Jobs or Deployments or changing pod templates gives effective read
+access to every Secret in the namespace. Only preproduction has pod exec.
+Generate its platform List offline with
+`node deploy/ci/apps-release/rbac.mjs pages-remote preprod`. The production
+List is for review only. The platform owns grants, policies and routes.
+
+New releases pause from 20:30 through 21:49 Toronto time. An uncertain
+migration leaves the serving pods untouched. Preserve the Job and checkpoint
+for inspection. After runner loss, keep `apps-release-restore` and use
+**Re-run failed jobs** on the original run once the old runner has stopped.
+Recovery stays failed and issues no new release. A cleanup error after
+verification leaves the verified pods serving. The release uploads no artifacts.
+
+Run `make test-apps-release ENV=test-local` for the offline suite.
+
 ## Container Resource Caps
 
 `tools/lint-repo.mjs` requires explicit positive `--memory`, `--memory-swap`, and `--pids-limit` flags on every `docker run`, `docker create`, and `docker compose run` across Makefiles, shell scripts (including `tests/fixtures/**/*.sh`), `package.json` scripts, and YAML `run:` steps (workflows and composite `action.yml`). Bare or fallback variable values are accepted only for known root-Makefile cap variables (`TEST_*_MEMORY`, `TEST_PIDS_LIMIT`) defined with positive literals (and positive fallback literals for `${VAR:-DEFAULT}`).
