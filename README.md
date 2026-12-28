@@ -13,50 +13,66 @@ Rules: Make-only, Docker-first, one deploy pipeline, one owner approval per prod
 ## Release a backend instance
 
 Run [Instance release and deployment dry runs](.github/workflows/deploy.yml)
-from `main`. Choose `app=instance`, `instance=pages-remote`, `env=preprod` and
-leave `production=false`. Leave the standalone inputs at their defaults.
+from `main`. Choose `app=instance`, `instance=pages-remote` and `env=preprod`
+for both tiers. Leave the standalone inputs at their defaults.
 
 1. Put the **same full Sentropic main commit** in `image_commit` and
    `sentropic_commit`. Use the digest of
    `ghcr.io/rhanka/sentropic-api:commit-<40-hex-commit>` in `digest`,
    including `sha256:`. Missing tags, a digest mismatch or a commit outside
    main stop the run before environment access.
-2. Use `dry_run=true` for admission previews only. The normal release runs
+2. Leave `production=false` for preproduction alone. Use `dry_run=true` for
+   admission previews or `rehearse_restore=true` for a real switch and return.
+   Neither mode issues a promotion proof. The normal release runs
    the previews, backup, migration, switch and checks in one dispatch.
    Keep private identifiers out of workflow inputs. The pinned Node renderer
    receives the existing owner and workstation, a fresh seven-day activation
-   and the preproduction clock bound through a private file.
-3. Read the run summary for sampled interruption of Pages health and the
-   Remote home page. Sampling starts before scale-down and covers automatic
-   rollback. A dry run changes nothing and issues no promotion proof.
+   and the tier's clock bound through a private file.
+3. To promote, set `production=true` with both other switches false. This
+   releases preproduction first. Production rechecks the same run's proof,
+   live preproduction revision, pod and digest after owner approval. Only
+   preproduction pre-pulls the image and samples interruption in the summary.
 
 The [versioned instance](deploy/ci/apps-release/instances/pages-remote.mjs)
-moves the existing joint pod to two containers using the same API digest,
-one immutable configuration and separate read-only Secret projections. It
-also supports subsequent generic updates. The Remote SQL Job retains its
-pinned PostgreSQL image. The release compares writer database, bucket,
-prefix and origin references, drains the old pod, then starts one writer.
-A failed switch restores the saved form and verifies it. SQL is forward-only.
+uses one pod with two containers on the same API digest, one immutable
+configuration and separate read-only Secret projections. The Remote SQL Job
+retains its pinned PostgreSQL image. After comparing writer database, bucket,
+prefix and origin references, the first production switch deletes and drains
+Pages, then stops Remote. Later updates drain the joint pod. A failed switch
+attempts to restore and verify the saved form. SQL is forward-only.
 
-**Production is refused.** It still needs capacity, successful preproduction
-qualification and owner approval. Both GitHub environments must restrict
-deployment to the branch `main`. The owner chooses whether preproduction
-requires approval. Production requires the owner as sole reviewer with
-administrator bypass disabled. The workflow checks any required approval
-for this run before using the environment's `KUBE_CONFIG_DATA_APPS`.
+Keep production at 500m CPU / 1Gi requested, 2 CPU / 2Gi in limits and nine
+pods. New configurations must keep both applications together below one CPU.
+Backup and SQL finish in sequence with the old writers still serving. Quota
+must cover each phase and the new pod alongside the nightly backup. Allow
+up to 15 seconds per production quota check before shutdown. After drain,
+the release checks actual room for each writer for up to five seconds.
+
+**Before promotion**, confirm the pinned Sentropic renderer accepts `--tier prod`
+without `--rehearsal`, and check quota, policies and public routes. Restrict
+`remote-preprod` and `remote-prod` to the branch `main`. The owner decides
+whether to require preproduction approval. Production requires the owner
+as sole reviewer with administrator bypass disabled. The workflow checks
+any required approval for this run before using the environment's
+`KUBE_CONFIG_DATA_APPS`.
 
 Creating Jobs or Deployments or changing pod templates gives effective read
 access to every Secret in the namespace. Only preproduction has pod exec.
-Generate its platform List offline with
-`node deploy/ci/apps-release/rbac.mjs pages-remote preprod`. The production
-List is for review only. The platform owns grants, policies and routes.
+Generate both platform Lists offline with
+`node deploy/ci/apps-release/rbac.mjs pages-remote preprod` and the same
+command with `prod`. The preproduction List includes the read-only proof
+binding for the production account. The platform owns grants, policies and routes.
 
-New releases pause from 20:30 through 21:49 Toronto time. An uncertain
-migration leaves the serving pods untouched. Preserve the Job and checkpoint
-for inspection. After runner loss, keep `apps-release-restore` and use
+New releases pause from 20:20 through 21:49 Toronto time. Production also
+protects the 02:30 UTC backup, extending the pause through 22:49 Toronto
+in daylight time. An uncertain migration leaves the serving pods untouched.
+Preserve the Job and checkpoint for inspection. After runner loss with
+`apps-release-restore` present, use
 **Re-run failed jobs** on the original run once the old runner has stopped.
 Recovery stays failed and issues no new release. A cleanup error after
-verification leaves the verified pods serving. The release uploads no artifacts.
+verification leaves the verified pods serving. Success removes the checkpoint.
+Before the first move, retain the old Deployments, Services and referenced
+configuration privately for a later return. The release uploads no artifacts.
 
 Run `make test-apps-release ENV=test-local` for the offline suite.
 

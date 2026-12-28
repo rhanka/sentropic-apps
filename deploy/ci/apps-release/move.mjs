@@ -61,7 +61,7 @@ export function fromExistingForms({ name, repository, copyJob, previous, combine
         'A separate writer appeared during the switch.');
     },
 
-    async restore(api, [deployment, extra], print) {
+    async restore(api, [deployment, extra], print, admit) {
       const { get, list, stop, drained, write, rollout, replace } = api;
       const primary = deployment.metadata.name;
       if (!extra) await this.ensureSingle(api);
@@ -69,6 +69,7 @@ export function fromExistingForms({ name, repository, copyJob, previous, combine
       if (!extra) return rollout(primary);
       const start = async () => {
         await drained(name, repository);
+        await admit(extra);
         await write('create', extra);
         await rollout(name);
       };
