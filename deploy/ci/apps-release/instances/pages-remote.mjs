@@ -69,7 +69,7 @@ export const generic = {
     { url: preprod.health, ok: r => r.status === 200 && !/text\/html/i.test(r.headers.get('content-type')) },
     remote,
   ] },
-  prod: { ...tier('prod'),
+  prod: { ...tier('prod'), backupMinuteUTC: 2 * 60 + 30,
     async publicCheck(get) {
       const response = await get('https://remote.sent-tech.ca/api/v1/enrollment/site-connection');
       need(response.status === 401 && (await response.json()).code === 'session-required',
@@ -119,6 +119,8 @@ export const generic = {
   },
 
   validate({ host }, values, now) {
+    need(host.modules.reduce((sum, m) => sum + m.limits.cpuMilli, 0) < 1000,
+      'The combined application CPU limit must stay below one core.');
     const options = host.modules.find(m => m.id === 'control').options;
     const lifetime = Date.parse(options.REMOTE_V1_EXPIRES_AT) - now;
     need(Object.entries(values).every(([k, v]) => k === 'REMOTE_V1_EXPIRES_AT' || options[k] === v) &&
@@ -139,7 +141,7 @@ export const generic = {
     const output = await exec(pod, ['node', '--input-type=module', '-', 'on', 'remote'], readFileSync(homeCheck));
     need(output.trim() === answers, 'Backend storage checks failed.');
   },
-  image: { ...serverImage, production: false },
+  image: { ...serverImage, production: true },
   host: {
     logFormatConfirmed: true, entry: '/workspace/host/main.mjs', health: 9090, configPrefix: 'remote-config-',
     modules: [

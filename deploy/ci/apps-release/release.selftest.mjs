@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import generic, { answers } from './instances/pages-remote.mjs';
 import { checkModuleLog, moduleEvent } from './host.mjs';
 import { checkApproval } from './approval.mjs';
+import { checkProduction } from './check-production.mjs';
 import { permissions } from './rbac.mjs';
 import { proof, release } from './release.mjs';
 import { monitor } from './interruption.mjs';
@@ -18,12 +19,18 @@ const start = Date.parse('2026-12-27T18:00:00Z');
 const label = 'app.kubernetes.io/name';
 const backup = 'backup s3://private complete: 123 bytes, sha256 ' + 'f'.repeat(64) + '; 14 dump(s) under the prefix (keep 14)';
 const key = o => o.kind.toLowerCase() + '/' + o.metadata.name;
-const resources = (cpu, memory = '256Mi') => ({ limits: { cpu, memory }, requests: { cpu: '50m', memory: '64Mi' } });
+const resources = (cpu, memory = '256Mi', requestCpu = '50m', requestMemory = '64Mi') =>
+  ({ limits: { cpu, memory }, requests: { cpu: requestCpu, memory: requestMemory } });
+const quota = (cpu, memory, maxCpu, maxMemory, pods) => ({
+  'requests.cpu': cpu + 'm', 'requests.memory': memory + 'Mi',
+  'limits.cpu': maxCpu + 'm', 'limits.memory': maxMemory + 'Mi', pods: String(pods),
+});
+const production = { 'requests.cpu': '500m', 'requests.memory': '1Gi', 'limits.cpu': '2', 'limits.memory': '2Gi', pods: '9' };
+// PostgreSQL, two clock samplers and the old two Deployments.
+const split = quota(185, 480, 1400, 1472, 5);
 const condition = type => ({ conditions: [{ type, status: 'True' }] });
 const clone = structuredClone;
 const interrupted = () => { throw Error('private-error'); };
-// Production eligibility exists only in these simulations.
-const sample = { ...generic, image: { ...generic.image, production: true } };
 const previous = 'ghcr.io/rhanka/sentropic-apps-remote';
 const installed = 'sha256:64f1be4fa464b0a00a3e9d5a0bd2579fad8e26857c3a6226c411c04405d29f2d';
 const remoteUrl = 'https://remote.sent-tech.ca/api/v1/enrollment/site-connection';
@@ -45,9 +52,11 @@ const line = (id, state, hash) => JSON.stringify({ event: 'module', id, state, h
 function rendered(f, map, old = false) {
   const { host, migrations } = f.instance;
   const target = f.instance[f.tier];
-  const requests = { cpuMilli: 100, memoryMi: 256 };
+  // The generic server already in preproduction predates the smaller budgets.
+  const previousBudget = old && f.tier === 'preprod';
+  const requests = { cpuMilli: 100, memoryMi: previousBudget ? 256 : 128 };
   const config = { version: 1, instance: target.space, replicas: 1,
-    host: { health: 9090, cpuMilli: 500, memoryMi: 384, requests },
+    host: { health: 9090, cpuMilli: f.remoteCpu, memoryMi: previousBudget ? 384 : 256, requests },
     migrations: migrations.map(({ id, name }) => ({ id, target: name })), modules: [] };
   const volumes = [{ name: 'instance', configMap: {} }, { name: 'socket', emptyDir: {} }];
   const live = { httpGet: { path: '/livez', port: 'health' } };
@@ -62,17 +71,19 @@ function rendered(f, map, old = false) {
       volumes.push({ name, projected: { defaultMode: 0o440, sources: [{ secret: { name, items } }] } });
       volumeMounts.push({ name, mountPath: '/run/instance/secrets/' + name, readOnly: true });
     }
-    const limits = index ? { cpuMilli: 1000, memoryMi: 1088, oldMi: 768, connections: 64, bufferKiB: 32 } :
-      { cpuMilli: 500, memoryMi: 384, oldMi: 256 };
-    const req = index ? { cpuMilli: 200, memoryMi: 384 } : requests;
+    const limits = index ? { cpuMilli: previousBudget ? 1000 : 300, memoryMi: previousBudget ? 1088 : 576,
+      oldMi: previousBudget ? 768 : 320, connections: 64, bufferKiB: 32 } :
+      { cpuMilli: f.remoteCpu, memoryMi: config.host.memoryMi, oldMi: previousBudget ? 256 : 160 };
+    const req = index ? { cpuMilli: previousBudget ? 200 : 100, memoryMi: previousBudget ? 384 : 192 } : requests;
     const options = index ? { S3_PREFIX: f.tier, PAGES_ARTIFACTS: 'on', OIDC_ISSUER: 'https://identity.example.org' } :
-      { REMOTE_CLUSTER_PROFILE: 'qualification', REMOTE_MESH_ID: 'remote-' + f.tier, REMOTE_TENANT_ID: 'sentropic',
+      { REMOTE_CLUSTER_PROFILE: f.tier === 'prod' ? 'production' : 'qualification',
+        REMOTE_MESH_ID: 'remote-' + f.tier, REMOTE_TENANT_ID: 'sentropic',
         REMOTE_OIDC_CLIENT_ID: 'remote', REMOTE_OIDC_ISSUER: 'https://identity.example.org', ...activation,
         REMOTE_UTC_ERROR_BOUND_MS: f.tier === 'preprod' ? '100' : '200',
         ...old && { REMOTE_V1_EXPIRES_AT: new Date(start + 86400000).toISOString() } };
     config.modules.push({ id, use, mode: index ? 'worker' : 'local', port, bindings: clone(bindings),
       hosts: clone(target.hosts[id]), mount: '/', options, limits, requests: clone(req) });
-    return { name: use, image: sample.image.repository + '@' + digest, command: ['node'],
+    return { name: use, image: generic.image.repository + '@' + digest, command: ['node'],
       args: [host.entry, index ? 'worker' : 'serve', '--config', '/run/instance/config.json', ...index ? ['--slot', id] : []],
       env: [{ name: 'INSTANCE_ROLE', value: 'core' },
         { name: 'NODE_OPTIONS', value: '--import=/workspace/host/main.mjs --max-old-space-size=' + limits.oldMi }],
@@ -95,14 +106,14 @@ function rendered(f, map, old = false) {
   return { volumes, containers, automountServiceAccountToken: false };
 }
 
-function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'combined') {
-  const instance = { ...tier === 'prod' ? sample : generic };
+function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'combined', remoteCpu = 500) {
+  const instance = { ...generic };
   const dir = mkdtempSync(join(process.env.TMPDIR ?? '.tmp', 'apps-release-'));
   mkdirSync(join(dir, 'config'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const ns = instance[tier].namespace;
   const controller = new AbortController();
-  const f = { dir, tier, ns, form, clock: start, events: [], writes: [], output: [], db: {}, preprod: {},
+  const f = { dir, tier, ns, form, remoteCpu, clock: start, events: [], writes: [], output: [], db: {}, preprod: {},
     backup, log: 'private-startup', controller, writers: [], errors: [] };
   const metadata = name => ({ name, namespace: ns });
   const object = (kind, name, spec) => ({ apiVersion: 'v1', kind, metadata: metadata(name), spec });
@@ -122,7 +133,8 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
         ...['pages-session', 'pages-admin', 'pages-v1-s3', 'pages-db', 'pages-comments'].map(name => ({ secretRef: { name } })));
     }
     const container = { name, env, envFrom, image: repo + '@' + (both ? installed : before),
-      resources: old ? resources('200m', '512Mi') : both ? resources('1500m', '1280Mi') : resources('500m') };
+      resources: old ? resources('200m', '512Mi', '15m') :
+        both ? resources('1500m', '1280Mi') : resources('500m', '256Mi', '100m', '128Mi') };
     const spec = candidate ? rendered(f, next) : { containers: [container] };
     return object('Deployment', name, { replicas: 1, strategy: old ?
       { type: 'RollingUpdate', rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } } : { type: 'Recreate' },
@@ -184,13 +196,15 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
   }
   for (const name of instance.policies) put(network(name));
   put(object('CronJob', 'remote-pgbackup', { jobTemplate: { spec: { template: { spec: {
-    containers: [{ name: 'backup', resources: resources('500m', '512Mi') }],
-    initContainers: [{ name: 'dump', resources: resources('500m', '512Mi') }],
+    containers: [{ name: 'backup', resources: resources('500m', '512Mi', '50m', '128Mi') }],
+    initContainers: [{ name: 'dump', resources: resources('500m', '512Mi', '50m', '128Mi') }],
   } } } } }));
   put({ ...job, status: condition('Complete') });
-  const hard = { 'limits.cpu': '4', 'limits.memory': '3Gi', 'requests.memory': '3Gi', 'count/pods': '7' };
-  const used = { 'limits.cpu': form === 'separate' ? '1200m' : '2', 'limits.memory': form === 'separate' ? '1280Mi' : '1792Mi',
-    'requests.memory': form === 'generic' ? '832Mi' : '512Mi', 'count/pods': '4' };
+  const hard = tier === 'prod' ? { ...production } :
+    { 'limits.cpu': '4', 'limits.memory': '3Gi', 'requests.memory': '3Gi', 'count/pods': '7' };
+  const used = tier === 'prod' ? form === 'separate' ? { ...split } : quota(270, 608, 1000 + remoteCpu, 1536, 4) :
+    { 'limits.cpu': '2000m', 'limits.memory': form === 'generic' ? '1984Mi' : '1792Mi',
+      'requests.memory': form === 'generic' ? '832Mi' : '512Mi', 'count/pods': '4' };
   put({ ...object('ResourceQuota', 'tenant', { hard }), status: { hard, used } });
   f.config = {
     'current-context': 'apps', contexts: [{ name: 'apps', context: { namespace: ns, user: 'apps', cluster: 'shared' } }],
@@ -198,7 +212,21 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
   };
   f.original = clone(f.db);
   f.quota = f.db['resourcequota/tenant'];
-  const run = async (args, input) => {
+  // The fake controller updates usage on writer changes. Tests can delay this
+  // update independently of pod deletion to model quota reconciliation lag.
+  function account(pod, delta) {
+    if (!pod) return;
+    const used = f.quota.status.used;
+    for (const k of Object.keys(used)) {
+      if (k === 'pods' || k === 'count/pods') used[k] = String(Number(used[k]) + delta);
+      else if (k.endsWith('.cpu') || k.endsWith('.memory')) {
+        const [type, field] = k.split('.');
+        const sum = pod.spec.containers.reduce((n, c) => n + parseInt(c.resources[type][field]), 0);
+        used[k] = (parseInt(used[k]) + delta * sum) + (field === 'cpu' ? 'm' : 'Mi');
+      }
+    }
+  }
+  const run = async (args, input, signal) => {
     try {
       if (args[2] === 'config') return JSON.stringify(f.config);
       assert.deepEqual(args.slice(0, 7), ['--kubeconfig', 'fixture', '--context', 'apps', '--server', 'https://cluster:6443', '--namespace']);
@@ -220,7 +248,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
       const pulling = id === slot && (object ?? db[id])?.spec.template.spec.containers[0].name === 'pull';
       const event = (dry ? 'dry ' : '') + verb + ' ' + id + (pulling ? ' (pull)' : '');
       f.events.push(event);
-      f.before?.(event, object, target);
+      f.before?.(event, object, target, signal);
       if (verb === 'get') {
         if (name === 'pods' || name === 'resourcequotas') {
           return JSON.stringify({ items: Object.values(db).filter(o => o.kind.toLowerCase() + 's' === name) });
@@ -251,7 +279,10 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
       if (verb === 'create') assert.ok(!db[id]);
       if (dry) return '';
       f.writes.push(event);
+      const writer = id.startsWith('deployment/') && 'pod/' + id.split('/')[1];
+      if (writer && db[id]?.spec.replicas) account(db[writer], -1);
       if (verb === 'delete') {
+        assert.ok(args.includes('--cascade=foreground'));
         delete db[id];
         if (pulling) delete db['pod/pull'];
         if (id.startsWith('deployment/')) delete db['pod/' + id.split('/')[1]];
@@ -268,6 +299,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
               imageID: spec.containers[0].image, state: { terminated: { exitCode: 0 } } }] } });
         }
       }
+      if (writer) account(db[writer], 1);
       const pods = Object.values(f.db).filter(o => o.kind === 'Pod');
       f.writers.push(pods.filter(o => o.spec.containers[0].name === 'pages' || o.spec.containers.length === 2 ||
         o.spec.containers[0].env?.some(e => e.name === 'JOINT_FUNCTIONS')).length);
@@ -323,9 +355,9 @@ function ordered(events, ...expected) {
     previous = next;
   }
 }
-function once(f, event, action) {
+function once(f, event, action, replicas = 1) {
   f.after = (current, object) => {
-    if (current !== event || object?.spec?.replicas === 0) return;
+    if (current !== event || (object?.kind === 'Deployment' && object.spec.replicas !== replicas)) return;
     f.after = undefined;
     action();
   };
@@ -349,10 +381,13 @@ for (const form of ['generic', 'combined', 'separate']) {
     ordered(f.events, 'container logs remote', 'container logs pages');
   });
 
-  for (const cut of ['create instance ConfigMap', 'replace service/remote', 'replace deployment/remote']) {
+  const extra = form === 'separate' ? ['create configmap/remote-sql-new', 'delete job/remote-migration',
+    'scale down Remote', 'replace service/pages'] : [];
+  for (const cut of ['create instance ConfigMap', 'replace service/remote', 'replace deployment/remote', ...extra]) {
     test(form + ' restores after a lost response to ' + cut, async t => {
       const f = fixture(t, form === 'separate' ? 'prod' : 'preprod', form);
-      once(f, cut === 'create instance ConfigMap' ? 'create ' + key(f.bundle.rollout[1]) : cut, interrupted);
+      if (cut === 'scale down Remote') once(f, 'replace deployment/remote', interrupted, 0);
+      else once(f, cut === 'create instance ConfigMap' ? 'create ' + key(f.bundle.rollout[1]) : cut, interrupted);
       await failed(f);
       sameForm(f);
       assert.ok(f.output.some(s => s.includes('Restoration verified')));
@@ -360,13 +395,57 @@ for (const form of ['generic', 'combined', 'separate']) {
   }
 }
 
-test('eligible production instance checks preprod again and uses only status, logs and backend addresses', async t => {
+test('the first promotion rechecks the proof from the preproduction release before each phase', async t => {
+  const preprod = fixture(t, 'preprod', 'generic');
+  const preprodProof = await preprod.go();
   const f = fixture(t, 'prod');
-  await f.go();
-  ordered(f.events, sample.preprod.health, sample.preprod.readiness, 'create job/apps-release-backup',
-    sample.preprod.readiness, 'create job/remote-migration', sample.preprod.readiness, 'replace deployment/remote',
-    sample.prod.health, sample.prod.readiness, remoteUrl, 'logs pod/remote-1');
-  assert.ok(!f.events.some(e => e.startsWith('exec ')));
+  f.preprod = preprod.db;
+  await f.go({ preprodProof });
+  const check = [generic.preprod.health, generic.preprod.readiness];
+  ordered(f.events, ...check, 'dry create deployment/pages-restore-preview', generic.prod.health, generic.prod.readiness,
+    remoteUrl, ...check, 'create ' + slot,
+    ...check, 'create job/remote-migration', ...check, 'delete deployment/pages', 'get pods',
+    'replace deployment/remote', 'get pods', 'replace service/remote', 'replace service/pages',
+    'get deployment/pages', 'get pods', 'replace deployment/remote',
+    generic.prod.health, generic.prod.readiness, remoteUrl, 'logs pod/remote-1');
+  assert.ok(!f.events.some(e => e.startsWith('exec ') || e.includes('(pull)') || e.startsWith('sample ')));
+  assert.deepEqual(f.db['deployment/remote'].spec, f.next.spec);
+  for (const service of f.services) assert.deepEqual(f.db[key(service)].spec, service.spec);
+  assert.ok(!f.db[marker] && !f.db['deployment/pages'] && !f.db['pod/pages']);
+});
+
+for (const [reason, address, reply] of [
+  ['Pages health', generic.prod.health, { status: 503 }],
+  ['Pages readiness', generic.prod.readiness, { headers: { get: () => 'text/html' } }],
+  ['Remote route', remoteUrl, { status: 404 }],
+  ['Remote session code', remoteUrl, { json: async () => ({ code: 'other' }) }],
+]) {
+  test('a failed production baseline for ' + reason + ' prevents every write', async t => {
+    const f = fixture(t, 'prod');
+    f.http = url => url === address && reply;
+    await failed(f);
+    assert.ok(f.events.includes(address));
+    assert.match(f.output.join(' '), /Public backend health or readiness failed|Remote public check failed/);
+    assert.deepEqual(f.writes, []);
+    sameForm(f);
+  });
+}
+
+test('even a matching preprod identity cannot promote a different running digest', async t => {
+  const f = fixture(t, 'prod');
+  const live = f.preprod['deployment/remote'];
+  for (const c of live.spec.template.spec.containers) c.image = generic.image.repository + '@' + before;
+  f.put(live, f.preprod);
+  await assert.rejects(f.go({ preprodProof: proof(f.preprod['deployment/remote'], f.preprod['pod/remote']) }));
+  assert.match(f.output.join(' '), /Preprod no longer runs/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('a healthy preprod on the right digest cannot replace the missing run proof', async t => {
+  const f = fixture(t, 'prod');
+  await assert.rejects(f.go({ preprodProof: undefined, prepareOnly: true }));
+  assert.match(f.output.join(' '), /Preprod no longer runs/);
+  assert.deepEqual(f.writes, []);
 });
 
 test('production never runs an instance’s preprod commands, including during recovery', async t => {
@@ -375,7 +454,7 @@ test('production never runs an instance’s preprod commands, including during r
   f.before = event => { if (event === 'create deployment/pages') f.log = 'recovered'; };
   await failed(f);
   sameForm(f);
-  ordered(f.events, 'logs pod/remote-1', 'create deployment/pages', sample.prod.readiness, 'logs pod/pages-1');
+  ordered(f.events, 'logs pod/remote-1', 'create deployment/pages', generic.prod.readiness, 'logs pod/pages-1');
 });
 
 test('a policy change during backup blocks migration without a policy write', async t => {
@@ -577,9 +656,10 @@ test('pull resources count even if the backup template is smaller', async t => {
   const f = fixture(t, 'preprod', 'generic');
   const spec = f.db['cronjob/remote-pgbackup'].spec.jobTemplate.spec.template.spec;
   for (const c of [...spec.containers, ...spec.initContainers]) c.resources.requests.cpu = c.resources.limits.cpu = '10m';
-  f.quota.spec.hard['limits.cpu'] = '2260m';
+  f.job.spec.template.spec.containers[0].resources = resources('10m', '128Mi', '10m');
+  f.quota.spec.hard['limits.cpu'] = '2049m';
   await failed(f);
-  assert.match(f.output.join(' '), /Quota demand/);
+  assert.match(f.output.join(' '), /2050m against 2049m/);
   assert.deepEqual(f.writes, []);
 });
 
@@ -589,16 +669,342 @@ test('Job requests missing before Pod admission reserve their limits, including 
   delete spec.initContainers[0].resources.requests;
   delete f.job.spec.template.spec.containers[0].resources.requests;
   await f.go({ dryRun: true });
-  f.quota.spec.hard['requests.memory'] = '1600Mi';
+  f.quota.spec.hard['requests.memory'] = '1279Mi';
   await failed(f);
-  assert.match(f.output.join(' '), /requests.memory is 1728Mi against 1600Mi/);
+  assert.match(f.output.join(' '), /requests.memory is 1280Mi against 1279Mi/);
   assert.deepEqual(f.writes, []);
+});
+
+for (const remoteCpu of [500, 400]) for (const form of ['separate', 'generic']) {
+  test('production quota from ' + form + ' with Remote at ' + remoteCpu + 'm fits each phase exactly', async t => {
+    const f = fixture(t, 'prod', form, remoteCpu);
+    // First backup has six live pods. The scheduled backup sets the memory
+    // and request peaks, and ties first-backup CPU when Remote is at 400m.
+    const peak = quota(320, 736, 1500 + remoteCpu, 2048, form === 'separate' ? 6 : 5);
+    for (const [key, value] of Object.entries(peak)) {
+      const less = value.replace(/^\d+/, n => Number(n) - 1);
+      f.quota.spec.hard = f.quota.status.hard = { ...peak, [key]: less };
+      await failed(f);
+      assert.ok(f.output.some(s => s.includes('Quota demand for ' + key + ' is ' + value + ' against ' + less)));
+      assert.deepEqual(f.writes, []);
+    }
+    f.quota.spec.hard = f.quota.status.hard = peak;
+    await f.go();
+    assert.equal(f.writes.includes('delete deployment/pages'), form === 'separate');
+    assert.deepEqual(f.quota.status.used, quota(270, 608, 1000 + remoteCpu, 1536, 4));
+    ordered(f.events, 'delete ' + slot, 'get ' + slot, 'get resourcequotas', 'create job/remote-migration',
+      'get job/remote-migration', 'get resourcequotas', 'replace deployment/remote',
+      'get pods', 'get resourcequotas', 'replace deployment/remote');
+  });
+}
+
+for (const tier of ['preprod', 'prod']) {
+  test(tier + ' refuses exactly one application CPU even with spare quota', async t => {
+    const f = fixture(t, tier);
+    f.quota.spec.hard = f.quota.status.hard = quota(500, 1024, 3000, 3072, 9);
+    f.quota.status.used = tier === 'prod' ? { ...split } : quota(200, 448, 2000, 1792, 4);
+    f.setConfig(c => { c.modules[1].limits.cpuMilli = 500; });
+    f.next.spec.template.spec.containers[1].resources.limits.cpu = '500m';
+    await failed(f);
+    assert.match(f.output.join(' '), /below one core/);
+    assert.deepEqual(f.writes, []);
+  });
+}
+
+test('preproduction can shrink the current generic pair without borrowing its resources for pull or backup', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.quota.status.used = quota(350, 832, 2000, 1984, 2);
+  const peak = quota(400, 960, 2500, 2496, 3);
+  f.quota.spec.hard = f.quota.status.hard = { ...peak, 'limits.cpu': '2499m' };
+  await failed(f);
+  assert.match(f.output.join(' '), /2500m against 2499m during release backup/);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.clock, start);
+  f.quota.spec.hard = f.quota.status.hard = peak;
+  await f.go();
+  ordered(f.writes, 'create ' + pull, 'delete ' + pull, 'create ' + slot, 'delete ' + slot,
+    'create job/remote-migration', 'replace deployment/remote');
+  assert.deepEqual(f.quota.status.used, quota(250, 512, 1300, 1344, 2));
+});
+
+test('a 500m to 400m move still needs the full old pod beside the manual backup', async t => {
+  const f = fixture(t, 'prod', 'generic');
+  f.setConfig(c => { c.host.cpuMilli = c.modules[0].limits.cpuMilli = 400; });
+  f.next.spec.template.spec.containers[0].resources.limits.cpu = '400m';
+  f.quota.spec.hard['limits.cpu'] = '1999m';
+  await failed(f);
+  assert.match(f.output.join(' '), /2000m against 1999m during release backup/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('all old pods are still charged beside SQL, even on the first move', async t => {
+  const f = fixture(t, 'prod');
+  const sql = f.job.spec.template.spec.containers[0].resources;
+  sql.limits.memory = '577Mi';
+  await failed(f);
+  assert.match(f.output.join(' '), /2049Mi against 2048Mi during migration/);
+  assert.deepEqual(f.writes, []);
+  sql.limits.memory = '576Mi';
+  await f.go();
+});
+
+test('a completed SQL pod costs an object slot beside the later scheduled backup', async t => {
+  const f = fixture(t, 'prod', 'generic');
+  Object.assign(f.quota.spec.hard, { 'count/pods': '6', 'count/jobs.batch': '3', configmaps: '6' });
+  Object.assign(f.quota.status.used, { 'count/pods': '5', 'count/jobs.batch': '2', configmaps: '4' });
+  for (const [key, value] of [['count/pods', '7'], ['count/jobs.batch', '4'], ['configmaps', '7']]) {
+    await failed(f);
+    assert.ok(f.output.some(s => s.includes(key + ' is ' + value + ' against ')));
+    assert.deepEqual(f.writes, []);
+    f.quota.spec.hard[key] = value;
+  }
+  once(f, 'create job/remote-migration', () => {
+    Object.assign(f.quota.status.used, { 'count/pods': '6', 'count/jobs.batch': '3', configmaps: '7' });
+  });
+  await f.go();
+});
+
+function clockCheck(f) {
+  f.put({ kind: 'Pod', metadata: { name: 'clock-check', labels: { [label]: 'clock-watch-check' },
+    ownerReferences: [{ kind: 'Job', name: 'clock-watch-check-123' }] },
+    spec: { containers: [{ name: 'check', image: 'example:check', resources: resources('100m', '96Mi', '10m', '48Mi') }] },
+    status: { phase: 'Running' } });
+}
+
+for (const phase of ['previews', 'backup', 'checkpoint', 'SQL', 'shutdown']) {
+  test('waits for clock check quota before ' + phase + ' and never subtracts the checker', async t => {
+    const f = fixture(t, 'prod');
+    const trigger = { previews: 'get resourcequotas', backup: 'dry create deployment/pages-restore-preview',
+      checkpoint: 'delete ' + slot, SQL: 'delete job/remote-migration', shutdown: 'create job/remote-migration' };
+    const next = { previews: 'dry create ' + slot, backup: 'create ' + slot,
+      checkpoint: 'create ' + marker, SQL: 'create job/remote-migration', shutdown: 'delete deployment/pages' };
+    let returned = false, admitted;
+    f.before = event => {
+      if (event === trigger[phase] && !returned) {
+        returned = true;
+        clockCheck(f);
+        f.quota.status.used = quota(195, 528, 1500, 1568, 6);
+      }
+      // Even after the Pod is gone, status.used can take another poll.
+      if (f.clock >= start + 9000) delete f.db['pod/clock-check'];
+      if (event === 'get resourcequotas' && f.clock >= start + 10000 && f.db['pod/pages']) {
+        f.quota.status.used = { ...split };
+      }
+      if (event === next[phase]) admitted = f.clock;
+    };
+    await f.go();
+    assert.equal(admitted, start + 10000);
+    assert.equal(f.clock, admitted);
+  });
+}
+
+test('a persistent checker charge has a short bound and stops even the first preview', async t => {
+  const f = fixture(t, 'prod');
+  f.quota.status.used = quota(195, 528, 1500, 1568, 6);
+  clockCheck(f);
+  await failed(f);
+  assert.equal(f.clock - start, 15000);
+  assert.match(f.output.join(' '), /2100m against 2000m/);
+  assert.match(f.output.join(' '), /Namespace quota still full after 15 seconds/);
+  assert.ok(!f.events.some(e => e.startsWith('dry ')));
+  assert.deepEqual(f.writes, []);
+});
+
+for (const phase of ['SQL', 'shutdown']) {
+  test('a preprod change during a quota wait blocks ' + phase, async t => {
+    const f = fixture(t, 'prod');
+    once(f, (phase === 'SQL' ? 'delete' : 'create') + ' job/remote-migration', () => {
+      f.quota.status.used = quota(195, 528, 1500, 1568, 6);
+    });
+    f.before = event => {
+      if (event !== 'get resourcequotas' || f.clock === start) return;
+      f.quota.status.used = { ...split };
+      f.preprod['pod/remote'].metadata.uid += '-changed';
+    };
+    await failed(f);
+    assert.match(f.output.join(' '), /Preprod no longer runs/);
+    assert.equal(f.writes.includes('create job/remote-migration'), phase === 'shutdown');
+    assert.ok(!f.writes.includes('delete deployment/pages'));
+    sameForm(f);
+  });
+}
+
+test('at 400m Remote the checker still conflicts on memory alone, then nightly fits', async t => {
+  const f = fixture(t, 'prod', 'generic', 400);
+  f.quota.status.used = quota(280, 656, 1500, 1632, 5);
+  f.before = event => {
+    if (event === 'get resourcequotas' && f.clock > start) f.quota.status.used = quota(270, 608, 1400, 1536, 4);
+  };
+  await f.go({ dryRun: true });
+  assert.match(f.output.join(' '), /2144Mi against 2048Mi/);
+  assert.equal(f.clock - start, 1000);
+  assert.deepEqual(f.writes, []);
+});
+
+test('malformed or unsettled quota never retries as a short-lived Job', async t => {
+  for (const change of [
+    f => { f.quota.spec.scopes = ['NotTerminating']; },
+    f => { f.quota.status.hard = { ...production, 'limits.cpu': '3' }; },
+    f => { delete f.quota.status.used['requests.cpu']; },
+    f => { f.quota.status.used.pods = '1'; },
+    f => { delete f.quota.spec.hard['limits.memory']; },
+  ]) {
+    const f = fixture(t, 'prod');
+    change(f);
+    await failed(f);
+    assert.equal(f.clock, start);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('a cancelled capacity wait prevents all writes', async t => {
+  const f = fixture(t, 'prod');
+  f.quota.status.used = quota(195, 528, 1500, 1568, 6);
+  await assert.rejects(f.go({ pause: async (_, __, { signal }) => {
+    f.controller.abort();
+    signal.throwIfAborted();
+  } }));
+  assert.match(f.output.join(' '), /Release interrupted/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('cancellation reaches an in-flight quota read before any write', async t => {
+  const f = fixture(t, 'prod');
+  f.quota.status.used = quota(195, 528, 1500, 1568, 6);
+  let aborted = false;
+  f.before = (event, _, scope, signal) => {
+    if (event !== 'get resourcequotas' || f.clock === start) return;
+    assert.equal(scope, f.ns);
+    assert.ok(signal && !signal.aborted);
+    signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+    f.controller.abort();
+    signal.throwIfAborted();
+  };
+  await failed(f);
+  assert.equal(aborted, true);
+  assert.match(f.output.join(' '), /Release interrupted/);
+  assert.deepEqual(f.writes, []);
+});
+
+for (const phase of ['previews', 'return']) {
+  test('a slow quota API is distinguished from a full namespace during ' + phase, async t => {
+    const f = fixture(t, 'prod');
+    const timeout = new AbortController();
+    t.mock.method(AbortSignal, 'timeout', () => timeout.signal);
+    const stall = (event, _, scope, signal) => {
+      if (event !== 'get resourcequotas') return;
+      timeout.abort();
+      assert.ok(signal.aborted);
+      interrupted(); // kubectl rejects without the cause
+    };
+    if (phase === 'return') once(f, 'replace deployment/remote', () => {
+      f.before = stall;
+      f.db['pod/remote'].status.containerStatuses[0].restartCount++;
+    });
+    else f.before = stall;
+    await failed(f);
+    assert.match(f.output.join(' '), /Timed out reading namespace quota/);
+    assert.doesNotMatch(f.output.join(' '), /quota still full|private release operation/);
+    if (phase === 'return') {
+      assert.match(f.output.join(' '), /RESTORATION FAILED/);
+      assert.ok(f.db[marker] && !f.db['pod/remote'] && !f.db['pod/pages']);
+    } else assert.deepEqual(f.writes, []);
+  });
+}
+
+test('the last poll can admit the new writer exactly at the deadline', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace service/pages', () => { f.quota.status.used = { ...split }; });
+  f.before = (event, _, scope, signal) => {
+    if (event === 'get resourcequotas' && f.clock === start + 5000) {
+      assert.ok(signal && !signal.aborted);
+      f.quota.status.used = quota(70, 288, 700, 704, 3);
+    }
+  };
+  await f.go();
+  assert.equal(f.clock, start + 5000);
+});
+
+test('a checker returning during the switch fits immediately beside the new pod', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace service/pages', () => { f.quota.status.used = quota(80, 336, 800, 800, 4); });
+  await f.go();
+  assert.equal(f.clock, start);
+  assert.deepEqual(f.quota.status.used, quota(280, 656, 1600, 1632, 5));
+});
+
+test('a drained pod is never credited twice while the quota controller catches up', async t => {
+  const f = fixture(t, 'prod');
+  let launched;
+  once(f, 'replace service/pages', () => { f.quota.status.used = { ...split }; });
+  f.before = (event, object) => {
+    if (event === 'get resourcequotas' && f.clock >= start + 2000) f.quota.status.used = quota(70, 288, 700, 704, 3);
+    if (event === 'replace deployment/remote' && object.spec.replicas) launched = f.clock;
+  };
+  await f.go();
+  assert.equal(launched, start + 2000);
+});
+
+test('a late shortage blocks the joint Deployment before creation and restores the old pair', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace service/pages', () => { f.quota.status.used = quota(120, 416, 1201, 1088, 4); });
+  await failed(f);
+  assert.match(f.output.join(' '), /2001m against 2000m during writer startup/);
+  assert.equal(f.clock - start, 5000);
+  assert.equal(f.writes.filter(e => e === 'replace deployment/remote').length, 3);
+  sameForm(f);
+});
+
+test('quota returned by a finished SQL Job is reusable before stopping the writers', async t => {
+  const f = fixture(t, 'prod', 'separate', 400);
+  f.job.spec.template.spec.containers[0].resources.limits.cpu = '600m';
+  once(f, 'create job/remote-migration', () => {
+    // Enough room for the 700m replacement and its scheduled backup,
+    // no longer enough to run the finished migration a second time.
+    f.quota.status.used['limits.cpu'] = '1500m';
+  });
+  await f.go();
+  assert.equal(f.clock, start);
+});
+
+test('production also protects the fixed 02:30 UTC backup after the summer Toronto cutoff', async t => {
+  for (const minute of ['01:50', '02:30', '02:49']) {
+    const f = fixture(t, 'prod');
+    f.clock = Date.parse('2026-07-28T' + minute + ':00Z');
+    await assert.rejects(f.go({ prepareOnly: true }));
+    assert.match(f.output.join(' '), /UTC backup window/);
+    assert.deepEqual(f.writes, []);
+  }
+  for (const [tier, time] of [['preprod', '07-28T01:50'], ['prod', '07-28T02:50'], ['prod', '12-28T02:50']]) {
+    const f = fixture(t, tier);
+    f.clock = Date.parse('2026-' + time + ':00Z');
+    await f.go({ prepareOnly: true });
+  }
+});
+
+test('a quota wait cannot cross the stop margin and still drain Pages', async t => {
+  const f = fixture(t, 'prod');
+  const cutoff = Date.parse('2026-12-28T01:45:00Z');
+  once(f, 'create job/remote-migration', () => {
+    f.clock = cutoff - 1000;
+    f.quota.status.used = quota(195, 528, 1500, 1568, 6);
+  });
+  f.before = e => { if (e === 'get resourcequotas' && f.clock >= cutoff) f.quota.status.used = { ...split }; };
+  await failed(f);
+  assert.match(f.output.join(' '), /Toronto backup window/);
+  assert.ok(!f.writes.includes('delete deployment/pages'));
+  sameForm(f);
 });
 
 for (const [reason, change] of Object.entries({
   namespace: f => { f.config.contexts[0].context.namespace = 'other'; },
   'TLS server': f => { f.config.clusters[0].cluster.server = 'http://cluster'; },
   'backup window': f => { f.clock = Date.parse('2026-12-28T02:10:00Z'); },
+  '20:20 in Toronto': f => { f.clock = Date.parse('2026-12-28T01:20:00Z'); },
+  '21:49 in Toronto': f => { f.clock = Date.parse('2026-12-28T02:49:00Z'); },
+  'expiring production activation': f => {
+    f.db['configmap/remote-config-live'].data.REMOTE_V1_EXPIRES_AT = new Date(start + 3599999).toISOString();
+  },
   'Toronto summer backup margin': f => { f.clock = Date.parse('2026-07-28T00:50:00Z'); },
   'copy Job': f => { f.put({ kind: 'Job', metadata: { name: 'pages-data-copy' } }); },
   'copy pod': f => { f.put({ kind: 'Pod', metadata: { name: 'pages-data-copy', labels: { [label]: 'pages-data-copy' } },
@@ -606,39 +1012,46 @@ for (const [reason, change] of Object.entries({
   'migration in progress': f => { f.db['job/remote-migration'].status = { active: 1 }; },
   'previous migration failed': f => { f.db['job/remote-migration'].status = condition('Failed'); },
   'scheduled backup': f => { f.db['cronjob/remote-pgbackup'].status = { active: [{}] }; },
+  'parallel backup': f => { f.db['cronjob/remote-pgbackup'].spec.jobTemplate.spec.parallelism = 2; },
+  'multiple backup completions': f => { f.db['cronjob/remote-pgbackup'].spec.jobTemplate.spec.completions = 2; },
   'unsettled pod': f => { f.db['pod/remote'].metadata.deletionTimestamp = 'now'; },
   'missing writer': f => { delete f.db['deployment/pages']; },
+  'joint Remote alongside Pages': f => {
+    const live = f.db['deployment/remote'];
+    live.spec.template.spec.containers[0].env.push({ name: 'JOINT_FUNCTIONS', value: 'pages,remote' });
+    f.put(live);
+  },
+  'Pages Service already pointing at Remote': f => { f.db['service/pages'].spec.selector[label] = 'remote'; },
   'two writers': f => { f.put(f.next); },
   'extra writer pod': f => { f.db['pod/orphan'] = clone(f.db['pod/pages']); },
   'missing preprod pod': f => { delete f.preprod['pod/remote']; },
   'same preprod digest on a different pod': f => { f.preprod['pod/remote'].metadata.uid += '-new'; },
   'preprod digest changed': f => { f.preprod['pod/remote'].status.containerStatuses[0].imageID = before; },
-  'preprod health failed': f => { f.http = url => url === sample.preprod.health && { status: 503 }; },
-  'preprod readiness failed': f => { f.http = url => url === sample.preprod.readiness && { status: 302 }; },
+  'preprod health failed': f => { f.http = url => url === generic.preprod.health && { status: 503 }; },
+  'preprod readiness failed': f => { f.http = url => url === generic.preprod.readiness && { status: 302 }; },
   'missing ingress': f => { delete f.db['ingressroute/pages-site']; },
   'second route at wrong priority': f => { f.db['ingressroute/pages-site'].spec.routes.push({ priority: 999, services: [{ name: 'pages' }] }); },
   'missing workload policy': f => { delete f.db['networkpolicy/remote']; },
   'workload policy drift': f => { f.db['networkpolicy/remote'].spec.ingress = []; },
   'migration policy drift': f => { f.db['networkpolicy/remote-migration'].spec.egress = []; },
   'missing policy in render': f => { f.bundle.migration.shift(); },
-  'wrong renderer namespace': f => { f.job.metadata.namespace = sample.preprod.namespace; },
+  'wrong renderer namespace': f => { f.job.metadata.namespace = generic.preprod.namespace; },
   'unexpected resource': f => { f.bundle.rollout.push({ kind: 'Secret', metadata: { name: 'unexpected', namespace: f.ns } }); },
-  'wrong candidate digest': f => { f.next.spec.template.spec.containers[0].image = sample.image.repository + '@' + before; },
-  'wrong worker digest': f => { f.next.spec.template.spec.containers[1].image = sample.image.repository + '@' + before; },
+  'wrong candidate digest': f => { f.next.spec.template.spec.containers[0].image = generic.image.repository + '@' + before; },
+  'wrong worker digest': f => { f.next.spec.template.spec.containers[1].image = generic.image.repository + '@' + before; },
   'missing migration': f => { f.bundle.migration.pop(); },
   'duplicate migration': f => { f.bundle.migration.push(clone(f.job)); },
-  'migration digest': f => { f.job.spec.template.spec.containers[0].image = sample.image.repository + '@' + before; },
+  'migration digest': f => { f.job.spec.template.spec.containers[0].image = generic.image.repository + '@' + before; },
   'migration command': f => { f.job.spec.template.spec.containers[0].command = ['other']; },
   'parallel migration': f => { f.job.spec.parallelism = 2; },
   'missing SQL': f => { f.job.spec.template.spec.containers[0].args = ['true']; },
   'second migration container': f => { const cs = f.job.spec.template.spec.containers; cs.push({ ...clone(cs[0]), name: 'second' }); },
   'rolling strategy': f => { f.next.spec.strategy.type = 'RollingUpdate'; },
-  'production 2 CPU': f => { f.quota.spec.hard['limits.cpu'] = '2'; },
+  'scheduled backup CPU': f => { f.quota.spec.hard['limits.cpu'] = '1999m'; },
   'migration exceeds headroom': f => { f.job.spec.template.spec.containers[0].resources = resources('3'); },
   'backup init exceeds headroom': f => { f.db['cronjob/remote-pgbackup'].spec.jobTemplate.spec.template.spec.initContainers[0].resources = resources('3'); },
   'memory quota': f => { f.quota.spec.hard['limits.memory'] = '1900Mi'; },
-  'memory request quota': f => { f.quota.spec.hard['requests.memory'] = '1088Mi'; },
-  'retained pod count': f => { f.quota.status.used['count/pods'] = '6'; },
+  'memory request quota': f => { f.quota.spec.hard['requests.memory'] = '735Mi'; },
   'missing usage': f => { delete f.quota.status.used['limits.cpu']; },
   'server dry run refused': f => { f.before = e => { if (e === 'dry create deployment/pages-restore-preview') interrupted(); }; },
 })) {
@@ -647,16 +1060,28 @@ for (const [reason, change] of Object.entries({
     change(f);
     await failed(f);
     assert.deepEqual(f.writes, []);
-    if (reason === 'production 2 CPU') assert.match(f.output.join(' '), /2750m against 2000m/);
-    if (reason === 'memory quota') assert.match(f.output.join(' '), /2624Mi against 1900Mi/);
+    if (reason.includes('Toronto') || reason === 'backup window') assert.match(f.output.join(' '), /Toronto backup window/);
+    if (reason === 'scheduled backup CPU') assert.match(f.output.join(' '), /2000m against 1999m/);
+    if (reason === 'expiring production activation') assert.match(f.output.join(' '), /saved configuration is expiring/);
+    if (reason === 'joint Remote alongside Pages') assert.match(f.output.join(' '), /mixed writer/);
+    if (reason === 'Pages Service already pointing at Remote') assert.match(f.output.join(' '), /Service and its live writer/);
+    if (reason === 'memory quota') assert.match(f.output.join(' '), /2048Mi against 1900Mi/);
     if (reason === 'unexpected resource') assert.match(f.output.join(' '), /Unexpected resources/);
-    if (reason === 'retained pod count') assert.match(f.output.join(' '), /count\/pods is 8 against 7/);
-    if (reason === 'memory request quota') assert.match(f.output.join(' '), /1152Mi against 1088Mi/);
+    if (reason === 'memory request quota') assert.match(f.output.join(' '), /736Mi against 735Mi/);
     if (reason === 'copy pod') assert.match(f.output.join(' '), /data copy/);
     if (reason === 'second route at wrong priority') assert.match(f.output.join(' '), /route or priority/);
     if (reason === 'second migration container') assert.match(f.output.join(' '), /single container/);
   });
 }
+
+test('retained pod count blocks only the scheduled backup after a joint release', async t => {
+  const f = fixture(t, 'prod', 'generic');
+  f.quota.spec.hard['count/pods'] = '6';
+  f.quota.status.used['count/pods'] = '5';
+  await failed(f);
+  assert.match(f.output.join(' '), /count\/pods is 7 against 6 during scheduled backup/);
+  assert.deepEqual(f.writes, []);
+});
 
 for (const bad of ['', backup.replace('123 bytes', '0 bytes'), backup.replace('sha256', ''), backup.replace('14 dump', '13 dump')]) {
   test('incomplete backup proof prevents migration and removes the Job', async t => {
@@ -666,6 +1091,162 @@ for (const bad of ['', backup.replace('123 bytes', '0 bytes'), backup.replace('s
     assert.deepEqual(f.writes, ['create ' + pull, 'delete ' + pull, 'create ' + slot, 'delete ' + slot]);
   });
 }
+
+test('production refuses a completed backup with a zero checksum before checkpoint or SQL', async t => {
+  const f = fixture(t, 'prod');
+  f.backup = backup.replace('f'.repeat(64), '0'.repeat(64));
+  await failed(f);
+  assert.match(f.output.join(' '), /Backup proof did not match/);
+  assert.deepEqual(f.writes, ['create ' + slot, 'delete ' + slot]);
+  sameForm(f);
+});
+
+test('production requires a complete backup Job before reading its log', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'create ' + slot, () => { f.db[slot].status = condition('Failed'); });
+  await failed(f);
+  assert.match(f.output.join(' '), /Release Job failed/);
+  assert.ok(!f.events.includes('logs ' + slot));
+  assert.deepEqual(f.writes, ['create ' + slot, 'delete ' + slot]);
+});
+
+for (const job of [slot, 'job/remote-migration']) {
+  for (const lag of ['active', 'terminating', 'running child']) {
+    test(job + ' waits past an early Complete condition for its last ' + lag, async t => {
+      const f = fixture(t, 'prod');
+      const next = job === slot ? 'logs ' + slot : 'delete deployment/pages';
+      let continued;
+      once(f, 'create ' + job, () => {
+        if (lag === 'running child') {
+          const { name, uid } = f.db[job].metadata;
+          f.put({ kind: 'Pod', metadata: { name: 'remaining', deletionTimestamp: 'now',
+            ownerReferences: [{ kind: 'Job', name, uid, controller: true }] },
+            spec: { containers: [{ name: 'leftover', image: 'example:old' }] }, status: { phase: 'Running' } });
+        } else f.db[job].status[lag] = 1;
+      });
+      f.before = event => {
+        if (event === 'get ' + job && f.clock > start && f.db[job]) {
+          f.db[job].status = condition('Complete');
+          if (f.db['pod/remaining']) f.db['pod/remaining'].status.phase = 'Succeeded';
+        }
+        if (event === next) continued = f.clock;
+      };
+      await f.go();
+      assert.equal(continued, start + 3000);
+    });
+  }
+}
+
+test('foreground backup cleanup finishes before checkpoint and SQL', async t => {
+  const f = fixture(t, 'prod');
+  let deleted, checkpointTime;
+  f.before = event => {
+    if (event === 'delete ' + slot) deleted = f.db[slot];
+    if (event === 'get ' + slot && f.clock > start) delete f.db[slot];
+    if (event === 'create ' + marker) checkpointTime = f.clock;
+  };
+  once(f, 'delete ' + slot, () => { f.db[slot] = deleted; });
+  await f.go();
+  assert.equal(checkpointTime, start + 3000);
+  ordered(f.writes, 'delete ' + slot, 'create ' + marker, 'create job/remote-migration');
+});
+
+test('the last migration cannot hand off to shutdown until it is terminal', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'create job/remote-migration', () => { f.db['job/remote-migration'].status.terminating = 1; });
+  await failed(f);
+  assert.match(f.output.join(' '), /Release Job timed out.*Migration outcome uncertain/);
+  assert.ok(f.db[marker] && f.db['job/remote-migration']);
+  assert.ok(!f.writes.some(e => e.includes('deployment/')));
+});
+
+test('each split writer needs actual quota before being restarted on rollback', async t => {
+  for (const blocked of ['remote', 'pages']) {
+    const f = fixture(t, 'prod');
+    once(f, 'replace deployment/remote', () => {
+      if (blocked === 'remote') once(f, 'replace service/pages', () => {
+        f.quota.status.used['limits.cpu'] = '1501m';
+      });
+      else once(f, 'replace deployment/remote', () => {
+        f.quota.status.used['limits.cpu'] = '1801m';
+      });
+      interrupted();
+    });
+    await failed(f);
+    assert.match(f.output.join(' '), /2001m against 2000m during writer startup.*RESTORATION FAILED/);
+    assert.match(f.output.join(' '), /Namespace quota still full after 60 seconds/);
+    assert.equal(f.clock - start, 60000);
+    assert.ok(f.db[marker] && !f.db['pod/' + blocked]);
+    assert.ok(!f.writes.includes('create deployment/pages'));
+  }
+});
+
+for (const form of ['separate', 'generic']) {
+  test('recovery of ' + form + ' waits for the checker without stopping the nightly backup', async t => {
+    const f = fixture(t, 'prod', form);
+    once(f, 'replace deployment/remote', () => { f.before = interrupted; interrupted(); }, 0);
+    await failed(f);
+    assert.ok(f.db[marker] && !f.db['pod/remote']);
+    const at = Date.parse('2026-12-28T02:30:00Z');
+    f.clock = at;
+    const cron = f.db['cronjob/remote-pgbackup'];
+    cron.status = { active: [{ name: 'remote-pgbackup-123' }] };
+    f.put({ kind: 'Pod', metadata: { name: 'nightly', labels: { [label]: 'remote-pgbackup' },
+      ownerReferences: [{ kind: 'Job', name: 'remote-pgbackup-123' }] },
+      spec: cron.spec.jobTemplate.spec.template.spec, status: { phase: 'Running' } });
+    clockCheck(f);
+    f.quota.status.used = quota(130, 464, 1300, 1312, 5);
+    const split = form === 'separate';
+    if (!split) {
+      const ref = f.original['pod/remote'].spec.volumes[0].configMap.name;
+      const hash = createHash('sha256').update(f.db['configmap/' + ref].data['config.json']).digest('hex');
+      f.log = line('control', 'locked', hash) + '\n' + line('site', 'serving', hash);
+    }
+    const restart = f.writes.length;
+    const starts = [];
+    f.before = (event, object) => {
+      if (f.clock >= at + 9000) delete f.db['pod/clock-check'];
+      if (event === 'get resourcequotas' && f.clock >= at + 10000) {
+        f.quota.status.used = split ? quota(220, 544, 1700, 1472, 5) : quota(120, 416, 1200, 1216, 4);
+      }
+      if (object?.kind === 'Deployment' && object.spec.replicas) starts.push([object.metadata.name, f.clock - at]);
+    };
+    await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+    assert.deepEqual(starts, split ? [['remote', 0], ['pages', 10000]] : [['remote', 10000]], f.output.join(' '));
+    assert.match(f.output.join(' '), split ? /2080Mi against 2048Mi/ : /2100m against 2000m/);
+    assert.match(f.output.join(' '), /remote-pgbackup.*clock-watch-check.*Restoration verified/);
+    assert.ok(!f.writes.slice(restart).some(e => e.includes('job/')));
+    assert.equal(f.db['pod/nightly'].status.phase, 'Running');
+    sameForm(f);
+  });
+}
+
+test('a blocked automatic return names the nightly backup and leaves it running at the bound', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace deployment/remote', () => {
+    once(f, 'replace service/pages', () => {
+      f.db['cronjob/remote-pgbackup'].status = { active: [{ name: 'remote-pgbackup-123' }] };
+      f.quota.status.used = quota(130, 464, 1300, 1312, 5);
+    });
+    interrupted();
+  });
+  await failed(f);
+  assert.match(f.output.join(' '), /pages.*remote-pgbackup.*Namespace quota still full after 60 seconds.*RESTORATION FAILED/);
+  assert.equal(f.clock - start, 60000);
+  assert.ok(f.db[marker] && !f.db['pod/pages']);
+  assert.ok(!f.writes.some(e => e.includes('pgbackup')));
+});
+
+test('a lost checkpoint response with no migration evidence leaves both Deployments untouched even on retry', async t => {
+  const f = fixture(t, 'prod');
+  delete f.db['job/remote-migration'];
+  once(f, 'create ' + marker, interrupted);
+  await failed(f);
+  await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+  assert.match(f.output.join(' '), /Missing migration evidence/);
+  assert.deepEqual(f.writes, ['create ' + slot, 'delete ' + slot, 'create ' + marker]);
+  assert.ok(f.db[marker]);
+});
 
 for (const reason of ['lost response', 'signal']) {
   test('backup cleans up after ' + reason, async t => {
@@ -712,10 +1293,82 @@ for (const action of ['signal', 'lost response', 'read error']) {
   });
 }
 
+for (const form of ['separate', 'generic']) {
+  test('failed cleanup after a verified production move from ' + form + ' permits cleanup only', async t => {
+    const f = fixture(t, 'prod', form);
+    f.before = event => { if (event === 'delete ' + marker) interrupted(); };
+    await failed(f);
+    assert.match(f.output.join(' '), /Release verified. Check checkpoint cleanup/);
+    assert.ok(f.db[marker] && !f.db['deployment/pages']);
+    const live = clone(f.db['pod/remote']);
+    const restart = f.writes.length;
+    const retry = { prepareOnly: true, attempt: '2' };
+    for (const override of [{ runId: '456' }, { attempt: '1' }, { digest: before }, { dryRun: true }, {}]) {
+      await assert.rejects(f.go({ ...retry, ...override }));
+      assert.equal(f.writes.length, restart);
+      assert.ok(f.db[marker]);
+    }
+    f.before = undefined;
+    await assert.rejects(f.go({ ...retry, attempt: '3' }));
+    assert.deepEqual(f.writes.slice(restart), ['delete ' + marker]);
+    assert.ok(!f.db[marker]);
+    assert.deepEqual(f.db['pod/remote'], live);
+    assert.match(f.output.join(' '), /Verified production release unchanged. Checkpoint cleanup complete/);
+    assert.doesNotMatch(f.output.join(' '), /Restoration verified|RESTORATION FAILED/);
+  });
+}
+
+test('a changed verified pod blocks cleanup without falling through to rollback', async t => {
+  const f = fixture(t, 'prod');
+  f.before = event => { if (event === 'delete ' + marker) interrupted(); };
+  await failed(f);
+  f.db['pod/remote'].metadata.uid += '-changed';
+  f.before = undefined;
+  const restart = f.writes.length;
+  await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+  assert.equal(f.writes.length, restart);
+  assert.ok(f.db[marker]);
+  assert.match(f.output.join(' '), /verified production.*changed/i);
+});
+
+test('a lost production checkpoint delete response cannot start a second release', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'delete ' + marker, interrupted);
+  await failed(f);
+  assert.ok(!f.db[marker]);
+  const restart = f.writes.length;
+  await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+  assert.match(f.output.join(' '), /Verified production release unchanged. Checkpoint cleanup complete/);
+  assert.equal(f.writes.length, restart);
+  assert.ok(!readdirSync(f.dir).includes('values.json'));
+});
+
+test('lost verification record response leaves only cleanup on the next production attempt', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace deployment/remote', () => once(f, 'replace service/remote', interrupted));
+  await failed(f);
+  assert.ok(f.db[marker] && !f.db['deployment/pages']);
+  const restart = f.writes.length;
+  await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+  assert.deepEqual(f.writes.slice(restart), ['delete ' + marker]);
+  assert.ok(!f.db[marker]);
+});
+
+test('production preserves the checkpoint if the verification record cannot be confirmed', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace deployment/remote', () => once(f, 'replace service/remote', () => {
+    delete f.db['service/remote'].metadata.annotations;
+  }));
+  await failed(f);
+  assert.match(f.output.join(' '), /Production verification record uncertain/);
+  assert.ok(f.db[marker] && !f.db['deployment/pages']);
+  assert.equal(f.writes.at(-1), 'replace service/remote');
+});
+
 for (const [reason, change] of Object.entries({
   'the window begins': f => { f.clock = Date.parse('2026-12-28T02:15:00Z'); },
   'preprod changes': f => { delete f.preprod['pod/remote']; },
-  'quota shrinks': f => { f.quota.spec.hard['limits.cpu'] = '2'; },
+  'quota shrinks': f => { f.quota.spec.hard['limits.cpu'] = '1999m'; },
   'a route changes': f => { f.db['ingressroute/pages-site'].spec.routes[0].match = 'other'; },
   'a policy changes': f => { f.db['networkpolicy/remote-migration'].spec.egress = []; },
   'copy starts': f => { f.put({ kind: 'Job', metadata: { name: 'pages-data-copy' } }); },
@@ -731,8 +1384,8 @@ for (const [reason, change] of Object.entries({
 }
 
 for (const [reason, change] of Object.entries({
-  'unhealthy': f => { f.http = url => url === sample.prod.health && { status: 503 }; },
-  'unready': f => { f.http = url => url === sample.prod.readiness && { status: 503 }; },
+  'unhealthy': f => { f.http = url => url === generic.prod.health && { status: 503 }; },
+  'unready': f => { f.http = url => url === generic.prod.readiness && { status: 503 }; },
   'an HTML fallback answers': f => { f.http = () => ({ headers: { get: () => 'text/html' } }); },
   'fatal private logs': f => { f.log = 'fatal private-error'; },
   'fatal worker logs': f => { f.workerLog = 'panic private-error'; },
@@ -757,7 +1410,7 @@ for (const [reason, change] of Object.entries({
     await failed(f);
     sameForm(f);
     ordered(f.events, 'replace deployment/remote', 'replace deployment/remote', 'replace deployment/remote',
-      'replace deployment/remote', sample.prod.health, sample.prod.readiness, 'logs pod/remote-1');
+      'replace deployment/remote', generic.prod.health, generic.prod.readiness, 'logs pod/remote-1');
   });
 }
 
@@ -773,6 +1426,105 @@ test('an interrupted deletion waits for the old writer before recreating it', as
   sameForm(f);
   assert.ok(f.clock > start);
 });
+
+test('Remote stays up until a terminating Pages pod is gone even after Deployment deletion', async t => {
+  const f = fixture(t, 'prod');
+  let stopped;
+  once(f, 'delete deployment/pages', () => {
+    f.db['pod/pages'] = clone(f.original['pod/pages']);
+    f.db['pod/pages'].metadata.deletionTimestamp = 'now';
+  });
+  f.before = (event, object) => {
+    if (event === 'get pods' && f.clock > start) delete f.db['pod/pages'];
+    if (event === 'replace deployment/remote' && !object.spec.replicas) stopped = f.clock;
+  };
+  await f.go();
+  assert.equal(stopped, start + 3000);
+});
+
+test('a refused Pages delete keeps the existing writer and verifies it without recreating it', async t => {
+  const f = fixture(t, 'prod');
+  f.before = event => { if (event === 'delete deployment/pages') interrupted(); };
+  await failed(f);
+  sameForm(f);
+  assert.deepEqual(f.db['pod/pages'], f.original['pod/pages']);
+  ordered(f.events, 'delete deployment/pages', 'logs pod/pages-1', 'delete ' + marker);
+});
+
+test('the old Remote pod must drain before changing either Service', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace deployment/remote', () => { f.db['pod/remote'] = f.original['pod/remote']; }, 0);
+  await failed(f);
+  assert.match(f.output.join(' '), /previous writer did not stop/);
+  ordered(f.writes, 'delete deployment/pages', 'replace deployment/remote', 'replace deployment/remote',
+    'replace service/remote', 'replace service/pages', 'replace deployment/remote', 'create deployment/pages');
+  sameForm(f);
+});
+
+test('a separate Pages pod returning during the Service switch blocks the joint pod', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace service/pages', () => { f.db['pod/pages'] = f.original['pod/pages']; });
+  f.before = () => { if (f.clock > start && !f.db['deployment/pages']) delete f.db['pod/pages']; };
+  await failed(f);
+  assert.match(f.output.join(' '), /separate writer appeared/);
+  sameForm(f);
+});
+
+for (const [event, replicas] of [
+  ['replace deployment/remote', 0], ['replace service/remote'], ['replace service/pages'],
+  ['replace deployment/remote', 1], ['create deployment/pages'],
+]) {
+  test('production recovery resumes after losing the restore response to ' + event + (replicas === 0 ? ' stop' : ''), async t => {
+    const f = fixture(t, 'prod');
+    once(f, 'replace deployment/remote', () => {
+      once(f, event, interrupted, replicas);
+      interrupted();
+    });
+    await failed(f);
+    assert.match(f.output.join(' '), /RESTORATION FAILED/);
+    assert.equal(f.writes.at(-1), event);
+    assert.ok(f.db[marker]);
+    const restart = f.events.length;
+    await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+    sameForm(f);
+    ordered(f.events.slice(restart), generic.prod.health, generic.prod.readiness, remoteUrl,
+      'logs pod/remote-1', 'logs pod/pages-1', 'delete ' + marker);
+    assert.equal(f.writes.filter(e => e === 'create deployment/pages').length, 1);
+    assert.ok(!f.events.slice(restart).some(e => e.startsWith('create job/')));
+  });
+}
+
+test('the old Remote must be plain before restarting Pages', async t => {
+  const f = fixture(t, 'prod');
+  once(f, 'replace deployment/remote', () => {
+    once(f, 'replace deployment/remote', () => {
+      const live = f.db['deployment/remote'];
+      live.spec.template.spec.containers[0].env.push({ name: 'JOINT_FUNCTIONS', value: 'pages,remote' });
+      f.put(live);
+    });
+    interrupted();
+  });
+  await failed(f);
+  assert.ok(!f.writes.includes('create deployment/pages'));
+  assert.ok(f.db[marker]);
+  assert.match(f.output.join(' '), /RESTORATION FAILED/);
+});
+
+for (const name of ['deployment/pages', 'service/pages']) {
+  test('a changed ' + name + ' spec cannot pass verification of the restored pair', async t => {
+    const f = fixture(t, 'prod');
+    once(f, 'replace deployment/remote', () => {
+      once(f, 'create deployment/pages', () => {
+        if (name === 'service/pages') f.db[name].spec.ports[0].port++;
+        else f.db[name].spec.minReadySeconds = 5;
+      });
+      interrupted();
+    });
+    await failed(f);
+    assert.ok(f.db[marker]);
+    assert.match(f.output.join(' '), /RESTORATION FAILED/);
+  });
+}
 
 test('recovery waits for the restored joint template to become ready without stopping it again', async t => {
   const f = fixture(t);
@@ -1102,7 +1854,7 @@ test('failed measurements cannot block release or restoration, but Remote must r
     once(f, 'replace deployment/remote', () => {
       f.sample = url => {
         if (url === generic.preprod.health) interrupted();
-        if (++remote === 1 || (rollback && remote <= 10)) return { status: 503 };
+        if (++remote === 1 || (rollback && f.clock <= start + 30000)) return { status: 503 };
       };
     });
     if (rollback) {
@@ -1178,11 +1930,11 @@ test('joint restoration still requires all in-pod storage checks', async t => {
   assert.match(f.output.join(' '), /RESTORATION FAILED/);
 });
 
-const inputs = { app: 'instance', instance: 'sample', env: 'preprod', production: 'true',
+const inputs = { app: 'instance', instance: 'pages-remote', env: 'preprod', production: 'true',
   image_commit: 'a'.repeat(40), sentropic_commit: 'a'.repeat(40), digest };
 test('dispatch accepts a preproduction rehearsal alone', async () => {
   const check = changes => verify({ ...inputs, production: 'false', rehearse_restore: 'true', ...changes },
-    () => {}, () => ({ digest }), async () => sample);
+    () => {}, () => ({ digest }));
   assert.match(await check({}), /production_environment=\n$/);
   await assert.rejects(check({ production: 'true' }), /[Rr]ehearsal/);
   await assert.rejects(check({ dry_run: true }), /[Rr]ehearsal/);
@@ -1195,18 +1947,18 @@ test('verified outputs bind the instance, both environments, commits and public 
     assert.equal(ref, 'ghcr.io/rhanka/sentropic-api:commit-' + inputs.image_commit);
     return { digest };
   };
-  const check = changes => verify({ ...inputs, ...changes }, git, registry, async () => sample);
+  const check = changes => verify({ ...inputs, ...changes }, git, registry);
   await assert.rejects(check({ dry_run: 'true' }), /Dry runs are preprod only/);
-  assert.equal(await check({}), 'instance=sample\ndigest=' + digest + '\nmanifest_commit=' + inputs.sentropic_commit +
+  assert.equal(await check({}), 'instance=pages-remote\ndigest=' + digest + '\nmanifest_commit=' + inputs.sentropic_commit +
     '\npreprod_environment=remote-preprod\nproduction_environment=remote-prod\n');
   assert.deepEqual(calls[0], ['merge-base', '--is-ancestor', inputs.sentropic_commit, 'origin/main']);
   assert.equal(calls.length, 1);
   for (const invalid of [{ digest: before }, { digest: 'sha256:' + '0'.repeat(64) }, { image_commit: 'dev' },
     { sentropic_commit: 'abc' }, { env: 'prod' }, { other_id: 'private' }]) await assert.rejects(check(invalid));
-  await assert.rejects(verify(inputs, interrupted, registry, async () => sample), /on Sentropic main/);
+  await assert.rejects(verify(inputs, interrupted, registry), /on Sentropic main/);
   await assert.rejects(check({ sentropic_commit: 'b'.repeat(40) }), /same Sentropic commit/);
-  await assert.rejects(verify(inputs, git, interrupted, async () => sample), /published commit tag/);
-  await assert.rejects(verify(inputs, git, () => undefined, async () => sample), /missing or resolves/);
+  await assert.rejects(verify(inputs, git, interrupted), /published commit tag/);
+  await assert.rejects(verify(inputs, git, () => undefined), /missing or resolves/);
 });
 
 test('only a known instance file can be selected', async () => {
@@ -1215,38 +1967,23 @@ test('only a known instance file can be selected', async () => {
   }
 });
 
-test('the current image refuses production before verification, approval or any kubeconfig access', async () => {
-  const files = readdirSync(new URL('./instances/', import.meta.url)).filter(f => f.endsWith('.mjs'));
-  const instances = await Promise.all(files.map(async file => [file.slice(0, -4), await loadInstance(file.slice(0, -4))]));
-  const [name, instance] = instances.find(([, i]) => i.move);
-  assert.equal(instance.image.production, false);
+test('an image without production approval still refuses promotion, release and proof access', async () => {
+  const instance = { ...generic, image: { ...generic.image, production: false } };
   for (const production of [true, 'true']) {
-    await assert.rejects(verify({ ...inputs, instance: name, production }, interrupted, interrupted), /Production is refused/);
+    await assert.rejects(verify({ ...inputs, production }, interrupted, interrupted, () => instance), /Production is refused/);
   }
   for (const options of [{}, { prepareOnly: true }, { dryRun: true }]) {
     await assert.rejects(release({ tier: 'prod', instance, run: interrupted, ...options }), /Production is refused/);
   }
-  const info = await verify({ ...inputs, instance: name, production: 'false' },
-    () => '', async ref => {
-      assert.equal(ref, instance.image.repository + ':' + instance.image.tag + inputs.image_commit);
-      return { digest };
-    });
-  assert.ok(info.endsWith('production_environment=\n'));
-  assert.match(instance.preprod.health, /\/healthz$/);
-  assert.match(instance.preprod.readiness, /\/readyz$/);
-  for (const tier of ['preprod', 'prod']) {
-    const { items } = permissions(instance, tier);
-    const rules = items[1].rules;
-    assert.equal(rules.some(r => r.resources.includes('pods/exec')), tier === 'preprod');
-    assert.deepEqual(rules.filter(r => r.resources.includes('networkpolicies')), [
-      { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ['get'], resourceNames: instance.policies },
-    ]);
-  }
   assert.equal(permissions(instance, 'preprod').items.length, 3);
+  const info = await verify({ ...inputs, production: 'false' }, () => '', () => ({ digest }));
+  assert.ok(info.endsWith('production_environment=\n'));
+  assert.match(generic.preprod.health, /\/healthz$/);
+  assert.match(generic.preprod.readiness, /\/readyz$/);
 });
 
 test('offline roles separate exec and proof, restrict policy reads and drop move permissions with the move', () => {
-  for (const instance of [sample, { ...sample, move: undefined }]) {
+  for (const instance of [generic, { ...generic, move: undefined }]) {
     for (const tier of ['prod', 'preprod']) {
       const [account, role, binding, proofRole, proofBinding] = permissions(instance, tier).items;
       assert.equal(account.automountServiceAccountToken, false);
@@ -1255,13 +1992,19 @@ test('offline roles separate exec and proof, restrict policy reads and drop move
       assert.equal(binding.roleRef.name, role.metadata.name);
       assert.doesNotMatch(JSON.stringify(role.rules), /secrets|roles|bindings|\*/);
       const verbs = resource => role.rules.filter(r => r.resources.includes(resource)).flatMap(r => r.verbs);
-      assert.deepEqual(verbs('networkpolicies'), ['get']);
+      assert.deepEqual(role.rules.filter(r => r.resources.includes('networkpolicies')), [
+        { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ['get'], resourceNames: instance.policies },
+      ]);
       assert.deepEqual(verbs('ingressroutes'), ['get']);
-      assert.equal(verbs('deployments').includes('create'), tier === 'prod' && !!instance.move);
+      const extra = tier === 'prod' ? ['get', 'delete', 'create'] : ['get'];
+      assert.deepEqual(verbs('deployments'), ['get', 'update', ...(instance.move ? extra : [])]);
       assert.deepEqual(verbs('pods/exec'), tier === 'preprod' && instance.checkPreprod ? ['get', 'create'] : []);
       if (tier === 'prod') assert.equal(proofRole, undefined);
       else {
-        assert.equal(proofBinding.subjects[0].namespace, instance.prod.namespace);
+        assert.deepEqual(proofRole.metadata, { name: 'apps-release-proof', namespace: instance.preprod.namespace });
+        assert.deepEqual(proofBinding.metadata, proofRole.metadata);
+        assert.equal(proofBinding.roleRef.name, proofRole.metadata.name);
+        assert.deepEqual(proofBinding.subjects, [{ kind: 'ServiceAccount', name: 'apps-release', namespace: instance.prod.namespace }]);
         assert.deepEqual(proofRole.rules, [
           { apiGroups: ['apps'], resources: ['deployments'], resourceNames: instance.move ? ['remote', 'pages'] : ['remote'], verbs: ['get'] },
           { apiGroups: [''], resources: ['pods'], verbs: ['list'] },
@@ -1291,13 +2034,19 @@ test('empty migrations need no manifest, Job or Job grant for migrations', async
 
 test('migration order comes from the instance even when the manifest order is reversed', async t => {
   const f = fixture(t);
+  f.job.spec.template.spec.containers[0].resources.limits.cpu = '1500m';
   const second = clone(f.job);
   second.metadata.name = 'another';
   f.bundle.migration.unshift(second);
   f.instance.migrations = [...generic.migrations, { ...generic.migrations[0], id: 'site', name: 'another' }];
   f.setConfig(config => { config.migrations.push({ id: 'site', target: 'another' }); });
+  once(f, 'create job/remote-migration', () => { f.db['job/remote-migration'].status.active = 1; });
+  f.before = event => {
+    if (event === 'get job/remote-migration' && f.clock > start) f.db['job/remote-migration'].status.active = 0;
+    if (event === 'create job/another') assert.equal(f.clock, start + 3000);
+  };
   await f.go();
-  ordered(f.events, 'create job/remote-migration', 'get job/remote-migration', 'create job/another',
+  ordered(f.events, 'create job/remote-migration', 'get job/remote-migration', 'get resourcequotas', 'create job/another',
     'get job/another', 'replace deployment/remote');
   assert.ok(!f.events.includes('dry create job/another'));
 });
@@ -1418,17 +2167,18 @@ test('module events bind the final state of each module to the exact configurati
 });
 
 test('production stays blocked even if the candidate image is enabled before the log format', async () => {
-  const instance = { ...sample, host: { ...generic.host, logFormatConfirmed: false } };
+  const instance = { ...generic, host: { ...generic.host, logFormatConfirmed: false } };
   await assert.rejects(verify(inputs, interrupted, interrupted, async () => instance), /log format/);
   await assert.rejects(release({ instance, tier: 'prod', run: interrupted }), /log format/);
   assert.equal(permissions(instance, 'preprod').items.length, 3);
-  await assert.rejects(release({ instance: { ...sample, image: { repository: previous } }, tier: 'preprod', run: interrupted }),
+  await assert.rejects(release({ instance: { ...generic, image: { repository: previous } }, tier: 'preprod', run: interrupted }),
     /shared server image/);
 });
 
-for (const form of ['combined', 'generic']) {
+for (const form of ['combined', 'generic', 'separate']) {
   test(form + ' activation is masked and passed privately to the pinned renderer', async t => {
-    const f = fixture(t, 'preprod', form);
+    const tier = form === 'separate' ? 'prod' : 'preprod';
+    const f = fixture(t, tier, form);
     const masked = [];
     await f.go({ prepareOnly: true, mask: value => masked.push(value) });
     assert.deepEqual(masked, ['private-owner', 'private-node']);
@@ -1436,12 +2186,12 @@ for (const form of ['combined', 'generic']) {
     const input = resolve(f.dir, 'values.json');
     const output = resolve(f.dir, 'config');
     rmSync(output, { recursive: true });
-    stage(generic, 'preprod', digest, source, f.dir, (cmd, args, options) => {
+    stage(generic, tier, digest, source, f.dir, (cmd, args, options) => {
       assert.equal(cmd, process.execPath);
-      assert.deepEqual(args, ['apps/instance/deploy/render.mjs', '--tier', 'preprod', '--digest', digest,
+      assert.deepEqual(args, ['apps/instance/deploy/render.mjs', '--tier', tier, '--digest', digest,
         '--values', input, '--out', output]);
       assert.deepEqual(options, { cwd: source, stdio: 'ignore', env: {} });
-      assert.deepEqual(JSON.parse(readFileSync(input, 'utf8')), activation);
+      assert.deepEqual(JSON.parse(readFileSync(input, 'utf8')), { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' });
       assert.equal(statSync(input).mode & 0o777, 0o600);
       assert.equal(statSync(output).mode & 0o777, 0o700);
       assert.deepEqual(readdirSync(output), []);
@@ -1454,15 +2204,40 @@ for (const form of ['combined', 'generic']) {
   });
 }
 
-test('failed rendering deletes the private values and cannot render production', async t => {
+test('failed rendering or an ineligible image deletes the private values', async t => {
   for (const tier of ['prod', 'preprod']) {
-    const f = fixture(t);
+    const f = fixture(t, tier);
     await f.go({ prepareOnly: true });
     rmSync(join(f.dir, 'config'), { recursive: true });
-    assert.throws(() => stage(generic, tier, digest, 'source', f.dir, interrupted),
+    const disabled = { ...generic, image: { ...generic.image, production: false } };
+    assert.throws(() => stage(disabled, tier, digest, 'source', f.dir, interrupted),
       tier === 'prod' ? /Production is refused/ : /private-error/);
     assert.ok(!readdirSync(f.dir).includes('values.json'));
   }
+});
+
+test('offline production check renders without rehearsal and rejects an invalid bundle', async t => {
+  const f = fixture(t, 'prod');
+  const render = (cmd, args, { cwd, env }) => {
+    assert.equal(cwd, 'pinned-source');
+    assert.deepEqual(env, {});
+    assert.deepEqual(args.slice(0, 5), ['apps/instance/deploy/render.mjs', '--tier', 'prod', '--digest', digest]);
+    assert.ok(!args.includes('--rehearsal'));
+    const values = JSON.parse(readFileSync(args[args.indexOf('--values') + 1], 'utf8'));
+    assert.equal(values.REMOTE_UTC_ERROR_BOUND_MS, '200');
+    assert.equal(values.REMOTE_OWNER_USER_ID, values.REMOTE_AUTH_ALLOWED_USER_IDS);
+    f.setConfig(c => Object.assign(c.modules[0].options, values));
+    for (const [phase, objects] of Object.entries(f.bundle)) {
+      writeFileSync(join(args.at(-1), phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'), { mode: 0o600 });
+    }
+  };
+  const check = () => checkProduction(f.instance, digest, 'pinned-source', f.dir, render);
+  await check();
+  f.job.spec.template.spec.containers[0].image = 'wrong';
+  await assert.rejects(check(), /migration command and image/);
+  await assert.rejects(checkProduction(f.instance, digest, 'pinned-source', f.dir, interrupted));
+  assert.deepEqual(readdirSync(f.dir), ['config']);
+  assert.deepEqual(f.writes, []);
 });
 
 test('approval policy and approval history are both required for the exact production environment', () => {

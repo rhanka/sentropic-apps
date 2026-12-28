@@ -11,7 +11,11 @@ export const maps = spec => [...new Set([
   ...(spec.volumes ?? []).map(v => v.configMap?.name),
 ].filter(Boolean))];
 export const finished = (job, type) => job?.status?.conditions?.some(c => c.type === type && c.status === 'True');
-export const complete = job => finished(job, 'Complete') && !finished(job, 'Failed') && !job.status.active && !job.metadata.deletionTimestamp;
+export const complete = job => finished(job, 'Complete') && !finished(job, 'Failed') &&
+  !job.status.active && !job.status.terminating && !job.metadata.deletionTimestamp;
+export const activeJobPod = (pod, names) => !['Succeeded', 'Failed'].includes(pod.status?.phase) &&
+  (names.includes(pod.metadata.labels?.[label]) ||
+    pod.metadata.ownerReferences?.some(o => o.kind === 'Job' && names.includes(o.name)));
 
 export function command(args, input, signal) {
   return new Promise((resolve, reject) => {
@@ -96,16 +100,16 @@ export async function connect({ run, kubeconfig, ns, tier, wait, interrupted }) 
       'Refused a command outside the tier permissions.');
     return run([...flags, '--namespace', scope, ...args], input, signal);
   };
-  const get = async (key, scope = ns) => {
-    const out = await k(['get', key, '--ignore-not-found', '-o', 'json'], undefined, scope);
+  const get = async (key, scope = ns, signal) => {
+    const out = await k(['get', key, '--ignore-not-found', '-o', 'json'], undefined, scope, signal);
     if (!out.trim()) return undefined;
     const object = JSON.parse(out);
     need(object.metadata.namespace === scope && nameOf(object) === key.split('/')[1],
       'Unexpected object returned by the API server.');
     return object;
   };
-  const list = async (kind, scope = ns) => {
-    const result = JSON.parse(await k(['get', kind, '-o', 'json'], undefined, scope));
+  const list = async (kind, scope = ns, signal) => {
+    const result = JSON.parse(await k(['get', kind, '-o', 'json'], undefined, scope, signal));
     need(Array.isArray(result.items) && result.items.every(o => o.metadata.namespace === scope),
       'The namespace inventory was incomplete.');
     return result.items;
@@ -134,7 +138,8 @@ export async function connect({ run, kubeconfig, ns, tier, wait, interrupted }) 
   const waitJob = (name, seconds) => wait(seconds, async () => {
     const job = await get('job/' + name);
     need(job && !finished(job, 'Failed'), 'Release Job failed or disappeared.');
-    return complete(job) && job;
+    // Older Job controllers can set Complete while a child is terminating.
+    return complete(job) && !(await list('pods')).some(p => activeJobPod(p, [name])) && job;
   }, 'Release Job timed out.');
   const rollout = name => wait(180, async () => settled(await get('deployment/' + name)), 'Rollout timed out.');
   const drained = (name, repo) => wait(60, async () => {

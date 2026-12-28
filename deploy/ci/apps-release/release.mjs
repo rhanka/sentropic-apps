@@ -4,16 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { command, complete, connect, immutableImage, label, maps, nameOf, observe, podSpec, podsFor, resource, strip } from './kube.mjs';
+import { activeJobPod, command, complete, connect, immutableImage, label, maps, nameOf, observe, podSpec, podsFor, resource, strip } from './kube.mjs';
 import { checkModuleLog, checkPrivate, validateHost } from './host.mjs';
 import { monitor } from './interruption.mjs';
 import { checkPull, placeAndPull } from './pull.mjs';
-import { guardQuota } from './quota.mjs';
+import { guardAdmission, guardQuota, QuotaExceeded } from './quota.mjs';
 import { readBundle } from './render.mjs';
 import { checkRehearsal, digestPattern, loadInstance, ReleaseError, requireRelease as need, target } from './verify.mjs';
 
 const backupName = 'apps-release-backup';
 const checkpoint = 'apps-release-restore';
+const verification = 'sentropic.dev/verified-release';
 // Minutes before the 21:10 backup. Allow ~19 min for two slow rollouts,
 // private and public retries, rollback drain and cleanup, plus API overhead.
 const margins = { start: 50, pull: 47, backup: 43, migration: 36, stop: 25, rollout: 22 };
@@ -22,7 +23,7 @@ const refs = deployment => maps(podSpec(deployment));
 const podIds = state => state.pods.map(p => p.metadata.uid);
 const sameNames = (objects, names) => equal(objects.map(nameOf).sort(), [...names].sort());
 
-function guardTime(now, margin) {
+function guardTime(now, margin, backupMinuteUTC) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Toronto', hourCycle: 'h23', hour: 'numeric', minute: 'numeric',
   }).formatToParts(now);
@@ -30,6 +31,13 @@ function guardTime(now, margin) {
   const minute = value('hour') * 60 + value('minute');
   need(minute < 21 * 60 + 10 - margin || minute >= 21 * 60 + 50,
     'Release refused in the Toronto backup window or its safety margin.');
+  // A fixed UTC schedule moves an hour later in Toronto in summer.
+  if (backupMinuteUTC !== undefined) {
+    const utc = new Date(now);
+    const at = utc.getUTCHours() * 60 + utc.getUTCMinutes();
+    need(at < backupMinuteUTC - margin || at >= backupMinuteUTC + 20,
+      'Release refused in the UTC backup window or its safety margin.');
+  }
 }
 
 export function proof(deployment, pod) {
@@ -125,36 +133,88 @@ export async function release({
   const expected = repository + '@' + digest;
   const primary = 'deployment/' + name;
   let saved, expiry, sampling;
-  let restoring = false, migrating = false, migrated = false, switching = false, marked = false, verified = false;
+  let restoring = false, migrating = false, migrated = false, switching = false, marked = false;
+  let recording = false, verified = false;
   const interrupted = () => need(restoring || !signal?.aborted, 'Release interrupted.');
   const guard = margin => {
     interrupted();
-    guardTime(now(), margin);
+    guardTime(now(), margin, config.backupMinuteUTC);
     if (expiry - now() < 3600000) {
       print('The saved configuration has less than one hour left. Restoration would reuse it.');
       need(tier !== 'prod', 'Production refused because the saved configuration is expiring.');
     }
   };
-  const wait = async (seconds, check, failure) => {
+  const wait = async (seconds, check, failure, interval = 3000) => {
     const deadline = now() + seconds * 1000;
-    do {
+    for (;;) {
       interrupted();
-      const result = await check();
+      const result = await check(Math.max(0, deadline - now()));
       interrupted(); // Probe retries must never swallow cancellation.
       if (result) return result;
+      const left = deadline - now();
+      if (left <= 0) break;
       try {
-        await pause(3000, undefined, { signal: restoring ? undefined : signal });
+        await pause(Math.min(interval, left), undefined, { signal: restoring ? undefined : signal });
       } catch (error) {
         interrupted();
         throw error;
       }
-    } while (now() < deadline);
+    }
     throw new ReleaseError(failure);
   };
 
   need(digestPattern.test(digest) && runId && attempt, 'Invalid digest or workflow identity.');
   const api = await connect({ run, kubeconfig, ns, tier, wait, interrupted });
   const { k, get, list, write, replace, remove, waitJob, rollout, stop } = api;
+  const receipt = async () => (await get('service/' + name)).metadata.annotations?.[verification];
+  const reportContention = async (writer, limit) => {
+    const backup = instance.backup.name;
+    try {
+      const cron = await get('cronjob/' + backup, ns, limit);
+      const pods = await list('pods', ns, limit);
+      const active = [backup, 'clock-watch-check'].filter(job =>
+        (job === backup && cron?.status?.active?.length) || pods.some(p => activeJobPod(p, [job])));
+      print('Restoring ' + writer + '. ' + (active.length ? active.join(', ') + ' active.' : 'No active scheduled work observed.'));
+    } catch {
+      // Diagnostic reads must never prevent recovery. Only measured quota admits a writer.
+      print('Restoring ' + writer + '. Could not check ' + backup + ' and clock-watch-check activity.');
+    }
+  };
+  const quota = async (check, seconds, writer) => {
+    if (!seconds) {
+      check(await list('resourcequotas'));
+      return false;
+    }
+    let waiting = false;
+    await wait(seconds, async left => {
+      // Give the poll at the deadline one second to return. A hung API
+      // must not be mistaken for a measured shortage.
+      const timeout = AbortSignal.timeout(Math.min(10000, left + 1000));
+      const limit = restoring || !signal ? timeout : AbortSignal.any([signal, timeout]);
+      try {
+        check(await list('resourcequotas', ns, limit));
+        return true;
+      } catch (error) {
+        interrupted();
+        need(!timeout.aborted, 'Timed out reading namespace quota. Available capacity is unknown.');
+        // The five-minute check may already have exited by the time the
+        // quota controller catches up. Never infer free space from a label.
+        if (!(error instanceof QuotaExceeded)) throw error;
+        if (!waiting) {
+          print(error.message + ' Waiting up to ' + seconds + ' seconds for available quota.');
+          if (writer) await reportContention(writer, limit);
+        }
+        waiting = true;
+        return false;
+      }
+    }, 'Namespace quota still full after ' + seconds + ' seconds.', 1000);
+    return waiting;
+  };
+  const admit = deployment => {
+    const returning = restoring && tier === 'prod';
+    return quota(quotas => guardAdmission(quotas, [podSpec(deployment)]),
+      returning ? 60 : 5, returning && nameOf(deployment));
+  };
   const read = async (scope = ns, fresh = false) => {
     const deployment = await get(primary, scope);
     const pods = await list('pods', scope);
@@ -182,13 +242,14 @@ export async function release({
     const pods = await list('pods');
     await move?.guard(api, pods);
     const blockers = migrations.map(m => m.name);
-    if (!recovery) blockers.push(instance.backup.name);
-    need(!pods.some(p => blockers.includes(p.metadata.labels?.[label]) &&
-      !['Succeeded', 'Failed'].includes(p.status?.phase)), 'A conflicting pod blocks this release.');
+    if (!recovery) blockers.push(instance.backup.name, backupName);
+    need(!pods.some(p => activeJobPod(p, blockers)), 'A conflicting pod blocks this release.');
     if (recovery) return;
     const cron = await get('cronjob/' + instance.backup.name);
     need(cron?.spec.jobTemplate && !cron.status?.active?.length && !await get('job/' + backupName),
       'A conflicting Job blocks this release, or the backup CronJob is missing.');
+    const { parallelism = 1, completions = 1 } = cron.spec.jobTemplate.spec;
+    need(parallelism === 1 && completions === 1, 'The backup must use a single pod.');
     return cron.spec.jobTemplate;
   };
   const settings = async deployment => {
@@ -256,7 +317,7 @@ export async function release({
     need(current.proof === state.proof && equal(podIds(current), podIds(state)),
       'The checked pods changed during verification.');
     print('Backend health, readiness, pod digests and logs verified.');
-    return current.proof;
+    return { proof: current.proof, service: currentServices.find(s => nameOf(s) === name) };
   };
 
   const reportState = async () => {
@@ -307,7 +368,8 @@ export async function release({
       }
       await stop(current);
       for (const object of saved.services) await replace(object);
-      if (move) await move.restore(api, saved.deployments, print);
+      await admit(saved.deployments[0]);
+      if (move) await move.restore(api, saved.deployments, print, admit);
       else {
         await replace(saved.deployments[0]);
         await rollout(name);
@@ -323,11 +385,27 @@ export async function release({
   try {
     const previous = await get('configmap/' + checkpoint);
     if (previous) {
-      print('Unfinished release. Preserve the checkpoint and re-run the failed job for recovery only.');
-      await reportState();
       need(!dryRun && prepareOnly && previous.immutable && previous.data.runId === runId &&
         previous.data.digest === digest && Number(previous.data.attempt) < Number(attempt),
       'An earlier release still holds the namespace.');
+    }
+    // Check even after a lost delete response. A verified run can never
+    // enter restore() or prepare another release on a later attempt.
+    if (tier === 'prod' && prepareOnly && Number(attempt) > 1) {
+      const record = JSON.parse(await receipt() ?? 'null');
+      if (record?.runId === runId) {
+        need(!dryRun && record.digest === digest && Number(record.attempt) < Number(attempt) &&
+          (!previous || previous.data.attempt === record.attempt), 'Verified release identity mismatch. Preserve the checkpoint.');
+        const current = await read(ns, true);
+        need(current.proof === record.proof && imageOf(current.deployments[0]) === expected,
+          'Verified production workload changed. Preserve the checkpoint for inspection.');
+        if (previous) await remove('configmap/' + checkpoint);
+        throw new ReleaseError('Verified production release unchanged. Checkpoint cleanup complete. This attempt stays failed.');
+      }
+    }
+    if (previous) {
+      print('Unfinished release. Preserve the checkpoint and re-run the failed job for recovery only.');
+      await reportState();
       saved = JSON.parse(previous.data['restore.json']);
       const oldRepo = move?.validate(saved.deployments, tier, repository) ?? repository;
       immutableImage(saved.deployments[0], name, oldRepo);
@@ -388,13 +466,13 @@ export async function release({
     }
     const marker = { apiVersion: 'v1', kind: 'ConfigMap', immutable: true,
       metadata: { name: checkpoint, namespace: ns }, data: { 'restore.json': JSON.stringify(saved), runId, attempt, digest } };
-    const capacity = async () => guardQuota(await list('resourcequotas'), {
-      old: live.pods.map(p => p.spec),
-      next: podSpec(deployment), migrations: jobs.map(podSpec), backup: podSpec(backupJob),
-      pull: pullJob && podSpec(pullJob),
-      newMaps: newMaps.size + (marked ? 0 : 1), migrated,
-    }, print);
-    const recheck = async margin => {
+    let pull = pullJob && podSpec(pullJob), manual = true;
+    const remaining = jobs.map(podSpec);
+    const capacity = (seconds = tier === 'prod' ? 15 : 0) => quota(quotas => guardQuota(quotas, {
+      old: live.pods.map(p => p.spec), next: podSpec(deployment), migrations: remaining,
+      backup: podSpec(backupJob), manual, pull, newMaps: newMaps.size + (marked ? 0 : 1),
+    }), seconds);
+    const recheck = async (margin, seconds) => {
       const current = await read();
       need(current.proof === live.proof && equal(podIds(current), podIds(live)) && current.pods[0].spec.nodeName === node &&
         equal(current.deployments.map(strip), saved.deployments),
@@ -403,12 +481,16 @@ export async function release({
       for (const object of saved.services) {
         need(equal(strip(await get(resource(object))), object), 'A Service changed during release.');
       }
-      await capacity();
       await provePreprod();
       await platform(get, instance, policies, routes);
       await compare();
       if (migrated && host) need((await readHost(deployment, services)).hash === host.hash, 'Candidate configuration changed.');
+      // Read usage after potentially slow network checks, close to the write.
+      const waited = await capacity(seconds);
       guard(margin);
+      // Refresh proof and conflicting work after a wait. The second pass
+      // takes a final snapshot without starting another wait.
+      if (waited) return recheck(margin, 0);
       return current.deployments[0];
     };
     await capacity();
@@ -423,12 +505,13 @@ export async function release({
     await stop(live.deployments[0], true);
     await move?.preview(api, saved.deployments);
     print('Server dry runs passed for release and restoration.');
-    if (config.samples) await publicChecks(config, request, wait, signal);
+    await publicChecks(config, request, wait, signal);
     if (dryRun) return;
 
     if (pullJob) {
       await recheck(margins.pull);
       await temporaryJob(pullJob, 180, async job => checkPull(await list('pods'), job.metadata.uid, node, digest));
+      pull = false;
       print('Released image verified on the serving node.');
     }
     await recheck(margins.backup);
@@ -437,6 +520,7 @@ export async function release({
       need(instance.backup.proof.test(log), 'Backup proof did not match the required size, digest and retention.');
       print('Backup proof verified.');
     });
+    manual = false;
     await recheck(margins.migration);
     await write('create', marker);
     marked = true;
@@ -448,11 +532,14 @@ export async function release({
       guard(margins.migration);
       const key = resource(job);
       if (await migrationReady(key)) await remove(key);
+      if (await capacity()) await recheck(margins.migration, 0);
+      guard(margins.migration);
       // A lost create response may mean the database is already changing.
       migrating = true;
       await write('create', job);
       await waitJob(nameOf(job), 600);
       migrating = false;
+      remaining.shift();
     }
     migrated = true;
     if (config.samples) {
@@ -468,21 +555,36 @@ export async function release({
     await platform(get, instance, policies, routes);
     guard(margins.rollout);
     for (const object of services) await replace(object);
+    await admit(deployment);
     await move?.ensureSingle(api);
+    guard(margins.rollout);
     await replace(deployment);
     await rollout(name);
     const checked = await checks({ deployments: [deployment], services, host, node: pullJob && node }, true);
     interrupted();
     if (rehearseRestore) throw rehearsal;
+    if (tier === 'prod') {
+      // The checkpoint is immutable. Persist the decision on the checked
+      // Service at its observed resourceVersion, without changing routing.
+      recording = true;
+      const service = strip(checked.service);
+      const record = JSON.stringify({ runId, attempt, digest, proof: checked.proof });
+      service.metadata.annotations = { ...service.metadata.annotations, [verification]: record };
+      await replace(service, false, checked.service);
+      need(await receipt() === record, 'Production verification record did not persist.');
+      recording = false;
+    }
     verified = true;
     await remove('configmap/' + checkpoint);
     print('Instance release verified. Database migrations are forward-only.');
-    return checked;
+    return checked.proof;
   } catch (error) {
     print(error instanceof ReleaseError ? error.message : 'A private release operation failed.');
     restoring = true;
     if (!switching) print('This run did not change the serving deployments.');
-    if (verified) {
+    if (recording) {
+      print('Production verification record uncertain. Inspect the Service and preserve the checkpoint.');
+    } else if (verified) {
       print('Release verified. Check checkpoint cleanup. The verified workloads are still serving.');
     } else if (migrating) {
       print('Migration outcome uncertain or failed. Preserve the Job and checkpoint for inspection.');
@@ -496,7 +598,8 @@ export async function release({
           print('Restore rehearsal succeeded. No promotion proof issued.');
           return;
         }
-      } catch {
+      } catch (failure) {
+        if (failure instanceof ReleaseError) print(failure.message);
         print('RESTORATION FAILED. Preserve ' + checkpoint + ' for the operator.');
         await reportState();
       }
