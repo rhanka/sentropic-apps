@@ -2,27 +2,24 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: spa
+  labels: { app.kubernetes.io/name: spa }
 spec:
   podSelector:
-    matchLabels:
-      app.kubernetes.io/name: spa
+    matchLabels: { app.kubernetes.io/name: spa }
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
         - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: traefik
+            matchLabels: { kubernetes.io/metadata.name: traefik }
       ports: [{ protocol: TCP, port: 8080 }]
   egress:
     - to:
         - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
           podSelector:
-            matchLabels:
-              k8s-app: kube-dns
+            matchLabels: { k8s-app: kube-dns }
       ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
-    # Same OVH BHS endpoint as the Games overlay.
+    # s3.bhs.io.cloud.ovh.net from the Pages pods (05/12). Recheck before changing.
     - to:
         - ipBlock: { cidr: 54.39.60.208/32 }
         - ipBlock: { cidr: '2607:5300:205:700::1/128' }
