@@ -198,11 +198,9 @@ test('instance dispatch pins the source, holds one lock through promotion and is
   assert.match(verify.steps[2].run, /deploy\/ci\/apps-release\/verify\.mjs/);
   assert.equal(verify.steps[3].env.PREPROD, '${{ steps.verify.outputs.preprod_environment }}');
   assert.equal(verify.steps[3].env.PRODUCTION, '${{ steps.verify.outputs.production_environment }}');
-  assert.match(verify.steps[3].run, /environments\/\$environment/);
-  assert.match(verify.steps[3].run, /required_reviewers/);
-  assert.match(verify.steps[3].run, /reviewer.login == \$owner/);
-  assert.equal(production.steps[0].run, verify.steps[3].run);
-  assert.equal(production.steps[0].env.PRODUCTION, '${{ needs.verify.outputs.production_environment }}');
+  assert.equal(verify.steps[3].run, 'node deploy/ci/apps-release/approval.mjs');
+  assert.equal(production.steps[1].env.PRODUCTION, production.environment);
+  assert.match(production.if, /!inputs.dry_run/);
   assert.match(production.if, /needs.verify.outputs.production_environment && needs.preprod.outputs.proof/);
   assert.equal(preprod.needs, 'verify');
   assert.equal(preprod.outputs.proof, '${{ steps.release.outputs.proof }}');
@@ -213,7 +211,7 @@ test('instance dispatch pins the source, holds one lock through promotion and is
   assert.match(render.if, /inputs.app != 'instance'/);
   for (const job of [verify, preprod, production]) {
     assert.match(job.if, /github.ref == 'refs\/heads\/main'/);
-    assert.deepEqual(job.permissions, { contents: 'read' });
+    assert.deepEqual(job.permissions, { contents: 'read', actions: 'read' });
     assert.doesNotMatch(JSON.stringify(job), /upload-artifact|_owner_user_id|_pinned_node_id/);
     for (const step of job.steps) {
       if (step.uses) assert.equal(step.with['persist-credentials'], false);
@@ -223,6 +221,9 @@ test('instance dispatch pins the source, holds one lock through promotion and is
     assert.equal(job.environment, tier === 'prod' ? '${{ needs.verify.outputs.production_environment }}' :
       '${{ needs.verify.outputs.preprod_environment }}');
     assert.equal(job.env.APP_TIER, tier);
+    assert.equal(job.steps[1].run, verify.steps[3].run);
+    assert.equal(job.steps[1].env.SELECTED, job.environment);
+    assert.doesNotMatch(JSON.stringify(job.steps.slice(0, 2)), /secrets\./);
     const checkout = job.steps.find((s: { with?: { repository?: string } }) => s.with?.repository);
     assert.equal(checkout.with.repository, 'rhanka/sentropic');
     assert.equal(checkout.with.ref, '${{ needs.verify.outputs.manifests }}');

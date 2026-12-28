@@ -12,63 +12,48 @@ Rules: Make-only, Docker-first, one deploy pipeline, one owner approval per prod
 
 ## Release a backend instance
 
-Use **Actions → Instance release and deployment dry runs → Run workflow**
-on `main` in [deploy.yml](.github/workflows/deploy.yml). Choose `app=instance`,
-set `instance=pages-remote` and leave `env=preprod` and the standalone
-inputs at their defaults. Supply one full `sha256:…` digest and two full
-commits from Sentropic main. `image_commit` identifies the public image tag.
-`sentropic_commit` pins the renderer and may be newer if the build inputs
-are unchanged. Leave private identifiers out of the dispatch.
+Run [Instance release and deployment dry runs](.github/workflows/deploy.yml)
+from `main`. Choose `app=instance`, `instance=pages-remote` and `env=preprod`.
+Leave the standalone inputs at their defaults. Supply a full `sha256:…`
+digest, the Sentropic main commit that built it (`image_commit`) and the
+renderer commit (`sentropic_commit`). A later renderer commit is allowed
+when the build inputs are unchanged. Keep private identifiers out of inputs.
 
-**The current `apps/joint` image is preprod only.** The workflow refuses
-`production=true` even for a dry run. Reusing the digest renews the seven-day
-activation. `dry_run=true` stops after server admission without writes.
-Frontend publication to S3 is separate. Checks use backend health and readiness,
-running pod digests and private logs. Only preprod can run in-pod checks.
+**Only the current joint preproduction update is enabled.** Reusing a digest
+renews the seven-day activation. A dry run stops after server admission,
+makes no persistent changes and issues no promotion proof. Combining
+`dry_run=true` with promotion is refused. Frontend publication is separate.
 
-Sentropic defines the image and rendering contract. This repository deploys
-each named instance from [one versioned file](deploy/ci/apps-release/instances/pages-remote.mjs).
-Add an instance by adding a file under `deploy/ci/apps-release/instances/`.
-It supplies the repository and tag, tier environments and namespaces,
-migration command, health and readiness URLs, and expected resources. Set each
-tier's `folder` to the directory containing the rendered `migration.yaml` and
-`rollout.yaml` in the pinned Sentropic checkout. The temporary instance
-generates that folder from live settings. Production requires explicit image eligibility,
-owner approval and a fresh check of the same preprod revision, pod and digest.
+The [versioned instance](deploy/ci/apps-release/instances/pages-remote.mjs)
+owns its tier settings, Services, storage bindings, public checks, backup
+proof and ordered migration Jobs. The provisional shared server runs two
+containers at one digest with one immutable JSON file and separate Secret
+mounts. Its first move keeps the existing SQL Job. Production stays blocked
+pending the image, renderer, confirmed module log format, quota, successful
+preproduction rehearsal and owner approval of that same digest.
 
-**Platform setup** — Restrict both GitHub environments (`remote-preprod`,
-`remote-prod`) to **main only with required approval**. Production requires
-the repository owner as sole reviewer. Creating Deployments or Jobs can mount
-any Secret in the namespace. Give each enabled tier only its own base64,
-self-contained TLS kubeconfig in `KUBE_CONFIG_DATA_APPS`. Do not enable
-production for this image.
+**Creating Deployments or Jobs and changing pod templates gives effective
+read access to every Secret in the namespace.** Require GitHub environment
+approval, disable admin bypass and restrict each environment to the single
+branch `main`. The owner must be the sole production reviewer. The workflow
+checks protection and actual run approvals before using the tier's
+`KUBE_CONFIG_DATA_APPS` TLS kubeconfig. Only preproduction can exec into pods.
 
-The platform can review each namespace's Kubernetes List offline with
-`node deploy/ci/apps-release/rbac.mjs pages-remote preprod` or the same
-command with `prod`. The platform applies grants separately and maintains
-both IngressRoutes at priority 1000. The release refuses missing or different
-NetworkPolicies before backup. It never writes policies or routes.
+Generate the platform List offline with
+`node deploy/ci/apps-release/rbac.mjs pages-remote preprod`. The production
+List is for review only. The platform owns grants, policies and routes.
+The pipeline compares policies and routes before writes and during release.
 
-| Local resource | Access |
-| --- | --- |
-| Deployments | get/update `remote`, get/delete `pages`, create for the one-time move |
-| Services | get/update `remote`, `pages` |
-| NetworkPolicies and IngressRoutes | get policies `remote`, `remote-migration` and routes `pages-site`, `pages-content` |
-| ConfigMaps | get/create, delete only `apps-release-restore` |
-| Jobs and CronJobs | create Jobs, get/delete `remote-migration` and `apps-release-backup`, get Job `pages-data-copy` and CronJob `remote-pgbackup` |
-| Pods and quotas | get/list pods, get pods/log, list resourcequotas, **preprod only** get/create pods/exec |
+New releases pause from 20:30 through 21:49 Toronto time. A verified backup
+precedes all migrations. SQL is forward-only. Switching briefly interrupts
+service. An uncertain or failed migration leaves the serving pods untouched.
+Preserve its Job and checkpoint for inspection. A failed switch attempts
+restoration. After runner loss, preserve `apps-release-restore` and use
+**Re-run failed jobs** on the original run once the old runner has stopped.
+Recovery stays failed and issues no new release. A cleanup error after
+verification leaves the verified pods serving. No release artifact is uploaded.
 
-Production proof adds only get on the two preprod Deployments and list on
-preprod pods. Exec permits arbitrary commands in any local pod.
-
-Releases pause from 20:30 through 21:49 Toronto time. Backup must succeed
-before migration. Switching briefly interrupts service. SQL is forward-only.
-A failed switch attempts to restore the saved workloads and fails the run. If
-`apps-release-restore` remains, preserve it and use **Re-run failed jobs**
-on the original run once the runner has stopped. That attempt only recovers
-and stays failed. Use the read-only state command in the log if recovery fails.
-No release artifact is uploaded. Run `make test-apps-release ENV=test-local`
-for the offline suite.
+Run `make test-apps-release ENV=test-local` for the offline suite.
 
 ## Container Resource Caps
 

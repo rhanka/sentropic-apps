@@ -32,7 +32,7 @@ on:
         type: boolean
         default: false
       dry_run:
-        description: 'instance only: stop after server dry runs in each selected tier'
+        description: 'instance only: preprod admission without writes or promotion'
         type: boolean
         default: false
       remote_digest:
@@ -96,6 +96,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     timeout-minutes: 15
     outputs:
       instance: ${{ steps.verify.outputs.instance }}
@@ -122,16 +123,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PREPROD: ${{ steps.verify.outputs.preprod_environment }}
           PRODUCTION: ${{ steps.verify.outputs.production_environment }}
-        run: &owner-review |
-          for environment in "$PREPROD" "$PRODUCTION"; do
-            [[ -n "$environment" ]] || continue
-            gh api "repos/$GITHUB_REPOSITORY/environments/$environment" |
-              jq -e --arg owner "$GITHUB_REPOSITORY_OWNER" --arg tier "$environment" --arg prod "$PRODUCTION" '
-                any(.protection_rules[]; .type == "required_reviewers" and
-                  (.reviewers | length > 0) and ($tier != $prod or
-                    ((.reviewers | length == 1) and .reviewers[0].type == "User" and
-                    .reviewers[0].reviewer.login == $owner)))'
-          done
+        run: &owner-review node deploy/ci/apps-release/approval.mjs
 
   preprod:
     needs: verify
@@ -140,6 +132,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     timeout-minutes: 60
     env:
       APP_TIER: preprod
@@ -147,6 +140,11 @@ jobs:
       proof: ${{ steps.release.outputs.proof }}
     steps:
       - *checkout-apps
+      - name: Verify preprod approval for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELECTED: ${{ needs.verify.outputs.preprod_environment }}
+        run: *owner-review
       - &checkout-sentropic
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -181,22 +179,24 @@ jobs:
 
   production:
     needs: [verify, preprod]
-    if: inputs.production && github.ref == 'refs/heads/main' && needs.preprod.result == 'success' && needs.verify.outputs.production_environment && needs.preprod.outputs.proof
+    if: inputs.production && !inputs.dry_run && github.ref == 'refs/heads/main' && needs.preprod.result == 'success' && needs.verify.outputs.production_environment && needs.preprod.outputs.proof
     environment: ${{ needs.verify.outputs.production_environment }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     timeout-minutes: 60
     env:
       APP_TIER: prod
       PREPROD_PROOF: ${{ needs.preprod.outputs.proof }}
     steps:
-      - name: Recheck owner approval protection
+      - *checkout-apps
+      - name: Verify production owner approval for this run
         env:
           GH_TOKEN: ${{ github.token }}
           PRODUCTION: ${{ needs.verify.outputs.production_environment }}
+          SELECTED: ${{ needs.verify.outputs.production_environment }}
         run: *owner-review
-      - *checkout-apps
       - *checkout-sentropic
       - *prepare
       - *configure
