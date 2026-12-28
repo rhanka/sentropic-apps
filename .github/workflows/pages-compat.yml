@@ -30,9 +30,9 @@ jobs:
     timeout-minutes: 20
     # PRs exercise the released server and its own screen before dispatch is available.
     env:
-      SERVER_DIGEST: ${{ github.event_name == 'pull_request' && 'sha256:2ca57b78958300aafb6571b8f681ff1d5f3588796d6dbbbe4ec46cc111b0aefa' || inputs.server_digest }}
-      SERVER_COMMIT: ${{ github.event_name == 'pull_request' && '49af425bc2351d31c91da4e9b87d0df6db71822d' || inputs.server_commit }}
-      SCREEN_COMMIT: ${{ github.event_name == 'pull_request' && '49af425bc2351d31c91da4e9b87d0df6db71822d' || inputs.screen_commit }}
+      SERVER_DIGEST: ${{ github.event_name == 'pull_request' && 'sha256:282172689f8f1a385a02ff2e1f01ec47a5126473cc261687ac2a8c7acd13a70f' || inputs.server_digest }}
+      SERVER_COMMIT: ${{ github.event_name == 'pull_request' && 'f94acc539f9c0938572e88e6f6625539cddc3ffa' || inputs.server_commit }}
+      SCREEN_COMMIT: ${{ github.event_name == 'pull_request' && 'f94acc539f9c0938572e88e6f6625539cddc3ffa' || inputs.screen_commit }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with: { persist-credentials: false }
