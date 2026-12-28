@@ -44,6 +44,11 @@ and on every reader load. Plain and rectangle comments must survive reload. Afte
 run, copy the JSON line with `server`, `screen`, `plain` and `selection` into `tested` for
 review with the run link. The job never edits the file or establishes `inService`.
 
+After both checks pass, download **pages-screenshots** from the run within seven days.
+It contains up to 20 synthetic PNGs named `step-width-theme.png` showing the signed-in
+list, reader, block selection, comment draft and comments list at 390 and 1440 pixels
+in Pages' light and dark modes. Capture and upload failures leave the verdict unchanged.
+
 To reproduce on another disposable Linux runner, use Docker, official Node 22.22.1 with
 TypeScript support, and a full Sentropic checkout with both commits and `origin/main`.
 Set the three pins below and `SENTROPIC_REPO`. Export `PAGES_TEST_CHROMIUM` with the browser path.

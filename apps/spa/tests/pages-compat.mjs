@@ -141,6 +141,7 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
   await button('Account for Pages Tester').waitFor();
   await checkScreen(site + '/');
   assert.equal(idp.tokenRequests, 1);
+  let plainUrl;
   for (const kind of ['plain', 'selection']) {
     result[kind] = 'failed';
     const { url, artifactId } = await page.evaluate(async () => {
@@ -193,5 +194,56 @@ test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) 
       await page.locator('.review-marks polygon').first().waitFor();
     }
     result[kind] = 'pass';
+    if (kind === 'plain') plainUrl = url;
+  }
+
+  // Only revisit the synthetic fixture once every compatibility assertion has passed.
+  for (const width of [390, 1440]) {
+    for (const theme of ['light', 'dark']) {
+      try {
+        const tab = await page.context().newPage();
+        try {
+          await captureViews(tab, plainUrl, width, theme);
+        } finally {
+          await tab.close();
+        }
+      } catch (error) {
+        t.diagnostic(`Skipped remaining screenshots for ${width}-${theme}: ${error.message}`);
+      }
+    }
   }
 });
+
+async function captureViews(page, url, width, theme) {
+  page.setDefaultTimeout(5000);
+  await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+  await page.addInitScript(mode => {
+    if (window === window.top) localStorage.setItem('colorMode', mode);
+  }, theme);
+  const save = async (step, ready) => {
+    const path = `.tmp/pages-screenshots/${step}-${width}-${theme}.png`;
+    try {
+      await ready.waitFor();
+      await page.locator(`html[data-color-mode="${theme}"]`).waitFor();
+      await page.screenshot({ path, animations: 'disabled' });
+    } catch (error) {
+      console.warn(`Skipped ${path}: ${error.message}`);
+    }
+  };
+
+  await page.goto(site);
+  await save('signed-in-list', page.locator(`a[href="${new URL(url).pathname}"]`).first());
+
+  await page.goto(url);
+  const heading = page.frameLocator('iframe.published-page').getByRole('heading');
+  await heading.waitFor();
+  await save('reader', page.locator('button.st-review-pin'));
+  await page.getByRole('button', { name: /^Comments/ }).click();
+  await save('comments-list', page.getByText('plain comment', { exact: true }).first());
+  await page.getByRole('button', { name: 'Block', exact: true, pressed: true }).waitFor();
+  await heading.hover();
+  await save('selecting-block', page.locator('.review-marks text'));
+  await heading.click();
+  await page.getByRole('dialog').getByRole('textbox').fill('Could we add an example here?');
+  await save('writing-comment', page.getByRole('dialog'));
+}

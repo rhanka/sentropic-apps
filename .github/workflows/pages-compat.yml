@@ -59,3 +59,11 @@ jobs:
           export PAGES_TEST_CHROMIUM
           npm ci --prefix apps/pages --no-audit --no-fund
           node apps/spa/tests/pages-compat.mjs "$SERVER_DIGEST" "$SERVER_COMMIT" "$SCREEN_COMMIT" .tmp/sentropic
+      - name: Upload synthetic Pages screenshots
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        continue-on-error: true
+        with:
+          name: pages-screenshots
+          path: .tmp/pages-screenshots/*.png
+          retention-days: 7
+          if-no-files-found: warn

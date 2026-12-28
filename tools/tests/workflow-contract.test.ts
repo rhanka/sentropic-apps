@@ -108,8 +108,14 @@ test('Pages compatibility runs on a disposable runner without publication rights
     SERVER_DIGEST: automatic('sha256:2ca57b78958300aafb6571b8f681ff1d5f3588796d6dbbbe4ec46cc111b0aefa', 'server_digest'),
     SERVER_COMMIT: automatic(commit, 'server_commit'), SCREEN_COMMIT: automatic(commit, 'screen_commit'),
   });
-  const [apps, setup, guard, source, testPair] = job.steps;
-  assert.equal(job.steps.length, 5);
+  const [apps, setup, guard, source, testPair, screenshots] = job.steps;
+  assert.equal(job.steps.length, 6);
+  assert.equal(screenshots.uses, 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02');
+  assert.equal(screenshots['continue-on-error'], true);
+  assert.deepEqual(screenshots.with, {
+    name: 'pages-screenshots', path: '.tmp/pages-screenshots/*.png',
+    'retention-days': 7, 'if-no-files-found': 'warn',
+  });
   assert.equal(apps.uses, 'actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683');
   assert.deepEqual(apps.with, { 'persist-credentials': false });
   assert.equal(setup.uses, 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce');
@@ -118,7 +124,7 @@ test('Pages compatibility runs on a disposable runner without publication rights
   assert.equal(source.uses, apps.uses);
   assert.deepEqual(source.with, { repository: 'rhanka/sentropic', ref: '${{ env.SCREEN_COMMIT }}', path: '.tmp/sentropic',
     'fetch-depth': 0, 'persist-credentials': false });
-  for (const step of job.steps) {
+  for (const step of [apps, setup, guard, source, testPair]) {
     assert.equal(step.if ?? step['continue-on-error'], undefined);
     assert.doesNotMatch(step.run ?? '', /\$\{\{/);
   }
