@@ -14,13 +14,8 @@ import { startFakeIdp } from './oidc.ts';
 import { client, signIn, site } from './server-http.ts';
 import { startStorage } from './storage-http.ts';
 
-/**
- * Full v1 stack for reader browser tests: the real server with comments on,
- * a fresh PostgreSQL database, storage and OIDC. Chromium reaches it through
- * openPagesBrowser, which maps the site and every artifact origin to it.
- */
-export async function startReaderStack(t: TestContext, database: string) {
-  const databaseUrl = process.env.DATABASE_URL;
+// Shared by the in-process reader tests and the digest-pinned server test.
+export async function readerServices(t: TestContext, database: string, databaseUrl = process.env.DATABASE_URL) {
   assert.ok(databaseUrl, 'Run test-pages-db');
   const { Pool } = createRequire(new URL('../../../server/comments/package.json', import.meta.url).href)('pg') as typeof pg;
   const admin = new Pool({ connectionString: databaseUrl });
@@ -54,6 +49,11 @@ export async function startReaderStack(t: TestContext, database: string) {
     ADMIN_EMAILS: 'admin@example.test', PAGES_ARTIFACTS: 'on', PAGES_COMMENTS: 'on',
     DATABASE_URL: dbUrl, ...importEnv, COMMENTS_CURSOR_KEY: '03'.repeat(32),
   };
+  return { db, idp, storage, env };
+}
+
+export async function startReaderStack(t: TestContext, database: string) {
+  const { db, idp, storage, env } = await readerServices(t, database);
   const server = createPagesServer({ env: { ...env } });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');

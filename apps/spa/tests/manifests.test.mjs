@@ -1,15 +1,13 @@
-// Render and contract test for apps/spa/deploy/k8s/overlays/prod.
-// Run by `make test-spa` (render through the pinned kustomize image, then
-// this file through the pinned node image). Also asserts the nginx rules
-// carry every section-2 requirement in their production form: the
-// container test rewrites the S3 host, scheme and resolver, so this file
-// pins the values that only production uses.
+// make test-spa uses rendered Pages ConfigMaps verbatim and exercises Games with fake S3.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { siteDocument } from '../scripts/pages-build.mjs';
+import { pagesFiles, sitePath } from '../scripts/pages.mjs';
 
 const { parseAllDocuments } = createRequire(join(homedir(), 'repo-lint/package.json'))('yaml');
 const WEB_DIGEST =
@@ -17,15 +15,14 @@ const WEB_DIGEST =
 const NODE_DIGEST =
   'ghcr.io/rhanka/base/node@sha256:5b1f222ce36091f57c82023e7c0b45ecdd24f28c72d40879e4f61c2f169ef5f5';
 
-function rendered(overlay = 'prod') {
-  const dir = process.env.SPA_RENDERED_MANIFESTS;
-  assert.ok(dir, 'SPA_RENDERED_MANIFESTS must point at the render directory');
-  const yaml = readFileSync(join(dir, `${overlay}.yaml`), 'utf8');
-  return parseAllDocuments(yaml).map((doc) => {
+function documents(path) {
+  return parseAllDocuments(readFileSync(path, 'utf8')).map((doc) => {
     assert.deepEqual(doc.errors, []);
     return doc.toJS();
   });
 }
+const fixtures = process.env.SPA_RENDERED_MANIFESTS;
+const rendered = (overlay = 'prod') => documents(join(fixtures, overlay + '.yaml'));
 function find(docs, kind, name) {
   const doc = docs.find((entry) => entry.kind === kind && (!name || entry.metadata.name === name));
   assert.ok(doc, `missing ${kind} ${name ?? ''}`);
@@ -205,6 +202,26 @@ test('nginx rules carry the production contract', () => {
   assert.match(spa, /location = \/healthz \{/);
 });
 
+const paths = ['/', '/shell.js', '/shell.css', '/favicon.ico', '/SENT-logo-squared.svg',
+  '/inter-latin-wght-normal.woff2', '/Inter-LICENSE.txt', '/.release.json'];
+const proposal = documents('apps/spa/deploy/requests/pages-routes.PROPOSAL.yaml');
+
+test('Pages headers match the whole site contract at sentropic 345b20ec97 plus host-only HSTS', async () => {
+  const pages = process.env.PAGES_SOURCE ?? '.tmp/pages-source/packages/pages';
+  for (const [file, hash] of [
+    ['shell/svelte/host.ts', 'b7a39dc70af0353bc81f8c573da42f3420b69b3f16c978b15bcd746fb0d5acf5'],
+    ['server/router.ts', 'a0dfa429c6592098c6f9c8ee080c8142cd08fe7f8de39802645f19b30027dd5a'],
+  ]) assert.equal(createHash('sha256').update(readFileSync(join(pages, file))).digest('hex'), hash, file);
+  assert.match(await siteDocument(pages), /lang="fr" data-st-theme="entropic"/);
+  assert.deepEqual(pagesFiles.map(sitePath), paths.slice(0, -1));
+  assert.equal(proposal.length, 2);
+  if (process.env.SPA_NGINX_FIXTURES) {
+    const files = join(fixtures, 'site/current/files');
+    mkdirSync(files, { recursive: true });
+    for (const file of [...pagesFiles, '.release.json']) writeFileSync(join(files, file), file + '\n');
+  }
+});
+
 for (const tier of ['preprod', 'prod']) test(`Pages ${tier} keeps routing separate and serves only the verified disk`, () => {
   const app = `pages-${tier}`, name = `${app}-spa`;
   const docs = rendered(app);
@@ -231,6 +248,15 @@ for (const tier of ['preprod', 'prod']) test(`Pages ${tier} keeps routing separa
   assert.deepEqual(check.args, ['/check/check.mjs', '/check/trust.json', '/site']);
   assert.doesNotMatch(JSON.stringify(pod), /secretKeyRef|SPA_S3_|games\.sent-tech/);
 
+  const existing = documents(`apps/pages/deploy/k8s/routes/remote-${tier}/routes.yaml`);
+  const siteRoute = find(existing, 'IngressRoute', 'pages-site').spec;
+  const { metadata, spec } = find(proposal.filter((r) => r.metadata.namespace === docs[0].metadata.namespace), 'IngressRoute', 'pages-screen');
+  const match = 'Host(`' + site.host + '`) && (Method(`GET`) || Method(`HEAD`)) && (' +
+    paths.map((p) => 'Path(`' + p + '`)').join(' || ') + ')';
+  assert.deepEqual(spec, { entryPoints: ['websecure'], tls: { secretName: 'pages-site-tls' },
+    routes: [{ kind: 'Rule', match, priority: 1100, services: [{ name, port: 80, passHostHeader: true }] }] });
+  assert.deepEqual(spec.routes[0].middlewares, siteRoute.routes[0].middlewares, metadata.namespace);
+
   const config = (volume) => find(docs, 'ConfigMap', pod.volumes.find((v) => v.name === volume).configMap.name).data;
   const nginx = config('nginx-conf');
   assert.equal(nginx['00-main.conf'], '');
@@ -238,6 +264,12 @@ for (const tier of ['preprod', 'prod']) test(`Pages ${tier} keeps routing separa
   assert.equal(nginx['spa.conf'], readFileSync('apps/spa/deploy/k8s/pages/pages.conf', 'utf8'));
   assert.equal(nginx['proxy.inc'], readFileSync('apps/spa/release-check/static.inc', 'utf8'));
   assert.doesNotMatch(Object.values(nginx).join('\n'), /proxy_pass|Report-Only|games\.sent-tech/);
+  assert.deepEqual([...nginx['spa.conf'].matchAll(/location = (\S+)/g)].map((m) => m[1]), ['/healthz', ...paths]);
+  if (process.env.SPA_NGINX_FIXTURES) {
+    const dir = join(fixtures, app);
+    mkdirSync(dir, { recursive: true });
+    for (const [file, content] of Object.entries(nginx)) writeFileSync(join(dir, file), content);
+  }
   const trust = JSON.parse(config('release-check')['trust.json']);
   assert.equal(trust.bucket, `https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net/${app}`);
   assert.equal(site.folder, app);

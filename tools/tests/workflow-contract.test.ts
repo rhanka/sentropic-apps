@@ -81,31 +81,60 @@ for (const name of ['ci.yml', 'deploy.yml', 'qualify-release.yml', 'publish-spa.
   });
 }
 
-test('Pages publish protects both tiers, isolates the build and promotes without rebuilding', () => {
-  const workflow = parse(readFileSync(new URL('publish-spa.yml', workflows), 'utf8'));
-  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
-  assert.equal(workflow.on.workflow_dispatch.inputs.dry_run.default, true);
-  assert.deepEqual(workflow.on.workflow_dispatch.inputs['app-tier'].options, ['pages-preprod', 'pages-prod']);
-  assert.equal(workflow.concurrency['cancel-in-progress'], false);
-  const { validate, build, attest, publish } = workflow.jobs;
-  assert.match(validate.if, /github.ref == 'refs\/heads\/main'/);
-  assert.match(JSON.stringify(validate.steps), /required_reviewers/);
-  const source = validate.steps.find((step: { id: string }) => step.id === 'check').run;
-  assert.match(source, /git merge-base --is-ancestor "\$SHA" refs\/remotes\/origin\/main/);
-  assert.match(source, /APP" == pages-preprod/);
-  assert.match(source, /\.head\.sha == \$sha/);
-  assert.match(source, /source="PR-\$pr"/);
-  assert.deepEqual(build.permissions, { contents: 'read' });
+test('Pages keeps credentials in the protected job and publishes once per dispatch', (t) => {
+  const w = parse(readFileSync(new URL('publish-spa.yml', workflows), 'utf8'));
+  assert.deepEqual(Object.keys(w.on), ['workflow_dispatch']);
+  const inputs = w.on.workflow_dispatch.inputs;
+  assert.deepEqual(Object.keys(inputs), ['app-tier', 'sentropic_sha', 'dry_run']);
+  assert.equal(inputs.dry_run.default, true);
+  assert.deepEqual(inputs['app-tier'].options, ['pages-preprod', 'pages-prod']);
+  assert.deepEqual(w.concurrency, { group: 'publish-pages-spa', 'cancel-in-progress': false });
+  const { validate, build, attest, publish } = w.jobs;
+  assert.equal(validate.if, "github.repository == 'rhanka/sentropic-apps' && github.ref == 'refs/heads/main'");
+  assert.equal(build.needs, 'validate');
   assert.equal(build.if, "inputs['app-tier'] == 'pages-preprod'");
-  assert.match(JSON.stringify(build.steps), /npm ci .*npm run build/);
   assert.deepEqual(attest.needs, ['validate', 'build']);
-  assert.equal(attest.permissions['id-token'], 'write');
-  assert.equal(attest.permissions.attestations, 'write');
-  assert.doesNotMatch(JSON.stringify([build, attest]), /secrets\./);
+  assert.deepEqual(publish.needs, ['validate', 'attest']);
+  assert.deepEqual(validate.permissions, { contents: 'read', actions: 'read' });
+  assert.deepEqual(build.permissions, { contents: 'read' });
+  assert.deepEqual(attest.permissions, { contents: 'read', 'id-token': 'write', attestations: 'write' });
   assert.equal(publish.environment, "spa-${{ inputs['app-tier'] }}");
-  assert.match(publish.if, /needs.validate.outputs.source == 'main'/);
-  assert.doesNotMatch(JSON.stringify(publish.steps), /npm |pages-build|pages-pack/);
-  assert.match(publish.steps.at(-1).run, /publish\.mjs .*--dry-run[\s\S]*DRY_RUN" == false[\s\S]*publish\.mjs/);
+  assert.equal(publish.if, "${{ !cancelled() && needs.validate.result == 'success' && " +
+    "((inputs['app-tier'] == 'pages-preprod' && needs.attest.result == 'success') || " +
+    "(inputs['app-tier'] == 'pages-prod' && needs.attest.result == 'skipped' && needs.validate.outputs.source == 'main')) }}");
+  assert.doesNotMatch(JSON.stringify(w), /kubectl|ingressroute|kubeconfig/i);
+  const step = publish.steps.at(-1);
+  assert.equal(step.env.DRY_RUN, '${{ inputs.dry_run }}');
+  delete step.env;
+  delete publish.environment;
+  assert.doesNotMatch(JSON.stringify(w), /\bsecrets\b|"environment":/i);
+  const cwd = mkdtempSync(join(tmpdir(), 'pages-workflow-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const guard = (id: string, APP: string, reviewed: boolean, ancestor: boolean) => {
+    const step = validate.steps.find((s: { id: string }) => s.id === id);
+    assert.equal(step.env.GH_TOKEN, '${{ github.token }}');
+    const mocks = `
+      git() { case "$1" in rev-parse) echo "$SHA";; merge-base) ${ancestor};; show) echo 1798421792;; esac; }
+      gh() { echo ${reviewed}; }
+      node() { echo digest; }
+      jq() { echo 1388; }
+    `;
+    return spawnSync('sh', ['-ec', mocks + step.run], { cwd, env: {
+      APP, SHA: 'a'.repeat(40), GITHUB_OUTPUT: 'output', GITHUB_STEP_SUMMARY: 'summary' } }).status;
+  };
+  for (const app of inputs['app-tier'].options) {
+    assert.equal(guard('candidate', app, true, true), 0);
+    assert.notEqual(guard('candidate', app, false, true), 0);
+    assert.equal(guard('check', app, true, true), 0);
+    assert.equal(guard('check', app, true, false) === 0, app === 'pages-preprod');
+  }
+  for (const APP of inputs['app-tier'].options) for (const DRY_RUN of ['true', 'false', '']) {
+    const run = spawnSync('sh', ['-ec', 'node() { echo "$@" >&2; }; jq() { :; };\n' + step.run],
+      { cwd, encoding: 'utf8', env: { APP, DRY_RUN, SHA: 'sha', DIGEST: 'digest', GITHUB_STEP_SUMMARY: 'summary' } });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stderr, `apps/spa/scripts/publish.mjs ${APP} digest --commit sha` +
+      (APP === 'pages-preprod' ? ' --release-dir release' : '') + (DRY_RUN === 'false' ? '' : ' --dry-run') + '\n');
+  }
 });
 
 test('workflow shell commands pass repository policy', () => {

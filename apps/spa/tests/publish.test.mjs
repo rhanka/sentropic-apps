@@ -6,11 +6,11 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { loadSites, parseTarGzip, publishApp, validateSites } from '../scripts/publish.mjs';
-import { pagesFiles, pagesTrust } from '../scripts/pages.mjs';
+import { CONTENT_TYPES, loadSites, parseTarGzip, publishApp, validateSites } from '../scripts/publish.mjs';
+import { pagesFiles, pagesHeaders, pagesTrust, sitePath } from '../scripts/pages.mjs';
 import { packPages } from '../scripts/pages-pack.mjs';
 import { look } from '../release-check/check.mjs';
 import { world } from './fake-signing.mjs';
@@ -575,125 +575,143 @@ test('Pages pack is repeatable, includes only the public files and marks PR rele
   assert.throws(() => pack('extra', 'main'));
 });
 
+const server = 'sha256:' + 'a'.repeat(64);
+const passing = { server, screen: COMMIT, plain: 'pass', selection: 'pass' };
+const inService = { 'pages-preprod': server, 'pages-prod': server };
+
 async function pagesSetup(t, { pr = false, files = screen, failVerify = false } = {}) {
   const sites = loadSites(join(here, '..', 'sites.json'));
-  const trust = pagesTrust('pages-preprod');
-  const by = world({ workflow: trust.workflows[0], claims: trust.claims });
-  const { fx, cosignBin, digest, dir } = await setup(t, files, { identity: trust.workflows[0], failVerify });
-  const stem = `pages-${pr ? 'pr-' : ''}${VERSION}`;
-  const subjects = { [stem + '.tar.gz']: fx.state.archive, [stem + '.manifest.json']: fx.state.manifestBytes };
-  const bundle = by.signs(subjects, 1800000000);
-  for (const [name, data] of Object.entries(subjects)) writeFileSync(join(dir, name), data);
-  writeFileSync(join(dir, 'bundle.json'), JSON.stringify(bundle));
-
-  // Anonymous bucket reads and the two public sites are separate from the
-  // signed S3 API below. The backend deliberately has no /index.html.
-  const seen = [], status = { digest };
+  const { workflows: [identity], claims } = pagesTrust('pages-preprod');
+  const by = world({ workflow: identity, claims });
+  const { fx, cosignBin, dir } = await setup(t, files, { identity, failVerify });
+  const disk = join(dir, 'site');
+  mkdirSync(disk);
+  const state = { live: false, status: {}, broken: null };
   const fetchFn = async (url, options) => {
     if (url.startsWith(fx.s3Url)) return fetch(url, options);
     assert.equal(options.headers, undefined);
     assert.equal(options.redirect, 'error');
-    seen.push(url);
-    for (const site of sites.slice(1)) {
-      const bucket = pagesTrust(site.app).bucket + '/';
-      if (url.startsWith(bucket)) {
-        const key = site.folder + '/' + url.slice(bucket.length);
-        assert.equal(fx.objects.get(key)?.headers['x-amz-acl'], 'public-read', key);
-        return fetch(`${fx.s3Url}/bucket/${key}`, options);
-      }
-      if (new URL(url).host !== site.host) continue;
-      const path = new URL(url).pathname;
-      if (path === '/.release.json') return Response.json(status);
-      if (path === '/index.html') return new Response(null, { status: 404 });
-      return fetch(`${fx.s3Url}/bucket/${site.folder}/live${path === '/' ? '/index.html' : path}`, options);
+    const { host, pathname } = new URL(url);
+    if (pathname === state.broken) return new Response('missing', { status: 404 });
+    if (host === new URL(pagesTrust('pages-preprod').bucket).host) {
+      const obj = fx.objects.get(pathname.slice(1));
+      assert.equal(obj?.headers['x-amz-acl'], 'public-read', pathname);
+      return new Response(obj.body);
     }
-    throw new Error(`unexpected public request ${url}`);
+    const name = pagesFiles.find((f) => sitePath(f) === pathname);
+    const type = name && CONTENT_TYPES[extname(name)];
+    if (!state.live || host === 'pages.sent-tech.ca' || pathname === state.backend) {
+      const headers = { 'cache-control': 'no-store' };
+      if (pathname === '/.release.json' || pathname.endsWith('.woff2') || pathname.endsWith('.txt'))
+        return Response.json({ code: 'not_found' }, { status: 404, headers });
+      return new Response('<body data-mode="site">', { headers: { ...headers, 'content-type': type } });
+    }
+    if (pathname === '/.release.json') return Response.json(state.status, { headers: pagesHeaders() });
+    return new Response(state.corrupt === pathname ? 'wrong' : readFileSync(join(disk, 'current/files', name)), { headers: { ...pagesHeaders(), 'content-type': type } });
   };
-  const opts = (app) => optsFor(fx, cosignBin, { app, sites, digest, commit: COMMIT, fetchFn, publicBaseUrl: undefined,
-    readBackTimeoutMs: 0, trust: { ...pagesTrust(app), ...by }, releaseDir: app === 'pages-preprod' ? dir : undefined });
-  return { fx, digest, dir, seen, status, pre: opts('pages-preprod'), prod: opts('pages-prod') };
+  const opts = (app) => optsFor(fx, cosignBin, { app, sites, commit: COMMIT, fetchFn, publicBaseUrl: undefined,
+    compatibility: { inService, tested: [passing] }, readBackTimeoutMs: 0, trust: { ...pagesTrust(app), ...by } });
+  const pre = { ...opts('pages-preprod'), releaseDir: dir }, prod = opts('pages-prod');
+  let at = 1800000000;
+  function sign(entries) {
+    const stem = `pages-${pr ? 'pr-' : ''}${VERSION}`;
+    const subjects = { [stem + '.tar.gz']: tar(entries), [stem + '.manifest.json']: manifestFor(entries) };
+    for (const [name, data] of Object.entries(subjects)) writeFileSync(join(dir, name), data);
+    writeFileSync(join(dir, 'bundle.json'), JSON.stringify(by.signs(subjects, at++)));
+    pre.digest = prod.digest = sha(subjects[stem + '.tar.gz']);
+  }
+  sign(files);
+  async function activate() {
+    await look(disk, { ...pre.trust, bucket: fx.s3Url + '/bucket/pages-preprod' });
+    state.status = JSON.parse(readFileSync(join(disk, 'current/about.json')));
+    state.live = true;
+  }
+  return { fx, pre, prod, state, activate, sign, receipt: () => JSON.parse(keyBody(fx, `pages-preprod/releases/${pre.digest}/receipt.json`)) };
 }
 
-test('Pages stages before routing, verifies / and status, then promotes the same signed pair', async (t) => {
-  const { fx, digest, dir, seen, pre, prod } = await pagesSetup(t);
+test('Pages requires a unique tested pair before the lock and again for both servers at promotion', async (t) => {
+  const { fx, pre, prod, activate } = await pagesSetup(t);
+  const refuse = (opts, compatibility) => assert.rejects(publishApp({ ...opts, compatibility }), /No passing Pages pair/);
+  await refuse(pre);
+  for (const tested of [[], [passing, passing], ...['server', 'screen', 'plain', 'selection'].map((k) => [{ ...passing, [k]: 'not supported' }])])
+    await refuse(pre, { inService, tested });
   assert.ok((await publishApp({ ...pre, dryRun: true })).dryRun);
   assert.equal(fx.puts.length, 0);
+  await publishApp(pre);
+  await activate();
+  fx.puts.length = 0;
+  for (const tier in inService) await refuse(prod, { inService: { ...inService, [tier]: 'sha256:' + 'b'.repeat(64) }, tested: [passing] });
+  assert.equal(fx.puts.length, 0);
+});
+
+test('Pages recovers after failed staging and route removal, then promotes only verified disk bytes', async (t) => {
+  const { fx, pre, prod, state, activate, sign, receipt } = await pagesSetup(t);
+  state.broken = '/pages-preprod/release.txt';
+  await assert.rejects(publishApp(pre), /read-back/);
+  assert.equal(receipt().ok, false);
+  state.broken = null;
+  sign(screen.map((f) => ({ ...f, body: f.body + ' corrected' })));
   const staged = await publishApp(pre);
   assert.equal(staged.verification, 'staged-s3');
-  assert.equal(staged.commit, COMMIT);
-  assert.ok(fx.puts.every(({ key }) => key.startsWith('pages-preprod/')));
-  const live = fx.puts.filter(({ key }) => key.includes('/live/'));
-  assert.equal(live.length, 7);
-  assert.equal(live.at(-1).key, 'pages-preprod/live/index.html');
-  assert.ok(live.every(({ headers }) => headers['cache-control'] === 'no-cache'));
-  assert.ok(fx.puts.findIndex(({ key }) => key.endsWith('release.txt')) > fx.puts.indexOf(live.at(-1)));
-  for (const { key, headers } of fx.puts.filter(({ key }) => /receipt|publish.lock|manifest.bundle/.test(key)))
-    assert.equal(headers['x-amz-acl'], undefined, key);
-  const disk = join(dir, 'site');
-  mkdirSync(disk);
-  await look(disk, { ...pre.trust, bucket: fx.s3Url + '/bucket/pages-preprod' });
-  for (const f of screen) assert.equal(readFileSync(join(disk, 'current/files', f.name), 'utf8'), f.body);
+  assert.equal(staged.results.filter((r) => r.readBack === 'backend').length, 8);
+  assert.equal(keyBody(fx, 'pages-preprod/release.txt'), pre.digest + '\n');
+  await activate();
   assert.equal((await publishApp(pre)).verification, 'live-https');
-  assert.ok(seen.includes('https://preprod.pages.sent-tech.ca/'));
-  assert.ok(seen.includes('https://preprod.pages.sent-tech.ca/.release.json'));
-  assert.ok(!seen.includes('https://preprod.pages.sent-tech.ca/index.html'));
-
-  fx.puts.length = 0;
-  assert.equal((await publishApp({ ...prod, dryRun: true })).digest, digest);
-  assert.equal(fx.puts.length, 0);
+  state.live = false;
+  const first = pre.digest;
+  sign(screen.map((f) => ({ ...f, body: f.body + ' fixed' })));
+  const fixed = await publishApp(pre);
+  assert.deepEqual(receipt(), fixed);
+  assert.deepEqual([fixed.ok, fixed.verification, fixed.server], [true, 'staged-s3', server]);
+  assert.equal(keyBody(fx, 'pages-preprod/release.txt'), `${pre.digest}\n${first}\n`);
+  await assert.rejects(publishApp(prod), /mismatch|too large/);
+  await activate();
   const promoted = await publishApp(prod);
-  assert.equal(promoted.origin, 'pages-preprod');
-  assert.equal(promoted.digest, digest);
-  assert.ok(fx.puts.every(({ key }) => key.startsWith('pages-prod/')));
-  for (const name of [staged.archive, staged.manifest, 'bundle.json']) {
-    const key = `releases/${digest}/${name}`;
+  assert.equal(promoted.digest, fixed.digest);
+  assert.equal(promoted.verification, 'staged-s3');
+  for (const name of [fixed.archive, fixed.manifest, 'bundle.json']) {
+    const key = `releases/${fixed.digest}/${name}`;
     assert.deepEqual(fx.objects.get('pages-prod/' + key).body, fx.objects.get('pages-preprod/' + key).body);
+  }
+  for (const { key, headers } of fx.puts) {
+    assert.doesNotMatch(key, /\/live\/|manifest\.bundle/);
+    assert.equal(headers['x-amz-acl'], /receipt|publish.lock/.test(key) ? undefined : 'public-read');
   }
 });
 
-test('Pages refuses a PR promotion, a different commit, or a local production archive', async (t) => {
+test('Pages never treats missing, mixed, stale or unhealthy public responses as verified', async (t) => {
+  const { fx, pre, prod, state, activate, receipt } = await pagesSetup(t);
+  await publishApp(pre);
+  await activate();
+  for (const fault of [{ broken: '/.release.json' }, { broken: '/shell.js' }, { corrupt: '/shell.css' }, { backend: '/.release.json' },
+    { status: { digest: 'b'.repeat(64) } }, { status: { digest: pre.digest, problem: 'refused' } }, { status: { digest: pre.digest, asked: true } }]) {
+    Object.assign(state, { broken: null, corrupt: null, backend: null, status: { digest: pre.digest } }, fault);
+    await assert.rejects(publishApp(pre), /read-back/);
+    assert.equal(receipt().ok, false);
+    assert.equal(receipt().results.at(-1).readBack, 'mismatch');
+    fx.puts.length = 0;
+    await assert.rejects(publishApp(prod));
+    assert.equal(fx.puts.length, 0);
+  }
+  fx.objects.get('pages-preprod/release.txt').body = Buffer.from('a'.repeat(64) + '\n');
+  await assert.rejects(publishApp(prod), /preprod release changed/);
+});
+
+test('Pages checks origin, source, signed manifest and exact files before writing', async (t) => {
   const { fx, pre, prod } = await pagesSetup(t, { pr: true });
-  assert.equal((await publishApp(pre)).source, 'pull-request');
+  const release = await publishApp(pre);
+  assert.equal(release.source, 'pull-request');
   fx.puts.length = 0;
   await assert.rejects(publishApp(prod), /archive refused/);
   await assert.rejects(publishApp({ ...prod, releaseDir: pre.releaseDir }), /only preprod/);
-  await assert.rejects(publishApp({ ...pre, commit: 'a'.repeat(40) }), /commit mismatch/);
-  assert.equal(fx.puts.length, 0);
-});
-
-test('Pages checks the manifest signature, cosign, expected paths and live preprod before writing', async (t) => {
-  const { fx, pre, prod, status, digest } = await pagesSetup(t);
-  const release = await publishApp(pre);
-  fx.puts.length = 0;
-  status.digest = 'b'.repeat(64);
-  await assert.rejects(publishApp(prod), /site has not verified/);
-  status.digest = digest;
-  status.problem = 'signed release rejected';
-  await assert.rejects(publishApp(prod), /site has not verified/);
-  delete status.problem;
-  const marker = fx.objects.get('pages-preprod/release.txt');
-  marker.body = Buffer.from('a'.repeat(64) + '\n');
-  await assert.rejects(publishApp(prod), /preprod release changed/);
-  marker.body = Buffer.from(digest + '\n');
-  fx.objects.get('pages-preprod/live/shell.js').body = Buffer.from('wrong');
-  await assert.rejects(publishApp(prod), /preprod mismatch/);
+  const commit = 'a'.repeat(40);
+  await assert.rejects(publishApp({ ...pre, commit, compatibility: { inService, tested: [{ ...passing, screen: commit }] } }), /commit mismatch/);
   writeFileSync(join(pre.releaseDir, release.manifest), '{}');
   await assert.rejects(publishApp(pre), /signed together/);
   assert.equal(fx.puts.length, 0);
   const refused = await pagesSetup(t, { failVerify: true });
   await assert.rejects(publishApp(refused.pre), /origin check refused/);
-  assert.equal(refused.fx.puts.length, 0);
   const extra = await pagesSetup(t, { files: [...screen.slice(0, 6), { name: 'selection.js', body: 'raw host' }] });
   await assert.rejects(publishApp(extra.pre), /unexpected Pages file/);
-  assert.equal(extra.fx.puts.length, 0);
-});
-
-test('a live Pages read-back needs the checker status even when every file matches', async (t) => {
-  const { fx, pre, digest, status } = await pagesSetup(t);
-  await publishApp(pre);
-  status.digest = '0'.repeat(64);
-  await assert.rejects(publishApp(pre), /read-back .*\.release\.json/);
-  const receipt = JSON.parse(keyBody(fx, `pages-preprod/releases/${digest}/receipt.json`));
-  assert.equal(receipt.ok, false);
-  assert.deepEqual(receipt.results.at(-1), { path: '.release.json', readBack: 'mismatch' });
+  assert.equal(refused.fx.puts.length + extra.fx.puts.length, 0);
 });
