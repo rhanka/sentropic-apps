@@ -35,6 +35,10 @@ on:
         description: 'instance only: preprod admission without writes or promotion'
         type: boolean
         default: false
+      rehearse_restore:
+        description: 'instance preprod only: release, verify and restore the saved version. SQL stays applied. No promotion.'
+        type: boolean
+        default: false
       remote_digest:
         description: 'remote only: full lowercase nonzero sha256 image digest for ghcr.io/rhanka/sentropic-apps-remote'
         required: false
@@ -159,6 +163,7 @@ jobs:
           VERIFIED_DIGEST: ${{ needs.verify.outputs.digest }}
           MANIFEST_COMMIT: ${{ needs.verify.outputs.manifests }}
           DRY_RUN: ${{ inputs.dry_run }}
+          REHEARSE_RESTORE: ${{ inputs.rehearse_restore }}
           KUBE_CONFIG_DATA_APPS: ${{ secrets.KUBE_CONFIG_DATA_APPS }}
         run: make prepare-apps-release
       - &configure
@@ -182,7 +187,7 @@ jobs:
 
   production:
     needs: [verify, preprod]
-    if: inputs.production && !inputs.dry_run && github.ref == 'refs/heads/main' && needs.preprod.result == 'success' && needs.verify.outputs.production_environment && needs.preprod.outputs.proof
+    if: inputs.production && !inputs.dry_run && !inputs.rehearse_restore && github.ref == 'refs/heads/main' && needs.preprod.result == 'success' && needs.verify.outputs.production_environment && needs.preprod.outputs.proof
     environment: ${{ needs.verify.outputs.production_environment }}
     runs-on: ubuntu-24.04
     permissions:
@@ -215,6 +220,7 @@ jobs:
     env:
       APP: ${{ inputs.app }}
       TARGET_ENV: ${{ inputs.env }}
+      REHEARSE_RESTORE: ${{ inputs.rehearse_restore }}
       DIGEST: ${{ inputs.digest }}
       REMOTE_DIGEST: ${{ inputs.remote_digest }}
       REMOTE_OWNER_USER_ID: ${{ inputs.remote_owner_user_id }}
@@ -231,6 +237,10 @@ jobs:
           persist-credentials: false
       - name: Validate dispatch inputs
         run: |
+          if [[ "$REHEARSE_RESTORE" == true ]]; then
+            echo 'Restore rehearsal requires app=instance and preproduction.' >&2
+            exit 1
+          fi
           if [[ ! "$APP" =~ ^(remote|pages|sentropic-legacy)$ || ! "$TARGET_ENV" =~ ^(preprod|prod)$ ]]; then
             echo 'Select a supported app and environment.' >&2
             exit 1

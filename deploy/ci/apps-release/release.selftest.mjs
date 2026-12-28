@@ -28,6 +28,15 @@ const previous = 'ghcr.io/rhanka/sentropic-apps-remote';
 const installed = 'sha256:64f1be4fa464b0a00a3e9d5a0bd2579fad8e26857c3a6226c411c04405d29f2d';
 const remoteUrl = 'https://remote.sent-tech.ca/api/v1/enrollment/site-connection';
 const marker = 'configmap/apps-release-restore';
+const slot = 'job/apps-release-backup';
+const pull = slot + ' (pull)';
+const serverNode = 'private-server-node';
+const pin = { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: {
+  nodeSelectorTerms: [{ matchFields: [{ key: 'metadata.name', operator: 'In', values: [serverNode] }] }],
+} } };
+
+const scheduledNode = spec => spec.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution
+  .nodeSelectorTerms[0].matchFields[0].values[0];
 const activation = { REMOTE_OWNER_USER_ID: 'private-owner', REMOTE_AUTH_ALLOWED_USER_IDS: 'private-owner',
   REMOTE_PINNED_NODE_ID: 'private-node', REMOTE_UTC_ERROR_BOUND_MS: '100',
   REMOTE_V1_EXPIRES_AT: new Date(start + 7 * 86400000).toISOString() };
@@ -148,7 +157,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
       delete db['pod/' + name];
       if (n) db['pod/' + name] = {
         kind: 'Pod', metadata: { ...o.metadata, uid: 'pod-' + version, name: name + '-1', labels: { [label]: name } },
-        spec: clone(o.spec.template.spec), status: { phase: 'Running',
+        spec: { ...clone(o.spec.template.spec), nodeName: scheduledNode(o.spec.template.spec) ?? serverNode }, status: { phase: 'Running',
           containerStatuses: o.spec.template.spec.containers.map(c => ({ name: c.name, state: { running: {} },
             ready: true, restartCount: 0, imageID: 'docker-pullable://' + c.image })).reverse() },
       };
@@ -208,7 +217,8 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
       assert.doesNotMatch(id, /^secrets?\b/);
       if (/^(networkpolicy|ingressroute)\//.test(id)) assert.equal(verb, 'get');
       if (tier === 'prod') assert.notEqual(verb, 'exec');
-      const event = (dry ? 'dry ' : '') + verb + ' ' + id;
+      const pulling = id === slot && (object ?? db[id])?.spec.template.spec.containers[0].name === 'pull';
+      const event = (dry ? 'dry ' : '') + verb + ' ' + id + (pulling ? ' (pull)' : '');
       f.events.push(event);
       f.before?.(event, object, target);
       if (verb === 'get') {
@@ -243,11 +253,20 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
       f.writes.push(event);
       if (verb === 'delete') {
         delete db[id];
+        if (pulling) delete db['pod/pull'];
         if (id.startsWith('deployment/')) delete db['pod/' + id.split('/')[1]];
       } else {
         assert.ok(['replace', 'create'].includes(verb));
         if (object.kind === 'Job') object.status = condition('Complete');
         put(object);
+        if (pulling) {
+          const spec = clone(object.spec.template.spec);
+          spec.nodeName = scheduledNode(spec) ?? 'other-node';
+          put({ kind: 'Pod', metadata: { name: 'pull',
+            ownerReferences: [{ kind: 'Job', uid: db[id].metadata.uid, controller: true }] },
+            spec, status: { phase: 'Succeeded', containerStatuses: [{ name: 'pull',
+              imageID: spec.containers[0].image, state: { terminated: { exitCode: 0 } } }] } });
+        }
       }
       const pods = Object.values(f.db).filter(o => o.kind === 'Pod');
       f.writers.push(pods.filter(o => o.spec.containers[0].name === 'pages' || o.spec.containers.length === 2 ||
@@ -363,7 +382,7 @@ test('a policy change during backup blocks migration without a policy write', as
   const f = fixture(t);
   once(f, 'create job/apps-release-backup', () => { f.db['networkpolicy/remote-migration'].spec.egress = []; });
   await failed(f);
-  assert.deepEqual(f.writes, ['create job/apps-release-backup', 'delete job/apps-release-backup']);
+  assert.deepEqual(f.writes, ['create ' + pull, 'delete ' + pull, 'create ' + slot, 'delete ' + slot]);
 });
 
 test('the joint writer must use the same session database before any backup', async t => {
@@ -412,7 +431,9 @@ test('dry run checks the reverse direction without writes, disk snapshot or prom
   assert.ok(!readdirSync(f.dir).includes('restore.json'));
   const preprod = fixture(t);
   assert.equal(await preprod.go({ dryRun: true }), undefined);
-  assert.ok(!preprod.events.some(e => e.startsWith('sample ')));
+  ordered(preprod.events, 'dry create ' + pull, generic.preprod.health, generic.preprod.readiness, generic.preprod.remote.url);
+  assert.deepEqual(preprod.writes, []);
+  assert.ok(!preprod.events.includes('sample ' + generic.preprod.health));
   assert.ok(!readdirSync(preprod.dir).includes('summary.md'));
 });
 
@@ -423,6 +444,143 @@ test('an unchanged digest can refresh configuration', async t => {
   await f.go();
   assert.notEqual(ref(), live);
   assert.equal(ref(), 'remote-config-' + f.hash.slice(0, 16));
+});
+
+test('only the pull requires the serving node, with a single temporary Job slot and no server or credentials', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.put({ kind: 'Pod', metadata: { name: 'remote-postgres-0' },
+    spec: { nodeName: 'other-node', containers: [{ image: generic.migrations[0].image }] } });
+  f.quota.spec.hard['count/pods'] = '6';
+  const jobs = [];
+  f.before = (event, object) => { if (event.endsWith('create ' + pull)) jobs.push(clone(object)); };
+  await f.go();
+  ordered(f.events, 'dry create ' + pull, generic.preprod.readiness, 'create ' + pull, 'get ' + pull,
+    'get pods', 'delete ' + pull, 'create ' + slot, 'logs ' + slot, 'create job/remote-migration', 'replace deployment/remote');
+  assert.equal(jobs.length, 2);
+  assert.deepEqual(jobs[0], jobs[1]);
+  const { spec } = jobs[0];
+  assert.equal(spec.backoffLimit, 0);
+  assert.ok(spec.activeDeadlineSeconds > 0 && spec.ttlSecondsAfterFinished > 0);
+  const pod = spec.template.spec;
+  const next = f.db['deployment/remote'].spec.template.spec;
+  for (const s of [pod, next]) {
+    assert.ok(!s.nodeName);
+    for (const c of s.containers) assert.equal(c.imagePullPolicy, 'IfNotPresent');
+  }
+  assert.deepEqual(pod.affinity, pin);
+  assert.ok(!next.affinity && !next.nodeSelector);
+  assert.equal(pod.restartPolicy, 'Never');
+  assert.equal(pod.automountServiceAccountToken, false);
+  assert.equal(pod.enableServiceLinks, false);
+  assert.ok(!pod.hostNetwork && !pod.volumes && !pod.initContainers && !spec.template.metadata?.labels?.[label]);
+  assert.ok(pod.securityContext.runAsNonRoot && pod.securityContext.runAsUser > 0);
+  assert.equal(pod.securityContext.seccompProfile.type, 'RuntimeDefault');
+  assert.equal(pod.containers.length, 1);
+  const [c] = pod.containers;
+  assert.equal(c.image, generic.image.repository + '@' + digest);
+  assert.deepEqual([c.command, c.args], [['/bin/busybox'], ['true']]);
+  assert.ok(!c.env && !c.envFrom && !c.volumeMounts && !c.lifecycle);
+  assert.deepEqual(c.securityContext, { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } });
+  for (const budget of [c.resources.requests, c.resources.limits]) assert.ok(budget.cpu && budget.memory);
+  assert.ok(!f.db[slot] && !f.db['pod/pull']);
+});
+
+for (const [reason, change] of Object.entries({
+  'failed': f => { f.db[slot].status = condition('Failed'); },
+  'timed out': f => { f.db[slot].status = { active: 1 }; },
+  'lost response': interrupted,
+  'cancelled': f => f.controller.abort(),
+  'wrong node': f => { f.db['pod/pull'].spec.nodeName = 'other-node'; },
+  'wrong digest': f => { f.db['pod/pull'].status.containerStatuses[0].imageID = before; },
+  'wrong exit status': f => { f.db['pod/pull'].status.containerStatuses[0].state.terminated.exitCode = 1; },
+  'unrelated pod': f => { f.db['pod/pull'].metadata.ownerReferences[0].uid = 'other'; },
+  'changed serving node': f => { f.db['pod/remote'].spec.nodeName = 'other-node'; },
+})) {
+  test('pull stops before backup, SQL and scale-down when ' + reason, async t => {
+    const f = fixture(t);
+    once(f, 'create ' + pull, () => change(f));
+    await failed(f);
+    assert.deepEqual(f.writes, ['create ' + pull, 'delete ' + pull]);
+    sameForm(f);
+  });
+}
+
+test('a foreign Job in the pull slot is never accepted or deleted', async t => {
+  const f = fixture(t);
+  once(f, 'create ' + pull, () => { f.db[slot].metadata.annotations.release = 'other'; });
+  await failed(f);
+  assert.deepEqual(f.writes, ['create ' + pull]);
+  assert.doesNotMatch(f.output.join(' '), /Released image verified/);
+  assert.ok(f.db[slot]);
+});
+
+test('a different replacement node is reported without rollback', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  once(f, 'replace deployment/remote', () => { f.db['pod/remote'].spec.nodeName = 'private-other'; });
+  await f.go();
+  assert.match(f.output.join(' '), /different node.*download/);
+  assert.equal(f.writes.filter(e => e === 'replace deployment/remote').length, 2);
+});
+
+test('restoration accepts a different node', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  once(f, 'replace deployment/remote', () => once(f, 'replace deployment/remote', () => {
+    f.db['pod/remote'].spec.nodeName = 'private-other';
+  }));
+  await f.go({ rehearseRestore: true });
+  sameForm(f);
+});
+
+test('a live node pin is refused before writes', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.db['deployment/remote'].spec.template.spec.affinity = pin;
+  await failed(f);
+  assert.deepEqual(f.writes, []);
+});
+
+test('a pin introduced during rollout is never copied into a scale-down', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  once(f, 'replace deployment/remote', () => {
+    f.db['deployment/remote'].spec.template.spec.affinity = pin;
+  });
+  await failed(f);
+  assert.equal(f.writes.filter(e => e === 'replace deployment/remote').length, 2);
+  assert.ok(f.db[marker]);
+  assert.match(f.output.join(' '), /RESTORATION FAILED/);
+});
+
+test('recovery never replays a pinned checkpoint', async t => {
+  const f = fixture(t);
+  f.home = 'failed';
+  await assert.rejects(f.go({ rehearseRestore: true }));
+  const data = f.db[marker].data;
+  const saved = JSON.parse(data['restore.json']);
+  saved.deployments[0].spec.template.spec.affinity = pin;
+  data['restore.json'] = JSON.stringify(saved);
+  const writes = f.writes.length;
+  await assert.rejects(f.go({ prepareOnly: true, attempt: '2' }));
+  assert.equal(f.writes.length, writes);
+});
+
+test('missing serving node or conflicting candidate placement refuses before writes', async t => {
+  for (const change of [f => { delete f.db['pod/remote'].spec.nodeName; },
+    f => { f.next.spec.template.spec.schedulerName = 'other'; },
+    f => { f.next.spec.template.spec.nodeName = 'other-node'; }]) {
+    const f = fixture(t);
+    change(f);
+    await failed(f);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('pull resources count even if the backup template is smaller', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const spec = f.db['cronjob/remote-pgbackup'].spec.jobTemplate.spec.template.spec;
+  for (const c of [...spec.containers, ...spec.initContainers]) c.resources.requests.cpu = c.resources.limits.cpu = '10m';
+  f.quota.spec.hard['limits.cpu'] = '2260m';
+  await failed(f);
+  assert.match(f.output.join(' '), /Quota demand/);
+  assert.deepEqual(f.writes, []);
 });
 
 test('Job requests missing before Pod admission reserve their limits, including init containers', async t => {
@@ -505,7 +663,7 @@ for (const bad of ['', backup.replace('123 bytes', '0 bytes'), backup.replace('s
     const f = fixture(t);
     f.backup = bad;
     await failed(f);
-    assert.deepEqual(f.writes, ['create job/apps-release-backup', 'delete job/apps-release-backup']);
+    assert.deepEqual(f.writes, ['create ' + pull, 'delete ' + pull, 'create ' + slot, 'delete ' + slot]);
   });
 }
 
@@ -702,6 +860,85 @@ test('a check error on preprod restores a combined writer without leaking privat
     'exec remote-1', 'replace deployment/remote', 'exec remote-1', generic.preprod.readiness);
   assert.equal(f.clock - start, 30000);
   assert.match(readFileSync(join(f.dir, 'summary.md'), 'utf8'), /preprod.remote.sent-tech.ca/);
+  assert.match(f.output.join('\n'), /\| https:\/\/preprod.remote.sent-tech.ca\//);
+});
+
+for (const form of ['combined', 'generic', 'identical']) {
+  test('rehearsal drains and checks both ways without a proof from ' + form, async t => {
+    const f = fixture(t, 'preprod', form === 'combined' ? form : 'generic');
+    if (form === 'identical') {
+      await f.go();
+      f.events.length = f.output.length = 0;
+      f.original = clone(f.db);
+    }
+    const pods = [f.db['pod/remote'].metadata.uid];
+    f.after = event => {
+      if (event !== 'replace deployment/remote') return;
+      pods.push(f.db['pod/remote']?.metadata.uid);
+      if (form === 'identical' && pods.length === 3) {
+        assert.deepEqual(f.db['deployment/remote'].spec, f.original['deployment/remote'].spec);
+      }
+    };
+    assert.equal(await f.go({ rehearseRestore: true }), undefined);
+    sameForm(f);
+    assert.deepEqual(pods.map(Boolean), [true, false, true, false, true]);
+    assert.equal(new Set(pods.filter(Boolean)).size, 3);
+    const checks = ['replace deployment/remote', 'get pods', 'replace deployment/remote', 'exec remote-1',
+      generic.preprod.health, generic.preprod.readiness, generic.preprod.remote.url, 'logs pod/remote-1'];
+    ordered(f.events, 'logs ' + slot, 'create ' + marker, 'create job/remote-migration', ...checks, ...checks, 'delete ' + marker);
+    assert.match(f.output.join(' '), /[Rr]ehearsal succeeded/);
+    assert.doesNotMatch(f.output.join(' '), /Instance release verified|RESTORATION FAILED/);
+  });
+}
+
+test('a failed forward check still fails the rehearsal after successful recovery', async t => {
+  const f = fixture(t);
+  f.probe = interrupted;
+  await assert.rejects(f.go({ rehearseRestore: true }));
+  sameForm(f);
+  assert.match(f.output.join(' '), /Restoration verified/);
+  assert.doesNotMatch(f.output.join(' '), /[Rr]ehearsal succeeded/);
+});
+
+test('a failed rehearsal restore keeps its checkpoint for recovery only', async t => {
+  const f = fixture(t);
+  f.home = 'failed';
+  await assert.rejects(f.go({ rehearseRestore: true }));
+  assert.ok(f.db[marker]);
+  assert.equal(f.writes.filter(e => e === 'replace deployment/remote').length, 4);
+  assert.match(f.output.join(' '), /RESTORATION FAILED/);
+  f.home = answers;
+  const writes = f.writes.length;
+  await assert.rejects(f.go({ rehearseRestore: true, prepareOnly: true, attempt: '2' }));
+  sameForm(f);
+  assert.deepEqual(f.writes.slice(writes), ['delete ' + marker]);
+  assert.doesNotMatch(f.output.join(' '), /[Rr]ehearsal succeeded/);
+});
+
+test('rehearsal refuses a changed saved spec even when both digests and private checks match', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  once(f, 'replace deployment/remote', () => once(f, 'replace deployment/remote', () => {
+    f.db['deployment/remote'].spec.template.spec.affinity = { nodeAffinity: {} };
+  }));
+  await assert.rejects(f.go({ rehearseRestore: true }));
+  assert.ok(f.db[marker]);
+  assert.match(f.output.join(' '), /RESTORATION FAILED/);
+});
+
+test('cancellation on the way back finishes recovery and cannot pass the rehearsal', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  once(f, 'replace deployment/remote', () => once(f, 'replace deployment/remote', () => f.controller.abort()));
+  await assert.rejects(f.go({ rehearseRestore: true }));
+  sameForm(f);
+  assert.match(f.output.join(' '), /Restoration verified/);
+  assert.doesNotMatch(f.output.join(' '), /[Rr]ehearsal succeeded/);
+});
+
+test('the release itself refuses rehearsal with a dry run or production before cluster access', async t => {
+  for (const tier of ['preprod', 'prod']) {
+    const f = fixture(t, tier);
+    await assert.rejects(f.go({ rehearseRestore: true, dryRun: tier === 'preprod', run: interrupted }), /[Rr]ehearsal/);
+  }
 });
 
 test('independent half-second samples include outages and recovery even while an earlier request hangs', async t => {
@@ -745,7 +982,78 @@ test('both public baselines precede scale-down and both endpoints are in the rel
   const report = readFileSync(join(f.dir, 'summary.md'), 'utf8');
   for (const { url } of [pages, home]) assert.ok(report.includes(url + ' | 0.00 s'));
   assert.doesNotMatch(report, /private-/);
+  const table = report.split('\n').filter(line => line.startsWith('|'));
+  assert.equal(table.length, 4);
+  assert.ok(f.output.includes(table.join('\n')));
 });
+
+test('a dry run refuses the wrong public login redirect without writes', async t => {
+  const f = fixture(t);
+  f.sample = () => ({ status: 200 });
+  await assert.rejects(f.go({ dryRun: true }));
+  assert.match(f.output.join(' '), /redirect to login/);
+  assert.deepEqual(f.writes, []);
+});
+
+for (const phase of ['private', 'public']) {
+  test('cancellation during a failed ' + phase + ' probe skips retries and still checks recovery', async t => {
+    const f = fixture(t, 'preprod', 'generic');
+    const cancel = () => {
+      f.controller.abort();
+      f.probe = f.http = undefined;
+      interrupted();
+    };
+    once(f, 'replace deployment/remote', () => { f[phase === 'private' ? 'probe' : 'http'] = cancel; });
+    await failed(f);
+    assert.equal(f.clock, start);
+    assert.match(f.output.join(' '), /Release interrupted.*Restoration verified/);
+    sameForm(f);
+  });
+}
+
+test('cancellation wakes a forward pause and leaves the restoration pause alone', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const failOnce = () => { f.probe = undefined; interrupted(); };
+  once(f, 'replace deployment/remote', () => {
+    f.probe = failOnce;
+    once(f, 'replace deployment/remote', () => { f.probe = failOnce; });
+  });
+  const signals = [];
+  const pause = async (ms, value, options) => {
+    signals.push(options?.signal);
+    f.controller.abort();
+    options?.signal?.throwIfAborted();
+    f.clock += ms;
+  };
+  await assert.rejects(f.go({ pause }));
+  assert.deepEqual(signals, [f.controller.signal, undefined]);
+  assert.equal(f.clock - start, 3000);
+  assert.match(f.output.join(' '), /Release interrupted.*Restoration verified/);
+  sameForm(f);
+});
+
+test('reserve three minutes for both drains before the rollout margin', async t => {
+  const f = fixture(t, 'prod', 'separate');
+  once(f, 'create job/remote-migration', () => { f.clock = Date.parse('2026-12-28T01:45:30Z'); });
+  await failed(f);
+  assert.match(f.output.join(' '), /backup window/);
+  assert.ok(!f.writes.includes('delete deployment/pages'));
+});
+
+for (const stopped of [false, true]) {
+  test('reserve both directions ' + (stopped ? 'after draining' : 'before stopping') + ' near the Toronto backup', async t => {
+    const f = fixture(t, 'preprod', 'generic');
+    f.after = (event, object) => {
+      if (stopped ? object?.spec?.replicas === 0 : event === 'create job/remote-migration') {
+        f.clock = Date.parse('2026-12-28T01:51:00Z');
+      }
+    };
+    await failed(f);
+    assert.match(f.output.join(' '), /backup window/);
+    assert.equal(f.writes.filter(e => e === 'replace deployment/remote').length, stopped ? 3 : 0);
+    sameForm(f);
+  });
+}
 
 test('a wrong Remote baseline prevents any stop', async t => {
   const f = fixture(t);
@@ -872,6 +1180,14 @@ test('joint restoration still requires all in-pod storage checks', async t => {
 
 const inputs = { app: 'instance', instance: 'sample', env: 'preprod', production: 'true',
   image_commit: 'a'.repeat(40), sentropic_commit: 'a'.repeat(40), digest };
+test('dispatch accepts a preproduction rehearsal alone', async () => {
+  const check = changes => verify({ ...inputs, production: 'false', rehearse_restore: 'true', ...changes },
+    () => {}, () => ({ digest }), async () => sample);
+  assert.match(await check({}), /production_environment=\n$/);
+  await assert.rejects(check({ production: 'true' }), /[Rr]ehearsal/);
+  await assert.rejects(check({ dry_run: true }), /[Rr]ehearsal/);
+});
+
 test('verified outputs bind the instance, both environments, commits and public digest', async () => {
   const calls = [];
   const git = (...args) => calls.push(args);

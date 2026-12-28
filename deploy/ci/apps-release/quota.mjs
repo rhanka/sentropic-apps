@@ -31,7 +31,7 @@ function charge(pod, key) {
 
 // Serial migrations need one running slot, but can leave one Job and
 // completed pod each. Keep space for a scheduled backup after the switch.
-export function guardQuota(quotas, { old, next, migrations, backup, newMaps, migrated }, print) {
+export function guardQuota(quotas, { old, next, migrations, backup, pull, newMaps, migrated }, print) {
   need(quotas.length, 'No namespace quota was available.');
   const required = new Set(['limits.cpu', 'limits.memory']);
   for (const { spec, status } of quotas) {
@@ -47,7 +47,9 @@ export function guardQuota(quotas, { old, next, migrations, backup, newMaps, mig
         need(used >= retiring - 1e-9, 'Quota usage does not account for the live pods.');
         const reserve = key === 'count/pods' ? (migrated ? 0 : migrations.length) :
           Math.max(0, ...migrations.map(pod => charge(pod, key)));
-        peak = used + Math.max(0, charge(next, key) - retiring) + charge(backup, key) + reserve;
+        // Pull and manual backup occupy the same Job slot in sequence.
+        const temporary = Math.max(charge(backup, key), pull ? charge(pull, key) : 0);
+        peak = used + Math.max(0, charge(next, key) - retiring) + temporary + reserve;
         required.delete(key);
       } else if (['configmaps', 'count/configmaps'].includes(key)) {
         peak += newMaps;

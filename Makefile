@@ -72,7 +72,7 @@ test-apps-release: check-env
 # Reuse takeover-proof's pinned kubectl and RUN_NODE. Only these two containers
 # get the environment credential. The offline Node renderer runs between them.
 prepare-apps-release release-apps: MOUNT_MODE := ,readonly
-prepare-apps-release release-apps: TEST_ENV = --env KUBE_CONFIG_DATA_APPS --env VERIFIED_DIGEST --env DRY_RUN \
+prepare-apps-release release-apps: TEST_ENV = --env KUBE_CONFIG_DATA_APPS --env VERIFIED_DIGEST --env DRY_RUN --env REHEARSE_RESTORE \
 	--env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT --env PREPROD_PROOF \
 	--mount "type=bind,source=$$work,target=/release" \
 	--mount "type=bind,source=$$work/kubectl,target=/usr/local/bin/kubectl,readonly"
@@ -94,7 +94,7 @@ prepare-apps-release release-apps:
 	else \
 		trap 'report_interruption; rm -rf -- "$$work"' EXIT; \
 		$(RUN_NODE) node deploy/ci/apps-release/release.mjs "$$INSTANCE" "$$APP_TIER"; \
-		if [ "$$APP_TIER" = preprod ] && [ "$$DRY_RUN" = false ]; then cat "$$work/proof" >> "$$GITHUB_OUTPUT"; fi; \
+		if [ "$$APP_TIER" = preprod ] && [ "$$DRY_RUN" = false ] && [ "$$REHEARSE_RESTORE" = false ]; then cat "$$work/proof" >> "$$GITHUB_OUTPUT"; fi; \
 	fi
 
 .PHONY: $(PACKAGE_TARGETS) $(TEST_TARGETS) $(MANIFEST_TARGETS)
