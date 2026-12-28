@@ -14,24 +14,51 @@ each tier and one row per tested pair. The platform owner must confirm the servi
 each rollout and before approval. Clear its entry during transitions. Health and reader scripts
 cannot prove the image. Missing, duplicate or unsuccessful pairs block publication.
 
-Use an isolated Linux runner with Docker, free ports 8080 and 9091, official Node 22.22.1
-with TypeScript support, and Chromium. Set `IMAGE` to the joint image reference ending in
-`@sha256:<64 lowercase hex>`, `SENTROPIC_REPO` to a local checkout, `SHA` to the full screen
-commit and `PAGES_TEST_CHROMIUM` to the browser executable. From the repo root run
+### Check a server and screen together
+
+Run [Check Pages compatibility](../../../.github/workflows/pages-compat.yml) on
+`sentropic-apps` main or the PR branch. It uses a fresh GitHub-hosted Ubuntu runner
+with only `contents: read`, no environment and no repository secrets. Supply three pins.
+
+| Input | Value |
+| --- | --- |
+| `server_digest` | `sha256:` and 64 lowercase hex digits for `ghcr.io/rhanka/sentropic-api` |
+| `server_commit` | Full lowercase `rhanka/sentropic` main commit whose public `commit-<sha>` tag resolves to that digest |
+| `screen_commit` | Full lowercase `rhanka/sentropic` commit on main or at the head of an open PR to main |
+
+GitHub enables manual dispatch once the workflow is on the default branch. Before merge,
+PRs to main changing the workflow or compatibility scripts run the supplied reference pair
+automatically. Both commits are `49af425bc2351d31c91da4e9b87d0df6db71822d` and the server
+digest is `sha256:2ca57b78958300aafb6571b8f681ff1d5f3588796d6dbbbe4ec46cc111b0aefa`.
+
+The released Pages adapter requires a worker. Two containers run the same image by digest.
+`serve` accepts the site and UUID hosts and forwards requests over the shared
+`/run/instance/slots/site/http.sock` to `worker --slot site`. The test takes the preproduction
+example and binding list from the server commit, omits Remote and its migration, and gives
+only the worker synthetic secret files. PostgreSQL, storage and OIDC are disposable fixtures.
+The test checks the serving worker in `/functions`, the public contract and Pages readiness.
+
+The proxy serves the selected screen build and leaves reader documents and APIs to the
+image. The test counts requests and compares browser response bytes at sign-in, on return
+and on every reader load. Plain and rectangle comments must survive reload. After a green
+run, copy the JSON line with `server`, `screen`, `plain` and `selection` into `tested` for
+review with the run link. The job never edits the file or establishes `inService`.
+
+To reproduce on another disposable Linux runner, use Docker, official Node 22.22.1 with
+TypeScript support, and a full Sentropic checkout with both commits and `origin/main`.
+Set the three pins below and `SENTROPIC_REPO`. Export `PAGES_TEST_CHROMIUM` with the browser path.
+From the sentropic-apps root run
 
 ```sh
 mkdir -p .tmp
 export TMPDIR="$PWD/.tmp"
-npm ci --prefix apps/pages
-node apps/spa/tests/pages-compat.mjs "$IMAGE" "$SENTROPIC_REPO" "$SHA"
+npm ci --prefix apps/pages --no-audit --no-fund
+node apps/spa/tests/pages-compat.mjs "$SERVER_DIGEST" "$SERVER_COMMIT" "$SCREEN_COMMIT" "$SENTROPIC_REPO"
 ```
 
-The test builds the selected tree and runs the image against disposable Postgres, storage
-and OIDC. It counts requests served by the test proxy and compares the browser's responses
-with the build at sign-in, on return and on each reader load. Both comments must survive
-reload. Submit the JSON row and log from a clean run together for review.
+### Publish the reviewed screen
 
-1. Dispatch `pages-preprod` with that SHA. An open PR head gets a preprod-only `pages-pr-` name.
+1. Dispatch **Publish Pages SPA** for `pages-preprod` with the tested screen SHA. An open PR head gets a preprod-only `pages-pr-` name.
    Leave `dry_run` on to inspect the result. All eight GETs must identify the same service
    before the publisher takes the lock. If mixed, finish installing or removing the route
    and retry. Turn off `dry_run` for publication after review.

@@ -1,55 +1,103 @@
-// Opt-in only, on a disposable Linux runner. See scripts/README.md.
+// Only on a disposable Linux runner. See scripts/README.md.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { extname, join } from 'node:path';
-import { after, test } from 'node:test';
+import { extname, join, resolve } from 'node:path';
+import { test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { PG_IMAGE } from '../../pages/tests/fixtures/db-runner.mjs';
 import { readerServices } from '../../pages/tests/fixtures/v0/reader-stack.ts';
 import { openPagesBrowser } from '../../pages/tests/fixtures/v0/browser.ts';
 import { client, site } from '../../pages/tests/fixtures/v0/server-http.ts';
 import { pagesFiles, pagesHeaders, sitePath } from '../scripts/pages.mjs';
 import { CONTENT_TYPES } from '../scripts/publish.mjs';
+import { checkCommits, checkPins, pagesInstance, verifyImage } from './pages-compat-instance.mjs';
 
-const [, , image, repo, screen] = process.argv;
-assert.match(image, /^[a-z0-9][\w./:-]+@sha256:(?!0{64}$)[a-f0-9]{64}$/);
-assert.match(screen, /^[a-f0-9]{40}$/);
+const [, , digest, serverCommit, screen, repo] = process.argv;
+checkPins(digest, serverCommit, screen);
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
 
-const containers = [];
-after(() => { if (containers.length) docker('rm', '-f', ...containers); });
+function address(id, port) {
+  const value = docker('port', id, port + '/tcp');
+  assert.match(value, /^127\.0\.0\.1:\d+$/);
+  return value;
+}
 
-test('Pages screen against ' + image, async (t) => {
-  const dir = mkdtempSync('.tmp/pages-pair-');
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+test(`Pages screen ${screen} against ${digest} from ${serverCommit}`, async (t) => {
+  const dir = mkdtempSync(resolve('.tmp/pages-pair-'));
+  const containers = [];
+  t.after(() => {
+    try { if (containers.length) docker('rm', '-fv', ...containers); }
+    finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  await checkCommits(serverCommit, screen, sha => {
+    assert.equal(execFileSync('git', ['-C', repo, 'cat-file', '-t', sha], { encoding: 'utf8' }).trim(), 'commit');
+    const status = spawnSync('git', ['-C', repo, 'merge-base', '--is-ancestor', sha, 'refs/remotes/origin/main']).status;
+    assert.ok(status === 0 || status === 1, 'Cannot check Sentropic history for ' + sha);
+    return status === 0;
+  });
+  const extract = (sha, ...paths) => execFileSync('tar', ['-xC', dir], {
+    input: execFileSync('git', ['-C', repo, 'archive', sha, ...paths], { maxBuffer: 64 * 1024 * 1024 }),
+  });
+  extract(serverCommit, 'apps/instance', 'scripts/ci/public-image.mjs');
+  const load = path => import(pathToFileURL(join(dir, path)));
+  const { publicImage } = await load('scripts/ci/public-image.mjs');
+  const image = await verifyImage(digest, serverCommit, publicImage);
+  const { parseConfig } = await load('apps/instance/config.ts');
+  const { files: bindings } = await load('apps/instance/uses/pages.ts');
+  const example = JSON.parse(readFileSync(join(dir, 'apps/instance/examples/preproduction.json'), 'utf8'));
+
+  extract(screen, 'packages/pages', 'packages/site-header');
   const run = (name, args) => execFileSync(name, args, { cwd: dir, stdio: 'inherit' });
-  execFileSync('tar', ['-xC', dir], { input: execFileSync('git', ['-C', repo, 'archive', screen,
-    'packages/pages', 'packages/site-header'], { maxBuffer: 64 * 1024 * 1024 }) });
   run('npm', ['ci', '--prefix', 'packages/pages', '--no-audit', '--no-fund']);
   run('npm', ['--prefix', 'packages/pages', 'run', 'build']);
   run(process.execPath, ['../../apps/spa/scripts/pages-build.mjs', 'packages/pages', 'screen']);
-  const start = (...args) => {
-    const id = docker('run', '-d', '--memory', '2g', '--memory-swap', '2g', '--pids-limit', '512', ...args);
+  const start = (memory, ...args) => {
+    const id = docker('run', '-d', '--memory', memory, '--memory-swap', memory, '--pids-limit', '512', ...args);
     containers.unshift(id);
     return id;
   };
-  const pg = start('-p', '127.0.0.1::5432', '-e', 'POSTGRES_USER=pages', '-e', 'POSTGRES_PASSWORD=pages', PG_IMAGE);
-  const address = docker('port', pg, '5432/tcp');
-  assert.match(address, /^127\.0\.0\.1:\d+$/);
-  for (let i = 0; i < 60 && spawnSync('docker', ['exec', pg, 'pg_isready', '-h', '127.0.0.1', '-U', 'pages']).status; i++) await pause(500);
-  const { env, idp } = await readerServices(t, 'pages_pair', 'postgres://pages:pages@' + address + '/pages');
-  const app = start('--network', 'host', '--read-only', '--cap-drop', 'ALL', '-e', 'JOINT_FUNCTIONS=pages',
-    '-e', 'JOINT_PAGES_PORT=8080', ...Object.entries(env).flatMap(([k, v]) => ['-e', k + '=' + v]), image);
-  const call = client(8080);
-  for (let i = 0; i < 60 && !await call('/readyz').then(r => r.status === 200, () => false); i++) await pause(500);
-  assert.equal(docker('inspect', '-f', '{{.State.Running}}', app), 'true');
+  const pg = start('2g', '-p', '127.0.0.1::5432', '-e', 'POSTGRES_USER=pages', '-e', 'POSTGRES_PASSWORD=pages', PG_IMAGE);
+  for (let i = 0; ; i++) {
+    if (spawnSync('docker', ['exec', pg, 'pg_isready', '-h', '127.0.0.1', '-U', 'pages']).status === 0) break;
+    assert.ok(i < 60, 'Fixture PostgreSQL did not become ready');
+    await pause(500);
+  }
+  const { env, idp } = await readerServices(t, 'pages_pair', 'postgres://pages:pages@' + address(pg, 5432) + '/pages');
+  const instance = pagesInstance(dir, image, example, parseConfig, bindings, env);
+  const worker = start(...instance.worker);
+  const server = start(...instance.serve);
+  const publishedPort = internal => Number(address(server, internal).split(':')[1]);
+  const port = publishedPort(instance.port);
+  const call = client(port);
+  const health = client(publishedPort(instance.health));
+  // Host liveness and private /readyz can both succeed without a working relay.
+  let state;
+  for (let i = 0; i < 60; i++) {
+    const response = await health('/functions').catch(() => undefined);
+    if (response?.status === 200) {
+      state = JSON.parse(response.body);
+      if (state.functions.some(f => f.id === 'site' && f.ready && f.state === 'serving')) break;
+    }
+    await pause(500);
+  }
+  for (const [role, id] of Object.entries({ server, worker })) {
+    const running = docker('inspect', '-f', '{{.State.Running}}', id);
+    if (running !== 'true') execFileSync('docker', ['logs', '--tail', '20', id], { stdio: 'inherit' });
+    assert.equal(running, 'true', 'Pages ' + role + ' stopped');
+  }
+  assert.deepEqual(state, { version: 1, hash: instance.hash,
+    functions: [{ id: 'site', state: 'serving', ready: true, contract: 1 }] });
+  const contract = await call('/assets/instance-contract.json');
+  assert.equal(contract.status, 200);
+  assert.deepEqual(JSON.parse(contract.body), { id: 'site', contract: 1 });
   assert.equal((await call('/readyz')).status, 200);
   // Playwright routes miss redirect targets, including / on return from OIDC.
   const files = new Map(pagesFiles.map(file => [sitePath(file), {
     bytes: readFileSync(join(dir, 'screen', file)), type: CONTENT_TYPES[extname(file)], hits: 0, responses: [],
   }]));
-  const page = await openPagesBrowser(t, 8080, '', undefined, 'en', (path, res) => {
+  const page = await openPagesBrowser(t, port, '', undefined, 'en', (path, res) => {
     const file = files.get(path);
     if (!file) return false;
     file.hits++;
@@ -82,8 +130,11 @@ test('Pages screen against ' + image, async (t) => {
   }
   const button = (name) => page.getByRole('button', { name, exact: true });
   const comments = page.getByRole('button', { name: /^Comments/ });
-  const result = { server: image.split('@')[1], screen, plain: 'not run', selection: 'not run' };
-  t.after(() => t.diagnostic(JSON.stringify(result)));
+  const result = { server: digest, screen, plain: 'not run', selection: 'not run' };
+  t.after(() => {
+    if (result.plain === 'pass' && result.selection === 'pass') console.log(JSON.stringify(result));
+    else t.diagnostic(`Plain comment ${result.plain}, selection comment ${result.selection}`);
+  });
   await page.goto(site);
   await checkScreen(site + '/');
   await button('Sign in').click();
