@@ -47,7 +47,7 @@ jobs:
                 apps/spa/*) wave0=true spa=true ;;
               esac
               case "$path" in
-                apps/spa/*|.github/workflows/ci.yml|.github/workflows/publish-spa.yml|Makefile) spa=true ;;
+                apps/spa/*|deploy/ci/apps-release/spa/*|.github/workflows/ci.yml|.github/workflows/deploy-spa.yml|.github/workflows/publish-spa.yml|Makefile) spa=true ;;
               esac
               case "$path" in
                 Makefile) sentropic_legacy=true remote=true ;;

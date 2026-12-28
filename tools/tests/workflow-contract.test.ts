@@ -75,11 +75,50 @@ function lintWorkflows(directory: URL) {
   return result;
 }
 
-for (const name of ['ci.yml', 'deploy.yml', 'qualify-release.yml', 'publish-spa.yml', 'workflow-lint.yml']) {
+for (const name of ['ci.yml', 'deploy.yml', 'deploy-spa.yml', 'qualify-release.yml', 'publish-spa.yml', 'workflow-lint.yml']) {
   test(`${name} satisfies the workflow contract`, () => {
     assert.deepEqual(violations(new URL(name, workflows), name === 'deploy.yml'), []);
   });
 }
+
+test('SPA installation has a separate main-only dispatch, dry by default, with isolated environment credentials', () => {
+  const w = parse(readFileSync(new URL('deploy-spa.yml', workflows), 'utf8'));
+  assert.deepEqual(Object.keys(w.on), ['workflow_dispatch']);
+  const { inputs } = w.on.workflow_dispatch;
+  assert.deepEqual(Object.keys(inputs), ['overlay', 'dry_run']);
+  assert.deepEqual(inputs.overlay.options, ['games-preprod', 'pages-preprod']);
+  assert.equal(inputs.dry_run.type, 'boolean');
+  assert.equal(inputs.dry_run.default, true);
+  assert.deepEqual(w.permissions, {});
+  assert.deepEqual(w.concurrency, {
+    group: "${{ inputs.overlay == 'pages-preprod' && 'apps-release' || 'spa-games-preprod' }}",
+    'cancel-in-progress': false,
+  });
+  assert.deepEqual(Object.keys(w.jobs), ['verify', 'install']);
+  const { verify, install } = w.jobs;
+  for (const job of [verify, install]) {
+    assert.equal(job.if, "github.repository == 'rhanka/sentropic-apps' && github.ref == 'refs/heads/main'");
+    assert.deepEqual(job.permissions, { contents: 'read', actions: 'read' });
+    assert.equal(job.steps[0].with['persist-credentials'], false);
+    assert.match(job.steps[1].run, /node deploy\/ci\/apps-release\/approval\.mjs/);
+  }
+  assert.equal(install.needs, 'verify');
+  assert.equal(install.environment, 'spa-cd-${{ inputs.overlay }}');
+  assert.equal(verify.steps[1].env.PREPROD, install.environment);
+  assert.equal(install.steps[1].env.SELECTED, install.environment);
+  assert.equal(install.steps[2].run, 'make render-spa-cd');
+  assert.equal(install.steps[3].run, 'make release-spa-cd');
+  assert.deepEqual(install.steps[3].env, {
+    DRY_RUN: '${{ inputs.dry_run }}', KUBE_CONFIG_DATA_SPA: '${{ secrets.KUBE_CONFIG_DATA_SPA }}',
+  });
+  assert.equal(install.steps[4].if, 'always()');
+  assert.equal(JSON.stringify(w).match(/secrets\./g)?.length, 1);
+  assert.doesNotMatch(JSON.stringify(w), /upload-artifact|KUBE_CONFIG_DATA_APPS|_S3_|production_environment/);
+  for (const path of ['deploy/ci/apps-release/spa/install.mjs', '.github/workflows/deploy-spa.yml']) {
+    assert.equal(evaluateCiPathFilter(new URL('ci.yml', workflows), [path]).spa, true);
+  }
+  assert.match(readFileSync(new URL('../../Makefile', import.meta.url), 'utf8'), /node --test .*spa\/install\.selftest\.mjs/);
+});
 
 test('Pages keeps credentials in the protected job and publishes once per dispatch', (t) => {
   const w = parse(readFileSync(new URL('publish-spa.yml', workflows), 'utf8'));

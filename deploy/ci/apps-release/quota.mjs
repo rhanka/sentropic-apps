@@ -9,7 +9,7 @@ export function quantity(value) {
   return Number(number) * (unit.endsWith('i') ? 1024 ** (powers[unit[0]] / 3) : 10 ** powers[unit]);
 }
 
-function charge(pod, key) {
+export function charge(pod, key) {
   if (key === 'pods' || key === 'count/pods') return 1;
   const [type, field] = key.includes('.') ? key.split('.') : ['requests', key];
   const read = c => {

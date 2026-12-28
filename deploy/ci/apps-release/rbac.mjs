@@ -3,15 +3,11 @@ import { eligible, loadInstance, requireRelease as need } from './verify.mjs';
 
 const apiGroup = 'rbac.authorization.k8s.io';
 const apiVersion = apiGroup + '/v1';
-const rule = (group, resource, verbs, resourceNames) => ({
+export const rule = (group, resource, verbs, resourceNames) => ({
   apiGroups: [group], resources: [resource], verbs: verbs.split(' '), ...(resourceNames && { resourceNames }),
 });
 
-export function permissions(instance, tier) {
-  need(['preprod', 'prod'].includes(tier), 'Select preprod or prod.');
-  const namespace = instance[tier].namespace;
-  const name = 'apps-release';
-  const { deployment, services, policies, migrations, backup, routes, move } = instance;
+export function account(namespace, name, rules, proof) {
   const items = [{ apiVersion: 'v1', kind: 'ServiceAccount', metadata: { name, namespace }, automountServiceAccountToken: false }];
   function bind(role, subjectNamespace, rules) {
     const metadata = { name: role, namespace };
@@ -20,6 +16,15 @@ export function permissions(instance, tier) {
       subjects: [{ kind: 'ServiceAccount', name, namespace: subjectNamespace }],
     });
   }
+  bind(name, namespace, rules);
+  if (proof) bind(name + '-proof', proof.namespace, proof.rules);
+  return { apiVersion: 'v1', kind: 'List', items };
+}
+
+export function permissions(instance, tier) {
+  need(['preprod', 'prod'].includes(tier), 'Select preprod or prod.');
+  const namespace = instance[tier].namespace;
+  const { deployment, services, policies, migrations, backup, routes, move } = instance;
   const rules = [
     rule('apps', 'deployments', 'get update', [deployment]),
     rule('', 'configmaps', 'get create'),
@@ -40,12 +45,14 @@ export function permissions(instance, tier) {
     if (tier === 'prod') rules.push(rule('apps', 'deployments', 'create'));
   }
   if (tier === 'preprod' && (instance.checkPreprod || instance.host)) rules.push(rule('', 'pods/exec', 'get create'));
-  bind(name, namespace, rules);
-  if (tier === 'preprod' && instance.prod && eligible(instance)) bind(name + '-proof', instance.prod.namespace, [
-    rule('apps', 'deployments', 'get', move ? [deployment, move.name] : [deployment]),
-    rule('', 'pods', 'list'),
-  ]);
-  return { apiVersion: 'v1', kind: 'List', items };
+  const proof = tier === 'preprod' && instance.prod && eligible(instance) && {
+    namespace: instance.prod.namespace,
+    rules: [
+      rule('apps', 'deployments', 'get', move ? [deployment, move.name] : [deployment]),
+      rule('', 'pods', 'list'),
+    ],
+  };
+  return account(namespace, 'apps-release', rules, proof);
 }
 
 if (process.argv[1]?.endsWith('/rbac.mjs')) {

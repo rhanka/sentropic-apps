@@ -37,12 +37,13 @@ reload. Submit the JSON row and log from a clean run together for review.
    and retry. Turn off `dry_run` for publication after review.
 2. The publisher uploads the archive, manifest and joint `bundle.json` under `releases/<digest>/`,
    then `release.txt`. It checks all four anonymously. A `staged-s3` receipt confirms storage
-   while the backend still answers all eight paths. Platform installs the overlay, checks the
-   verifier and activates the reviewed `pages-screen` route. Check the seven hashes and healthy
+   while the backend still answers all eight paths. Install the preprod overlay through
+   [SPA CD](../deploy/RUNBOOK.md). After verification, signal platform separately for the
+   reviewed `pages-screen` route. Check the seven hashes and healthy
    `/.release.json` over HTTPS. Active publications require these checks for `live-https`.
 3. After merge, publish the main SHA in preprod. Promote that SHA to `pages-prod` with owner
    approval. Both server pairs must pass. Production takes the signed preprod bytes unchanged.
-4. Roll back by deleting only `pages-screen` in the affected namespace. Keep the priority 1000
+4. Ask platform to withdraw only `pages-screen` in the affected namespace. Keep the priority 1000
    routes. Republish the correction through the same workflow and repeat the readiness checks.
 
 ## Games

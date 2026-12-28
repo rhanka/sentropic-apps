@@ -60,6 +60,14 @@ verification leaves the verified pods serving. The release uploads no artifacts.
 
 Run `make test-apps-release ENV=test-local` for the offline suite.
 
+## Install static hosting
+
+Use [Install preproduction SPA](.github/workflows/deploy-spa.yml) from
+`main` for `games-preprod` or `pages-preprod`. Dry run is the default.
+Follow the [SPA runbook](apps/spa/deploy/RUNBOOK.md) for capacity, first
+publication and recovery. The platform handles Pages route activation
+separately. Production installation is refused.
+
 ## Container Resource Caps
 
 `tools/lint-repo.mjs` requires explicit positive `--memory`, `--memory-swap`, and `--pids-limit` flags on every `docker run`, `docker create`, and `docker compose run` across Makefiles, shell scripts (including `tests/fixtures/**/*.sh`), `package.json` scripts, and YAML `run:` steps (workflows and composite `action.yml`). Bare or fallback variable values are accepted only for known root-Makefile cap variables (`TEST_*_MEMORY`, `TEST_PIDS_LIMIT`) defined with positive literals (and positive fallback literals for `${VAR:-DEFAULT}`).

@@ -1,67 +1,89 @@
-# Runbook for stp-apps — first SPA publication, tonight
+# Install static hosting in preproduction
 
-Conditions: pull request 141 merged and CI green on `main`; receipt of
-k8s; Pages checks closed; the owner's direct confirmation in the stp-apps
-session (PLAN.md:159). `deploy.yml` does not know this app, so the apply
-is done by hand. Do not open games.sent-tech.ca on any device before
-step 6: a "does not exist" answer can stay for 30 minutes.
+Use [Install preproduction SPA](../../../.github/workflows/deploy-spa.yml) in
+`rhanka/sentropic-apps` on `main`. All installations and corrections go through
+this workflow. Never apply a local render. Both production overlays are blocked.
+This workflow has no publication keys and makes no storage or DNS changes.
 
-```sh
-set -o pipefail; R=/home/antoinefa/src/sentropic-apps      # shared clone: never switch its branch
-git -C $R fetch origin main && git -C $R worktree add --detach $R/.tmp/wt-spa-prod origin/main && cd $R/.tmp/wt-spa-prod && git log --oneline -1
-export H=games.sent-tech.ca IP=51.79.100.177
-export D=7daf3d33097d4fed7870de38e4be01898bc43f3b41c1aa13e51e0376547a85a9          # stp-games 0.1.0
-export COSIGN_BIN=/home/antoinefa/src/base-images/.bin/cosign
-export S3=https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net
-K="kubectl --kubeconfig=<stp-apps kubeconfig> -n sentropic-apps-spa-prod"
-PUB="node --env-file=/home/antoinefa/src/sentropic-apps/.env apps/spa/scripts/publish.mjs stp-games $D"
-OUT=$(mktemp -d)
+| Overlay | Namespace | Workload | GitHub environment |
+| --- | --- | --- | --- |
+| `games-preprod` | `sentropic-apps-spa-preprod` | `spa` | `spa-cd-games-preprod` |
+| `pages-preprod` | `sentropic-apps-remote-preprod` | `pages-preprod-spa` | `spa-cd-pages-preprod` |
 
-# 1. Render and check. Nothing is applied. Way back: none needed.
-$K auth can-i create deployments; $K auth can-i create ingresses.networking.k8s.io; $K get resourcequota
-kubectl kustomize apps/spa/deploy/k8s/overlays/prod > $OUT/spa.yaml
-grep -c 'sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70' $OUT/spa.yaml      # 1
-grep 'namespace:' $OUT/spa.yaml | sort -u                                                            # one line: sentropic-apps-spa-prod
-$K apply --dry-run=server -f $OUT/spa.yaml
+## Before dispatch
 
-# 2. Apply. Way back: $K delete -f $OUT/spa.yaml (nobody uses the address yet).
-$K apply -f $OUT/spa.yaml
-$K rollout status deploy/spa --timeout=120s && $K logs deploy/spa --tail=20
+- Platform provisions a dedicated `spa-release` ServiceAccount, Role and
+  RoleBinding per namespace. Review the offline List with
+  `node deploy/ci/apps-release/spa/rights.mjs games-preprod` or substitute
+  `pages-preprod`. Restrict creates and pod forwarding by admission. In particular,
+  block foreign workloads, Secret mounts, other service accounts and selectors
+  that could affect the backend. Kubernetes RBAC alone cannot scope top-level
+  creates by name. Never use tenant admin or the backend account.
+- Each environment needs a single deployment branch policy for `main` and
+  its own `KUBE_CONFIG_DATA_SPA` environment secret containing the base64
+  self-contained TLS kubeconfig for that account and namespace. Keep these
+  credentials separate from the SPA publishers. Any required approval must
+  be recorded on the run. Confirm the tenant network baseline and quota.
+- **Pages** needs a signed preproduction publication first. Obtain a
+  `staged-s3` receipt from [Publish Pages SPA](../scripts/README.md). Keep
+  the existing Pages and Remote instance serving. The SPA workflow shares
+  the instance release concurrency group. Avoid queuing over a pending run.
+- **Games** needs its preproduction tenant, isolated storage folder and a
+  publisher able to seed it before public DNS. No production key is needed.
 
-# 3. Certificate. After 180 s: $K describe certificate,certificaterequest,order and tell k8s. Do not delete and retry in a loop.
-$K wait --for=condition=Ready certificate/spa-games-tls --timeout=180s
-curl -sS --resolve $H:443:$IP -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://$H/      # 404 0: S3 answers, no file yet
-# 503 means that the pod does not reach S3. First compare the address with network-policy.yaml (54.39.60.208), then read the reason:
-#   dig +short A sentropic-apps-spa.s3.bhs.io.cloud.ovh.net
-#   sed 's|error_log /dev/stderr crit|error_log /dev/stderr error|' $OUT/spa.yaml | $K apply -f - && $K rollout restart deploy/spa && $K rollout status deploy/spa --timeout=120s
-#   (same curl), then: $K logs deploy/spa --tail=20
-# Afterwards: $K apply -f $OUT/spa.yaml && $K rollout restart deploy/spa
+## Run and interpret the result
 
-# 4. First publication. Way back: run the same line again; if "holds the lock", wait 10 minutes.
-$PUB --dry-run | grep -E '"(ok|version|origin)"'                                                    # true, 0.1.0, github-release
-$PUB --resolve $IP | tee $OUT/receipt.json | grep -E '"ok"'                                         # true
-# "archive not found on GitHub": GitHub may be refusing (60 anonymous requests an hour per address). See: curl -s https://api.github.com/rate_limit
+1. Choose one overlay. Leave `dry_run` checked. Review the server preview,
+   object changes, image pins, generated map names and capacity result. The
+   render has two ConfigMaps, a NetworkPolicy, a Service and a Deployment.
+   Only Games adds an Ingress. A successful preview says nothing about
+   running pods or content.
+2. If quota fails, stop and request capacity from the platform. The check
+   counts current usage, new objects and room for a second SPA pod. Pages
+   also reserves the larger of the running and replacement instance, the
+   backup and migration, their pod and Job slots and three ConfigMaps.
+   Each SPA pod requests 20m CPU and 96Mi memory and limits them to 200m
+   and 512Mi. The platform owns quota changes.
+3. Dispatch again from the reviewed `main` revision with `dry_run` unchecked.
+   The run repeats the checks before writing. It waits up to 180 seconds
+   for one available replica, checks the actual pod, both image digests,
+   mounts and configuration, and probes nginx on that pod with the site
+   Host. The served `/.release.json` must match the latest healthy verifier
+   entry. Both logs and a final identity check must pass. Raw diffs,
+   kubeconfigs, pod logs and HTTP bodies stay out of the public run.
+4. For **Games on first install only**, an empty folder keeps nginx unready.
+   A failed run reporting **Games first install pending** means both
+   containers were observed running, nginx returned 404 for content and the
+   verifier reported a missing `release.txt`. Leave the installation in
+   place. Arrange the approved first signed publication to
+   `stp-games-preprod` through the publisher's CI. A publisher that needs a
+   working public baseline may encounter 503 until seeded. Resolve that
+   prerequisite with the publisher owner. Dispatch the install again with
+   `dry_run` unchecked after publication. Require green verification before
+   opening DNS. A 403, bad signature, crash or later timeout is a failure.
+   Never relax readiness.
+5. For **Pages**, send the verified result to the platform for a separate
+   activation decision. Only the platform can enable or withdraw
+   [`pages-screen`](requests/pages-routes.PROPOSAL.yaml). Keep the priority
+   1000 routes, backend pod, Services, TLS and data intact. Check all eight
+   public paths after activation as in the publication guide. An install
+   proves pod-local serving only. For Games, have the platform verify TLS
+   and DNS, then check HTTPS, release digest and no-index headers.
 
-# 5. Checks on the final address. Way back: correct, then steps 2 or 4 again. Nobody sees it yet.
-A=assets/index-Bif-ZsAN.js; C="curl -sS --resolve $H:443:$IP"
-curl -sS -o /dev/null -w '%{http_code}\n' "$S3/?list-type=2"                                        # 403
-curl -sS -o /dev/null -w '%{http_code}\n' "$S3/stp-games/releases/$D/receipt.json"         # 403
-curl -sS -o /dev/null -D - -H 'Accept-Encoding: gzip' "$S3/stp-games/live/$A" | grep -iE 'content-encoding|set-cookie'      # nothing
-$K rollout restart deploy/spa && $K rollout status deploy/spa --timeout=120s; E=$(curl -sSI "$S3/stp-games/live/$A" | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}'); $C -o /dev/null -w '%{http_code}\n' -H "If-None-Match: $E" https://$H/$A; $C -o /dev/null -w '%{http_code} %{size_download}\n' https://$H/$A    # 304, then 200 54898
-$C -o /dev/null -w '%{http_code}\n' "https://$H/assets/x%20HTTP/1.1%0d%0aHost:%20example.com%0d%0a%0d%0a"      # 404
-$C -o /dev/null -D - -H 'Accept-Encoding: gzip' https://$H/$A | grep -i content-encoding             # gzip
-for p in / /index.html /sw.js /manifest.webmanifest /icons/icon-192.png /missing.js; do $C -o /dev/null -w "%{http_code} $p\n" https://$H$p; done    # 200 five times, then 404
-$C -o /dev/null -D - https://$H/ | grep -iE 'cache-control|strict-transport|nosniff|referrer|permissions|report-only'
+## Failure and recovery
 
-# 6. Say "ready" with $OUT/receipt.json. After the owner's agreement, k8s creates games A 51.79.100.177, TTL 300, proxied=false.
-#    Way back: k8s removes the record (300 s). There is no older version to publish tonight; the present address of the games stays.
+Before writes, refusal leaves the site alone. A first install has no previous
+version and can leave objects in place. Review the failing check and rerun
+from corrected main. Never interpret a partial installation as ready.
 
-# 7. After the record.
-dig +short @west.ns.cloudflare.com $H                                                                # 51.79.100.177
-curl -sS -o /dev/null -w '%{http_code}\n' https://$H/                                                # 200
-cd $R && git worktree remove .tmp/wt-spa-prod
-```
+On an update the job keeps a private in-memory snapshot, attempts to restore
+changed objects with resource versions and repeats the serving checks. It
+leaves the run failed even when restoration verifies. Generated ConfigMaps
+are create-only. Retain the old maps for recovery and account for unreferenced
+maps in quota. Platform can review unused maps separately.
 
-Then, on a phone: open, play, install, cut the network, open again. Only
-after this does stp-games turn on the notice of the move on the old
-address (`MOVED_TO`).
+If restoration is unverified, the runner is lost, or an object changed
+concurrently, stop and request platform inspection before another dispatch.
+A hard stop can lose the snapshot. Use a reviewed revert on main and the
+same CD path for correction. For an urgent Pages route rollback, signal the
+platform. For content rollback use the [publisher](../scripts/README.md).

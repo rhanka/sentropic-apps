@@ -40,7 +40,7 @@ export function immutableImage(deployment, name, repo, separate = false) {
   return ref;
 }
 
-function settled(deployment, replicas = 1) {
+export function settled(deployment, replicas = 1) {
   const status = deployment?.status;
   return !deployment?.metadata.deletionTimestamp && deployment?.spec.replicas === replicas &&
     status?.observedGeneration === deployment.metadata.generation &&

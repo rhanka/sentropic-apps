@@ -406,6 +406,33 @@ pages-import-v0-dry-run pages-import-v0: TEST_ENV = --env DATABASE_URL --env PAG
 $(PAGES_V0_IMPORT_TARGETS):
 	@$(RUN_NODE) sh -ec 'cd apps/pages; npm ci >&2; exec node server/v1/import-v0/cli.ts "$$1"' sh "$(MIGRATION_MODE)"
 
+# Render once with the pinned tools. Only the release container sees the
+# environment credential. Both the repository and the render are read-only.
+.PHONY: render-spa-cd release-spa-cd
+render-spa-cd release-spa-cd: MOUNT_MODE := ,readonly
+render-spa-cd: TEST_ENV := --env SPA_OVERLAY
+render-spa-cd:
+	@set -eu; umask 077; \
+	case "$$SPA_OVERLAY" in games-preprod|pages-preprod) ;; *) exit 1 ;; esac; \
+	work="$(REPO_ROOT)/.tmp/spa-cd"; mkdir -p "$$work"; \
+	$(RUN_KUSTOMIZE) "apps/spa/deploy/k8s/overlays/$$SPA_OVERLAY" > "$$work/render.yaml" 2>/dev/null || \
+		{ echo 'SPA overlay rendering failed.' >&2; exit 1; }; \
+	$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node deploy/ci/apps-release/spa/overlay.mjs' \
+		< "$$work/render.yaml" > "$$work/objects.json"
+
+release-spa-cd: TEST_ENV = --env KUBE_CONFIG_DATA_SPA --env DRY_RUN --env SPA_OVERLAY \
+	--env GITHUB_REPOSITORY --env GITHUB_EVENT_NAME --env GITHUB_REF \
+	--mount "type=bind,source=$$work/kubectl,target=/usr/local/bin/kubectl,readonly"
+release-spa-cd:
+	@set -eu; umask 077; \
+	test "$$GITHUB_REPOSITORY:$$GITHUB_EVENT_NAME:$$GITHUB_REF" = 'rhanka/sentropic-apps:workflow_dispatch:refs/heads/main'; \
+	work="$(REPO_ROOT)/.tmp/spa-cd"; test -s "$$work/objects.json"; \
+	id=$$(docker create --network=none --memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) \
+		--pids-limit $(TEST_PIDS_LIMIT) "$(KUBECTL_IMAGE)"); \
+	trap 'docker rm -f "$$id" >/dev/null' EXIT; \
+	docker cp "$$id:/bin/kubectl" "$$work/kubectl"; chmod 0555 "$$work/kubectl"; \
+	$(RUN_NODE) node deploy/ci/apps-release/spa/install.mjs
+
 # Run Pages and Games preprod from their rendered configs on loopback.
 SPA_WEB_IMAGE := ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70
 SPA_PAGES_SOURCE ?= $(REPO_ROOT)/.tmp/pages-source/packages/pages
@@ -434,7 +461,7 @@ test-spa: check-env
 	echo '<h1>games v1</h1>' > "$$site/index.html"; echo '/* sw */' > "$$site/sw.js"; echo '{"name":"games"}' > "$$site/manifest.webmanifest"; \
 	for i in $$(seq 64); do echo 'console.log("sentropic-apps-spa");'; done > "$$site/assets/app-abc123.js"; \
 	for app in prod games-preprod pages-preprod pages-prod; do $(RUN_KUSTOMIZE) "apps/spa/deploy/k8s/overlays/$$app" > ".tmp/spa-test/render/$$app.yaml"; done; \
-	$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); SPA_RENDERED_MANIFESTS=/fixtures node --test apps/spa/tests/manifests.test.mjs'; \
+	$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); SPA_RENDERED_MANIFESTS=/fixtures node --test --test-concurrency=2 apps/spa/tests/manifests.test.mjs deploy/ci/apps-release/spa/install.selftest.mjs'; \
 	for app in pages-preprod pages-prod games-preprod; do \
 		suite=pages; disk=render/site; \
 		if [ "$$app" = games-preprod ]; then suite=games-preprod; disk=site; fi; \
