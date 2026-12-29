@@ -168,7 +168,8 @@ export const generic = {
   validate({ host }, values, now) {
     const options = host.modules.find(m => m.id === 'control').options;
     const lifetime = Date.parse(options.REMOTE_V1_EXPIRES_AT) - now;
-    need(Object.entries(values).every(([k, v]) => k === 'REMOTE_V1_EXPIRES_AT' || options[k] === v) &&
+    need(Object.entries(values).every(([k, v]) =>
+      k === 'REMOTE_V1_EXPIRES_AT' || k === 'PAGES_REPORT_CONTACT' || options[k] === v) &&
       lifetime > week - 3600000 && lifetime <= week, 'Unexpected owner, workstation, clock bound or activation.');
   },
 

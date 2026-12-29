@@ -3080,9 +3080,15 @@ test('production stays blocked even if the candidate image is enabled before the
     /shared server image/);
 });
 
-for (const form of ['combined', 'generic', 'separate']) {
-  test(form + ' activation is masked and passed privately to the pinned renderer', async t => {
-    const tier = form === 'separate' ? 'prod' : 'preprod';
+function writeSiteExample(source, tier, hosts) {
+  const examples = join(source, 'apps/instance/examples');
+  mkdirSync(examples, { recursive: true });
+  writeFileSync(join(examples, generic[tier].space + '.json'), JSON.stringify({ modules: [{ id: 'site', hosts }] }));
+}
+
+for (const [tier, form, separate] of [['preprod', 'combined', false], ['preprod', 'generic', true],
+  ['prod', 'separate', false], ['prod', 'generic', true]]) {
+  test(`${tier} ${form} activation is masked and passed privately to the pinned renderer`, async t => {
     const f = fixture(t, tier, form);
     const masked = [];
     await f.go({ prepareOnly: true, mask: value => masked.push(value) });
@@ -3090,32 +3096,64 @@ for (const form of ['combined', 'generic', 'separate']) {
     const source = join(f.dir, 'source');
     const input = resolve(f.dir, 'values.json');
     const output = resolve(f.dir, 'config');
+    const { hosts, publicPages } = generic[tier];
+    writeSiteExample(source, tier, separate ? publicPages.hosts : hosts.site);
+    const expected = { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' };
+    if (separate) expected.PAGES_REPORT_CONTACT = publicPages.options.PAGES_REPORT_CONTACT;
     rmSync(output, { recursive: true });
     stage(generic, tier, digest, source, f.dir, (cmd, args, options) => {
       assert.equal(cmd, process.execPath);
       assert.deepEqual(args, ['apps/instance/deploy/render.mjs', '--tier', tier, '--digest', digest,
         '--values', input, '--out', output]);
       assert.deepEqual(options, { cwd: source, stdio: 'ignore', env: {} });
-      assert.deepEqual(JSON.parse(readFileSync(input, 'utf8')), { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' });
+      assert.deepEqual(JSON.parse(readFileSync(input, 'utf8')), expected);
       assert.equal(statSync(input).mode & 0o777, 0o600);
       assert.equal(statSync(output).mode & 0o777, 0o700);
       assert.deepEqual(readdirSync(output), []);
       for (const name of ['migration', 'rollout']) writeFileSync(join(output, name + '.yaml'), '{}', { mode: 0o600 });
     });
     assert.ok(!readdirSync(f.dir).includes('values.json'));
+    if (separate) {
+      f.setConfig(publicDomain(tier).configure);
+      const validate = () => validateBundle(Object.values(f.bundle).flat(), f.instance, tier,
+        generic.image.repository + '@' + digest, expected, start);
+      assert.doesNotThrow(validate);
+      f.setConfig(c => { c.modules[1].options.PAGES_REPORT_CONTACT = 'wrong@example.org'; });
+      assert.throws(validate, /Unexpected module identity, hosts, options/);
+      f.setConfig(publicDomain(tier).configure);
+      publicDomain(tier).routes(f);
+    }
     f.setConfig(c => { c.modules[0].options.REMOTE_OWNER_USER_ID = 'other'; });
     await failed(f);
+    assert.match(f.output.join(' '), /Unexpected owner, workstation, clock bound or activation/);
     assert.deepEqual(f.writes, []);
   });
 }
+
+test('missing or unreadable site examples refuse rendering and delete the private values', async t => {
+  for (const tier of ['preprod', 'prod']) {
+    const f = fixture(t, tier);
+    const source = join(f.dir, 'source');
+    const example = `apps/instance/examples/${generic[tier].space}.json`;
+    for (const unreadable of [false, true]) {
+      if (unreadable) mkdirSync(join(source, example), { recursive: true });
+      await f.go({ prepareOnly: true });
+      assert.throws(() => stage(generic, tier, digest, source, f.dir, () => assert.fail('Unexpected render')),
+        { message: `Cannot read site hosts from the pinned renderer example ${example}.` });
+      assert.ok(!readdirSync(f.dir).includes('values.json'));
+    }
+  }
+});
 
 test('failed rendering or an ineligible image deletes the private values', async t => {
   for (const tier of ['prod', 'preprod']) {
     const f = fixture(t, tier);
     await f.go({ prepareOnly: true });
     rmSync(join(f.dir, 'config'), { recursive: true });
+    const source = join(f.dir, 'source');
+    writeSiteExample(source, tier, generic[tier].publicPages.hosts);
     const disabled = { ...generic, image: { ...generic.image, production: false } };
-    assert.throws(() => stage(disabled, tier, digest, 'source', f.dir, interrupted),
+    assert.throws(() => stage(disabled, tier, digest, source, f.dir, interrupted),
       tier === 'prod' ? /Production is refused/ : /private-error/);
     assert.ok(!readdirSync(f.dir).includes('values.json'));
   }
@@ -3123,8 +3161,10 @@ test('failed rendering or an ineligible image deletes the private values', async
 
 test('offline production check renders without rehearsal and rejects an invalid bundle', async t => {
   const f = fixture(t, 'prod');
+  const source = join(f.dir, 'pinned-source');
+  writeSiteExample(source, 'prod', generic.prod.hosts.site);
   const render = (cmd, args, { cwd, env }) => {
-    assert.equal(cwd, 'pinned-source');
+    assert.equal(cwd, source);
     assert.deepEqual(env, {});
     assert.deepEqual(args.slice(0, 5), ['apps/instance/deploy/render.mjs', '--tier', 'prod', '--digest', digest]);
     assert.ok(!args.includes('--rehearsal'));
@@ -3136,12 +3176,12 @@ test('offline production check renders without rehearsal and rejects an invalid 
       writeFileSync(join(args.at(-1), phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'), { mode: 0o600 });
     }
   };
-  const check = () => checkProduction(f.instance, digest, 'pinned-source', f.dir, render);
+  const check = () => checkProduction(f.instance, digest, source, f.dir, render);
   await check();
   f.job.spec.template.spec.containers[0].image = 'wrong';
   await assert.rejects(check(), /migration command and image/);
-  await assert.rejects(checkProduction(f.instance, digest, 'pinned-source', f.dir, interrupted));
-  assert.deepEqual(readdirSync(f.dir), ['config']);
+  await assert.rejects(checkProduction(f.instance, digest, source, f.dir, interrupted));
+  assert.deepEqual(readdirSync(f.dir).sort(), ['config', 'pinned-source']);
   assert.deepEqual(f.writes, []);
 });
 
