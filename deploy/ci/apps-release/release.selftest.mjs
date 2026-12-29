@@ -972,24 +972,56 @@ test('quota returned by a finished SQL Job is reusable before stopping the write
   assert.equal(f.clock, start);
 });
 
-test('production also protects the fixed 02:30 UTC backup after the summer Toronto cutoff', async t => {
-  for (const minute of ['01:50', '02:30', '02:49']) {
-    const f = fixture(t, 'prod');
-    f.clock = Date.parse('2026-07-28T' + minute + ':00Z');
-    await assert.rejects(f.go({ prepareOnly: true }));
-    assert.match(f.output.join(' '), /UTC backup window/);
-    assert.deepEqual(f.writes, []);
-  }
-  for (const [tier, time] of [['preprod', '07-28T01:50'], ['prod', '07-28T02:50'], ['prod', '12-28T02:50']]) {
+test('backup guards protect Toronto local windows across winter, summer, DST, and allow 21:30 Toronto', async t => {
+  const allow = [
+    ['preprod', '2026-12-28T07:49:00Z'], // winter 02:49 EST (before 02:50 start margin)
+    ['preprod', '2026-12-28T09:20:00Z'], // winter 04:20 EST (at 04:20 end)
+    ['prod',    '2026-12-28T07:49:00Z'], // winter 02:49 EST
+    ['prod',    '2026-12-28T09:20:00Z'], // winter 04:20 EST (at 04:00 + 20m end)
+    ['preprod', '2026-07-28T06:49:00Z'], // summer 02:49 EDT
+    ['preprod', '2026-07-28T08:20:00Z'], // summer 04:20 EDT
+    ['prod',    '2026-07-28T06:49:00Z'], // summer 02:49 EDT
+    ['prod',    '2026-07-28T08:20:00Z'], // summer 04:20 EDT
+    ['prod',    '2026-12-28T02:30:00Z'], // winter 21:30 EST (old window & 02:30 UTC allowed)
+    ['prod',    '2026-07-28T01:30:00Z'], // summer 21:30 EDT (old window allowed)
+    ['prod',    '2026-07-28T02:30:00Z'], // summer 22:30 EDT (old 02:30 UTC allowed)
+    ['prod',    '2027-03-14T06:59:00Z'], // spring DST jump: 01:59 EST allowed
+    ['prod',    '2027-03-14T08:20:00Z'], // spring DST jump: 04:20 EDT allowed
+    ['prod',    '2027-11-07T06:49:00Z'], // fall DST repeat: 02:49 EDT allowed
+    ['prod',    '2027-11-07T09:20:00Z'], // fall DST repeat: 04:20 EST allowed
+  ];
+  const refuse = [
+    ['preprod', '2026-12-28T07:50:00Z', /Toronto backup window/], // winter 02:50 EST
+    ['preprod', '2026-12-28T09:19:00Z', /Toronto backup window/], // winter 04:19 EST
+    ['prod',    '2026-12-28T07:50:00Z', /Toronto backup window/], // winter 02:50 EST
+    ['prod',    '2026-12-28T09:19:00Z', /Toronto backup window/], // winter 04:19 EST
+    ['preprod', '2026-07-28T06:50:00Z', /Toronto backup window/], // summer 02:50 EDT
+    ['preprod', '2026-07-28T08:19:00Z', /Toronto backup window/], // summer 04:19 EDT
+    ['prod',    '2026-07-28T06:50:00Z', /Toronto backup window/], // summer 02:50 EDT
+    ['prod',    '2026-07-28T08:19:00Z', /Toronto backup window/], // summer 04:19 EDT
+    ['prod',    '2027-03-14T07:00:00Z', /Toronto backup window/], // spring DST jump: 03:00 EDT refused
+    ['prod',    '2027-03-14T08:19:00Z', /Toronto backup window/], // spring DST jump: 04:19 EDT refused
+    ['prod',    '2027-11-07T06:50:00Z', /Toronto backup window/], // fall DST 1st pass: 02:50 EDT refused
+    ['prod',    '2027-11-07T07:50:00Z', /Toronto backup window/], // fall DST 2nd pass: 02:50 EST refused
+    ['prod',    '2027-11-07T09:19:00Z', /Toronto backup window/], // fall DST end: 04:19 EST refused
+  ];
+  for (const [tier, iso] of allow) {
     const f = fixture(t, tier);
-    f.clock = Date.parse('2026-' + time + ':00Z');
+    f.clock = Date.parse(iso);
     await f.go({ prepareOnly: true });
+  }
+  for (const [tier, iso, message] of refuse) {
+    const f = fixture(t, tier);
+    f.clock = Date.parse(iso);
+    await assert.rejects(f.go({ prepareOnly: true }));
+    assert.match(f.output.join(' '), message);
+    assert.deepEqual(f.writes, []);
   }
 });
 
 test('a quota wait cannot cross the stop margin and still drain Pages', async t => {
   const f = fixture(t, 'prod');
-  const cutoff = Date.parse('2026-12-28T01:45:00Z');
+  const cutoff = Date.parse('2026-12-28T08:15:00Z');
   once(f, 'create job/remote-migration', () => {
     f.clock = cutoff - 1000;
     f.quota.status.used = quota(195, 528, 1500, 1568, 6);
@@ -1218,7 +1250,7 @@ for (const form of ['separate', 'generic']) {
     once(f, 'replace deployment/remote', () => { f.before = interrupted; interrupted(); }, 0);
     await failed(f);
     assert.ok(f.db[marker] && !f.db['pod/remote']);
-    const at = Date.parse('2026-12-28T02:30:00Z');
+    const at = Date.parse('2026-12-28T09:00:00Z');
     f.clock = at;
     const cron = f.db['cronjob/remote-pgbackup'];
     cron.status = { active: [{ name: 'remote-pgbackup-123' }] };

@@ -69,7 +69,7 @@ export const generic = {
     { url: preprod.health, ok: r => r.status === 200 && !/text\/html/i.test(r.headers.get('content-type')) },
     remote,
   ] },
-  prod: { ...tier('prod'), backupMinuteUTC: 2 * 60 + 30,
+  prod: { ...tier('prod'), backupMinute: 4 * 60,
     async publicCheck(get) {
       const response = await get('https://remote.sent-tech.ca/api/v1/enrollment/site-connection');
       need(response.status === 401 && (await response.json()).code === 'session-required',
