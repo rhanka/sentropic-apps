@@ -92,7 +92,7 @@ permissions: {}
 
 # Hold both tiers across the reviewer wait. Standalone renders stay independent.
 concurrency:
-  group: ${{ inputs.app == 'instance' && 'apps-release' || inputs.legacy_services && 'legacy-release' || github.run_id }}
+  group: ${{ inputs.app == 'instance' && 'apps-release' || inputs.app == 'sentropic-legacy' && inputs.legacy_services && 'legacy-release' || github.run_id }}
   cancel-in-progress: false
 
 defaults:
@@ -232,8 +232,9 @@ jobs:
       - *cleanup
 
   # Release of api and auth-idp: preproduction, checks, then production in this run.
+  # Refuses legacy_services with remote or pages. The instance release has its own refusal.
   legacy-verify:
-    if: inputs.legacy_services && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'
+    if: inputs.app != 'instance' && inputs.legacy_services && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -283,6 +284,10 @@ jobs:
           REHEARSE_RESTORE: ${{ inputs.rehearse_restore }}
           KUBE_CONFIG_DATA_APPS: ${{ secrets.KUBE_CONFIG_DATA_APPS }}
         run: make release-legacy
+      - &cleanup-legacy
+        name: Remove release files
+        if: always()
+        run: rm -rf -- .tmp/legacy-release
 
   legacy-production:
     needs: [legacy-verify, legacy-preprod]
@@ -305,6 +310,7 @@ jobs:
           SELECTED: sentropic-legacy-prod
         run: *owner-review
       - *release-legacy
+      - *cleanup-legacy
 
   # Existing standalone dry runs never receive a release or credential.
   validate:

@@ -111,7 +111,7 @@ release-legacy:
 	work="$(REPO_ROOT)/.tmp/legacy-release"; mkdir -p "$(REPO_ROOT)/.tmp"; mkdir -m 700 "$$work"; \
 	id=$$(docker create --network=none --memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) \
 		--pids-limit $(TEST_PIDS_LIMIT) "$(KUBECTL_IMAGE)"); \
-	docker cp "$$id:/bin/kubectl" "$$work/kubectl"; chmod 0555 "$$work/kubectl"; \
+	docker cp "$$id:/bin/kubectl" "$$work/kubectl"; chmod 0555 "$$work/kubectl"; docker rm "$$id" >/dev/null; \
 	trap 'if [ -f "$$work/summary.md" ]; then cat "$$work/summary.md" >> "$$GITHUB_STEP_SUMMARY"; fi' EXIT; \
 	$(RUN_NODE) node deploy/ci/apps-release/legacy.mjs release "$$APP_TIER"; \
 	if [ -f "$$work/proof" ]; then cat "$$work/proof" >> "$$GITHUB_OUTPUT"; fi

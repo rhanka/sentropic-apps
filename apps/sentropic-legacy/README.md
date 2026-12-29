@@ -69,6 +69,11 @@ only render the dry run described above.
 - Each rollout has 300 seconds. Checks then read public addresses without an
   account, and the pod must keep running without a restart. The first failure
   stops the run and returns every changed service to its recorded digest.
+- A public check that already failed before the run is named in the log. It does
+  not block a return to a previous image. If it still fails at the end, the
+  image is kept, but the run fails and gives no proof for production.
+- Key ids or providers that could not be compared are printed as `NOT COMPARED`
+  with their present values. Read these lines before approving production.
 - Starting `api` runs the database migrations contained in its image. A return
   changes the image only. It does not undo a migration.
 - Start a new run instead of re-running one. If a runner is lost, start a run

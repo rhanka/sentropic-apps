@@ -16,7 +16,7 @@ test('legacy_services alone selects the release of api and auth-idp', () => {
   // An empty default keeps the dry run, and the instance release refuses any other value.
   assert.equal(inputs.legacy_services.default, '');
   assert.ok(Object.keys(inputs).length <= 25);
-  assert.equal(verify.if, "inputs.legacy_services && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'");
+  assert.equal(verify.if, "inputs.app != 'instance' && inputs.legacy_services && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'");
   assert.equal(validate.if, "inputs.app != 'instance' && !inputs.legacy_services");
   assert.match(render.if, /needs.validate.result == 'success'/);
   assert.doesNotMatch(JSON.stringify([validate, render]), /secrets\./);
@@ -24,7 +24,9 @@ test('legacy_services alone selects the release of api and auth-idp', () => {
 
 test('one lock covers both tiers and the owner review', () => {
   assert.equal(workflow.concurrency['cancel-in-progress'], false);
-  assert.match(workflow.concurrency.group, /inputs.legacy_services && 'legacy-release' \|\| github.run_id/);
+  // Another app never takes this lock, even with legacy_services set.
+  assert.equal(workflow.concurrency.group, "${{ inputs.app == 'instance' && 'apps-release' || " +
+    "inputs.app == 'sentropic-legacy' && inputs.legacy_services && 'legacy-release' || github.run_id }}");
 });
 
 test('inputs, digest and environments are verified without a credential', () => {
@@ -52,10 +54,12 @@ test('production needs main, the preproduction proof of this run and the owner a
   assert.equal(preprod.steps[1].env.SELECTED, preprod.environment);
 });
 
-test('both tiers run the same last step with the verified digest and one secret', () => {
-  assert.deepEqual(preprod.steps.at(-1), production.steps.at(-1));
+test('both tiers run the same release step with one secret, then always remove its files', () => {
+  assert.deepEqual(preprod.steps.slice(2), production.steps.slice(2));
   for (const job of [preprod, production]) {
-    assert.equal(job.steps.length, 3);
+    assert.equal(job.steps.length, 4);
+    assert.equal(job.steps[3].if, 'always()');
+    assert.equal(job.steps[3].run, 'rm -rf -- .tmp/legacy-release');
     assert.equal(job.steps[0].with['persist-credentials'], false);
     assert.equal(job.steps[1].run, 'node deploy/ci/apps-release/approval.mjs');
     assert.deepEqual(job.steps[2].env, { SERVICES: '${{ needs.legacy-verify.outputs.services }}',
@@ -78,7 +82,10 @@ test('the Make target runs only from a dispatch on main, with the pinned kubectl
   const recipe = /\nrelease-legacy:\n([\s\S]*?)\n\n/.exec(makefile)?.[1] ?? '';
   assert.match(recipe, /= 'rhanka\/sentropic-apps:workflow_dispatch:refs\/heads\/main'/);
   assert.match(recipe, /docker create --network=none .*"\$\(KUBECTL_IMAGE\)"/s);
+  assert.match(recipe, /docker rm "\$\$id"/);
   assert.match(recipe, /legacy\.mjs release "\$\$APP_TIER"/);
+  // The release refuses every attempt but the first. The container must receive it.
+  assert.match(makefile, /\nrelease-legacy: TEST_ENV = [^\n]*\n[^\n]*--env GITHUB_RUN_ATTEMPT /);
   assert.doesNotMatch(recipe, /kustomize|overlays|apply|\.yaml/i);
   assert.match(makefile, /test-apps-release: check-env\n.*legacy-\*\.selftest\.mjs/);
   assert.match(makefile, /tools\/tests\/legacy-release-workflow\.test\.mjs/);
