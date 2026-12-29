@@ -82,6 +82,23 @@ only render the dry run described above.
 - Afterwards, update the committed pins of both overlays in a pull request so
   that the renders match the installed images.
 
+### Hotfix image
+
+One reviewed image can go to production without preproduction. A pull request
+first adds its only entry to `deploy/ci/apps-release/legacy-hotfix.json`, which
+is otherwise `[]`:
+
+```json
+[{ "digest": "sha256:<64 hex>", "source_commit": "<40 hex>", "publication_run": "<run ID>", "replaces": "sha256:<64 hex>" }]
+```
+
+Then dispatch from `main` with `app=sentropic-legacy`, `env=prod`,
+`hotfix=true`, `legacy_services=api,auth-idp` and the same digest in
+`api_digest`. Leave `production`, `dry_run` and `rehearse_restore` off. The run
+summary shows the entry before the owner approves. Both services must run the
+digest in `replaces`, or already the new one. All other checks and the automatic
+return are those of a normal release. Put `[]` back afterwards.
+
 Before the first use, create the Environment `sentropic-legacy-preprod`. Limit
 it and `sentropic-legacy-prod` to the branch `main`. Production needs the owner
 as sole reviewer and administrator bypass disabled. Each Environment holds its

@@ -7,7 +7,7 @@ const { parse } = createRequire(`${process.env.HOME}/repo-lint/package.json`)('y
 const root = new URL('../../', import.meta.url);
 const workflow = parse(readFileSync(new URL('.github/workflows/deploy.yml', root), 'utf8'));
 const makefile = readFileSync(new URL('Makefile', root), 'utf8');
-const { 'legacy-verify': verify, 'legacy-preprod': preprod, 'legacy-production': production, validate, render } = workflow.jobs;
+const { 'legacy-verify': verify, 'legacy-preprod': preprod, 'legacy-production': production, 'legacy-hotfix': hotfix, validate, render } = workflow.jobs;
 
 test('legacy_services alone selects the release of api and auth-idp', () => {
   const { inputs } = workflow.on.workflow_dispatch;
@@ -16,8 +16,8 @@ test('legacy_services alone selects the release of api and auth-idp', () => {
   // An empty default keeps the dry run, and the instance release refuses any other value.
   assert.equal(inputs.legacy_services.default, '');
   assert.ok(Object.keys(inputs).length <= 25);
-  assert.equal(verify.if, "inputs.app != 'instance' && inputs.legacy_services && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'");
-  assert.equal(validate.if, "inputs.app != 'instance' && !inputs.legacy_services");
+  assert.equal(verify.if, "inputs.app != 'instance' && (inputs.legacy_services || inputs.hotfix) && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'");
+  assert.equal(validate.if, "inputs.app != 'instance' && !inputs.legacy_services && !inputs.hotfix");
   assert.match(render.if, /needs.validate.result == 'success'/);
   assert.doesNotMatch(JSON.stringify([validate, render]), /secrets\./);
 });
@@ -34,12 +34,12 @@ test('inputs, digest and environments are verified without a credential', () => 
   assert.equal(verify.steps[1].run, 'node deploy/ci/apps-release/legacy.mjs verify');
   assert.equal(verify.steps[2].run, 'node deploy/ci/apps-release/approval.mjs');
   assert.deepEqual(verify.steps[2].env, { GH_TOKEN: '${{ github.token }}', PREPROD: 'sentropic-legacy-preprod',
-    PRODUCTION: "${{ inputs.production && 'sentropic-legacy-prod' || '' }}" });
+    PRODUCTION: "${{ (inputs.production || inputs.hotfix) && 'sentropic-legacy-prod' || '' }}" });
 });
 
 test('production needs main, the preproduction proof of this run and the owner approval', () => {
   assert.equal(preprod.needs, 'legacy-verify');
-  assert.equal(preprod.if, "github.ref == 'refs/heads/main'");
+  assert.equal(preprod.if, "github.ref == 'refs/heads/main' && !inputs.hotfix");
   assert.equal(preprod.environment, 'sentropic-legacy-preprod');
   assert.equal(preprod.outputs.proof, '${{ steps.release.outputs.proof }}');
   assert.deepEqual(production.needs, ['legacy-verify', 'legacy-preprod']);
@@ -52,6 +52,20 @@ test('production needs main, the preproduction proof of this run and the owner a
   assert.equal(approval.env.SELECTED, production.environment);
   assert.equal(approval.env.PRODUCTION, production.environment);
   assert.equal(preprod.steps[1].env.SELECTED, preprod.environment);
+});
+
+test('a hotfix image skips preproduction, but not the summary, the owner approval or the release step', () => {
+  const { hotfix: input } = workflow.on.workflow_dispatch.inputs;
+  assert.deepEqual([input.type, input.required, input.default], ['boolean', false, false]);
+  // legacy-verify prints the summary, and has no environment to wait for.
+  assert.equal(hotfix.needs, 'legacy-verify');
+  assert.equal(verify.environment, undefined);
+  assert.equal(hotfix.if, "inputs.hotfix && !inputs.production && !inputs.dry_run && !inputs.rehearse_restore && github.ref == 'refs/heads/main'");
+  assert.equal(hotfix.environment, 'sentropic-legacy-prod');
+  assert.deepEqual(hotfix.env, { APP_TIER: 'prod', HOTFIX: 'true' });
+  assert.deepEqual(hotfix.steps, production.steps);
+  assert.deepEqual(hotfix.permissions, production.permissions);
+  assert.match(makefile, /\nrelease-legacy: TEST_ENV = [^\n]*\n[^\n]*--env HOTFIX /);
 });
 
 test('both tiers run the same release step with one secret, then always remove its files', () => {

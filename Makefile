@@ -102,7 +102,7 @@ prepare-apps-release release-apps:
 .PHONY: release-legacy
 release-legacy: MOUNT_MODE := ,readonly
 release-legacy: TEST_ENV = --env KUBE_CONFIG_DATA_APPS --env VERIFIED_DIGEST --env SERVICES --env DRY_RUN --env REHEARSE_RESTORE \
-	--env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT --env PREPROD_PROOF \
+	--env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT --env PREPROD_PROOF --env HOTFIX \
 	--mount "type=bind,source=$$work,target=/release" \
 	--mount "type=bind,source=$$work/kubectl,target=/usr/local/bin/kubectl,readonly"
 release-legacy:

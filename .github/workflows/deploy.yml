@@ -69,6 +69,11 @@ on:
         required: false
         default: ''
         type: string
+      hotfix:
+        description: 'sentropic-legacy only: install the reviewed hotfix image in production WITHOUT preproduction. Requires env=prod and legacy_services.'
+        required: false
+        type: boolean
+        default: false
       ui_digest:
         description: 'sentropic-legacy only: full sha256 digest for Deployment/ui (sentropic-ui), or "keep"'
         required: false
@@ -234,7 +239,7 @@ jobs:
   # Release of api and auth-idp: preproduction, checks, then production in this run.
   # Refuses legacy_services with remote or pages. The instance release has its own refusal.
   legacy-verify:
-    if: inputs.app != 'instance' && inputs.legacy_services && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'
+    if: inputs.app != 'instance' && (inputs.legacy_services || inputs.hotfix) && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -251,12 +256,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PREPROD: sentropic-legacy-preprod
-          PRODUCTION: ${{ inputs.production && 'sentropic-legacy-prod' || '' }}
+          PRODUCTION: ${{ (inputs.production || inputs.hotfix) && 'sentropic-legacy-prod' || '' }}
         run: *owner-review
 
   legacy-preprod:
     needs: legacy-verify
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.hotfix
     environment: sentropic-legacy-preprod
     runs-on: ubuntu-24.04
     permissions:
@@ -303,7 +308,8 @@ jobs:
       PREPROD_PROOF: ${{ needs.legacy-preprod.outputs.proof }}
     steps:
       - *checkout-apps
-      - name: Verify production owner approval for this run
+      - &approve-legacy
+        name: Verify production owner approval for this run
         env:
           GH_TOKEN: ${{ github.token }}
           PRODUCTION: sentropic-legacy-prod
@@ -312,9 +318,28 @@ jobs:
       - *release-legacy
       - *cleanup-legacy
 
+  # Reviewed hotfix image, production only. legacy-verify prints its summary first.
+  legacy-hotfix:
+    needs: legacy-verify
+    if: inputs.hotfix && !inputs.production && !inputs.dry_run && !inputs.rehearse_restore && github.ref == 'refs/heads/main'
+    environment: sentropic-legacy-prod
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 45
+    env:
+      APP_TIER: prod
+      HOTFIX: 'true'
+    steps:
+      - *checkout-apps
+      - *approve-legacy
+      - *release-legacy
+      - *cleanup-legacy
+
   # Existing standalone dry runs never receive a release or credential.
   validate:
-    if: inputs.app != 'instance' && !inputs.legacy_services
+    if: inputs.app != 'instance' && !inputs.legacy_services && !inputs.hotfix
     runs-on: ubuntu-24.04
     permissions:
       actions: read
