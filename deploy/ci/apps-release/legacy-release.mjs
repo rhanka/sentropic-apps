@@ -3,7 +3,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { command, connect, settled } from './kube.mjs';
-import { parseServices, proof, repository, tiers } from './legacy-inputs.mjs';
+import { order, parseServices, proof, repository, tiers } from './legacy-inputs.mjs';
 import { failedStart, imageOf, imagePatch, podsOf, serving, statusOf } from './legacy-pods.mjs';
 import { comparePublic, readPublic } from './legacy-public.mjs';
 import { digestPattern, ReleaseError, requireRelease as need } from './verify.mjs';
@@ -11,14 +11,16 @@ import { digestPattern, ReleaseError, requireRelease as need } from './verify.mj
 const rolloutSeconds = 300;
 
 export async function release({
-  tier: name, services, digest, runId, attempt, kubeconfig, dryRun = false, rehearse = false, preprodProof,
+  tier: name, services, digest, runId, attempt, kubeconfig, dryRun = false, rehearse = false, preprodProof, hotfix,
   run = command, request = fetch, now = Date.now, pause = sleep, record = console.log, signal,
 }) {
   need(Object.hasOwn(tiers, name) && digestPattern.test(digest) && equal(services, parseServices(services?.join(','))) && runId,
     'Invalid tier, services, digest or run.');
   // A second attempt would no longer know the digest replaced by the first.
   need(attempt === '1', 'Start a new run instead of running this one again.');
-  need(!(dryRun && rehearse) && (name !== 'prod' || (!dryRun && !rehearse && preprodProof === proof(runId, services, digest))),
+  need(!hotfix || (name === 'prod' && !dryRun && !rehearse && !preprodProof && hotfix.digest === digest),
+    'A hotfix image goes to production only, with its reviewed digest.');
+  need(!(dryRun && rehearse) && (name !== 'prod' || hotfix || (!dryRun && !rehearse && preprodProof === proof(runId, services, digest))),
     'Production requires the preproduction release of the same digest and services in this run.');
   const config = tiers[name];
   let returning = false;
@@ -93,6 +95,11 @@ export async function release({
   const target = repository + '@' + digest;
   const plan = [];
   for (const service of services) plan.push({ service, from: await live(service) });
+  // Both services are checked, even when only one is selected.
+  if (hotfix) for (const service of order) {
+    need([hotfix.replaces, digest].includes((await live(service)).split('@')[1]),
+      'The installed digest of ' + service + ' is not the one this hotfix replaces.');
+  }
   need(!rehearse || plan.some(p => p.from !== target), 'The digest is already installed. There is nothing to try.');
   // A return must stay possible while the public addresses do not answer. A
   // check that fails now may still fail later, but is never reported as passed.

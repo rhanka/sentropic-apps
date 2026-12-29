@@ -7,7 +7,7 @@ import { readPublic } from './legacy-public.mjs';
 test('dispatch inputs select known services, one digest and one mode', () => {
   const inputs = { app: 'sentropic-legacy', env: 'preprod', api_digest: digest, legacy_services: 'auth-idp, api',
     digest: 'keep', ui_digest: 'keep', instance: '', production: 'false', dry_run: 'false', rehearse_restore: 'false' };
-  assert.deepEqual(checkInputs(inputs), { services: order, digest });
+  assert.deepEqual(checkInputs(inputs), { services: order, digest, hotfix: false });
   for (const change of [{ app: 'remote' }, { env: 'prod' }, { api_digest: 'keep' }, { api_digest: 'sha256:' + '0'.repeat(64) },
     { legacy_services: 'api,ui' }, { legacy_services: 'api,api' }, { legacy_services: '' }, { ui_digest: digest },
     { preprod_run_id: '5' }, { production: 'true', dry_run: 'true' }, { production: true, rehearse_restore: true }]) {

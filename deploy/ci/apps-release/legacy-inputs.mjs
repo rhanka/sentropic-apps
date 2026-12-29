@@ -24,11 +24,15 @@ export function checkInputs(inputs) {
   const [production, dryRun, rehearse] = ['production', 'dry_run', 'rehearse_restore'].map(key => on(inputs[key]));
   need([production, dryRun, rehearse].filter(Boolean).length <= 1,
     'Select only one of production, dry_run and rehearse_restore.');
-  const fields = ['app', 'env', 'api_digest', 'legacy_services', 'production', 'dry_run', 'rehearse_restore'];
-  need(inputs.env === 'preprod' && Object.entries(inputs).every(([key, value]) =>
+  // Each other mode, and env=preprod, asks for preproduction.
+  const hotfix = on(inputs.hotfix);
+  need(!hotfix || (inputs.env === 'prod' && !production && !dryRun && !rehearse),
+    'A hotfix image goes to production only. Select env=prod without production, dry_run or rehearse_restore.');
+  const fields = ['app', 'env', 'api_digest', 'legacy_services', 'production', 'dry_run', 'rehearse_restore', 'hotfix'];
+  need((hotfix || inputs.env === 'preprod') && Object.entries(inputs).every(([key, value]) =>
     fields.includes(key) || !value || value === 'keep'),
   'Select env=preprod, and leave the other inputs at their defaults.');
-  return { services, digest };
+  return { services, digest, hotfix };
 }
 
 // The rollout stops the old pod first. Refuse a missing image before that.
