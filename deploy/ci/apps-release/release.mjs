@@ -26,16 +26,20 @@ const podIds = state => state.pods.map(p => p.metadata.uid);
 const restarts = pod => Object.fromEntries(pod.status.containerStatuses.map(s => [s.name, s.restartCount]));
 const sameNames = (objects, names) => equal(objects.map(nameOf).sort(), [...names].sort());
 
-function guardTime(now, margin, backupMinute) {
+function torontoMinute(ms) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Toronto', hourCycle: 'h23', hour: 'numeric', minute: 'numeric',
-  }).formatToParts(now);
+  }).formatToParts(ms);
   const value = type => Number(parts.find(part => part.type === type).value);
-  const minute = value('hour') * 60 + value('minute');
-  need(minute < 3 * 60 + 40 - margin || minute >= 4 * 60 + 20,
+  return value('hour') * 60 + value('minute');
+}
+
+function guardTime(now, margin, backupMinute) {
+  const hits = (lo, hi) => [0, margin * 60000].some(d => { const m = torontoMinute(now + d); return m >= lo && m < hi; });
+  need(!hits(3 * 60 + 40, 4 * 60 + 20),
     'Release refused in the Toronto backup window or its safety margin.');
   if (backupMinute !== undefined) {
-    need(minute < backupMinute - margin || minute >= backupMinute + 20,
+    need(!hits(backupMinute, backupMinute + 20),
       'Release refused in the Toronto production backup window or its safety margin.');
   }
 }

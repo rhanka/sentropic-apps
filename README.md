@@ -71,10 +71,12 @@ binding for the production account. The platform owns grants, policies and route
 
 New releases pause from 20:20 through 21:49 Toronto time. Production also
 protects the 02:30 UTC backup, extending the pause through 22:49 Toronto
-in daylight time. An uncertain migration leaves the serving pods untouched.
-Preserve the Job and checkpoint for inspection. After runner loss, confirm
-the checkpoint `apps-release-restore`, migration outcome and stopped runner
-before using **Re-run failed jobs** on the original run. Recovery stays
+in daylight time (Toronto backup window `03:40`-`04:20` `America/Toronto` with
+50-minute real-time safety margin before `03:40` and any production backup
+minute). An uncertain migration leaves the serving pods untouched. Preserve the
+Job and checkpoint for inspection. After runner loss, confirm the checkpoint
+`apps-release-restore`, migration outcome and stopped runner before using
+**Re-run failed jobs** on the original run. Recovery stays
 failed and issues no new release. Production records the verified run and
 pod proof on Service `remote` before checkpoint deletion. On cleanup failure
 leave the verified release serving. A matching rerun only finishes cleanup.

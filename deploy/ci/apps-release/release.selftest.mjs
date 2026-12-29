@@ -985,9 +985,10 @@ test('backup guards protect Toronto local windows across winter, summer, DST, an
     ['prod',    '2026-12-28T02:30:00Z'], // winter 21:30 EST (old window & 02:30 UTC allowed)
     ['prod',    '2026-07-28T01:30:00Z'], // summer 21:30 EDT (old window allowed)
     ['prod',    '2026-07-28T02:30:00Z'], // summer 22:30 EDT (old 02:30 UTC allowed)
-    ['prod',    '2027-03-14T06:59:00Z'], // spring DST jump: 01:59 EST allowed
+    ['prod',    '2027-03-14T06:49:00Z'], // spring DST jump: 01:49 EST (51 real min before 03:40 EDT) allowed
     ['prod',    '2027-03-14T08:20:00Z'], // spring DST jump: 04:20 EDT allowed
-    ['prod',    '2027-11-07T06:49:00Z'], // fall DST repeat: 02:49 EDT allowed
+    ['prod',    '2027-11-07T05:59:00Z'], // fall DST 1st pass: 01:59 EDT (before 06:00Z fallback) allowed
+    ['prod',    '2027-11-07T07:49:00Z'], // fall DST 2nd pass: 02:49 EST (51 real min before 03:40 EST) allowed
     ['prod',    '2027-11-07T09:20:00Z'], // fall DST repeat: 04:20 EST allowed
   ];
   const refuse = [
@@ -999,10 +1000,10 @@ test('backup guards protect Toronto local windows across winter, summer, DST, an
     ['preprod', '2026-07-28T08:19:00Z', /Toronto backup window/], // summer 04:19 EDT
     ['prod',    '2026-07-28T06:50:00Z', /Toronto backup window/], // summer 02:50 EDT
     ['prod',    '2026-07-28T08:19:00Z', /Toronto backup window/], // summer 04:19 EDT
-    ['prod',    '2027-03-14T07:00:00Z', /Toronto backup window/], // spring DST jump: 03:00 EDT refused
+    ['prod',    '2027-03-14T06:50:00Z', /Toronto backup window/], // spring DST jump: 01:50 EST (50 real min before 03:40 EDT) refused
+    ['prod',    '2027-03-14T06:59:00Z', /Toronto backup window/], // spring DST jump: 01:59 EST (41 real min before 03:40 EDT) refused
     ['prod',    '2027-03-14T08:19:00Z', /Toronto backup window/], // spring DST jump: 04:19 EDT refused
-    ['prod',    '2027-11-07T06:50:00Z', /Toronto backup window/], // fall DST 1st pass: 02:50 EDT refused
-    ['prod',    '2027-11-07T07:50:00Z', /Toronto backup window/], // fall DST 2nd pass: 02:50 EST refused
+    ['prod',    '2027-11-07T07:50:00Z', /Toronto backup window/], // fall DST: 02:50 EST (50 real min before 03:40 EST) refused
     ['prod',    '2027-11-07T09:19:00Z', /Toronto backup window/], // fall DST end: 04:19 EST refused
   ];
   for (const [tier, iso] of allow) {
@@ -1036,13 +1037,13 @@ test('a quota wait cannot cross the stop margin and still drain Pages', async t 
 for (const [reason, change] of Object.entries({
   namespace: f => { f.config.contexts[0].context.namespace = 'other'; },
   'TLS server': f => { f.config.clusters[0].cluster.server = 'http://cluster'; },
-  'backup window': f => { f.clock = Date.parse('2026-12-28T02:10:00Z'); },
-  '20:20 in Toronto': f => { f.clock = Date.parse('2026-12-28T01:20:00Z'); },
-  '21:49 in Toronto': f => { f.clock = Date.parse('2026-12-28T02:49:00Z'); },
+  'backup window': f => { f.clock = Date.parse('2026-12-28T08:40:00Z'); },
+  '02:50 in Toronto': f => { f.clock = Date.parse('2026-12-28T07:50:00Z'); },
+  '04:19 in Toronto': f => { f.clock = Date.parse('2026-12-28T09:19:00Z'); },
   'expiring production activation': f => {
     f.db['configmap/remote-config-live'].data.REMOTE_V1_EXPIRES_AT = new Date(start + 3599999).toISOString();
   },
-  'Toronto summer backup margin': f => { f.clock = Date.parse('2026-07-28T00:50:00Z'); },
+  'Toronto summer backup margin': f => { f.clock = Date.parse('2026-07-28T06:50:00Z'); },
   'copy Job': f => { f.put({ kind: 'Job', metadata: { name: 'pages-data-copy' } }); },
   'copy pod': f => { f.put({ kind: 'Pod', metadata: { name: 'pages-data-copy', labels: { [label]: 'pages-data-copy' } },
     spec: { containers: [{ name: 'copy', image: 'example:copy' }] } }); },
@@ -2049,7 +2050,7 @@ test('cancellation wakes a forward pause and leaves the restoration pause alone'
 
 test('reserve three minutes for both drains before the rollout margin', async t => {
   const f = fixture(t, 'prod', 'separate');
-  once(f, 'create job/remote-migration', () => { f.clock = Date.parse('2026-12-28T01:45:30Z'); });
+  once(f, 'create job/remote-migration', () => { f.clock = Date.parse('2026-12-28T08:15:30Z'); });
   await failed(f);
   assert.match(f.output.join(' '), /backup window/);
   assert.ok(!f.writes.includes('delete deployment/pages'));
@@ -2060,7 +2061,7 @@ for (const stopped of [false, true]) {
     const f = fixture(t, 'preprod', 'generic');
     f.after = (event, object) => {
       if (stopped ? object?.spec?.replicas === 0 : event === 'create job/remote-migration') {
-        f.clock = Date.parse('2026-12-28T01:51:00Z');
+        f.clock = Date.parse('2026-12-28T08:21:00Z');
       }
     };
     await failed(f);
