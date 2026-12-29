@@ -37,7 +37,7 @@ On the `schedule` path (and on `workflow_dispatch`), a missing receipt (`no-rece
 
 Derived from `apps/sentropic-legacy/deploy/k8s/base/70-pgbackup-cronjob.yaml` on `origin/feat/sentropic-legacy-deploy`:
 
-- **Schedule:** `"15 2 * * *"` (nightly at 02:15 UTC).
+- **Schedule:** `"45 3 * * *"` (nightly at 03:45 America/Toronto).
 - **Databases backed up:** `app`, `pages`, `remote` (each stamped with the same UTC timestamp). Legacy API qualification reads only `app/`.
 - **Object key format:** `s3://$S3_BUCKET/app/<YYYYMMDDTHHMMSSZ>.sql.gz`.
 - **Dump format:** gzipped plain SQL produced by `pg_dump --no-owner --no-privileges app | gzip -9`.
