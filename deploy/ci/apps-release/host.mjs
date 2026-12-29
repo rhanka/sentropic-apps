@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { nameOf, podSpec } from './kube.mjs';
+import { label, nameOf, podSpec } from './kube.mjs';
+import { checkFilesContainer, checkFilesService, checkFilesVolumes, filesName, hasFiles, isFilesMap } from './pages-files.mjs';
 import { quantity } from './quota.mjs';
 import { requireRelease as need } from './verify.mjs';
 
@@ -34,9 +35,11 @@ function bindings(mounts, volumes, expected, used) {
   return files;
 }
 
-export function validateHost({ deployment, services, configs }, instance, tier) {
+export function validateHost({ deployment, services, configs }, instance, tier, livePod = false) {
   const { host, migrations } = instance;
-  const { containers, volumes, hostNetwork, automountServiceAccountToken } = podSpec(deployment);
+  const spec = podSpec(deployment);
+  const { containers, volumes, hostNetwork, automountServiceAccountToken } = spec;
+  const filesSidecar = instance.pagesFiles && hasFiles(deployment);
   need(automountServiceAccountToken === false, 'The instance must disable automatic service account token mounts.');
   const [server, worker] = containers;
   const byName = new Map(volumes?.map(v => [v.name, v]));
@@ -45,7 +48,7 @@ export function validateHost({ deployment, services, configs }, instance, tier) 
   const text = map?.data?.['config.json'];
   need(map?.immutable === true && !map.metadata.deletionTimestamp && !file.optional && !map.binaryData &&
     (!file.items || equal(file.items, [{ key: 'config.json', path: 'config.json' }])) &&
-    typeof text === 'string' && fields(map.data, 'config.json') && containers.length === host.modules.length &&
+    typeof text === 'string' && fields(map.data, 'config.json') && containers.length === host.modules.length + Number(!!filesSidecar) &&
     byName.size === volumes.length && byName.get('socket')?.emptyDir,
   'Expected one immutable instance file and a shared socket volume.');
   const hash = createHash('sha256').update(text).digest('hex');
@@ -70,6 +73,17 @@ export function validateHost({ deployment, services, configs }, instance, tier) 
   'Private liveness and readiness must use /livez on the server only.');
   const files = {};
   const used = new Set(['instance', 'socket']);
+  if (filesSidecar) {
+    need(deployment.spec.template.metadata.labels?.[label] === 'remote', 'The pod must match the pages-files selector.');
+    checkFilesContainer(spec, livePod);
+    checkFilesVolumes(byName, configs);
+    checkFilesService(services.find(s => nameOf(s) === filesName), livePod);
+    used.add(filesName);
+    used.add(filesName + '-tmp');
+    need(configs.filter(c => isFilesMap(nameOf(c))).length === 1, 'Expected one pages-files ConfigMap.');
+  } else {
+    need(!configs.some(c => isFilesMap(nameOf(c))), 'Unexpected pages-files configuration in form A.');
+  }
   for (const [i, expected] of host.modules.entries()) {
     const { id, use, service, port: listener } = expected;
     const c = containers[i], m = modules[i];
@@ -109,7 +123,7 @@ export function validateHost({ deployment, services, configs }, instance, tier) 
     'Only the local Service must publish unready addresses. Keep the health port private.');
   }
   need(used.size === byName.size, 'Unexpected instance volume.');
-  return { modules, files, hash, migrations: due.map(m => m.name) };
+  return { modules, files, hash, filesSidecar: !!filesSidecar, migrations: due.map(m => m.name) };
 }
 
 export function moduleEvent(line) {

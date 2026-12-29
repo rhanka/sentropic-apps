@@ -47,8 +47,9 @@ The Pages SQL Job runs after the Remote one, with the same image. It installs
 and checks the tables with the login of the server, which owns them today. An
 image older than this Job is released without it.
 
-Keep production at 500m CPU / 1Gi requested, 2 CPU / 2Gi in limits and nine
-pods. Remote and Pages use limits of 500m / 256Mi and 300m / 576Mi respectively.
+Keep production at 500m CPU / 1Gi requested and nine pods. Form B needs quota
+limits of at least 2200m CPU / 2304Mi in production and 2000m CPU / 2112Mi in
+preproduction. Remote and Pages use limits of 500m / 256Mi and 300m / 576Mi respectively.
 Both tiers check public endpoints before any persistent write. Backup and SQL
 finish in sequence with the old writers still serving. Quota
 must cover each phase and the new pod alongside the nightly backup. Allow
