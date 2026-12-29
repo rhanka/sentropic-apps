@@ -35,7 +35,7 @@ function bindings(mounts, volumes, expected, used) {
   return files;
 }
 
-export function validateHost({ deployment, services, configs }, instance, tier, livePod = false) {
+export function validateHost({ deployment, services, configs }, instance, tier, liveDeployment = false) {
   const { host, migrations } = instance;
   const target = instance[tier];
   const spec = podSpec(deployment);
@@ -77,9 +77,9 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
   let publicPages;
   if (filesSidecar) {
     need(deployment.spec.template.metadata.labels?.[label] === 'remote', 'The pod must match the pages-files selector.');
-    checkFilesContainer(spec, livePod);
+    checkFilesContainer(spec, liveDeployment ? 'deployment' : 'rendered');
     checkFilesVolumes(byName, configs);
-    checkFilesService(services.find(s => nameOf(s) === filesName), livePod);
+    checkFilesService(services.find(s => nameOf(s) === filesName), liveDeployment);
     used.add(filesName);
     used.add(filesName + '-tmp');
     need(configs.filter(c => isFilesMap(nameOf(c))).length === 1, 'Expected one pages-files ConfigMap.');
