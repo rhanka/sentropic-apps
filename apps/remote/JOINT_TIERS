@@ -1,0 +1,5 @@
+# Tiers whose pod `remote` runs Pages and Remote together, one per line. In a tier
+# listed here, scripts/split-release.mjs refuses to release Remote alone, which would
+# take Pages out of the pod. In any other tier it refuses the joint render.
+# Add `preprod` just before line 3 of apps/pages/deploy/MOVE.md, and remove it after
+# its way back. Never `prod` without the owner's GO.

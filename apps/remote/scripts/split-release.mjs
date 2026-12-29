@@ -5,6 +5,9 @@
 // Membership matches rhanka/sentropic packages/remote/scripts/preprod-release.ts:
 //   migration.yaml: NetworkPolicy/remote-migration, ConfigMap/remote-sql-<hash>, Job/remote-migration
 //   rollout.yaml:   NetworkPolicy/remote, ConfigMap/remote-config-<hash>, Service/remote, Deployment/remote
+// A joint render (Pages in the pod of Remote, overlays joint-<tier>) adds exactly
+// ConfigMap/pages-v0-<hash> and Service/pages to rollout.yaml. ../JOINT_TIERS says
+// which tiers use it; every other combination is refused.
 //
 // Preserves kustomize's exact YAML text per document (only replacing the single
 // placeholder image digest line in Deployment/remote) and fails closed on any
@@ -25,10 +28,20 @@ export const MAX_TIMEBOX_MS = 14 * 86_400_000;
 export const PLACEHOLDER_VALUE_PATTERN = /^(?:staged-|gate-)|-from-the-receipt$/;
 
 const SUPPORTED_TIERS = new Set(['preprod', 'prod']);
+const PAGES_SITES = { preprod: 'https://preprod.pages.sent-tech.ca', prod: 'https://pages.sent-tech.ca' };
 const EXPECTED_PROFILES = {
   preprod: 'qualification',
   prod: 'production',
 };
+
+/** The tiers declared in JOINT_TIERS: one per line, comments and blank lines aside. */
+export function readJointTiers(text) {
+  const tiers = text.split('\n').map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('#'));
+  if (new Set(tiers).size !== tiers.length || tiers.some((tier) => !SUPPORTED_TIERS.has(tier))) {
+    throw new Error('apps/remote/JOINT_TIERS must list preprod or prod, one per line, each once');
+  }
+  return new Set(tiers);
+}
 
 export function validateDigest(digest) {
   if (typeof digest !== 'string' || !DIGEST_PATTERN.test(digest)) {
@@ -276,12 +289,13 @@ function findJobSqlConfigMapName(jobRaw) {
   return found;
 }
 
-function findDeploymentConfigMapName(deployRaw) {
+/** The ConfigMaps of the pod: Remote's alone, or Remote's then the one of Pages. */
+function findDeploymentConfigMapNames(deployRaw) {
   const lines = deployRaw.split('\n');
   let inEnvFrom = false;
   let envFromIndent = -1;
   let inConfigMapRef = false;
-  let found;
+  const found = [];
   for (const line of lines) {
     if (line.trim() === '' || line.trim().startsWith('#')) continue;
     const indent = line.search(/\S/);
@@ -304,17 +318,53 @@ function findDeploymentConfigMapName(deployRaw) {
     if (inConfigMapRef) {
       const mRef = /^\s+name:\s*(.+)$/.exec(line);
       if (mRef) {
-        if (found !== undefined) throw new Error('Multiple configMapRef entries in Deployment/remote');
-        found = unquoteYamlScalar(mRef[1], 'Deployment.envFrom.configMapRef.name');
+        found.push(unquoteYamlScalar(mRef[1], 'Deployment.envFrom.configMapRef.name'));
         inConfigMapRef = false;
       }
     }
   }
-  if (!found) throw new Error('Missing envFrom configMapRef in Deployment/remote');
-  if (!/^remote-config-[a-z0-9]+$/.test(found)) {
-    throw new Error(`Unexpected config ConfigMap name "${found}" in Deployment/remote (expected remote-config-<hash>)`);
+  if (found.length === 0) throw new Error('Missing envFrom configMapRef in Deployment/remote');
+  const expected = [/^remote-config-[a-z0-9]+$/, /^pages-v0-[a-z0-9]+$/];
+  if (found.length > expected.length || found.some((name, index) => !expected[index].test(name))) {
+    throw new Error(`Unexpected ConfigMap references in Deployment/remote: ${found.join(', ')} (expected remote-config-<hash>, then pages-v0-<hash> with Pages in the pod)`);
   }
   return found;
+}
+
+/** Is Pages in the pod? The references and JOINT_FUNCTIONS must agree. */
+function isJointDeployment(deployRaw, configMapNames) {
+  const values = [...deployRaw.matchAll(/^\s+-\s+name:\s*["']?JOINT_FUNCTIONS["']?\s*\n\s+value:\s*(.+)$/gm)]
+    .map(([, value]) => unquoteYamlScalar(value, 'Deployment/remote.env.JOINT_FUNCTIONS'));
+  const joint = configMapNames.length === 2;
+  const agrees = joint ? values.length === 1 && values[0] === 'pages,remote' : !deployRaw.includes('JOINT_FUNCTIONS');
+  if (!agrees) {
+    throw new Error('Deployment/remote must set JOINT_FUNCTIONS to "pages,remote" with the ConfigMap of Pages, and not at all without it');
+  }
+  return joint;
+}
+
+/** Refuses a release that would silently put Pages in the pod, or take it out. */
+function checkFunctions(tier, isJoint, { joint = false, separate = false }) {
+  if (separate && (isJoint || !joint)) {
+    throw new Error('--separate is only for a render of Remote alone, in a tier of apps/remote/JOINT_TIERS');
+  }
+  if (isJoint && !joint) {
+    throw new Error(`This render puts Pages in the pod of Remote, but ${tier} is not in apps/remote/JOINT_TIERS`);
+  }
+  if (!isJoint && joint && !separate) {
+    throw new Error(`Pages and Remote share the pod in ${tier} (apps/remote/JOINT_TIERS): releasing Remote alone would take Pages out of the pod. ` +
+      `Render joint-${tier} instead. To go back to one function per pod, add --separate`);
+  }
+}
+
+function checkPagesObjects(tier, configMap, service) {
+  const { PUBLIC_URL } = parseConfigMapData(configMap.raw, configMap.name);
+  if (PUBLIC_URL !== PAGES_SITES[tier]) {
+    throw new Error(`ConfigMap/${configMap.name} PUBLIC_URL must be "${PAGES_SITES[tier]}" for ${tier}, got "${String(PUBLIC_URL)}"`);
+  }
+  if (!/^  selector:\n    app\.kubernetes\.io\/name: remote\n(?!    )/m.test(service.raw)) {
+    throw new Error('Service/pages must select the pod "remote", and nothing else');
+  }
 }
 
 export function substituteDeploymentImage(deployRaw, digest) {
@@ -399,12 +449,21 @@ export function splitRelease(render, digest, options = {}) {
   const migration = [migrationNetPol, sqlConfigMap, job];
 
   const deployment = take('Deployment', 'remote');
-  const configMapName = findDeploymentConfigMapName(deployment.raw);
+  const configMapNames = findDeploymentConfigMapNames(deployment.raw);
+  const isJoint = isJointDeployment(deployment.raw, configMapNames);
+  checkFunctions(tier, isJoint, options);
+  const [configMapName, pagesConfigMapName] = configMapNames;
   const configMap = take('ConfigMap', configMapName);
   const appNetPol = take('NetworkPolicy', 'remote');
   const service = take('Service', 'remote');
   const substituted = substituteDeploymentImage(deployment.raw, digest);
   const rollout = [appNetPol, configMap, service, { ...deployment, raw: substituted.raw }];
+  if (isJoint) {
+    const pagesConfigMap = take('ConfigMap', pagesConfigMapName);
+    const pagesService = take('Service', 'pages');
+    checkPagesObjects(tier, pagesConfigMap, pagesService);
+    rollout.splice(2, 1, pagesConfigMap, service, pagesService);
+  }
 
   if (remaining.length > 0) {
     const extras = remaining.map((d) => `${d.kind}/${d.name}`).join(', ');
@@ -449,6 +508,7 @@ export function splitRelease(render, digest, options = {}) {
     namespace: expectedNamespace,
     digest,
     image: substituted.image,
+    functions: isJoint ? ['pages', 'remote'] : ['remote'],
     sqlConfigMapName,
     configMapName,
     v1ExpiresAt: expiry.value,
@@ -483,6 +543,8 @@ function parseArgs(argv) {
       const parsed = Date.parse(next());
       if (!Number.isFinite(parsed)) throw new Error('Invalid --now timestamp');
       opts.now = parsed;
+    } else if (arg === '--separate') {
+      opts.separate = true;
     } else if (arg === '--print-json') {
       opts.printJson = true;
     } else {
@@ -501,6 +563,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const result = splitRelease(readFileSync(opts.render, 'utf8'), opts.digest, {
       tier: opts.tier,
       now: opts.now,
+      joint: readJointTiers(readFileSync(new URL('../JOINT_TIERS', import.meta.url), 'utf8')).has(opts.tier),
+      separate: opts.separate,
     });
     mkdirSync(opts.outDir, { recursive: true });
     writeFileSync(join(opts.outDir, 'migration.yaml'), result.migrationYaml, 'utf8');
@@ -511,6 +575,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         namespace: result.namespace,
         digest: result.digest,
         image: result.image,
+        functions: result.functions,
         sqlConfigMapName: result.sqlConfigMapName,
         configMapName: result.configMapName,
         v1ExpiresAt: result.v1ExpiresAt,
