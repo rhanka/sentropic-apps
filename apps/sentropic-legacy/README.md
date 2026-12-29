@@ -45,6 +45,68 @@ The first commit copies all 73 files verbatim. A second commit applies only poli
 
 The remaining Phase 1 gates are the Environment creation (manual, condition 1) and the owner GO for the first preprod rollout (condition 3).
 
+## Release of api and auth-idp
+
+A dispatch of `deploy.yml` from `main` with `legacy_services` set releases one
+published `sentropic-api` digest to `api`, `auth-idp` or both. It patches one
+image per Deployment, `api` first. It never writes another workload, an
+overlay, a Secret or a ConfigMap. Without `legacy_services`, the same inputs
+only render the dry run described above.
+
+| Goal | Inputs, with `app=sentropic-legacy`, `env=preprod`, `api_digest`, `legacy_services` |
+|---|---|
+| Admission preview in preproduction | `dry_run=true` |
+| Trial, then automatic return | `rehearse_restore=true` |
+| Preproduction only | no other input |
+| Preproduction, then production | `production=true` |
+| Return to a previous image | same as a release, with the recorded digest in `api_digest` |
+
+- Every run records the current digests in its log and summary before a write.
+  If the two services have different recorded digests, return them in two runs.
+- Production starts after preproduction succeeds in the same run with the same
+  digest and services, and after the owner approves that run. A digest already
+  installed is checked again, not written.
+- Each rollout has 300 seconds. Checks then read public addresses without an
+  account, and the pod must keep running without a restart. The first failure
+  stops the run and returns every changed service to its recorded digest.
+- A public check that already failed before the run is named in the log. It does
+  not block a return to a previous image. If it still fails at the end, the
+  image is kept, but the run fails and gives no proof for production.
+- Key ids or providers that could not be compared are printed as `NOT COMPARED`
+  with their present values. Read these lines before approving production.
+- Starting `api` runs the database migrations contained in its image. A return
+  changes the image only. It does not undo a migration.
+- Start a new run instead of re-running one. If a runner is lost, start a run
+  with the recorded digest. A run waiting for approval holds the lock: approve,
+  reject or cancel it first.
+- Afterwards, update the committed pins of both overlays in a pull request so
+  that the renders match the installed images.
+
+### Hotfix image
+
+One reviewed image can go to production without preproduction. A pull request
+first adds its only entry to `deploy/ci/apps-release/legacy-hotfix.json`, which
+is otherwise `[]`:
+
+```json
+[{ "digest": "sha256:<64 hex>", "source_commit": "<40 hex>", "publication_run": "<run ID>", "replaces": "sha256:<64 hex>" }]
+```
+
+Then dispatch from `main` with `app=sentropic-legacy`, `env=prod`,
+`hotfix=true`, `legacy_services=api,auth-idp` and the same digest in
+`api_digest`. Leave `production`, `dry_run` and `rehearse_restore` off. The run
+summary shows the entry before the owner approves. Both services must run the
+digest in `replaces`, or already the new one. All other checks and the automatic
+return are those of a normal release. Put `[]` back afterwards.
+
+Before the first use, create the Environment `sentropic-legacy-preprod`. Limit
+it and `sentropic-legacy-prod` to the branch `main`. Production needs the owner
+as sole reviewer and administrator bypass disabled. Each Environment holds its
+own `KUBE_CONFIG_DATA_APPS`, whose current context selects the namespace of the
+tier. The platform applies the grants printed offline by
+`node deploy/ci/apps-release/legacy.mjs rbac preprod` and the same command with
+`prod`.
+
 ## Verification
 
 ```sh
