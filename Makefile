@@ -59,7 +59,7 @@ test-spa-publish: check-env
 
 test-repo-policy: MOUNT_MODE := ,readonly
 test-repo-policy: check-env
-	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --disable-warning=ExperimentalWarning --test -- tools/tests/pipeline.test.ts tools/tests/workflow-contract.test.ts'
+	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --disable-warning=ExperimentalWarning --test -- tools/tests/pipeline.test.ts tools/tests/workflow-contract.test.ts tools/tests/legacy-release-workflow.test.mjs'
 
 lint-workflows: test-qualify test-repo-policy
 
@@ -67,7 +67,7 @@ lint-workflows: test-qualify test-repo-policy
 test-apps-release: MOUNT_MODE := ,readonly
 test-apps-release: TEST_ENV := --network=none
 test-apps-release: check-env
-	@$(RUN_NODE) node --test deploy/ci/apps-release/release.selftest.mjs
+	@$(RUN_NODE) node --test deploy/ci/apps-release/release.selftest.mjs deploy/ci/apps-release/legacy-*.selftest.mjs
 
 # Reuse takeover-proof's pinned kubectl and RUN_NODE. Only these two containers
 # get the environment credential. The offline Node renderer runs between them.
@@ -96,6 +96,25 @@ prepare-apps-release release-apps:
 		$(RUN_NODE) node deploy/ci/apps-release/release.mjs "$$INSTANCE" "$$APP_TIER"; \
 		if [ "$$APP_TIER" = preprod ] && [ "$$DRY_RUN" = false ] && [ "$$REHEARSE_RESTORE" = false ]; then cat "$$work/proof" >> "$$GITHUB_OUTPUT"; fi; \
 	fi
+
+# Release of api and auth-idp in sentropic-legacy, on a disposable runner.
+# Only the last container gets the credential. The first only carries kubectl.
+.PHONY: release-legacy
+release-legacy: MOUNT_MODE := ,readonly
+release-legacy: TEST_ENV = --env KUBE_CONFIG_DATA_APPS --env VERIFIED_DIGEST --env SERVICES --env DRY_RUN --env REHEARSE_RESTORE \
+	--env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT --env PREPROD_PROOF \
+	--mount "type=bind,source=$$work,target=/release" \
+	--mount "type=bind,source=$$work/kubectl,target=/usr/local/bin/kubectl,readonly"
+release-legacy:
+	@set -eu; umask 077; \
+	test "$$GITHUB_REPOSITORY:$$GITHUB_EVENT_NAME:$$GITHUB_REF" = 'rhanka/sentropic-apps:workflow_dispatch:refs/heads/main'; \
+	work="$(REPO_ROOT)/.tmp/legacy-release"; mkdir -p "$(REPO_ROOT)/.tmp"; mkdir -m 700 "$$work"; \
+	id=$$(docker create --network=none --memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) \
+		--pids-limit $(TEST_PIDS_LIMIT) "$(KUBECTL_IMAGE)"); \
+	docker cp "$$id:/bin/kubectl" "$$work/kubectl"; chmod 0555 "$$work/kubectl"; \
+	trap 'if [ -f "$$work/summary.md" ]; then cat "$$work/summary.md" >> "$$GITHUB_STEP_SUMMARY"; fi' EXIT; \
+	$(RUN_NODE) node deploy/ci/apps-release/legacy.mjs release "$$APP_TIER"; \
+	if [ -f "$$work/proof" ]; then cat "$$work/proof" >> "$$GITHUB_OUTPUT"; fi
 
 .PHONY: $(PACKAGE_TARGETS) $(TEST_TARGETS) $(MANIFEST_TARGETS)
 $(PACKAGE_TARGETS): check-env
