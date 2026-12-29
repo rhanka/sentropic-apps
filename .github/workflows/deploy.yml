@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: Select instance for backend releases. Other apps only render a dry run.
+        description: Select instance, or sentropic-legacy with legacy_services, for a release. Otherwise only a dry run is rendered.
         required: true
         type: choice
         options: [remote, pages, sentropic-legacy, instance]
@@ -12,7 +12,7 @@ on:
         description: Versioned instance name for backend releases
         type: string
       env:
-        description: Dry-run overlay. Leave preprod for instance and use production below.
+        description: Dry-run overlay. Leave preprod for a release and use production below.
         required: true
         type: choice
         options: [preprod, prod]
@@ -28,15 +28,15 @@ on:
         description: 'instance only: use the same full Sentropic main commit as image_commit'
         type: string
       production:
-        description: 'instance only: promote the verified preprod digest after owner approval'
+        description: 'releases only: promote the verified preprod digest after owner approval'
         type: boolean
         default: false
       dry_run:
-        description: 'instance only: preprod admission without writes or promotion'
+        description: 'releases only: preprod admission without writes or promotion'
         type: boolean
         default: false
       rehearse_restore:
-        description: 'instance preprod only: release, verify and restore the saved version. SQL stays applied. No promotion.'
+        description: 'releases in preprod only: release, verify and restore the saved version. SQL stays applied. No promotion.'
         type: boolean
         default: false
       remote_digest:
@@ -64,6 +64,11 @@ on:
         required: false
         default: keep
         type: string
+      legacy_services:
+        description: 'sentropic-legacy only: release api_digest to api, auth-idp or api,auth-idp. Leave empty for a dry run.'
+        required: false
+        default: ''
+        type: string
       ui_digest:
         description: 'sentropic-legacy only: full sha256 digest for Deployment/ui (sentropic-ui), or "keep"'
         required: false
@@ -87,7 +92,7 @@ permissions: {}
 
 # Hold both tiers across the reviewer wait. Standalone renders stay independent.
 concurrency:
-  group: ${{ inputs.app == 'instance' && 'apps-release' || github.run_id }}
+  group: ${{ inputs.app == 'instance' && 'apps-release' || inputs.legacy_services && 'legacy-release' || github.run_id }}
   cancel-in-progress: false
 
 defaults:
@@ -226,9 +231,84 @@ jobs:
       - *release
       - *cleanup
 
-  # Existing standalone dry runs never receive an instance release or credential.
+  # Release of api and auth-idp: preproduction, checks, then production in this run.
+  legacy-verify:
+    if: inputs.legacy_services && github.ref == 'refs/heads/main' && github.repository == 'rhanka/sentropic-apps'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 10
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
+      services: ${{ steps.verify.outputs.services }}
+    steps:
+      - *checkout-apps
+      - id: verify
+        run: node deploy/ci/apps-release/legacy.mjs verify
+      - name: Check main-only environments and require the production owner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPROD: sentropic-legacy-preprod
+          PRODUCTION: ${{ inputs.production && 'sentropic-legacy-prod' || '' }}
+        run: *owner-review
+
+  legacy-preprod:
+    needs: legacy-verify
+    if: github.ref == 'refs/heads/main'
+    environment: sentropic-legacy-preprod
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 45
+    env:
+      APP_TIER: preprod
+    outputs:
+      proof: ${{ steps.release.outputs.proof }}
+    steps:
+      - *checkout-apps
+      - name: Check main and any configured preprod approval for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELECTED: sentropic-legacy-preprod
+        run: *owner-review
+      - &release-legacy
+        id: release
+        name: Release api and auth-idp
+        env:
+          SERVICES: ${{ needs.legacy-verify.outputs.services }}
+          VERIFIED_DIGEST: ${{ needs.legacy-verify.outputs.digest }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REHEARSE_RESTORE: ${{ inputs.rehearse_restore }}
+          KUBE_CONFIG_DATA_APPS: ${{ secrets.KUBE_CONFIG_DATA_APPS }}
+        run: make release-legacy
+
+  legacy-production:
+    needs: [legacy-verify, legacy-preprod]
+    if: inputs.production && !inputs.dry_run && !inputs.rehearse_restore && github.ref == 'refs/heads/main' && needs.legacy-preprod.result == 'success' && needs.legacy-preprod.outputs.proof
+    environment: sentropic-legacy-prod
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 45
+    env:
+      APP_TIER: prod
+      PREPROD_PROOF: ${{ needs.legacy-preprod.outputs.proof }}
+    steps:
+      - *checkout-apps
+      - name: Verify production owner approval for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCTION: sentropic-legacy-prod
+          SELECTED: sentropic-legacy-prod
+        run: *owner-review
+      - *release-legacy
+
+  # Existing standalone dry runs never receive a release or credential.
   validate:
-    if: inputs.app != 'instance'
+    if: inputs.app != 'instance' && !inputs.legacy_services
     runs-on: ubuntu-24.04
     permissions:
       actions: read
