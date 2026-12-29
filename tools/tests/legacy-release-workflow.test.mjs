@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { checkInputs } from '../../deploy/ci/apps-release/legacy-inputs.mjs';
+import { verify as verifyInstance } from '../../deploy/ci/apps-release/verify.mjs';
 
 const { parse } = createRequire(`${process.env.HOME}/repo-lint/package.json`)('yaml');
 const root = new URL('../../', import.meta.url);
@@ -20,6 +22,22 @@ test('legacy_services alone selects the release of api and auth-idp', () => {
   assert.equal(validate.if, "inputs.app != 'instance' && !inputs.legacy_services && !inputs.hotfix");
   assert.match(render.if, /needs.validate.result == 'success'/);
   assert.doesNotMatch(JSON.stringify([validate, render]), /secrets\./);
+});
+
+test('each release accepts every other input at its default, as GitHub sends it', async () => {
+  // The event holds text only: an unset boolean is 'false'.
+  const defaults = Object.fromEntries(Object.entries(workflow.on.workflow_dispatch.inputs)
+    .map(([key, input]) => [key, String(input.default ?? '')]));
+  assert.equal(defaults.hotfix, 'false');
+  const digest = 'sha256:' + 'a'.repeat(64), commit = 'b'.repeat(40);
+  const instance = { ...defaults, app: 'instance', instance: 'pages-remote', env: 'preprod', digest, image_commit: commit, sentropic_commit: commit };
+  const go = inputs => verifyInstance(inputs, () => '', () => ({ digest }));
+  assert.match(await go(instance), /^instance=pages-remote\n/);
+  for (const extra of [{ hotfix: 'true' }, { hotfix: true }, { legacy_services: 'api' }, { api_digest: digest }]) {
+    await assert.rejects(go({ ...instance, ...extra }), /at their defaults/);
+  }
+  const legacy = { ...defaults, app: 'sentropic-legacy', env: 'preprod', api_digest: digest, legacy_services: 'api,auth-idp' };
+  assert.deepEqual(checkInputs(legacy), { services: ['api', 'auth-idp'], digest, hotfix: false });
 });
 
 test('one lock covers both tiers and the owner review', () => {

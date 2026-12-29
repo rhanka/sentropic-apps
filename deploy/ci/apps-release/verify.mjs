@@ -58,7 +58,8 @@ export async function verify(inputs, git, resolveTag, load = loadInstance) {
   const fields = ['app', 'instance', 'env', 'digest', 'image_commit', 'sentropic_commit', 'production', 'dry_run', 'rehearse_restore'];
   const keep = ['api_digest', 'ui_digest', 'identity_export_digest', 'artifact_content_digest'];
   requireRelease(inputs.app === 'instance' && inputs.env === 'preprod' && Object.entries(inputs).every(([key, value]) =>
-    fields.includes(key) || !value || (keep.includes(key) && value === 'keep')),
+    // GitHub sends an unset boolean input as the text 'false'.
+    fields.includes(key) || !value || (key === 'hotfix' && value === 'false') || (keep.includes(key) && value === 'keep')),
   'Leave standalone dry-run fields at their defaults.');
   requireRelease(image === manifests, 'Use the same Sentropic commit for the image and renderer.');
   try {
