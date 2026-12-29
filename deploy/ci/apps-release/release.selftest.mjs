@@ -156,8 +156,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
   f.job = job;
   const item = (name, key) => ({ secret: { name, items: [{ key, path: key }] } });
   f.pagesJob = object('Job', 'pages-migration', clone(job.spec));
-  f.pagesJob.spec.template.spec.volumes = [{ name: 'credentials', projected: { sources: [
-    item('pages-db-migration', 'PAGES_DB_MIGRATION_URL'), item('pages-db', 'DATABASE_URL')] } },
+  f.pagesJob.spec.template.spec.volumes = [{ name: 'credentials', projected: { sources: [item('pages-db', 'DATABASE_URL')] } },
   { name: 'sql', configMap: { name: 'pages-sql-new' } }];
   f.next = deployment('remote', true, true);
   f.services = instance.services.map(name => service(name, 'remote', true));
@@ -2365,8 +2364,8 @@ for (const [live, next] of [[false, true], [true, true], [true, false]]) {
 for (const [reason, message, change] of [
   ['a Pages Job that the configuration does not name', /name different migrations/, f => f.setConfig(c => { c.migrations.pop(); })],
   ['a configuration without its Pages Job', /name different migrations/, f => { f.bundle.migration.splice(-2); }],
-  ['the login of the server in place of the owner', /Expected the Pages SQL Job/, f => {
-    f.pagesJob.spec.template.spec.volumes[0].projected.sources[0].secret.name = 'pages-db';
+  ['another login in the Pages Job', /Expected the Pages SQL Job/, f => {
+    f.pagesJob.spec.template.spec.volumes[0].projected.sources[0].secret.name = 'remote-db';
   }],
   ['one more Secret in the Pages Job', /Expected the Pages SQL Job/, f => {
     f.pagesJob.spec.template.spec.volumes.push({ name: 'other', secret: { secretName: 'pages-session' } });

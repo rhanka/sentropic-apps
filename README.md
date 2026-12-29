@@ -44,8 +44,7 @@ Pages, then stops Remote. Later updates drain the joint pod. A failed switch
 attempts to restore and verify the saved form. SQL is forward-only.
 
 The Pages SQL Job runs after the Remote one, with the same image. It installs
-the tables as their owner, with the login in Secret `pages-db-migration` (key
-`PAGES_DB_MIGRATION_URL`), then checks them with the login of the server. An
+and checks the tables with the login of the server, which owns them today. An
 image older than this Job is released without it.
 
 Keep production at 500m CPU / 1Gi requested, 2 CPU / 2Gi in limits and nine

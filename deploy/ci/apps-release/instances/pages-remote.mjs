@@ -114,10 +114,9 @@ export const generic = {
     validate({ volumes, containers: [c] }) {
       const volume = name => volumes.find(v => v.name === name);
       need(volumes.length === 2 && /^pages-sql-[a-z0-9]+$/.test(volume('sql')?.configMap?.name) &&
-        equal(volume('credentials')?.projected?.sources,
-          [secretKey('pages-db-migration', 'PAGES_DB_MIGRATION_URL'), secretKey('pages-db', 'DATABASE_URL')]) &&
+        equal(volume('credentials')?.projected?.sources, [secretKey('pages-db', 'DATABASE_URL')]) &&
         c.args?.length === 1 && /\bpsql\b/.test(c.args[0]),
-      'Expected the Pages SQL Job, with the login that owns the tables and the login of the server.');
+      'Expected the Pages SQL Job, with the login of the server.');
     },
   }],
   move: fromExistingForms({
