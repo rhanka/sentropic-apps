@@ -53,7 +53,7 @@ export function proof(deployment, pod) {
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
 
-async function publicChecks({ health, readiness, publicCheck, remote }, request, wait, signal) {
+async function publicChecks({ health, readiness, publicCheck, remote }, request, wait, signal, pagesUrl) {
   const get = (url, options) => {
     const timeout = AbortSignal.timeout(10000);
     return request(url, { redirect: 'error', cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout, ...options });
@@ -75,6 +75,7 @@ async function publicChecks({ health, readiness, publicCheck, remote }, request,
     redirect: 'manual', headers: { Accept: remote.accept },
   })), 'Remote did not redirect to login.');
   if (publicCheck) await check(async () => { await publicCheck(get); return true; }, 'Remote public check failed.');
+  if (pagesUrl) await check(async () => (await get(pagesUrl)).status === 200, 'Public Pages root did not return 200.');
 }
 
 export function validateBundle(objects, instance, tier, expected, values, now) {
@@ -128,19 +129,36 @@ async function platform(get, instance, policies, bothFiles, routes) {
   if (instance.pagesFiles && !policies.some(p => nameOf(p) === filesName)) {
     checkFilesPolicy(await get('networkpolicy/' + filesName));
   }
+  return readRoutes(get, instance.routes, routes, bothFiles);
+}
+
+async function readRoutes(get, definitions = [], previous, bothFiles = false) {
   const observed = [];
-  for (const { name, priority, service, port } of instance.routes ?? []) {
+  for (const { name, priority, service, match, port } of definitions) {
     const route = await get('ingressroutes.traefik.io/' + name);
-    const pointsTo = (backend, listener) => route.spec.routes.every(r => r.priority === priority &&
-      r.services?.length && r.services.every(s => s.name === backend && (listener === undefined || s.port === listener) &&
-        (s.namespace === undefined || s.namespace === route.metadata.namespace) &&
-        (s.kind === undefined || s.kind === 'Service')));
-    need(route?.metadata.uid && !route.metadata.deletionTimestamp && route.spec.routes.length &&
-      (pointsTo(service, port) || (bothFiles && name === 'pages-content' && pointsTo(filesName, filesPort))),
-    'Required public route or priority is missing.');
+    const rules = route?.spec?.routes;
+    need(route?.metadata.uid && !route.metadata.deletionTimestamp && rules?.length,
+    'Required public route or priority is missing: ' + name + '.');
+    if (match) {
+      const [rule] = rules;
+      const [backend] = rule.services ?? [];
+      need(equal(route.spec.entryPoints, ['websecure']) && route.spec.tls?.secretName && rules.length === 1 &&
+        rule.kind === 'Rule' && rule.match === match && rule.priority === priority &&
+        !rule.middlewares?.length && rule.services?.length === 1 && backend.name === service &&
+        backend.port === port && (backend.kind ?? 'Service') === 'Service' && (backend.passHostHeader ?? true) === true &&
+        (backend.namespace ?? route.metadata.namespace) === route.metadata.namespace,
+      'Invalid separate-domain Pages route: ' + name + '.');
+    } else {
+      const pointsTo = (backend, listener) => rules.every(r => r.priority === priority &&
+        r.services?.length && r.services.every(s => s.name === backend && (listener === undefined || s.port === listener) &&
+          (s.namespace === undefined || s.namespace === route.metadata.namespace) &&
+          (s.kind === undefined || s.kind === 'Service')));
+      need(pointsTo(service, port) || (bothFiles && name === 'pages-content' && pointsTo(filesName, filesPort)),
+        'Required public route or priority is missing.');
+    }
     observed.push([route.metadata.uid, route.spec]);
   }
-  need(!routes || equal(routes, observed), 'Public routes changed during release.');
+  need(!previous || equal(previous, observed), 'Public routes changed during release.');
   return observed;
 }
 
@@ -302,7 +320,7 @@ export async function release({
   };
   const compare = (deployments = saved.deployments, services = saved.services) =>
     move?.compare(get, deployments, saved.writer, tier, deployment => readHost(deployment, services));
-  const checks = async ({ deployments, services, host, node }, fresh = false) => {
+  const checks = async ({ deployments, services, host, node, publicRoutes }, fresh = false) => {
     const generic = instance.host && imageOf(deployments[0]).startsWith(repository + '@');
     const joint = generic && tier === 'prod';
     const freshPod = fresh || (joint && switching);
@@ -332,13 +350,14 @@ export async function release({
       host = live;
     }
     await platform(get, instance, saved.policies, filesForm(saved.deployments[0]) && filesForm(deployment), saved.routes);
+    await readRoutes(get, host?.publicPages?.routes, publicRoutes);
     if (tier === 'preprod') {
       const exec = (pod, args, input) => k(['exec', '-i', nameOf(pod), '-c', pod.spec.containers[0].name, '--', ...args],
         input, ns, restoring ? undefined : signal);
       if (generic) await checkPrivate(state.pods[0], instance.host, host.hash, exec, wait, now);
       else await instance.checkPreprod?.(state.pods, exec, wait, print, fresh);
     }
-    await publicChecks(config, request, wait, restoring ? undefined : signal);
+    await publicChecks(config, request, wait, restoring ? undefined : signal, host?.publicPages?.url);
     const checkLogs = async limit => {
       let ready = true;
       for (const pod of state.pods) {
@@ -514,6 +533,7 @@ export async function release({
     }
     const bothFiles = filesForm(live.deployments[0]) && filesForm(deployment);
     const routes = await platform(get, instance, policies, bothFiles);
+    const publicRoutes = await readRoutes(get, host?.publicPages?.routes);
     const jobInSlot = (spec, labels) => ({
       apiVersion: 'batch/v1', kind: 'Job', spec,
       metadata: { name: backupName, namespace: ns, labels, annotations: { release: randomUUID() } },
@@ -559,6 +579,7 @@ export async function release({
       }
       await provePreprod();
       await platform(get, instance, policies, bothFiles, routes);
+      await readRoutes(get, host?.publicPages?.routes, publicRoutes);
       await compare();
       if (migrated && host) need((await readHost(deployment, services)).hash === host.hash, 'Candidate configuration changed.');
       // Read usage after potentially slow network checks, close to the write.
@@ -629,6 +650,7 @@ export async function release({
     await move?.stop(api, saved.deployments);
     await stop(checkedPrimary);
     await platform(get, instance, policies, bothFiles, routes);
+    await readRoutes(get, host?.publicPages?.routes, publicRoutes);
     guard(margins.rollout);
     for (const object of services) await replace(object);
     await admit(deployment);
@@ -636,7 +658,7 @@ export async function release({
     guard(margins.rollout);
     await replace(deployment);
     await rollout(name);
-    const checked = await checks({ deployments: [deployment], services, host, node: pullJob && node }, true);
+    const checked = await checks({ deployments: [deployment], services, host, publicRoutes, node: pullJob && node }, true);
     interrupted();
     if (rehearseRestore) throw rehearsal;
     if (tier === 'prod') {

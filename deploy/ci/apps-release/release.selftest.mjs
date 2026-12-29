@@ -60,7 +60,7 @@ const filesPolicy = {
 const filesObject = (kind, ns, spec) => ({ apiVersion: kind === 'NetworkPolicy' ? 'networking.k8s.io/v1' : 'v1',
   kind, metadata: { name: 'pages-files', namespace: ns }, spec: clone(spec) });
 
-function rendered(f, map, old = false) {
+function rendered(f, map, old = false, change = () => {}) {
   const { host, migrations } = f.instance;
   const target = f.instance[f.tier];
   // The generic server already in preproduction predates the smaller budgets.
@@ -116,13 +116,13 @@ function rendered(f, map, old = false) {
     f.hash = hash;
     f.log = [line('control', 'locked', hash), line('site', 'serving', hash)].join('\n');
   };
-  update(() => {});
+  update(change);
   if (!old) f.setConfig = update;
   return { volumes, containers, automountServiceAccountToken: false };
 }
 
 // `pagesStep`: whether the live and the next image have the Job of the Pages migrations.
-function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'combined', remoteCpu = 500, pagesStep = {}) {
+function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'combined', remoteCpu = 500, pagesStep = {}, liveConfig) {
   const instance = { ...generic };
   const dir = mkdtempSync(join(process.env.TMPDIR ?? '.tmp', 'apps-release-'));
   mkdirSync(join(dir, 'config'));
@@ -209,7 +209,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
   if (form === 'generic') {
     const config = { ...map('remote-config-live'), immutable: true };
     const live = clone(f.next);
-    live.spec.template.spec = rendered(f, config, true);
+    live.spec.template.spec = rendered(f, config, true, liveConfig);
     put(config);
     put(live);
   } else put(deployment('remote', form !== 'separate'));
@@ -2620,6 +2620,10 @@ test('offline roles separate exec and proof, restrict policy reads and drop move
       assert.deepEqual(role.rules.find(r => r.resources.includes('services')).resourceNames,
         [...instance.services, 'pages-files']);
       assert.deepEqual(verbs('ingressroutes'), ['get']);
+      assert.deepEqual(role.rules.filter(r => r.resources.includes('ingressroutes')), [
+        { apiGroups: ['traefik.io'], resources: ['ingressroutes'], verbs: ['get'],
+          resourceNames: ['pages-site', 'pages-content', 'pages-public-root', 'pages-public-content'] },
+      ]);
       assert.deepEqual(role.rules.find(r => r.resources[0] === 'jobs').resourceNames,
         ['remote-migration', 'pages-migration', 'apps-release-backup']);
       const extra = tier === 'prod' ? ['get', 'delete', 'create'] : ['get'];
@@ -2876,6 +2880,214 @@ test('only the Pages module, and only in preproduction, accepts the option of pu
   }
 });
 
+test('production public content matches only production page hosts', () => {
+  const { match } = generic.prod.publicPages.routes.find(route => route.name === 'pages-public-content');
+  const [, pattern] = /^HostRegexp\(`(.+)`\)$/.exec(match);
+  const host = new RegExp(pattern);
+  const page = '12345678-abcd-1234-abcd-123456789abc';
+  assert.match(`${page}.pages-sent-tech.ca`, host);
+  assert.doesNotMatch('preprod.pages-sent-tech.ca', host);
+  assert.doesNotMatch(`${page}.preprod.pages-sent-tech.ca`, host);
+  assert.doesNotMatch('www.pages-sent-tech.ca', host);
+});
+
+function publicDomain(tier) {
+  const prefix = tier === 'preprod' ? 'preprod.' : '';
+  const base = prefix + 'pages-sent-tech.ca';
+  const site = prefix + 'pages.sent-tech.ca';
+  const configure = ({ modules: [, module] }) => {
+    module.hosts = [site, '{uuid}.' + site, base, '{uuid}.' + base];
+    Object.assign(module.options, { PAGES_PUBLIC_BASE: base, PAGES_REPORT_CONTACT: 'admin@sent-tech.ca' });
+  };
+  const routes = f => {
+    const root = `Host(\`${base}\`)`;
+    const content = 'HostRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.' +
+      base.replaceAll('.', '\\.') + '$`)';
+    for (const [name, match] of [['pages-public-root', root], ['pages-public-content', content]]) {
+      f.put({ kind: 'IngressRoute', metadata: { name }, spec: {
+        entryPoints: ['websecure'], tls: { secretName: 'public-tls' },
+        routes: [{ kind: 'Rule', match, priority: 1000, services: [{ name: 'pages', port: 8081, passHostHeader: true }] }],
+      } });
+    }
+  };
+  return { configure, routes, url: 'https://' + base + '/' };
+}
+
+for (const tier of ['preprod', 'prod']) {
+  const { configure, routes, url } = publicDomain(tier);
+  test(`${tier} releases four Pages hosts with the files sidecar`, async t => {
+    const f = fixture(t, tier, 'generic');
+    if (tier === 'prod') {
+      const limits = { 'limits.cpu': '2200m', 'limits.memory': '2304Mi' };
+      Object.assign(f.quota.spec.hard, limits);
+      Object.assign(f.quota.status.hard, limits);
+    }
+    f.setConfig(configure);
+    runFiles(f);
+    renderFiles(f);
+    routes(f);
+    filesRoute(f);
+    assert.ok(await f.go().catch(error => { throw new Error(f.output.join('\n'), { cause: error }); }));
+    assert.equal(f.db['pod/remote'].spec.containers.at(-1).name, 'pages-files');
+    assert.ok(f.events.includes(url));
+  });
+
+  for (const [from, to, present] of [[2, 2, true], [2, 4, true], [4, 4, true], [4, 2, true], [4, 2, false]]) {
+    test(`${tier} releases ${from} to ${to} Pages hosts with public routes ${present ? 'present' : 'absent'}`, async t => {
+      const f = fixture(t, tier, 'generic', 500, {}, from === 4 ? configure : undefined);
+      if (present) routes(f);
+      if (to === 4) f.setConfig(configure);
+      assert.ok(await f.go());
+      const root = 'get ingressroute/pages-public-root', content = 'get ingressroute/pages-public-content';
+      if (to === 4) {
+        ordered(f.events, root, content, 'replace deployment/remote', root, content,
+          'replace deployment/remote', 'get deployment/remote', url);
+        assert.equal(f.events.filter(event => event === url).length, 1);
+      } else {
+        for (const event of [root, content, url]) assert.ok(!f.events.includes(event), event);
+      }
+      const map = f.db['configmap/' + f.db['deployment/remote'].spec.template.spec.volumes[0].configMap.name];
+      assert.equal(JSON.parse(map.data['config.json']).modules[1].hosts.length, to);
+    });
+  }
+
+  for (const [reason, mutate, four = true] of [
+    ['wrong original host', m => { m.hosts[0] = 'elsewhere.example'; }],
+    ['wrong original content host', m => { m.hosts[1] = m.hosts[0]; }],
+    ['wrong public host', m => { m.hosts[2] = 'elsewhere.example'; }],
+    ['wrong public content host', m => { m.hosts[3] = m.hosts[2]; }],
+    ['three hosts', m => { m.hosts.pop(); }],
+    ['five hosts', m => { m.hosts.push('extra.example'); }],
+    ['reordered public hosts', m => { [m.hosts[2], m.hosts[3]] = [m.hosts[3], m.hosts[2]]; }],
+    ['reordered original hosts', m => { m.hosts.reverse(); }, false],
+    ['missing base', m => { delete m.options.PAGES_PUBLIC_BASE; }],
+    ['missing contact', m => { delete m.options.PAGES_REPORT_CONTACT; }],
+    ['wrong base', m => { m.options.PAGES_PUBLIC_BASE = 'https://pages-sent-tech.ca/'; }],
+    ['wrong contact', m => { m.options.PAGES_REPORT_CONTACT = 'other@sent-tech.ca'; }],
+    ['non-string contact', m => { m.options.PAGES_REPORT_CONTACT = true; }],
+    ['contact alone', m => { m.options.PAGES_REPORT_CONTACT = 'admin@sent-tech.ca'; }, false],
+    ['contact with a legacy base', m => {
+      m.options.PAGES_PUBLIC_BASE = new URL(url).hostname;
+      m.options.PAGES_REPORT_CONTACT = 'admin@sent-tech.ca';
+    }, false],
+  ]) {
+    test(`${tier} refuses Pages with ${reason}`, async t => {
+      const f = fixture(t, tier, 'generic');
+      f.setConfig(config => {
+        if (four) configure(config);
+        mutate(config.modules[1]);
+      });
+      await failed(f);
+      assert.match(f.output.join(' '), /Unexpected module identity, hosts, options/);
+      assert.deepEqual(f.writes, []);
+    });
+  }
+
+  for (const [reason, mutate] of Object.entries({
+    'missing root': (_, f) => { delete f.db['ingressroute/pages-public-root']; },
+    'missing content': (_, f) => { delete f.db['ingressroute/pages-public-content']; },
+    'wrong root host': (_, f) => { f.db['ingressroute/pages-public-root'].spec.routes[0].match = 'Host(`other.example`)'; },
+    'wrong wildcard': r => { r.match = 'HostRegexp(`.*`)'; },
+    'restricted paths': r => { r.match += ' && Path(`/`)'; },
+    'wrong service': r => { r.services[0].name = 'nginx'; },
+    'extra backend': r => { r.services.push(clone(r.services[0])); },
+    'wrong port': r => { r.services[0].port = 8080; },
+    'wrong priority': r => { r.priority = 999; },
+    'middleware': r => { r.middlewares = [{ name: 'auth' }]; },
+    'rewritten Host header': r => { r.services[0].passHostHeader = false; },
+    'missing TLS': (_, f) => { delete f.db['ingressroute/pages-public-content'].spec.tls; },
+  })) {
+    test(`${tier} refuses separate-domain routes with ${reason}`, async t => {
+      const f = fixture(t, tier, 'generic');
+      f.setConfig(configure);
+      routes(f);
+      mutate(f.db['ingressroute/pages-public-content'].spec.routes[0], f);
+      await failed(f);
+      assert.match(f.output.join(' '), /Required public route|Invalid separate-domain Pages route/);
+      assert.deepEqual(f.writes, []);
+    });
+  }
+
+  test(`${tier} restores two hosts when the new public root fails`, async t => {
+    const f = fixture(t, tier, 'generic');
+    f.setConfig(configure);
+    routes(f);
+    f.http = address => {
+      if (address === url) {
+        delete f.db['ingressroute/pages-public-root'];
+        f.log = [line('control', 'locked', f.savedHash), line('site', 'serving', f.savedHash)].join('\n');
+        return { status: 503 };
+      }
+    };
+    await failed(f);
+    sameForm(f);
+    assert.match(f.output.join(' '), /Public Pages root did not return 200.*Restoration verified/);
+    const firstProbe = f.events.indexOf(url);
+    assert.ok(firstProbe >= 0);
+    assert.ok(!f.events.slice(firstProbe).some(event => event.startsWith('get ingressroute/pages-public-')));
+  });
+
+  test(`${tier} restores two hosts when a public route changes during drain`, async t => {
+    const f = fixture(t, tier, 'generic');
+    f.setConfig(configure);
+    routes(f);
+    once(f, 'replace deployment/remote', () => {
+      f.db['ingressroute/pages-public-content'].spec.tls.secretName = 'other-public-tls';
+      f.log = [line('control', 'locked', f.savedHash), line('site', 'serving', f.savedHash)].join('\n');
+    }, 0);
+    await failed(f);
+    sameForm(f);
+    assert.match(f.output.join(' '), /Public routes changed during release.*Restoration verified/);
+    assert.ok(!f.events.includes(url));
+  });
+
+  test(`${tier} restores four hosts after a failed return to two hosts`, async t => {
+    const f = fixture(t, tier, 'generic', 500, {}, configure);
+    routes(f);
+    once(f, 'replace deployment/remote', () => {
+      f.log = [line('control', 'locked', f.savedHash), line('site', 'serving', f.savedHash)].join('\n');
+      interrupted();
+    });
+    await failed(f);
+    sameForm(f);
+    assert.match(f.output.join(' '), /Restoration verified/);
+    ordered(f.events, 'replace deployment/remote', 'replace deployment/remote', 'replace deployment/remote',
+      'replace deployment/remote', 'get ingressroute/pages-public-root', 'get ingressroute/pages-public-content', url);
+  });
+}
+
+test('four Pages hosts with the files sidecar refuse public content on pages-files:8082', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const { configure, routes } = publicDomain(f.tier);
+  f.setConfig(configure);
+  runFiles(f);
+  renderFiles(f);
+  routes(f);
+  filesRoute(f);
+  filesRoute(f, 'pages-files', 8082, 'pages-public-content');
+  await failed(f);
+  assert.match(f.output.join(' '), /Invalid separate-domain Pages route: pages-public-content/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('four Pages hosts with the files sidecar can return to two hosts without it', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const { configure, url } = publicDomain(f.tier);
+  f.setConfig(configure);
+  runFiles(f);
+  f.setConfig(({ modules: [, site] }) => {
+    site.hosts = f.instance[f.tier].hosts.site;
+    delete site.options.PAGES_PUBLIC_BASE;
+    delete site.options.PAGES_REPORT_CONTACT;
+  });
+  assert.ok(await f.go());
+  const pod = f.db['pod/remote'];
+  const map = f.db['configmap/' + pod.spec.volumes[0].configMap.name];
+  assert.equal(pod.spec.containers.length, 2);
+  assert.equal(JSON.parse(map.data['config.json']).modules[1].hosts.length, 2);
+  assert.ok(!f.events.some(event => event === url || event.startsWith('get ingressroute/pages-public-')));
+});
+
 test('module events bind the final state of each module to the exact configuration', () => {
   const hash = '1'.repeat(64);
   const control = line('control', 'locked', hash);
@@ -2897,9 +3109,15 @@ test('production stays blocked even if the candidate image is enabled before the
     /shared server image/);
 });
 
-for (const form of ['combined', 'generic', 'separate']) {
-  test(form + ' activation is masked and passed privately to the pinned renderer', async t => {
-    const tier = form === 'separate' ? 'prod' : 'preprod';
+function writeSiteExample(source, tier, hosts) {
+  const examples = join(source, 'apps/instance/examples');
+  mkdirSync(examples, { recursive: true });
+  writeFileSync(join(examples, generic[tier].space + '.json'), JSON.stringify({ modules: [{ id: 'site', hosts }] }));
+}
+
+for (const [tier, form, separate] of [['preprod', 'combined', false], ['preprod', 'generic', true],
+  ['prod', 'separate', false], ['prod', 'generic', true]]) {
+  test(`${tier} ${form} activation is masked and passed privately to the pinned renderer`, async t => {
     const f = fixture(t, tier, form);
     const masked = [];
     await f.go({ prepareOnly: true, mask: value => masked.push(value) });
@@ -2907,32 +3125,64 @@ for (const form of ['combined', 'generic', 'separate']) {
     const source = join(f.dir, 'source');
     const input = resolve(f.dir, 'values.json');
     const output = resolve(f.dir, 'config');
+    const { hosts, publicPages } = generic[tier];
+    writeSiteExample(source, tier, separate ? publicPages.hosts : hosts.site);
+    const expected = { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' };
+    if (separate) expected.PAGES_REPORT_CONTACT = publicPages.options.PAGES_REPORT_CONTACT;
     rmSync(output, { recursive: true });
     stage(generic, tier, digest, source, f.dir, (cmd, args, options) => {
       assert.equal(cmd, process.execPath);
       assert.deepEqual(args, ['apps/instance/deploy/render.mjs', '--tier', tier, '--digest', digest,
         '--values', input, '--out', output]);
       assert.deepEqual(options, { cwd: source, stdio: 'ignore', env: {} });
-      assert.deepEqual(JSON.parse(readFileSync(input, 'utf8')), { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' });
+      assert.deepEqual(JSON.parse(readFileSync(input, 'utf8')), expected);
       assert.equal(statSync(input).mode & 0o777, 0o600);
       assert.equal(statSync(output).mode & 0o777, 0o700);
       assert.deepEqual(readdirSync(output), []);
       for (const name of ['migration', 'rollout']) writeFileSync(join(output, name + '.yaml'), '{}', { mode: 0o600 });
     });
     assert.ok(!readdirSync(f.dir).includes('values.json'));
+    if (separate) {
+      f.setConfig(publicDomain(tier).configure);
+      const validate = () => validateBundle(Object.values(f.bundle).flat(), f.instance, tier,
+        generic.image.repository + '@' + digest, expected, start);
+      assert.doesNotThrow(validate);
+      f.setConfig(c => { c.modules[1].options.PAGES_REPORT_CONTACT = 'wrong@example.org'; });
+      assert.throws(validate, /Unexpected module identity, hosts, options/);
+      f.setConfig(publicDomain(tier).configure);
+      publicDomain(tier).routes(f);
+    }
     f.setConfig(c => { c.modules[0].options.REMOTE_OWNER_USER_ID = 'other'; });
     await failed(f);
+    assert.match(f.output.join(' '), /Unexpected owner, workstation, clock bound or activation/);
     assert.deepEqual(f.writes, []);
   });
 }
+
+test('missing or unreadable site examples refuse rendering and delete the private values', async t => {
+  for (const tier of ['preprod', 'prod']) {
+    const f = fixture(t, tier);
+    const source = join(f.dir, 'source');
+    const example = `apps/instance/examples/${generic[tier].space}.json`;
+    for (const unreadable of [false, true]) {
+      if (unreadable) mkdirSync(join(source, example), { recursive: true });
+      await f.go({ prepareOnly: true });
+      assert.throws(() => stage(generic, tier, digest, source, f.dir, () => assert.fail('Unexpected render')),
+        { message: `Cannot read site hosts from the pinned renderer example ${example}.` });
+      assert.ok(!readdirSync(f.dir).includes('values.json'));
+    }
+  }
+});
 
 test('failed rendering or an ineligible image deletes the private values', async t => {
   for (const tier of ['prod', 'preprod']) {
     const f = fixture(t, tier);
     await f.go({ prepareOnly: true });
     rmSync(join(f.dir, 'config'), { recursive: true });
+    const source = join(f.dir, 'source');
+    writeSiteExample(source, tier, generic[tier].publicPages.hosts);
     const disabled = { ...generic, image: { ...generic.image, production: false } };
-    assert.throws(() => stage(disabled, tier, digest, 'source', f.dir, interrupted),
+    assert.throws(() => stage(disabled, tier, digest, source, f.dir, interrupted),
       tier === 'prod' ? /Production is refused/ : /private-error/);
     assert.ok(!readdirSync(f.dir).includes('values.json'));
   }
@@ -2940,8 +3190,10 @@ test('failed rendering or an ineligible image deletes the private values', async
 
 test('offline production check renders without rehearsal and rejects an invalid bundle', async t => {
   const f = fixture(t, 'prod');
+  const source = join(f.dir, 'pinned-source');
+  writeSiteExample(source, 'prod', generic.prod.hosts.site);
   const render = (cmd, args, { cwd, env }) => {
-    assert.equal(cwd, 'pinned-source');
+    assert.equal(cwd, source);
     assert.deepEqual(env, {});
     assert.deepEqual(args.slice(0, 5), ['apps/instance/deploy/render.mjs', '--tier', 'prod', '--digest', digest]);
     assert.ok(!args.includes('--rehearsal'));
@@ -2953,12 +3205,12 @@ test('offline production check renders without rehearsal and rejects an invalid 
       writeFileSync(join(args.at(-1), phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'), { mode: 0o600 });
     }
   };
-  const check = () => checkProduction(f.instance, digest, 'pinned-source', f.dir, render);
+  const check = () => checkProduction(f.instance, digest, source, f.dir, render);
   await check();
   f.job.spec.template.spec.containers[0].image = 'wrong';
   await assert.rejects(check(), /migration command and image/);
-  await assert.rejects(checkProduction(f.instance, digest, 'pinned-source', f.dir, interrupted));
-  assert.deepEqual(readdirSync(f.dir), ['config']);
+  await assert.rejects(checkProduction(f.instance, digest, source, f.dir, interrupted));
+  assert.deepEqual(readdirSync(f.dir).sort(), ['config', 'pinned-source']);
   assert.deepEqual(f.writes, []);
 });
 

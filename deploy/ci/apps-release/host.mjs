@@ -37,6 +37,7 @@ function bindings(mounts, volumes, expected, used) {
 
 export function validateHost({ deployment, services, configs }, instance, tier, liveDeployment = false) {
   const { host, migrations } = instance;
+  const target = instance[tier];
   const spec = podSpec(deployment);
   const { containers, volumes, hostNetwork, automountServiceAccountToken } = spec;
   const filesSidecar = instance.pagesFiles && hasFiles(deployment);
@@ -73,6 +74,7 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
   'Private liveness and readiness must use /livez on the server only.');
   const files = {};
   const used = new Set(['instance', 'socket']);
+  let publicPages;
   if (filesSidecar) {
     need(deployment.spec.template.metadata.labels?.[label] === 'remote', 'The pod must match the pages-files selector.');
     checkFilesContainer(spec, liveDeployment ? 'deployment' : 'rendered');
@@ -88,12 +90,16 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
     const { id, use, service, port: listener } = expected;
     const c = containers[i], m = modules[i];
     const keys = 'id use mode port hosts mount limits options bindings';
+    const separate = id === 'site' && target.publicPages && equal(m?.hosts, target.publicPages.hosts);
+    const required = separate ? target.publicPages.options : {};
     need(fields(m, keys + (i || m?.requests ? ' requests' : '')) &&
       m.id === id && m.use === use && m.mode === (i ? 'worker' : 'local') && m.port === listener &&
-      equal(m.hosts, instance[tier].hosts[id]) && m.mount === '/' && equal(m.bindings, expected.bindings) &&
+      (separate || equal(m.hosts, target.hosts[id])) && m.mount === '/' && equal(m.bindings, expected.bindings) &&
       m.options && Object.entries(m.options).every(([k, v]) => typeof v === 'string' && v.trim() &&
-        (expected.options.includes(k) || instance[tier].options?.[id]?.includes(k))),
+        (expected.options.includes(k) || target.options?.[id]?.includes(k) || Object.hasOwn(required, k))) &&
+      Object.entries(required).every(([k, v]) => m.options[k] === v),
     'Unexpected module identity, hosts, options or Secret bindings.');
+    if (separate) publicPages = target.publicPages;
     const limits = m.limits;
     need(fields(limits, 'cpuMilli memoryMi oldMi' + (i ? ' connections bufferKiB' : '')) &&
       positive(limits.oldMi) && limits.oldMi < limits.memoryMi &&
@@ -123,7 +129,7 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
     'Only the local Service must publish unready addresses. Keep the health port private.');
   }
   need(used.size === byName.size, 'Unexpected instance volume.');
-  return { modules, files, hash, filesSidecar: !!filesSidecar, migrations: due.map(m => m.name) };
+  return { modules, files, hash, filesSidecar: !!filesSidecar, migrations: due.map(m => m.name), publicPages };
 }
 
 export function moduleEvent(line) {
