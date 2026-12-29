@@ -69,9 +69,8 @@ Generate both platform Lists offline with
 command with `prod`. The preproduction List includes the read-only proof
 binding for the production account. The platform owns grants, policies and routes.
 
-New releases pause from 20:20 through 21:49 Toronto time. Production also
-protects the 02:30 UTC backup, extending the pause through 22:49 Toronto
-in daylight time. An uncertain migration leaves the serving pods untouched.
+New releases pause from 02:50 through 04:19 Toronto time, all year.
+An uncertain migration leaves the serving pods untouched.
 Preserve the Job and checkpoint for inspection. After runner loss, confirm
 the checkpoint `apps-release-restore`, migration outcome and stopped runner
 before using **Re-run failed jobs** on the original run. Recovery stays

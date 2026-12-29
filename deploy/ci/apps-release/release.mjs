@@ -17,29 +17,32 @@ const checkpoint = 'apps-release-restore';
 const verification = 'sentropic.dev/verified-release';
 // The host allows 45 s to start, backs off up to 30 s, then samples the relay every second.
 const moduleLogSeconds = 90;
-// Minutes before the 21:10 backup. After the last rollout guard, allow
+// Minutes before the backup cutoff. After the last rollout guard, allow
 // ~19 min in preprod or 20 min 32 s for a production switch and split return, plus API overhead.
-const margins = { start: 50, pull: 47, backup: 43, migration: 36, stop: 25, rollout: 22 };
+export const margins = { start: 50, pull: 47, backup: 43, migration: 36, stop: 25, rollout: 22 };
 const imageOf = deployment => podSpec(deployment).containers[0].image;
 const refs = deployment => maps(podSpec(deployment));
 const podIds = state => state.pods.map(p => p.metadata.uid);
 const restarts = pod => Object.fromEntries(pod.status.containerStatuses.map(s => [s.name, s.restartCount]));
 const sameNames = (objects, names) => equal(objects.map(nameOf).sort(), [...names].sort());
 
-function guardTime(now, margin, backupMinuteUTC) {
+function torontoMinute(ms) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Toronto', hourCycle: 'h23', hour: 'numeric', minute: 'numeric',
-  }).formatToParts(now);
+  }).formatToParts(ms);
   const value = type => Number(parts.find(part => part.type === type).value);
-  const minute = value('hour') * 60 + value('minute');
-  need(minute < 21 * 60 + 10 - margin || minute >= 21 * 60 + 50,
+  return value('hour') * 60 + value('minute');
+}
+
+export function guardTime(now, margin, backupMinute) {
+  // Check every elapsed minute: the margin can be longer than the window, and clocks change at night.
+  const minutes = Array.from({ length: margin + 1 }, (_, d) => torontoMinute(now + d * 60000));
+  const hits = (lo, hi) => minutes.some(m => m >= lo && m < hi);
+  need(!hits(3 * 60 + 40, 4 * 60 + 20),
     'Release refused in the Toronto backup window or its safety margin.');
-  // A fixed UTC schedule moves an hour later in Toronto in summer.
-  if (backupMinuteUTC !== undefined) {
-    const utc = new Date(now);
-    const at = utc.getUTCHours() * 60 + utc.getUTCMinutes();
-    need(at < backupMinuteUTC - margin || at >= backupMinuteUTC + 20,
-      'Release refused in the UTC backup window or its safety margin.');
+  if (backupMinute !== undefined) {
+    need(!hits(backupMinute, backupMinute + 20),
+      'Release refused in the Toronto production backup window or its safety margin.');
   }
 }
 
@@ -141,7 +144,7 @@ export async function release({
   const interrupted = () => need(restoring || !signal?.aborted, 'Release interrupted.');
   const guard = margin => {
     interrupted();
-    guardTime(now(), margin, config.backupMinuteUTC);
+    guardTime(now(), margin, config.backupMinute);
     if (expiry - now() < 3600000) {
       print('The saved configuration has less than one hour left. Restoration would reuse it.');
       need(tier !== 'prod', 'Production refused because the saved configuration is expiring.');
