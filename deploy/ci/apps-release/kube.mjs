@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual as equal } from 'node:util';
+import { checkFilesContainer, filesImage, hasFiles } from './pages-files.mjs';
 import { digestPattern, ReleaseError, requireRelease as need } from './verify.mjs';
 
 export const label = 'app.kubernetes.io/name';
@@ -37,7 +38,7 @@ function checkPlacement(deployment) {
     'Refused a Deployment with hard node placement.');
 }
 
-export function immutableImage(deployment, name, repo, separate = false) {
+export function immutableImage(deployment, name, repo, separate = false, pagesFiles = false) {
   checkPlacement(deployment);
   const { containers, initContainers } = podSpec(deployment);
   const ref = containers[0]?.image;
@@ -45,7 +46,8 @@ export function immutableImage(deployment, name, repo, separate = false) {
   need(deployment.kind === 'Deployment' && nameOf(deployment) === name && deployment.spec.replicas === 1 &&
     (type === 'Recreate' || (separate && type === 'RollingUpdate' && rollingUpdate?.maxSurge === 0 && rollingUpdate.maxUnavailable === 1)) &&
     !initContainers?.length && (!separate || containers.length === 1) && (containers.length !== 1 || containers[0].name === name) &&
-    new Set(containers.map(c => c.name)).size === containers.length && containers.every(c => c.name && c.image === ref) &&
+    new Set(containers.map(c => c.name)).size === containers.length &&
+    containers.every((c, i) => c.name && c.image === (pagesFiles && hasFiles(deployment) && i === 2 ? filesImage : ref)) &&
     ref?.startsWith(repo + '@') && digestPattern.test(ref.slice(repo.length + 1)),
   'Expected one replica with every container pinned to the same immutable image.');
   return ref;
@@ -61,9 +63,9 @@ export function settled(deployment, replicas = 1) {
 export const podsFor = (pods, name, repo) => pods.filter(p => p.metadata.labels?.[label] === name ||
   (!p.metadata.ownerReferences?.some(o => o.kind === 'Job') && p.spec.containers.some(c => c.image.startsWith(repo + '@'))));
 
-export function observe(deployment, name, repo, pods, { fresh = false, separate = false } = {}) {
+export function observe(deployment, name, repo, pods, { fresh = false, separate = false, pagesFiles = false } = {}) {
   need(settled(deployment), 'The live Deployment is missing or unsettled.');
-  const image = immutableImage(deployment, name, repo, separate);
+  immutableImage(deployment, name, repo, separate, pagesFiles);
   const selected = podsFor(pods, name, repo);
   const pod = selected[0];
   const statuses = pod?.status?.containerStatuses;
@@ -74,12 +76,18 @@ export function observe(deployment, name, repo, pods, { fresh = false, separate 
     expected.containers.every((c, i) => {
       const actual = pod.spec.containers[i];
       const status = statuses.find(s => s.name === c.name);
-      return ['name', 'image', 'env', 'envFrom', 'command', 'args', 'volumeMounts', 'ports',
-        'livenessProbe', 'readinessProbe', 'startupProbe'].every(k => equal(actual[k], c[k])) &&
+      const files = pagesFiles && hasFiles(deployment) && i === 2;
+      return (files || ['name', 'image', 'env', 'envFrom', 'command', 'args', 'volumeMounts', 'ports',
+        'livenessProbe', 'readinessProbe', 'startupProbe'].every(k => equal(actual[k], c[k]))) &&
         status?.ready && status.state?.running && (!fresh || status.restartCount === 0) &&
-        status.imageID?.split('@').at(-1) === image.split('@')[1];
+        status.imageID?.split('@').at(-1) === c.image.split('@')[1];
     }),
   'Expected one ready pod with running containers, matching configuration and digests, and no new restarts.');
+  if (pagesFiles && hasFiles(deployment)) {
+    need(pod.metadata.labels?.[label] === name, 'The live pod must match the pages-files selector.');
+    checkFilesContainer(expected, true);
+    checkFilesContainer(pod.spec, true);
+  }
   return { deployment, pod };
 }
 

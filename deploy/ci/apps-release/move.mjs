@@ -27,10 +27,10 @@ export function fromExistingForms({ name, repository, copyJob, previous, combine
       return previous;
     },
 
-    async inspect({ get }, scope, primary, pods, tier, target, fresh, signal) {
+    async inspect({ get }, scope, primary, pods, tier, target, fresh, signal, pagesFiles) {
       const other = await get(key, scope, signal);
       const repo = this.validate([primary, other], tier, target);
-      const live = [observe(primary, primary.metadata.name, repo, pods, { fresh })];
+      const live = [observe(primary, primary.metadata.name, repo, pods, { fresh, pagesFiles })];
       if (other) live.push(observe(other, name, repository, pods, { separate: true }));
       else need(!podsFor(pods, name, repository).length, 'An unexpected separate writer is present.');
       return live;

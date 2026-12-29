@@ -8,7 +8,7 @@ import { checkModuleLog, moduleEvent } from './host.mjs';
 import { checkApproval } from './approval.mjs';
 import { checkProduction } from './check-production.mjs';
 import { permissions } from './rbac.mjs';
-import { guardTime, margins, proof, release } from './release.mjs';
+import { guardTime, margins, proof, release, validateBundle } from './release.mjs';
 import { monitor } from './interruption.mjs';
 import { stage } from './render.mjs';
 import { loadInstance, verify } from './verify.mjs';
@@ -48,6 +48,17 @@ const activation = { REMOTE_OWNER_USER_ID: 'private-owner', REMOTE_AUTH_ALLOWED_
   REMOTE_PINNED_NODE_ID: 'private-node', REMOTE_UTC_ERROR_BOUND_MS: '100',
   REMOTE_V1_EXPIRES_AT: new Date(start + 7 * 86400000).toISOString() };
 const line = (id, state, hash) => JSON.stringify({ event: 'module', id, state, hash });
+const filesImage = 'ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70';
+const filesService = {
+  type: 'ClusterIP', selector: { [label]: 'remote' }, ports: [{ name: 'files', port: 8082, targetPort: 'files' }],
+};
+const filesPolicy = {
+  podSelector: { matchLabels: { [label]: 'remote' } }, policyTypes: ['Ingress'],
+  ingress: [{ from: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'traefik' } } }],
+    ports: [{ protocol: 'TCP', port: 8082 }] }],
+};
+const filesObject = (kind, ns, spec) => ({ apiVersion: kind === 'NetworkPolicy' ? 'networking.k8s.io/v1' : 'v1',
+  kind, metadata: { name: 'pages-files', namespace: ns }, spec: clone(spec) });
 
 function rendered(f, map, old = false, change = () => {}) {
   const { host, migrations } = f.instance;
@@ -202,9 +213,13 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
   put(service('remote', 'remote', form === 'generic'));
   if (instance.move) {
     put(service('pages', form === 'separate' ? 'pages' : 'remote'));
-    for (const { name } of instance.routes) put(object('IngressRoute', name, { routes: [{ priority: 1000, services: [{ name: 'pages' }] }] }));
+    for (const { name } of instance.routes) {
+      put(object('IngressRoute', name, { routes: [{ priority: 1000, services: [{ name: 'pages', port: 8081 }] }] }));
+    }
   }
   for (const name of instance.policies) put(network(name));
+  put(filesObject('Service', ns, filesService));
+  put(filesObject('NetworkPolicy', ns, filesPolicy));
   put(object('CronJob', 'remote-pgbackup', { jobTemplate: { spec: { template: { spec: {
     containers: [{ name: 'backup', resources: resources('500m', '512Mi', '50m', '128Mi') }],
     initContainers: [{ name: 'dump', resources: resources('500m', '512Mi', '50m', '128Mi') }],
@@ -306,15 +321,16 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
         if (pulling) {
           const spec = clone(object.spec.template.spec);
           spec.nodeName = scheduledNode(spec) ?? 'other-node';
+          const terminated = c => ({ name: c.name, imageID: c.image, state: { terminated: { exitCode: 0 } } });
           put({ kind: 'Pod', metadata: { name: 'pull',
             ownerReferences: [{ kind: 'Job', uid: db[id].metadata.uid, controller: true }] },
-            spec, status: { phase: 'Succeeded', containerStatuses: [{ name: 'pull',
-              imageID: spec.containers[0].image, state: { terminated: { exitCode: 0 } } }] } });
+            spec, status: { phase: 'Succeeded', containerStatuses: spec.containers.map(terminated),
+              initContainerStatuses: spec.initContainers?.map(terminated) } });
         }
       }
       if (writer) account(db[writer], 1);
       const pods = Object.values(f.db).filter(o => o.kind === 'Pod');
-      f.writers.push(pods.filter(o => o.spec.containers[0].name === 'pages' || o.spec.containers.length === 2 ||
+      f.writers.push(pods.filter(o => o.spec.containers[0].name === 'pages' || o.spec.containers[1]?.name === 'pages' ||
         o.spec.containers[0].env?.some(e => e.name === 'JOINT_FUNCTIONS')).length);
       f.after?.(event, object);
       return '';
@@ -374,6 +390,285 @@ function once(f, event, action, replicas = 1) {
     f.after = undefined;
     action();
   };
+}
+
+function addFiles(deployment) {
+  const data = { 'installation.conf': 'installation\n', 'nginx.conf': 'nginx\n', 'private-files.conf': 'private files\n' };
+  const texts = [data['nginx.conf'], data['private-files.conf'], data['installation.conf']];
+  const hash = createHash('sha256').update(JSON.stringify(texts)).digest('hex').slice(0, 16);
+  const name = 'pages-files-' + hash;
+  const spec = deployment.spec.template.spec;
+  spec.securityContext = { runAsUser: 1000, runAsGroup: 1000 };
+  spec.volumes.push({ name: 'pages-files', configMap: { name, defaultMode: 0o440 } },
+    { name: 'pages-files-tmp', emptyDir: { medium: 'Memory', sizeLimit: '16Mi' } });
+  const probe = (periodSeconds, failureThreshold) => ({
+    httpGet: { path: '/livez', port: 'files-health' }, periodSeconds, failureThreshold, timeoutSeconds: 2,
+  });
+  spec.containers.push({
+    name: 'pages-files', image: filesImage,
+    ports: [{ name: 'files', containerPort: 8082 }, { name: 'files-health', containerPort: 9092 }],
+    resources: resources('200m', '256Mi', '10m', '32Mi'),
+    readinessProbe: probe(5, 2), livenessProbe: probe(10, 3),
+    securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] } },
+    volumeMounts: [{ name: 'pages-files', mountPath: '/etc/nginx', readOnly: true },
+      { name: 'pages-files-tmp', mountPath: '/tmp' },
+      { name: 'socket', mountPath: '/run/instance/slots/site', readOnly: true }],
+  });
+  return { kind: 'ConfigMap', apiVersion: 'v1', immutable: true, data, metadata: { name, namespace: deployment.metadata.namespace } };
+}
+
+function renderFiles(f) {
+  const map = addFiles(f.next);
+  f.bundle.rollout.push(map, filesObject('Service', f.ns, filesService), filesObject('NetworkPolicy', f.ns, filesPolicy));
+}
+
+function runFiles(f) {
+  const deployment = clone(f.next);
+  deployment.spec.template.spec.containers.forEach(c => { c.image = generic.image.repository + '@' + before; });
+  const map = addFiles(deployment);
+  f.put(f.bundle.rollout.find(o => o.kind === 'ConfigMap' && o.data['config.json']));
+  f.put(map);
+  f.put(deployment);
+  Object.assign(f.quota.status.used, { 'limits.cpu': '1500m', 'limits.memory': '1600Mi', 'requests.memory': '544Mi' });
+  f.original = clone(f.db);
+}
+
+function filesRoute(f, backend = 'pages-files', port = 8082, route = 'pages-content') {
+  f.db['ingressroute/' + route].spec.routes[0].services = [{ name: backend, port }];
+}
+
+function withFilesDefaults(container) {
+  Object.assign(container, { imagePullPolicy: 'IfNotPresent', terminationMessagePath: '/dev/termination-log',
+    terminationMessagePolicy: 'File' });
+  for (const port of container.ports) port.protocol = 'TCP';
+  for (const probe of [container.readinessProbe, container.livenessProbe]) {
+    probe.httpGet.scheme = 'HTTP';
+    probe.successThreshold = 1;
+  }
+}
+
+test('both complete forms validate, including the Pages migration and public base', t => {
+  const f = fixture(t, 'preprod', 'generic', 500, { next: true });
+  f.setConfig(config => { config.modules[1].options.PAGES_PUBLIC_BASE = 'https://preprod.example.org'; });
+  const validate = () => validateBundle(Object.values(f.bundle).flat(), f.instance, f.tier,
+    generic.image.repository + '@' + digest, activation, start).host;
+  assert.equal(validate().filesSidecar, false);
+  renderFiles(f);
+  assert.equal(validate().filesSidecar, true);
+});
+
+test('form B refuses missing, extra and altered manifest parts', async t => {
+  const f = fixture(t);
+  renderFiles(f);
+  const { bundle } = f;
+  const original = Object.values(bundle).flat();
+  const resource = (objects, kind, name) => objects.find(o => o.kind === kind && o.metadata.name.startsWith(name));
+  const validate = objects => validateBundle(objects, f.instance, f.tier, generic.image.repository + '@' + digest, activation, start);
+  for (const [reason, change] of Object.entries({
+    'remove the sidecar': ({ spec }) => spec.containers.pop(),
+    'add a fourth container': ({ spec, c }) => spec.containers.push(clone(c)),
+    'reorder containers': ({ spec }) => spec.containers.reverse(),
+    'rename the sidecar': ({ c }) => { c.name = 'other'; },
+    'change the worker image': ({ spec }) => { spec.containers[1].image += 'x'; },
+    'change the nginx digest': ({ c }) => { c.image += 'x'; },
+    'remove a port': ({ c }) => c.ports.pop(),
+    'add a port': ({ c }) => c.ports.push({ name: 'extra', containerPort: 90 }),
+    'change a port': ({ c }) => { c.ports[0].containerPort++; },
+    'add a host port': ({ c }) => { c.ports[0].hostPort = 8082; },
+    'remove a probe': ({ c }) => { delete c.readinessProbe; },
+    'add a startup probe': ({ c }) => { c.startupProbe = c.livenessProbe; },
+    'change a probe': ({ c }) => { c.livenessProbe.failureThreshold++; },
+    'remove a request': ({ c }) => { delete c.resources.requests.memory; },
+    'change a limit': ({ c }) => { c.resources.limits.cpu = '201m'; },
+    'remove security context': ({ c }) => { delete c.securityContext; },
+    'change privileges': ({ c }) => { c.securityContext.allowPrivilegeEscalation = true; },
+    'change inherited group': ({ spec }) => { spec.securityContext.runAsGroup = 0; },
+    'remove a mount': ({ c }) => c.volumeMounts.pop(),
+    'add a secret mount': ({ c }) => c.volumeMounts.push({ name: 'pages-db', mountPath: '/secrets' }),
+    'allow socket writes': ({ c }) => { delete c.volumeMounts[2].readOnly; },
+    'add a subpath': ({ c }) => { c.volumeMounts[0].subPath = 'nginx.conf'; },
+    'add command': ({ c }) => { c.command = []; },
+    'add args': ({ c }) => { c.args = []; },
+    'add env': ({ c }) => { c.env = []; },
+    'add envFrom': ({ c }) => { c.envFrom = []; },
+    'add lifecycle': ({ c }) => { c.lifecycle = {}; },
+    'add pull policy to the render': ({ c }) => { c.imagePullPolicy = 'IfNotPresent'; },
+    'remove a volume': ({ spec }) => spec.volumes.pop(),
+    'add a volume': ({ spec }) => spec.volumes.push({ name: 'extra', emptyDir: {} }),
+    'change tmp medium': ({ spec }) => { spec.volumes.at(-1).emptyDir.medium = ''; },
+    'change tmp size': ({ spec }) => { spec.volumes.at(-1).emptyDir.sizeLimit = '17Mi'; },
+    'change ConfigMap mode': ({ source }) => { source.defaultMode = 0o444; },
+    'add items': ({ source }) => { source.items = []; },
+    'add optional': ({ source }) => { source.optional = false; },
+    'remove the ConfigMap': ({ objects, map }) => objects.splice(objects.indexOf(map), 1),
+    'remove one text': ({ map }) => { delete map.data['nginx.conf']; },
+    'add a text': ({ map }) => { map.data.extra = ''; },
+    'change a text without changing the hash': ({ map }) => { map.data['nginx.conf'] += '# change'; },
+    'change the hash of both references': ({ map, source }) => { map.metadata.name = source.name = 'pages-files-0123456789abcdef'; },
+    'make the ConfigMap mutable': ({ map }) => { map.immutable = false; },
+    'add binaryData': ({ map }) => { map.binaryData = {}; },
+    'remove the Service': ({ objects, service }) => objects.splice(objects.indexOf(service), 1),
+    'add a Service': ({ objects, service }) => objects.push(clone(service)),
+    'publish unready addresses': ({ service }) => { service.spec.publishNotReadyAddresses = true; },
+    'change the Service target': ({ service }) => { service.spec.ports[0].targetPort = 8082; },
+    'allow additional Service ports': ({ service }) => service.spec.ports.push({ port: 9092 }),
+    'remove the policy': ({ objects, policy }) => objects.splice(objects.indexOf(policy), 1),
+    'add a policy': ({ objects, policy }) => objects.push(clone(policy)),
+    'change the allowed namespace': ({ policy }) => { policy.spec.ingress[0].from[0].namespaceSelector.matchLabels['kubernetes.io/metadata.name'] = 'other'; },
+    'allow additional ingress': ({ policy }) => policy.spec.ingress.push({}),
+  })) {
+    await t.test(reason, () => {
+      const objects = clone(original);
+      const spec = resource(objects, 'Deployment', 'remote').spec.template.spec;
+      change({ objects, spec, c: spec.containers[2], source: spec.volumes.at(-2).configMap,
+        map: resource(objects, 'ConfigMap', 'pages-files-'), service: resource(objects, 'Service', 'pages-files'),
+        policy: resource(objects, 'NetworkPolicy', 'pages-files') });
+      assert.throws(() => validate(objects));
+    });
+  }
+});
+
+for (const [fromFiles, toFiles] of [[false, true], [true, true], [true, false]]) {
+  const from = fromFiles ? 'B' : 'A', to = toFiles ? 'B' : 'A';
+  test(`release from form ${from} to form ${to}`, async t => {
+    const f = fixture(t, 'preprod', 'generic');
+    if (fromFiles) runFiles(f);
+    if (toFiles) renderFiles(f);
+    if (fromFiles && toFiles) filesRoute(f);
+    let pullSpec, saved;
+    f.before = (event, object) => {
+      if (event === 'create ' + pull) pullSpec = object.spec.template.spec;
+      if (event === 'create ' + marker) saved = JSON.parse(object.data['restore.json']);
+    };
+    await f.go();
+    assert.ok(saved.services.some(s => key(s) === 'service/pages-files'));
+    assert.equal(f.db['pod/remote'].spec.containers.length, toFiles ? 3 : 2);
+    if (toFiles) {
+      const [nginx] = pullSpec.initContainers;
+      assert.equal(nginx.image, filesImage);
+      assert.deepEqual([nginx.command, nginx.args], [['/usr/sbin/nginx'], ['-v']]);
+      ordered(f.writes, 'create ' + pull, 'delete ' + pull, 'replace deployment/remote');
+    } else {
+      assert.equal(pullSpec.initContainers, undefined);
+      assert.ok(!f.writes.includes('replace service/pages-files'));
+    }
+  });
+}
+
+test('a failed return to form A restores the saved form B and its Service', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  runFiles(f);
+  once(f, 'replace deployment/remote', () => { f.db['pod/remote'].status.containerStatuses[0].imageID = 'bad'; });
+  await failed(f);
+  assert.ok(f.writes.includes('replace service/pages-files'));
+  sameForm(f);
+});
+
+test('a failed activation of form B restores the saved form A and its Service', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  renderFiles(f);
+  once(f, 'replace deployment/remote', () => {
+    f.db['pod/remote'].status.containerStatuses.find(s => s.name === 'pages-files').ready = false;
+  });
+  await failed(f);
+  assert.match(f.output.join('\n'), /matching configuration and digests/);
+  assert.ok(f.writes.includes('replace service/pages-files'));
+  sameForm(f);
+});
+
+for (const [fromFiles, toFiles, backend, port, route] of [
+  [false, false, 'pages-files', 8082], [false, true, 'pages-files', 8082], [true, false, 'pages-files', 8082],
+  [true, true, 'pages-files', 8081], [true, true, 'pages', 8082], [true, true, 'pages-files', 8082, 'pages-site'],
+]) {
+  test(`route rejects ${route ?? 'pages-content'} on ${backend}:${port} with forms ${fromFiles}/${toFiles}`, async t => {
+    const f = fixture(t, 'preprod', 'generic');
+    if (fromFiles) runFiles(f);
+    if (toFiles) renderFiles(f);
+    filesRoute(f, backend, port, route);
+    await failed(f);
+    assert.match(f.output.join('\n'), /public route/);
+    assert.deepEqual(f.writes, []);
+  });
+}
+
+for (const cpu of [1000, 1001]) {
+  test(`form B ${cpu === 1000 ? 'accepts' : 'refuses'} ${cpu}m`, async t => {
+    const f = fixture(t, 'preprod', 'generic', cpu - 500);
+    renderFiles(f);
+    if (cpu === 1000) await f.go({ dryRun: true });
+    else {
+      await assert.rejects(f.go({ dryRun: true }));
+      assert.match(f.output.join('\n'), /at or below one core/);
+    }
+    assert.deepEqual(f.writes, []);
+  });
+}
+
+for (const wrong of ['extra field', 'default value', 'image digest', 'pull digest']) {
+  test('form B rejects the wrong live ' + wrong, async t => {
+    const f = fixture(t, 'preprod', 'generic');
+    if (wrong === 'pull digest') {
+      once(f, 'create ' + pull, () => { f.db['pod/pull'].status.initContainerStatuses[0].imageID = before; });
+    } else {
+      runFiles(f);
+      const pod = f.db['pod/remote'];
+      const c = pod.spec.containers[2];
+      withFilesDefaults(c);
+      if (wrong === 'extra field') c.lifecycle = {};
+      if (wrong === 'default value') c.readinessProbe.httpGet.scheme = 'HTTPS';
+      if (wrong === 'image digest') pod.status.containerStatuses.find(s => s.name === 'pages-files').imageID = before;
+    }
+    renderFiles(f);
+    await failed(f);
+    assert.match(f.output.join('\n'), wrong === 'pull digest' ? /verify the released digest/ :
+      wrong === 'image digest' ? /matching configuration and digests/ : /Unexpected pages-files container/);
+    assert.deepEqual(f.writes, wrong === 'pull digest' ? ['create ' + pull, 'delete ' + pull] : []);
+  });
+}
+
+test('form B accepts the listed Kubernetes defaults and enforces measured quota', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  runFiles(f);
+  renderFiles(f);
+  withFilesDefaults(f.db['pod/remote'].spec.containers[2]);
+  withFilesDefaults(f.db['deployment/remote'].spec.template.spec.containers[2]);
+  const setLimit = limit => {
+    f.quota.spec.hard['limits.memory'] = limit;
+    f.quota.status.hard['limits.memory'] = limit;
+  };
+  setLimit('2048Mi');
+  await assert.rejects(f.go({ dryRun: true }));
+  assert.match(f.output.join('\n'), /Quota demand/);
+  assert.deepEqual(f.writes, []);
+  setLimit('3Gi');
+  await f.go({ dryRun: true });
+});
+
+test('production form B checks CPU and memory independently against the live quota', async t => {
+  const f = fixture(t, 'prod');
+  renderFiles(f);
+  const setLimit = (key, value) => {
+    f.quota.spec.hard[key] = value;
+    f.quota.status.hard[key] = value;
+  };
+  await assert.rejects(f.go({ dryRun: true }));
+  assert.match(f.output.at(0), /2200m against 2000m/);
+  setLimit('limits.cpu', '2200m');
+  f.output.length = 0;
+  await assert.rejects(f.go({ dryRun: true }));
+  assert.match(f.output.at(0), /2304Mi against 2048Mi/);
+  setLimit('limits.memory', '2304Mi');
+  await f.go({ dryRun: true });
+  assert.deepEqual(f.writes, []);
+});
+
+for (const kind of ['service', 'networkpolicy']) {
+  test('form A requires the platform pages-files ' + kind, async t => {
+    const f = fixture(t);
+    delete f.db[kind + '/pages-files'];
+    await failed(f);
+    assert.deepEqual(f.writes, []);
+  });
 }
 
 for (const form of ['generic', 'combined', 'separate']) {
@@ -2290,8 +2585,12 @@ test('offline roles separate exec and proof, restrict policy reads and drop move
       assert.doesNotMatch(JSON.stringify(role.rules), /secrets|roles|bindings|\*/);
       const verbs = resource => role.rules.filter(r => r.resources.includes(resource)).flatMap(r => r.verbs);
       assert.deepEqual(role.rules.filter(r => r.resources.includes('networkpolicies')), [
-        { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ['get'], resourceNames: instance.policies },
+        { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ['get'],
+          resourceNames: [...instance.policies, 'pages-files'] },
       ]);
+      assert.deepEqual(role.rules.find(r => r.resources.includes('services')).resourceNames,
+        [...instance.services, 'pages-files']);
+      assert.deepEqual(verbs('ingressroutes'), ['get']);
       assert.deepEqual(role.rules.filter(r => r.resources.includes('ingressroutes')), [
         { apiGroups: ['traefik.io'], resources: ['ingressroutes'], verbs: ['get'],
           resourceNames: ['pages-site', 'pages-content', 'pages-public-root', 'pages-public-content'] },
@@ -2587,6 +2886,23 @@ function publicDomain(tier) {
 
 for (const tier of ['preprod', 'prod']) {
   const { configure, routes, url } = publicDomain(tier);
+  test(`${tier} releases four Pages hosts with the files sidecar`, async t => {
+    const f = fixture(t, tier, 'generic');
+    if (tier === 'prod') {
+      const limits = { 'limits.cpu': '2200m', 'limits.memory': '2304Mi' };
+      Object.assign(f.quota.spec.hard, limits);
+      Object.assign(f.quota.status.hard, limits);
+    }
+    f.setConfig(configure);
+    runFiles(f);
+    renderFiles(f);
+    routes(f);
+    filesRoute(f);
+    assert.ok(await f.go().catch(error => { throw new Error(f.output.join('\n'), { cause: error }); }));
+    assert.equal(f.db['pod/remote'].spec.containers.at(-1).name, 'pages-files');
+    assert.ok(f.events.includes(url));
+  });
+
   for (const [from, to, present] of [[2, 2, true], [2, 4, true], [4, 4, true], [4, 2, true], [4, 2, false]]) {
     test(`${tier} releases ${from} to ${to} Pages hosts with public routes ${present ? 'present' : 'absent'}`, async t => {
       const f = fixture(t, tier, 'generic', 500, {}, from === 4 ? configure : undefined);
@@ -2710,6 +3026,38 @@ for (const tier of ['preprod', 'prod']) {
       'replace deployment/remote', 'get ingressroute/pages-public-root', 'get ingressroute/pages-public-content', url);
   });
 }
+
+test('four Pages hosts with the files sidecar refuse public content on pages-files:8082', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const { configure, routes } = publicDomain(f.tier);
+  f.setConfig(configure);
+  runFiles(f);
+  renderFiles(f);
+  routes(f);
+  filesRoute(f);
+  filesRoute(f, 'pages-files', 8082, 'pages-public-content');
+  await failed(f);
+  assert.match(f.output.join(' '), /Invalid separate-domain Pages route: pages-public-content/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('four Pages hosts with the files sidecar can return to two hosts without it', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const { configure, url } = publicDomain(f.tier);
+  f.setConfig(configure);
+  runFiles(f);
+  f.setConfig(({ modules: [, site] }) => {
+    site.hosts = f.instance[f.tier].hosts.site;
+    delete site.options.PAGES_PUBLIC_BASE;
+    delete site.options.PAGES_REPORT_CONTACT;
+  });
+  assert.ok(await f.go());
+  const pod = f.db['pod/remote'];
+  const map = f.db['configmap/' + pod.spec.volumes[0].configMap.name];
+  assert.equal(pod.spec.containers.length, 2);
+  assert.equal(JSON.parse(map.data['config.json']).modules[1].hosts.length, 2);
+  assert.ok(!f.events.some(event => event === url || event.startsWith('get ingressroute/pages-public-')));
+});
 
 test('module events bind the final state of each module to the exact configuration', () => {
   const hash = '1'.repeat(64);

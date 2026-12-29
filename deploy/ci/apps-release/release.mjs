@@ -7,6 +7,7 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { activeJobPod, command, complete, connect, immutableImage, label, maps, nameOf, observe, podSpec, podsFor, resource, strip } from './kube.mjs';
 import { checkModuleLog, checkPrivate, validateHost } from './host.mjs';
 import { monitor } from './interruption.mjs';
+import { checkFilesPolicy, checkFilesService, filesName, filesPort, hasFiles, isFilesMap, withFiles } from './pages-files.mjs';
 import { checkPull, placeAndPull } from './pull.mjs';
 import { guardAdmission, guardQuota, QuotaExceeded } from './quota.mjs';
 import { readBundle } from './render.mjs';
@@ -82,6 +83,7 @@ export function validateBundle(objects, instance, tier, expected, values, now) {
   const byKind = kind => objects.filter(o => o.kind === kind);
   const configs = byKind('ConfigMap'), policies = byKind('NetworkPolicy'), services = byKind('Service');
   const [deployment] = byKind('Deployment'), rendered = byKind('Job');
+  const files = instance.pagesFiles && hasFiles(deployment);
   const migrations = instance.migrations.filter(m => !m.optional || rendered.some(o => nameOf(o) === m.name));
   const names = migrations.map(m => m.name);
   need(new Set(names).size === names.length && !names.includes(backupName) && sameNames(rendered, names),
@@ -99,45 +101,60 @@ export function validateBundle(objects, instance, tier, expected, values, now) {
   });
   need(objects.length === configs.length + policies.length + services.length + 1 + jobs.length &&
     objects.every(o => o.metadata.namespace === instance[tier].namespace && !o.status) &&
-    sameNames(policies, instance.policies) && sameNames(services, instance.services) &&
+    sameNames(policies, withFiles(instance.policies, files)) && sameNames(services, withFiles(instance.services, files)) &&
     services.every(s => s.spec.selector[label] === instance.deployment) &&
-    immutableImage(deployment, instance.deployment, image.repository) === expected &&
+    immutableImage(deployment, instance.deployment, image.repository, false, instance.pagesFiles) === expected &&
     sameNames(configs, [...new Set([deployment, ...jobs].flatMap(refs))]),
   'Unexpected resources, namespace, configuration or backend image.');
   const bundle = { policies, configs, services, deployment, jobs };
+  if (files) {
+    checkFilesPolicy(policies.find(p => nameOf(p) === filesName));
+    need(!jobs.some(job => refs(job).some(isFilesMap)), 'Only the instance may use the pages-files ConfigMap.');
+  }
   if (instance.host) {
     bundle.host = validateHost(bundle, instance, tier);
+    instance.validateCpu?.(bundle.host);
     need(equal(bundle.host.migrations, names), 'The Jobs and the configuration name different migrations.');
   }
   instance.validate?.(bundle, values, now);
   return bundle;
 }
 
-async function platform(get, instance, policies, routes) {
+async function platform(get, instance, policies, bothFiles, routes) {
   for (const policy of policies) {
     const current = await get('networkpolicy/' + nameOf(policy));
     need(current && !current.metadata.deletionTimestamp && equal(current.spec, policy.spec),
       'NetworkPolicy missing or different. The platform must reconcile it.');
   }
-  return readRoutes(get, instance.routes, routes);
+  if (instance.pagesFiles && !policies.some(p => nameOf(p) === filesName)) {
+    checkFilesPolicy(await get('networkpolicy/' + filesName));
+  }
+  return readRoutes(get, instance.routes, routes, bothFiles);
 }
 
-async function readRoutes(get, definitions = [], previous) {
+async function readRoutes(get, definitions = [], previous, bothFiles = false) {
   const observed = [];
   for (const { name, priority, service, match, port } of definitions) {
     const route = await get('ingressroutes.traefik.io/' + name);
     const rules = route?.spec?.routes;
-    need(route?.metadata.uid && !route.metadata.deletionTimestamp && rules?.length &&
-      rules.every(r => r.priority === priority && r.services?.length && r.services.every(s => s.name === service)),
+    need(route?.metadata.uid && !route.metadata.deletionTimestamp && rules?.length,
     'Required public route or priority is missing: ' + name + '.');
     if (match) {
       const [rule] = rules;
-      const [backend] = rule.services;
+      const [backend] = rule.services ?? [];
       need(equal(route.spec.entryPoints, ['websecure']) && route.spec.tls?.secretName && rules.length === 1 &&
-        rule.kind === 'Rule' && rule.match === match && !rule.middlewares?.length && rule.services.length === 1 &&
+        rule.kind === 'Rule' && rule.match === match && rule.priority === priority &&
+        !rule.middlewares?.length && rule.services?.length === 1 && backend.name === service &&
         backend.port === port && (backend.kind ?? 'Service') === 'Service' && (backend.passHostHeader ?? true) === true &&
         (backend.namespace ?? route.metadata.namespace) === route.metadata.namespace,
       'Invalid separate-domain Pages route: ' + name + '.');
+    } else {
+      const pointsTo = (backend, listener) => rules.every(r => r.priority === priority &&
+        r.services?.length && r.services.every(s => s.name === backend && (listener === undefined || s.port === listener) &&
+          (s.namespace === undefined || s.namespace === route.metadata.namespace) &&
+          (s.kind === undefined || s.kind === 'Service')));
+      need(pointsTo(service, port) || (bothFiles && name === 'pages-content' && pointsTo(filesName, filesPort)),
+        'Required public route or priority is missing.');
     }
     observed.push([route.metadata.uid, route.spec]);
   }
@@ -154,7 +171,9 @@ export async function release({
   checkRehearsal(rehearseRestore, tier, dryRun);
   const rehearsal = new ReleaseError('Forward checks passed. Rehearsing restoration of the saved version.');
   const ns = config.namespace;
-  const { deployment: name, image: { repository }, move } = instance;
+  const { deployment: name, image: { repository }, move, pagesFiles } = instance;
+  const allServices = withFiles(instance.services, pagesFiles);
+  const filesForm = deployment => pagesFiles && hasFiles(deployment);
   // An optional migration counts once its Job is rendered, or named by a checkpoint. A release of the present
   // image never reads its Job, so it needs no new right.
   let migrations = instance.migrations.filter(m => !m.optional);
@@ -246,8 +265,8 @@ export async function release({
   const read = async (scope = ns, fresh = false, limit) => {
     const deployment = await get(primary, scope, limit);
     const pods = await list('pods', scope, limit);
-    const live = move ? await move.inspect(api, scope, deployment, pods, scope === ns ? tier : 'preprod', repository, fresh, limit) :
-      [observe(deployment, name, repository, pods, { fresh })];
+    const live = move ? await move.inspect(api, scope, deployment, pods, scope === ns ? tier : 'preprod', repository, fresh, limit, pagesFiles) :
+      [observe(deployment, name, repository, pods, { fresh, pagesFiles })];
     return { deployments: live.map(o => o.deployment), pods: live.map(o => o.pod), proof: proof(deployment, live[0].pod) };
   };
   const provePreprod = async () => {
@@ -295,7 +314,9 @@ export async function release({
   const readHost = async (deployment, services) => {
     const configs = await Promise.all(refs(deployment).map(ref => get('configmap/' + ref)));
     need(configs.every(Boolean), 'Missing live instance configuration.');
-    return validateHost({ deployment, services, configs }, instance, tier);
+    const host = validateHost({ deployment, services, configs }, instance, tier, true);
+    if (host.filesSidecar) instance.validateCpu?.(host);
+    return host;
   };
   const compare = (deployments = saved.deployments, services = saved.services) =>
     move?.compare(get, deployments, saved.writer, tier, deployment => readHost(deployment, services));
@@ -316,6 +337,7 @@ export async function release({
         !!current.spec.publishNotReadyAddresses === !!service.spec.publishNotReadyAddresses, 'Service routing changed.');
       currentServices.push(current);
     }
+    if (pagesFiles && !services.some(s => nameOf(s) === filesName)) checkFilesService(await get('service/' + filesName), true);
     if (!fresh) {
       const specs = objects => objects.map(o => o.spec);
       need(equal(specs(state.deployments), specs(deployments)) && equal(specs(currentServices), specs(services)),
@@ -327,7 +349,7 @@ export async function release({
       need(!fresh || host.hash === live.hash, 'The live instance configuration changed.');
       host = live;
     }
-    await platform(get, instance, saved.policies, saved.routes);
+    await platform(get, instance, saved.policies, filesForm(saved.deployments[0]) && filesForm(deployment), saved.routes);
     await readRoutes(get, host?.publicPages?.routes, publicRoutes);
     if (tier === 'preprod') {
       const exec = (pod, args, input) => k(['exec', '-i', nameOf(pod), '-c', pod.spec.containers[0].name, '--', ...args],
@@ -414,7 +436,9 @@ export async function release({
       // Recheck the actual replacement's storage before draining it. A
       // partially restored Service does not change where the pod writes.
       if (current.spec.replicas && imageOf(current).startsWith(repository + '@')) {
-        await compare([current], saved.candidateServices);
+        const services = filesForm(current) && !saved.candidateServices?.some(s => nameOf(s) === filesName)
+          ? saved.services : saved.candidateServices;
+        await compare([current], services);
       }
       await stop(current);
       for (const object of saved.services) await replace(object);
@@ -444,6 +468,7 @@ export async function release({
     if (tier === 'prod' && prepareOnly && Number(attempt) > 1) {
       const record = JSON.parse(await receipt() ?? 'null');
       if (record?.runId === runId) {
+        if (pagesFiles) checkFilesService(await get('service/' + filesName), true);
         need(!dryRun && record.digest === digest && Number(record.attempt) < Number(attempt) &&
           (!previous || previous.data.attempt === record.attempt), 'Verified release identity mismatch. Preserve the checkpoint.');
         const current = await read(ns, true);
@@ -458,15 +483,24 @@ export async function release({
       await reportState();
       saved = JSON.parse(previous.data['restore.json']);
       const oldRepo = move?.validate(saved.deployments, tier, repository) ?? repository;
-      immutableImage(saved.deployments[0], name, oldRepo);
+      immutableImage(saved.deployments[0], name, oldRepo, false, pagesFiles);
       const allowed = saved.deployments.flatMap(refs);
+      const candidateFiles = pagesFiles && saved.candidateServices?.some(s => nameOf(s) === filesName);
+      // A checkpoint made before this check can only contain form A.
+      if (pagesFiles && !candidateFiles && !filesForm(saved.deployments[0]) && sameNames(saved.services, instance.services)) {
+        const service = await get('service/' + filesName);
+        checkFilesService(service, true);
+        saved.services.push(strip(service));
+      }
       need(saved.deployments.length <= (move ? 2 : 1) &&
-        sameNames(saved.services, instance.services) && saved.services.every(s => s.kind === 'Service') &&
-        sameNames(saved.policies, instance.policies) && Array.isArray(saved.routes) &&
+        sameNames(saved.services, allServices) && saved.services.every(s => s.kind === 'Service') &&
+        sameNames(saved.policies, withFiles(instance.policies, candidateFiles)) && Array.isArray(saved.routes) &&
         saved.configs.every(o => o.kind === 'ConfigMap' && allowed.includes(nameOf(o))) &&
         [...saved.deployments, ...saved.services, ...saved.configs]
           .every(o => o.metadata.namespace === ns), 'Invalid recovery checkpoint.');
-      await platform(get, instance, saved.policies, saved.routes);
+      if (pagesFiles) checkFilesService(await get('service/' + filesName), true);
+      const bothFiles = filesForm(saved.deployments[0]) && filesForm(await get(primary));
+      await platform(get, instance, saved.policies, bothFiles, saved.routes);
       for (const object of [...saved.deployments, ...saved.services]) {
         const current = await get(resource(object));
         switching ||= !equal(current?.spec, object.spec) || !!current?.metadata.deletionTimestamp;
@@ -484,6 +518,10 @@ export async function release({
     const live = await read();
     const values = await settings(live.deployments[0]);
     if (prepareOnly) {
+      if (pagesFiles) {
+        checkFilesService(await get('service/' + filesName), true);
+        checkFilesPolicy(await get('networkpolicy/' + filesName));
+      }
       writeFileSync(join(dir, 'values.json'), JSON.stringify(values), { mode: 0o600, flag: 'wx' });
       return;
     }
@@ -493,7 +531,8 @@ export async function release({
       migrations = instance.migrations.filter(m => jobs.some(job => nameOf(job) === m.name));
       await work();
     }
-    const routes = await platform(get, instance, policies);
+    const bothFiles = filesForm(live.deployments[0]) && filesForm(deployment);
+    const routes = await platform(get, instance, policies, bothFiles);
     const publicRoutes = await readRoutes(get, host?.publicPages?.routes);
     const jobInSlot = (spec, labels) => ({
       apiVersion: 'batch/v1', kind: 'Job', spec,
@@ -504,10 +543,11 @@ export async function release({
     const backupJob = jobInSlot(template.spec, template.metadata?.labels);
     saved = { routes, policies, deployments: live.deployments.map(strip), services: [], configs: [], migrations: jobs.map(nameOf),
       writer: move?.destination(host), candidateServices: services };
-    for (const service of services) {
-      const current = await get(resource(service));
-      const selector = saved.deployments.some(d => nameOf(d) === nameOf(service)) ? nameOf(service) : name;
+    for (const service of allServices) {
+      const current = await get('service/' + service);
+      const selector = saved.deployments.some(d => nameOf(d) === service) ? service : name;
       need(current?.spec.selector[label] === selector, 'A Service and its live writer disagree.');
+      if (service === filesName) checkFilesService(current, true);
       saved.services.push(strip(current));
     }
     await compare();
@@ -538,7 +578,7 @@ export async function release({
         need(equal(strip(await get(resource(object))), object), 'A Service changed during release.');
       }
       await provePreprod();
-      await platform(get, instance, policies, routes);
+      await platform(get, instance, policies, bothFiles, routes);
       await readRoutes(get, host?.publicPages?.routes, publicRoutes);
       await compare();
       if (migrated && host) need((await readHost(deployment, services)).hash === host.hash, 'Candidate configuration changed.');
@@ -567,7 +607,7 @@ export async function release({
 
     if (pullJob) {
       await recheck(margins.pull);
-      await temporaryJob(pullJob, 180, async job => checkPull(await list('pods'), job.metadata.uid, node, digest));
+      await temporaryJob(pullJob, 180, async job => checkPull(await list('pods'), job.metadata.uid, node, podSpec(pullJob)));
       pull = false;
       print('Released image verified on the serving node.');
     }
@@ -609,7 +649,7 @@ export async function release({
     switching = true;
     await move?.stop(api, saved.deployments);
     await stop(checkedPrimary);
-    await platform(get, instance, policies, routes);
+    await platform(get, instance, policies, bothFiles, routes);
     await readRoutes(get, host?.publicPages?.routes, publicRoutes);
     guard(margins.rollout);
     for (const object of services) await replace(object);
