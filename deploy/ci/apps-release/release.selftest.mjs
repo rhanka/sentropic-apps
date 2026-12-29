@@ -57,7 +57,8 @@ function rendered(f, map, old = false) {
   const requests = { cpuMilli: 100, memoryMi: previousBudget ? 256 : 128 };
   const config = { version: 1, instance: target.space, replicas: 1,
     host: { health: 9090, cpuMilli: f.remoteCpu, memoryMi: previousBudget ? 384 : 256, requests },
-    migrations: migrations.map(({ id, name }) => ({ id, target: name })), modules: [] };
+    migrations: migrations.filter(m => !m.optional || f.pagesStep[old ? 'live' : 'next']).map(({ id, name }) => ({ id, target: name })),
+    modules: [] };
   const volumes = [{ name: 'instance', configMap: {} }, { name: 'socket', emptyDir: {} }];
   const live = { httpGet: { path: '/livez', port: 'health' } };
   const quantities = b => ({ cpu: b.cpuMilli + 'm', memory: b.memoryMi + 'Mi' });
@@ -109,14 +110,15 @@ function rendered(f, map, old = false) {
   return { volumes, containers, automountServiceAccountToken: false };
 }
 
-function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'combined', remoteCpu = 500) {
+// `pagesStep`: whether the live and the next image have the Job of the Pages migrations.
+function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'combined', remoteCpu = 500, pagesStep = {}) {
   const instance = { ...generic };
   const dir = mkdtempSync(join(process.env.TMPDIR ?? '.tmp', 'apps-release-'));
   mkdirSync(join(dir, 'config'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const ns = instance[tier].namespace;
   const controller = new AbortController();
-  const f = { dir, tier, ns, form, remoteCpu, clock: start, events: [], writes: [], output: [], db: {}, preprod: {},
+  const f = { dir, tier, ns, form, remoteCpu, pagesStep, clock: start, events: [], writes: [], output: [], db: {}, preprod: {},
     backup, log: 'private-startup', controller, writers: [], errors: [] };
   const metadata = name => ({ name, namespace: ns });
   const object = (kind, name, spec) => ({ apiVersion: 'v1', kind, metadata: metadata(name), spec });
@@ -152,9 +154,14 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
     volumes: [{ name: 'sql', configMap: { name: 'remote-sql-new' } }],
   } } });
   f.job = job;
+  const item = (name, key) => ({ secret: { name, items: [{ key, path: key }] } });
+  f.pagesJob = object('Job', 'pages-migration', clone(job.spec));
+  f.pagesJob.spec.template.spec.volumes = [{ name: 'credentials', projected: { sources: [item('pages-db', 'DATABASE_URL')] } },
+  { name: 'sql', configMap: { name: 'pages-sql-new' } }];
   f.next = deployment('remote', true, true);
   f.services = instance.services.map(name => service(name, 'remote', true));
-  f.bundle = { migration: [network('remote-migration'), map('remote-sql-new'), job], rollout: [
+  const pagesObjects = pagesStep.next ? [map('pages-sql-new'), f.pagesJob] : [];
+  f.bundle = { migration: [network('remote-migration'), map('remote-sql-new'), job, ...pagesObjects], rollout: [
     network('remote'), next, ...f.services, f.next,
   ] };
   let version = 0;
@@ -203,6 +210,7 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
     initContainers: [{ name: 'dump', resources: resources('500m', '512Mi', '50m', '128Mi') }],
   } } } } }));
   put({ ...job, status: condition('Complete') });
+  if (pagesStep.live) put({ ...f.pagesJob, status: condition('Complete') });
   const hard = tier === 'prod' ? { ...production } :
     { 'limits.cpu': '4', 'limits.memory': '3Gi', 'requests.memory': '3Gi', 'count/pods': '7' };
   const used = tier === 'prod' ? form === 'separate' ? { ...split } : quota(270, 608, 1000 + remoteCpu, 1536, 4) :
@@ -2285,6 +2293,8 @@ test('offline roles separate exec and proof, restrict policy reads and drop move
         { apiGroups: ['networking.k8s.io'], resources: ['networkpolicies'], verbs: ['get'], resourceNames: instance.policies },
       ]);
       assert.deepEqual(verbs('ingressroutes'), ['get']);
+      assert.deepEqual(role.rules.find(r => r.resources[0] === 'jobs').resourceNames,
+        ['remote-migration', 'pages-migration', 'apps-release-backup']);
       const extra = tier === 'prod' ? ['get', 'delete', 'create'] : ['get'];
       assert.deepEqual(verbs('deployments'), ['get', 'update', ...(instance.move ? extra : [])]);
       assert.deepEqual(verbs('pods/exec'), tier === 'preprod' && instance.checkPreprod ? ['get', 'create'] : []);
@@ -2322,22 +2332,104 @@ test('empty migrations need no manifest, Job or Job grant for migrations', async
 });
 
 test('migration order comes from the instance even when the manifest order is reversed', async t => {
-  const f = fixture(t);
-  f.job.spec.template.spec.containers[0].resources.limits.cpu = '1500m';
-  const second = clone(f.job);
-  second.metadata.name = 'another';
-  f.bundle.migration.unshift(second);
-  f.instance.migrations = [...generic.migrations, { ...generic.migrations[0], id: 'site', name: 'another' }];
-  f.setConfig(config => { config.migrations.push({ id: 'site', target: 'another' }); });
+  const f = fixture(t, 'preprod', 'combined', 500, { next: true });
+  for (const job of [f.job, f.pagesJob]) job.spec.template.spec.containers[0].resources.limits.cpu = '1500m';
+  f.bundle.migration.reverse();
   once(f, 'create job/remote-migration', () => { f.db['job/remote-migration'].status.active = 1; });
   f.before = event => {
     if (event === 'get job/remote-migration' && f.clock > start) f.db['job/remote-migration'].status.active = 0;
-    if (event === 'create job/another') assert.equal(f.clock, start + 3000);
+    if (event === 'create job/pages-migration') assert.equal(f.clock, start + 3000);
   };
   await f.go();
-  ordered(f.events, 'create job/remote-migration', 'get job/remote-migration', 'get resourcequotas', 'create job/another',
-    'get job/another', 'replace deployment/remote');
-  assert.ok(!f.events.includes('dry create job/another'));
+  ordered(f.events, 'create job/remote-migration', 'get job/remote-migration', 'get resourcequotas', 'create job/pages-migration',
+    'get job/pages-migration', 'replace deployment/remote');
+  assert.ok(!f.events.includes('dry create job/pages-migration'));
+});
+
+for (const [live, next] of [[false, true], [true, true], [true, false]]) {
+  test('releases an image ' + (next ? 'with' : 'without') + ' the Pages Job over one ' + (live ? 'with' : 'without') + ' it', async t => {
+    const f = fixture(t, 'prod', 'generic', 500, { live, next });
+    // An image without the Job needs no right on it, and a Job left by a later image does not stop the way back.
+    if (!next) f.db['job/pages-migration'].status = condition('Failed');
+    let saved;
+    once(f, 'create ' + marker, () => { saved = JSON.parse(f.db[marker].data['restore.json']); });
+    await f.go();
+    assert.deepEqual(saved.migrations, ['remote-migration', ...next ? ['pages-migration'] : []]);
+    if (next) ordered(f.events, 'dry create job/pages-migration-preview', 'create ' + marker, 'create configmap/pages-sql-new',
+      'create job/remote-migration', 'create job/pages-migration', 'replace deployment/remote');
+    else assert.ok(!f.events.some(e => e.includes('pages-migration')));
+  });
+}
+
+for (const [reason, message, change] of [
+  ['a Pages Job that the configuration does not name', /name different migrations/, f => f.setConfig(c => { c.migrations.pop(); })],
+  ['a configuration without its Pages Job', /name different migrations/, f => { f.bundle.migration.splice(-2); }],
+  ['another login in the Pages Job', /Expected the Pages SQL Job/, f => {
+    f.pagesJob.spec.template.spec.volumes[0].projected.sources[0].secret.name = 'remote-db';
+  }],
+  ['one more Secret in the Pages Job', /Expected the Pages SQL Job/, f => {
+    f.pagesJob.spec.template.spec.volumes.push({ name: 'other', secret: { secretName: 'pages-session' } });
+  }],
+  ['a failed Pages Job of an earlier release', /failed migration requires inspection/, f => {
+    f.db['job/pages-migration'].status = condition('Failed');
+  }],
+  ['a release identity that cannot read the Pages Job', /private release operation failed/, f => {
+    f.before = event => { if (event === 'get job/pages-migration') interrupted(); };
+  }],
+]) {
+  test('refuses before writes for ' + reason, async t => {
+    const f = fixture(t, 'preprod', 'generic', 500, { live: true, next: true });
+    change(f);
+    await assert.rejects(f.go({ dryRun: true }));
+    assert.match(f.output.join(' '), message);
+    await failed(f);
+    assert.deepEqual(f.writes, []);
+  });
+}
+
+test('a failed Pages migration keeps the server in place, its Job and the checkpoint until an inspection', async t => {
+  const f = fixture(t, 'prod', 'generic', 500, { next: true });
+  once(f, 'create job/pages-migration', () => { f.db['job/pages-migration'].status = condition('Failed'); });
+  await failed(f);
+  assert.match(f.output.join(' '), /did not change the serving deployments.*Migration outcome uncertain or failed/);
+  assert.ok(f.db[marker] && f.db['job/pages-migration']);
+  assert.ok(!f.writes.some(event => event.includes('deployment/')));
+  const writes = f.writes.length;
+  for (const options of [{ runId: '456' }, { attempt: '2', prepareOnly: true }]) await assert.rejects(f.go(options));
+  assert.equal(f.writes.length, writes);
+  for (const kept of ['job/pages-migration', marker]) delete f.db[kept];
+  await f.go();
+});
+
+for (const [form, next, change] of [
+  ['with the Pages Job', true, () => {}],
+  ['without it', false, () => {}],
+  ['written before this Job existed', false, saved => { delete saved.migrations; }],
+]) {
+  test('recovery reads the Jobs named by its checkpoint: ' + form, async t => {
+    const f = fixture(t, 'preprod', 'generic', 500, { next });
+    once(f, 'replace deployment/remote', () => { f.before = interrupted; interrupted(); }, 0);
+    await failed(f);
+    f.before = undefined;
+    const { data } = f.db[marker];
+    const saved = JSON.parse(data['restore.json']);
+    change(saved);
+    data['restore.json'] = JSON.stringify(saved);
+    const events = f.events.length;
+    await assert.rejects(f.go({ attempt: '2', prepareOnly: true }));
+    sameForm(f);
+    assert.match(f.output.join(' '), /Restoration verified/);
+    assert.equal(f.events.slice(events).includes('get job/pages-migration'), next);
+  });
+}
+
+test('recovery stops for an inspection when the Pages Job of its checkpoint never started', async t => {
+  const f = fixture(t, 'prod', 'generic', 500, { next: true });
+  once(f, 'create job/remote-migration', interrupted);
+  await failed(f);
+  await assert.rejects(f.go({ attempt: '2', prepareOnly: true }));
+  assert.match(f.output.join(' '), /Missing migration evidence/);
+  assert.ok(f.db[marker] && !f.writes.some(event => event.includes('deployment/')));
 });
 
 test('terminating Deployment drains before fallback and an existing fallback must finish rolling out', async t => {
@@ -2442,6 +2534,20 @@ for (const [reason, mutate] of Object.entries({
     assert.doesNotMatch(f.output.join(' '), /private release operation/);
   });
 }
+
+test('only the Pages module, and only in preproduction, accepts the option of public pages', async t => {
+  for (const [tier, module, accepted] of [['preprod', 1, true], ['preprod', 0, false], ['prod', 1, false]]) {
+    const f = fixture(t, tier, 'generic');
+    f.setConfig(c => { c.modules[module].options.PAGES_PUBLIC_BASE = 'pages.example.org'; });
+    if (accepted) {
+      await f.go();
+      continue;
+    }
+    await failed(f);
+    assert.match(f.output.join(' '), /Unexpected module identity, hosts, options/);
+    assert.deepEqual(f.writes, []);
+  }
+});
 
 test('module events bind the final state of each module to the exact configuration', () => {
   const hash = '1'.repeat(64);

@@ -6,6 +6,8 @@ import { digestPattern, requireRelease as need, serverImage } from '../verify.mj
 const week = 7 * 86400000;
 const activation = /^remote-config-[a-z0-9]+$/;
 const homeCheck = new URL('../../../../apps/pages/deploy/check-home.mjs', import.meta.url);
+const sqlImage = 'postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73';
+const secretKey = (name, key) => ({ secret: { name, items: [{ key, path: key }] } });
 const functions = spec => spec.containers[0].env?.find(e => e.name === 'JOINT_FUNCTIONS');
 const combined = spec => functions(spec)?.value === 'pages,remote';
 const previous = 'ghcr.io/rhanka/sentropic-apps-remote';
@@ -57,6 +59,8 @@ function tier(name) {
     space: name === 'preprod' ? 'preproduction' : 'production',
     hosts: { control: [prefix + 'remote.sent-tech.ca'], site: [site, '{uuid}.' + site] },
     origin, health: origin + '/healthz', readiness: origin + '/readyz',
+    // Public pages are open in preproduction only.
+    options: name === 'preprod' ? { site: ['PAGES_PUBLIC_BASE'] } : {},
   };
 }
 
@@ -98,12 +102,21 @@ export const generic = {
     },
   },
   migrations: [{
-    id: 'control', name: 'remote-migration', command: ['sh', '-ec'],
-    image: 'postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73',
+    id: 'control', name: 'remote-migration', command: ['sh', '-ec'], image: sqlImage,
     validate({ volumes, containers: [c] }) {
       const sql = volumes.find(v => v.name === 'sql')?.configMap?.name;
       need(/^remote-sql-[a-z0-9]+$/.test(sql) && c.args?.length === 1 && /\bpsql\b/.test(c.args[0]),
         'Expected the existing Remote SQL Job.');
+    },
+  }, {
+    // Optional: an image older than this Job has neither the Job nor its entry in the configuration.
+    id: 'site', name: 'pages-migration', optional: true, command: ['sh', '-ec'], image: sqlImage,
+    validate({ volumes, containers: [c] }) {
+      const volume = name => volumes.find(v => v.name === name);
+      need(volumes.length === 2 && /^pages-sql-[a-z0-9]+$/.test(volume('sql')?.configMap?.name) &&
+        equal(volume('credentials')?.projected?.sources, [secretKey('pages-db', 'DATABASE_URL')]) &&
+        c.args?.length === 1 && /\bpsql\b/.test(c.args[0]),
+      'Expected the Pages SQL Job, with the login of the server.');
     },
   }],
   move: fromExistingForms({

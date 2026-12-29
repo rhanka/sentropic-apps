@@ -43,6 +43,10 @@ prefix and origin references, the first production switch deletes and drains
 Pages, then stops Remote. Later updates drain the joint pod. A failed switch
 attempts to restore and verify the saved form. SQL is forward-only.
 
+The Pages SQL Job runs after the Remote one, with the same image. It installs
+and checks the tables with the login of the server, which owns them today. An
+image older than this Job is released without it.
+
 Keep production at 500m CPU / 1Gi requested, 2 CPU / 2Gi in limits and nine
 pods. Remote and Pages use limits of 500m / 256Mi and 300m / 576Mi respectively.
 Both tiers check public endpoints before any persistent write. Backup and SQL
@@ -71,7 +75,9 @@ binding for the production account. The platform owns grants, policies and route
 
 New releases pause from 02:50 through 04:19 Toronto time, all year.
 An uncertain migration leaves the serving pods untouched.
-Preserve the Job and checkpoint for inspection. After runner loss, confirm
+Preserve the Job and checkpoint for inspection. Both stop every later release.
+After a failed migration, read the log of the Job within one day, correct the
+cause, then delete the Job and the checkpoint. After runner loss, confirm
 the checkpoint `apps-release-restore`, migration outcome and stopped runner
 before using **Re-run failed jobs** on the original run. Recovery stays
 failed and issues no new release. Production records the verified run and

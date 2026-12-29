@@ -77,10 +77,11 @@ async function publicChecks({ health, readiness, publicCheck, remote }, request,
 }
 
 export function validateBundle(objects, instance, tier, expected, values, now) {
-  const { migrations, image } = instance;
+  const { image } = instance;
   const byKind = kind => objects.filter(o => o.kind === kind);
   const configs = byKind('ConfigMap'), policies = byKind('NetworkPolicy'), services = byKind('Service');
   const [deployment] = byKind('Deployment'), rendered = byKind('Job');
+  const migrations = instance.migrations.filter(m => !m.optional || rendered.some(o => nameOf(o) === m.name));
   const names = migrations.map(m => m.name);
   need(new Set(names).size === names.length && !names.includes(backupName) && sameNames(rendered, names),
     'Expected exactly one Job per configured migration.');
@@ -103,7 +104,10 @@ export function validateBundle(objects, instance, tier, expected, values, now) {
     sameNames(configs, [...new Set([deployment, ...jobs].flatMap(refs))]),
   'Unexpected resources, namespace, configuration or backend image.');
   const bundle = { policies, configs, services, deployment, jobs };
-  if (instance.host) bundle.host = validateHost(bundle, instance, tier);
+  if (instance.host) {
+    bundle.host = validateHost(bundle, instance, tier);
+    need(equal(bundle.host.migrations, names), 'The Jobs and the configuration name different migrations.');
+  }
   instance.validate?.(bundle, values, now);
   return bundle;
 }
@@ -135,7 +139,10 @@ export async function release({
   checkRehearsal(rehearseRestore, tier, dryRun);
   const rehearsal = new ReleaseError('Forward checks passed. Rehearsing restoration of the saved version.');
   const ns = config.namespace;
-  const { deployment: name, image: { repository }, migrations, move } = instance;
+  const { deployment: name, image: { repository }, move } = instance;
+  // An optional migration counts once its Job is rendered, or named by a checkpoint. A release of the present
+  // image never reads its Job, so it needs no new right.
+  let migrations = instance.migrations.filter(m => !m.optional);
   const expected = repository + '@' + digest;
   const primary = 'deployment/' + name;
   let saved, expiry, sampling;
@@ -247,7 +254,7 @@ export async function release({
     }
     const pods = await list('pods');
     await move?.guard(api, pods);
-    const blockers = migrations.map(m => m.name);
+    const blockers = instance.migrations.map(m => m.name);
     if (!recovery) blockers.push(instance.backup.name, backupName);
     need(!pods.some(p => activeJobPod(p, blockers)), 'A conflicting pod blocks this release.');
     if (recovery) return;
@@ -449,6 +456,7 @@ export async function release({
         switching ||= !equal(current?.spec, object.spec) || !!current?.metadata.deletionTimestamp;
       }
       // Recovery issues no new activation, backup, migration or promotion.
+      migrations = instance.migrations.filter(m => !m.optional || saved.migrations?.includes(m.name));
       await work(true);
       marked = true;
       throw new ReleaseError('Recovering an interrupted run. This attempt will remain failed.');
@@ -464,7 +472,11 @@ export async function release({
       return;
     }
     const { policies, jobs, configs, services, deployment, host } =
-      validateBundle(await bundle(join(dir, 'config'), k, migrations), instance, tier, expected, values, now());
+      validateBundle(await bundle(join(dir, 'config'), k, instance.migrations), instance, tier, expected, values, now());
+    if (jobs.length > migrations.length) {
+      migrations = instance.migrations.filter(m => jobs.some(job => nameOf(job) === m.name));
+      await work();
+    }
     const routes = await platform(get, instance, policies);
     const jobInSlot = (spec, labels) => ({
       apiVersion: 'batch/v1', kind: 'Job', spec,
@@ -473,7 +485,7 @@ export async function release({
     const node = live.pods[0].spec.nodeName;
     const pullJob = tier === 'preprod' && jobInSlot(placeAndPull(deployment, node));
     const backupJob = jobInSlot(template.spec, template.metadata?.labels);
-    saved = { routes, policies, deployments: live.deployments.map(strip), services: [], configs: [],
+    saved = { routes, policies, deployments: live.deployments.map(strip), services: [], configs: [], migrations: jobs.map(nameOf),
       writer: move?.destination(host), candidateServices: services };
     for (const service of services) {
       const current = await get(resource(service));
