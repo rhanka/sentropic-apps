@@ -51,11 +51,14 @@ export function validateHost({ deployment, services, configs }, instance, tier) 
   const hash = createHash('sha256').update(text).digest('hex');
   let config;
   try { config = JSON.parse(text); } catch { need(false, 'Invalid instance JSON.'); }
+  // An optional migration is due only when the configuration names it. An older image does not.
+  const listed = Array.isArray(config?.migrations) ? config.migrations.map(m => m?.id) : [];
+  const due = migrations.filter(m => !m.optional || listed.includes(m.id));
   need(fields(config, 'version instance replicas host modules migrations') && config.version === 1 &&
     config.instance === instance[tier].space && config.replicas === 1 && deployment.spec.replicas === 1 &&
     fields(config.host, 'health cpuMilli memoryMi requests') && config.host.health === host.health &&
     Array.isArray(config.modules) && config.modules.length === host.modules.length &&
-    equal(config.migrations, migrations.map(({ id, name }) => ({ id, target: name }))) &&
+    equal(config.migrations, due.map(({ id, name }) => ({ id, target: name }))) &&
     nameOf(map) === host.configPrefix + hash.slice(0, 16),
   'Unexpected instance, configuration hash, modules, health port or migration order.');
   const { modules } = config;
@@ -105,7 +108,7 @@ export function validateHost({ deployment, services, configs }, instance, tier) 
     'Only the local Service must publish unready addresses. Keep the health port private.');
   }
   need(used.size === byName.size, 'Unexpected instance volume.');
-  return { modules, files, hash };
+  return { modules, files, hash, migrations: due.map(m => m.name) };
 }
 
 export function moduleEvent(line) {
