@@ -33,7 +33,8 @@ export function permissions(instance, tier) {
   ];
   if (services.length) rules.push(rule('', 'services', 'get update', services));
   if (policies.length) rules.push(rule('networking.k8s.io', 'networkpolicies', 'get', policies));
-  if (routes?.length) rules.push(rule('traefik.io', 'ingressroutes', 'get', routes.map(r => r.name)));
+  const routeNames = [...routes ?? [], ...instance[tier].publicPages?.routes ?? []].map(r => r.name);
+  if (routeNames.length) rules.push(rule('traefik.io', 'ingressroutes', 'get', routeNames));
   if (move) {
     rules.push(rule('apps', 'deployments', tier === 'prod' ? 'get delete' : 'get', [move.name]),
       rule('batch', 'jobs', 'get', [move.copyJob]));

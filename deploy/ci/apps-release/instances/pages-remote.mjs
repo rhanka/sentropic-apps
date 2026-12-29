@@ -54,13 +54,23 @@ function tier(name) {
   const prefix = name === 'preprod' ? 'preprod.' : '';
   const site = prefix + 'pages.sent-tech.ca';
   const origin = 'https://' + site;
+  const publicBase = prefix + 'pages-sent-tech.ca';
+  const publicRoutes = [
+    ['pages-public-root', 'Host(`' + publicBase + '`)'],
+    ['pages-public-content', 'HostRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.' +
+      publicBase.replaceAll('.', '\\.') + '$`)'],
+  ].map(([name, match]) => ({ name, match, service: 'pages', port: 8081, priority: 1000 }));
   return {
     namespace: 'sentropic-apps-remote-' + name, environment: 'remote-' + name,
     space: name === 'preprod' ? 'preproduction' : 'production',
     hosts: { control: [prefix + 'remote.sent-tech.ca'], site: [site, '{uuid}.' + site] },
     origin, health: origin + '/healthz', readiness: origin + '/readyz',
-    // Public pages are open in preproduction only.
     options: name === 'preprod' ? { site: ['PAGES_PUBLIC_BASE'] } : {},
+    publicPages: {
+      hosts: [site, '{uuid}.' + site, publicBase, '{uuid}.' + publicBase],
+      options: { PAGES_PUBLIC_BASE: publicBase, PAGES_REPORT_CONTACT: 'admin@sent-tech.ca' },
+      routes: publicRoutes, url: 'https://' + publicBase + '/',
+    },
   };
 }
 
