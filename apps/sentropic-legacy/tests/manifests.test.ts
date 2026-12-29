@@ -31,7 +31,7 @@ const expectedDigests = {
     postgres: 'postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73',
   },
   prod: {
-    api: 'ghcr.io/rhanka/sentropic-api@sha256:d608d5a0b101b4fc2891d428e771635dd31d5871fdbeab2b22f625cdd23e50d5',
+    api: 'ghcr.io/rhanka/sentropic-api@sha256:ae4fd7ff6990f30f4bbe1b7a0083117a778d96f5e902839f4ff2d14fc79634de',
     artifactContent:
       'ghcr.io/rhanka/sentropic-api@sha256:405a2759af42d54e1bf24d60032bb3ca9ff5d5375def353d9fbb5fd5da0de1ce',
     ui: 'ghcr.io/rhanka/sentropic-ui@sha256:18ad65c8b93c425b82647659dcf6d134c42a8e8112aa68fbbe0f115de87a749d',
