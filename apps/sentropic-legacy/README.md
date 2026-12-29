@@ -102,8 +102,8 @@ return are those of a normal release. Put `[]` back afterwards.
 Before the first use, create the Environment `sentropic-legacy-preprod`. Limit
 it and `sentropic-legacy-prod` to the branch `main`. Production needs the owner
 as sole reviewer and administrator bypass disabled. Each Environment holds its
-own `KUBE_CONFIG_DATA_APPS`, whose current context selects the namespace of the
-tier. The platform applies the grants printed offline by
+own `KUBE_CONFIG_DATA_APPS`: a kubeconfig encoded in base64, whose current
+context selects the namespace of the tier. The platform applies the grants printed offline by
 `node deploy/ci/apps-release/legacy.mjs rbac preprod` and the same command with
 `prod`.
 
