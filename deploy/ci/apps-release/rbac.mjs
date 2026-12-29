@@ -1,4 +1,5 @@
 // Platform-only, offline. Emit a Kubernetes List as JSON (valid YAML).
+import { withFiles } from './pages-files.mjs';
 import { eligible, loadInstance, requireRelease as need } from './verify.mjs';
 
 const apiGroup = 'rbac.authorization.k8s.io';
@@ -31,8 +32,8 @@ export function permissions(instance, tier) {
     rule('', 'pods', 'get list'),
     rule('', 'pods/log', 'get'),
   ];
-  if (services.length) rules.push(rule('', 'services', 'get update', services));
-  if (policies.length) rules.push(rule('networking.k8s.io', 'networkpolicies', 'get', policies));
+  if (services.length) rules.push(rule('', 'services', 'get update', withFiles(services, instance.pagesFiles)));
+  if (policies.length) rules.push(rule('networking.k8s.io', 'networkpolicies', 'get', withFiles(policies, instance.pagesFiles)));
   if (routes?.length) rules.push(rule('traefik.io', 'ingressroutes', 'get', routes.map(r => r.name)));
   if (move) {
     rules.push(rule('apps', 'deployments', tier === 'prod' ? 'get delete' : 'get', [move.name]),

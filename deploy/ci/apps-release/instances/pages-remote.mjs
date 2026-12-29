@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { fromExistingForms } from '../move.mjs';
+import { filesCpu } from '../pages-files.mjs';
 import { digestPattern, requireRelease as need, serverImage } from '../verify.mjs';
 
 const week = 7 * 86400000;
@@ -83,7 +84,8 @@ export const generic = {
   deployment: 'remote',
   services: ['remote', 'pages'],
   policies: ['remote', 'remote-migration'],
-  routes: ['pages-site', 'pages-content'].map(name => ({ name, service: 'pages', priority: 1000 })),
+  pagesFiles: true,
+  routes: ['pages-site', 'pages-content'].map(name => ({ name, service: 'pages', port: 8081, priority: 1000 })),
   backup: {
     name: 'remote-pgbackup', container: 'backup',
     verify(log) {
@@ -146,9 +148,14 @@ export const generic = {
     } };
   },
 
+  validateCpu({ modules, filesSidecar }) {
+    const cpu = modules.reduce((sum, m) => sum + m.limits.cpuMilli, 0);
+    need(filesSidecar ? cpu + filesCpu <= 1000 : cpu < 1000,
+      filesSidecar ? 'The combined CPU limit with pages-files must stay at or below one core.' :
+        'The combined application CPU limit must stay below one core.');
+  },
+
   validate({ host }, values, now) {
-    need(host.modules.reduce((sum, m) => sum + m.limits.cpuMilli, 0) < 1000,
-      'The combined application CPU limit must stay below one core.');
     const options = host.modules.find(m => m.id === 'control').options;
     const lifetime = Date.parse(options.REMOTE_V1_EXPIRES_AT) - now;
     need(Object.entries(values).every(([k, v]) => k === 'REMOTE_V1_EXPIRES_AT' || options[k] === v) &&
