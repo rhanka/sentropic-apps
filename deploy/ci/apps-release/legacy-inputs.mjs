@@ -17,6 +17,7 @@ export function parseServices(text) {
 
 const on = value => value === true || value === 'true';
 export function checkInputs(inputs) {
+  need(inputs.app === 'sentropic-legacy', 'legacy_services requires app=sentropic-legacy.');
   const services = parseServices(inputs.legacy_services);
   const digest = inputs.api_digest;
   need(digestPattern.test(digest), 'Supply a full lowercase nonzero sha256 digest in api_digest.');
@@ -24,9 +25,9 @@ export function checkInputs(inputs) {
   need([production, dryRun, rehearse].filter(Boolean).length <= 1,
     'Select only one of production, dry_run and rehearse_restore.');
   const fields = ['app', 'env', 'api_digest', 'legacy_services', 'production', 'dry_run', 'rehearse_restore'];
-  need(inputs.app === 'sentropic-legacy' && inputs.env === 'preprod' && Object.entries(inputs).every(([key, value]) =>
+  need(inputs.env === 'preprod' && Object.entries(inputs).every(([key, value]) =>
     fields.includes(key) || !value || value === 'keep'),
-  'Select app=sentropic-legacy and env=preprod, and leave the other inputs at their defaults.');
+  'Select env=preprod, and leave the other inputs at their defaults.');
   return { services, digest };
 }
 

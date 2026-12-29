@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { command, connect, settled } from './kube.mjs';
 import { parseServices, proof, repository, tiers } from './legacy-inputs.mjs';
-import { imageOf, imagePatch, podsOf, serving, statusOf, stuck } from './legacy-pods.mjs';
+import { failedStart, imageOf, imagePatch, podsOf, serving, statusOf } from './legacy-pods.mjs';
 import { comparePublic, readPublic } from './legacy-public.mjs';
 import { digestPattern, ReleaseError, requireRelease as need } from './verify.mjs';
 
@@ -44,27 +44,37 @@ export async function release({
   const live = async service => imageOf(await get('deployment/' + service), service);
 
   // A new pod must never restart. A pod already serving may have an older restart.
-  const settle = (service, image, fresh) => wait(rolloutSeconds, async () => {
-    let deployment, pods;
+  // After a patch, older lists the pods seen before it.
+  const settle = (service, image, older) => wait(rolloutSeconds, async () => {
+    let deployment, all;
     // One failed read is not a failed rollout. The deadline still applies.
     try {
       deployment = await get('deployment/' + service);
-      pods = podsOf(await list('pods'), service);
+      all = await list('pods');
     } catch { return false; }
     need(imageOf(deployment, service) === image, 'The image of ' + service + ' changed during the rollout.');
-    need(!fresh || !pods.some(p => p.spec.containers[0].image === image && stuck(p)), 'The new pod of ' + service + ' did not start.');
+    need(!older || !failedStart(all, service, image, older), 'The new pod of ' + service + ' did not start.');
+    const pods = podsOf(all, service);
     return settled(deployment) && pods.length === 1 && serving(pods[0], image) && pods[0];
   }, 'The rollout of ' + service + ' did not finish in ' + rolloutSeconds + ' seconds.');
+  // Retry until every public check passes. Otherwise keep the last reading.
   const observe = async seconds => {
-    let failure;
-    return wait(seconds, async () => {
-      try { return await readPublic(config, request); } catch (error) { failure = error.message; return false; }
-    }, () => failure, 5000);
+    let reading;
+    try {
+      return await wait(seconds, async () => {
+        reading = await readPublic(config, request);
+        return !reading.failed.length && reading;
+      }, 'Public checks failed.', 5000);
+    } catch (error) {
+      interrupted();
+      if (!reading) throw error;
+      return reading;
+    }
   };
-  const check = async (service, image, before, fresh) => {
-    const pod = await settle(service, image, fresh);
+  const check = async (service, image, before, older) => {
+    const pod = await settle(service, image, older);
     const after = await observe(60);
-    comparePublic(before, after);
+    const skipped = comparePublic(before, after);
     // Look again after a quiet period: same pod, same restart count.
     try { await pause(30000, undefined, { signal: returning ? undefined : signal }); } catch { interrupted(); }
     const [current, ...others] = await wait(30, async () => {
@@ -72,20 +82,22 @@ export async function release({
     }, 'Could not read the pods of ' + service + '.');
     need(!others.length && current?.metadata.uid === pod.metadata.uid && serving(current, image) &&
       statusOf(current).restartCount === statusOf(pod).restartCount, 'The pod of ' + service + ' restarted or changed after the rollout.');
-    record(service + ' serves ' + image.split('@')[1] + '. Public checks passed, key ids ' + (before ? 'unchanged' : 'not compared') +
-      ', federation providers ' + (after.providers ? after.providers.length : 'not served by this image') + '.');
+    const show = values => values ? values.join(', ') || 'none' : values === null ? 'not served' : 'not read';
+    record(service + ' serves ' + image.split('@')[1] + '. ' +
+      (after.failed.length ? 'Public checks still failing: ' + after.failed.join(', ') : 'Public checks passed') + '. ' +
+      (skipped.length ? 'NOT COMPARED with the state before this run: ' + skipped.join(', ') + '. Now: key ids ' + show(after.keys) +
+        '; federation providers ' + show(after.providers) + '.' : 'Key ids and federation providers unchanged.'));
+    return { failed: after.failed, skipped };
   };
 
   const target = repository + '@' + digest;
   const plan = [];
   for (const service of services) plan.push({ service, from: await live(service) });
   need(!rehearse || plan.some(p => p.from !== target), 'The digest is already installed. There is nothing to try.');
-  let before;
-  try { before = await observe(30); } catch (error) {
-    interrupted();
-    // A return must stay possible while the public addresses do not answer.
-    record(error.message + ' Key ids cannot be compared with the state before this run.');
-  }
+  // A return must stay possible while the public addresses do not answer. A
+  // check that fails now may still fail later, but is never reported as passed.
+  const before = await observe(30);
+  if (before.failed.length) record('Public checks failing before this run in ' + name + ': ' + before.failed.join(', ') + '.');
   // Keep the way back in the log and the summary before the first write.
   for (const { service, from } of plan) record('Recorded digest of ' + service + ' in ' + name + ': ' + from.split('@')[1]);
   for (const { service, from } of plan) if (from !== target) await patch(service, from, target, true);
@@ -95,21 +107,30 @@ export async function release({
   }
 
   const changed = [];
+  let last, known = before;
   const rehearsal = new ReleaseError('Forward checks passed. Returning to the recorded digest.');
   try {
     for (const item of plan) {
       const { service, from } = item;
+      let older;
       if (from !== target) {
+        older = (await list('pods')).map(p => p.metadata.uid);
         interrupted();
         // A lost reply is ambiguous: count the service as changed first.
         changed.unshift(item);
         await patch(service, from, target);
       }
-      await check(service, target, before, from !== target);
+      last = await check(service, target, known, older);
+      // A check that passes again must not fail after the next service.
+      known = { ...before, failed: last.failed };
     }
+    need(!rehearse || !last.failed.length, 'The trial cannot pass while public checks fail.');
     if (rehearse) throw rehearsal;
-    record('Release of ' + services.join(' and ') + ' verified in ' + name + '.');
-    return proof(runId, services, digest);
+    if (!last.failed.length) {
+      record('Release of ' + services.join(' and ') + ' verified in ' + name +
+        (last.skipped.length ? ', EXCEPT ' + last.skipped.join(' and ') + ': not compared.' : '.'));
+      return proof(runId, services, digest);
+    }
   } catch (error) {
     returning = true;
     record(error instanceof ReleaseError ? error.message : 'A private release operation failed.');
@@ -124,7 +145,7 @@ export async function release({
     for (const { service, from } of changed) await attemptReturn(service, async () => {
       if (await live(service) !== from) await patch(service, target, from);
     });
-    for (const { service, from } of [...changed].reverse()) await attemptReturn(service, () => check(service, from, before, false));
+    for (const { service, from } of [...changed].reverse()) await attemptReturn(service, () => check(service, from, before));
     if (!changed.length) record('No Deployment was changed.');
     if (error === rehearsal && !failed && !signal?.aborted) {
       record('Trial and return verified. No promotion proof issued.');
@@ -132,4 +153,7 @@ export async function release({
     }
     throw new ReleaseError('Release of ' + services.join(' and ') + ' failed.');
   }
+  // The pods are healthy and nothing got worse: undoing would not help. No proof.
+  record('The image is kept in ' + name + ', but the release is NOT verified. Public checks failing before and after: ' + last.failed.join(', ') + '.');
+  throw new ReleaseError('Public checks still fail in ' + name + '. The image is kept.');
 }

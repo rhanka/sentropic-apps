@@ -22,10 +22,16 @@ export function imageOf(deployment, name) {
 }
 
 export const statusOf = pod => pod.status?.containerStatuses?.[0];
-export const podsOf = (pods, name) => pods.filter(p => p.metadata.labels?.[label] === 'sentropic' && p.metadata.labels[component] === name &&
-  !p.metadata.ownerReferences?.some(o => o.kind === 'Job') && !['Succeeded', 'Failed'].includes(p.status?.phase));
+const ownPods = (pods, name) => pods.filter(p => p.metadata.labels?.[label] === 'sentropic' && p.metadata.labels[component] === name &&
+  !p.metadata.ownerReferences?.some(o => o.kind === 'Job'));
+export const podsOf = (pods, name) => ownPods(pods, name).filter(p => !['Succeeded', 'Failed'].includes(p.status?.phase));
 export const serving = (pod, image) => !pod.metadata.deletionTimestamp && pod.status?.phase === 'Running' &&
   pod.spec.containers.length === 1 && pod.spec.containers[0].image === image && statusOf(pod)?.ready && statusOf(pod).state?.running &&
   statusOf(pod).imageID?.split('@').at(-1) === image.split('@')[1];
-export const stuck = pod => statusOf(pod)?.restartCount > 0 ||
-  ['ImagePullBackOff', 'InvalidImageName', 'CreateContainerConfigError'].includes(statusOf(pod)?.state?.waiting?.reason);
+// ErrImagePull is left out: it can pass, and ImagePullBackOff soon follows it.
+const waitingReasons = ['ImagePullBackOff', 'InvalidImageName', 'CreateContainerConfigError', 'CreateContainerError', 'RunContainerError', 'CrashLoopBackOff'];
+const stuck = pod => pod.status?.phase === 'Failed' || statusOf(pod)?.restartCount > 0 || Boolean(statusOf(pod)?.state?.terminated) ||
+  waitingReasons.includes(statusOf(pod)?.state?.waiting?.reason);
+// Pods seen before the patch, or already leaving, belong to an older generation.
+export const failedStart = (pods, name, image, older) => ownPods(pods, name).some(p => !older.includes(p.metadata.uid) &&
+  !p.metadata.deletionTimestamp && p.spec.containers[0].image === image && stuck(p));
