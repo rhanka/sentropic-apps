@@ -176,6 +176,10 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
     network('remote'), next, ...f.services, f.next,
   ] };
   let version = 0;
+  const admitPod = spec => {
+    for (const c of [...spec.containers, ...(spec.initContainers ?? [])]) c.imagePullPolicy = 'Always';
+    return spec;
+  };
   function put(obj, db = f.db) {
     const o = clone(obj);
     const id = key(o);
@@ -184,17 +188,21 @@ function fixture(t, tier = 'preprod', form = tier === 'prod' ? 'separate' : 'com
     o.metadata.resourceVersion = String(++version);
     if (o.kind === 'Deployment') {
       const name = o.metadata.name;
+      const spec = o.spec.template.spec;
+      const files = spec.containers.find(c => c.name === 'pages-files');
+      if (files) files.imagePullPolicy ??= 'IfNotPresent';
       o.metadata.generation = version;
       const n = o.spec.replicas;
       o.status = { observedGeneration: version, replicas: n, updatedReplicas: n, readyReplicas: n, availableReplicas: n };
       delete db['pod/' + name];
       if (n) db['pod/' + name] = {
         kind: 'Pod', metadata: { ...o.metadata, uid: 'pod-' + version, name: name + '-1', labels: { [label]: name } },
-        spec: { ...clone(o.spec.template.spec), nodeName: scheduledNode(o.spec.template.spec) ?? serverNode }, status: { phase: 'Running',
+        spec: { ...admitPod(clone(spec)), nodeName: scheduledNode(spec) ?? serverNode }, status: { phase: 'Running',
           containerStatuses: o.spec.template.spec.containers.map(c => ({ name: c.name, state: { running: {} },
             ready: true, restartCount: 0, imageID: 'docker-pullable://' + c.image })).reverse() },
       };
     }
+    if (o.kind === 'Pod') admitPod(o.spec);
     db[id] = o;
   }
   f.put = put;
@@ -438,8 +446,7 @@ function filesRoute(f, backend = 'pages-files', port = 8082, route = 'pages-cont
 }
 
 function withFilesDefaults(container) {
-  Object.assign(container, { imagePullPolicy: 'IfNotPresent', terminationMessagePath: '/dev/termination-log',
-    terminationMessagePolicy: 'File' });
+  Object.assign(container, { terminationMessagePath: '/dev/termination-log', terminationMessagePolicy: 'File' });
   for (const port of container.ports) port.protocol = 'TCP';
   for (const probe of [container.readinessProbe, container.livenessProbe]) {
     probe.httpGet.scheme = 'HTTP';
@@ -544,6 +551,7 @@ for (const [fromFiles, toFiles] of [[false, true], [true, true], [true, false]])
     assert.ok(saved.services.some(s => key(s) === 'service/pages-files'));
     assert.equal(f.db['pod/remote'].spec.containers.length, toFiles ? 3 : 2);
     if (toFiles) {
+      assertFilesPullPolicies(f);
       const [nginx] = pullSpec.initContainers;
       assert.equal(nginx.image, filesImage);
       assert.deepEqual([nginx.command, nginx.args], [['/usr/sbin/nginx'], ['-v']]);
@@ -554,6 +562,25 @@ for (const [fromFiles, toFiles] of [[false, true], [true, true], [true, false]])
     }
   });
 }
+
+function assertFilesPullPolicies(f) {
+  assert.equal(f.db['pod/remote'].spec.containers[2].imagePullPolicy, 'Always');
+  assert.equal(f.db['deployment/remote'].spec.template.spec.containers[2].imagePullPolicy, 'IfNotPresent');
+}
+
+test('production completes a form B release with the admitted pod pull policy', async t => {
+  const preprod = fixture(t, 'preprod', 'generic');
+  renderFiles(preprod);
+  const preprodProof = await preprod.go();
+  const f = fixture(t, 'prod');
+  f.preprod = preprod.db;
+  f.quota.spec.hard['limits.cpu'] = '2200m';
+  f.quota.spec.hard['limits.memory'] = '2304Mi';
+  renderFiles(f);
+  await f.go({ preprodProof });
+  assertFilesPullPolicies(f);
+  assert.ok(!f.db[marker]);
+});
 
 test('a failed return to form A restores the saved form B and its Service', async t => {
   const f = fixture(t, 'preprod', 'generic');
@@ -604,7 +631,7 @@ for (const cpu of [1000, 1001]) {
   });
 }
 
-for (const wrong of ['extra field', 'default value', 'image digest', 'pull digest']) {
+for (const wrong of ['extra field', 'default value', 'image digest', 'pull digest', 'pod pull policy', 'Deployment pull policy']) {
   test('form B rejects the wrong live ' + wrong, async t => {
     const f = fixture(t, 'preprod', 'generic');
     if (wrong === 'pull digest') {
@@ -617,6 +644,8 @@ for (const wrong of ['extra field', 'default value', 'image digest', 'pull diges
       if (wrong === 'extra field') c.lifecycle = {};
       if (wrong === 'default value') c.readinessProbe.httpGet.scheme = 'HTTPS';
       if (wrong === 'image digest') pod.status.containerStatuses.find(s => s.name === 'pages-files').imageID = before;
+      if (wrong === 'pod pull policy') c.imagePullPolicy = 'Never';
+      if (wrong === 'Deployment pull policy') f.db['deployment/remote'].spec.template.spec.containers[2].imagePullPolicy = 'Always';
     }
     renderFiles(f);
     await failed(f);

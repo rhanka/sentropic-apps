@@ -85,8 +85,8 @@ export function observe(deployment, name, repo, pods, { fresh = false, separate 
   'Expected one ready pod with running containers, matching configuration and digests, and no new restarts.');
   if (pagesFiles && hasFiles(deployment)) {
     need(pod.metadata.labels?.[label] === name, 'The live pod must match the pages-files selector.');
-    checkFilesContainer(expected, true);
-    checkFilesContainer(pod.spec, true);
+    checkFilesContainer(expected, 'deployment');
+    checkFilesContainer(pod.spec, 'pod');
   }
   return { deployment, pod };
 }

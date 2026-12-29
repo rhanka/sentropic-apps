@@ -32,10 +32,11 @@ function clearDefault(object, key, value) {
   if (object?.[key] === value) delete object[key];
 }
 
-export function checkFilesContainer(spec, live) {
+export function checkFilesContainer(spec, source) {
   const actual = structuredClone(spec.containers[2]);
-  if (live) {
+  if (source === 'deployment' || source === 'pod') {
     clearDefault(actual, 'imagePullPolicy', 'IfNotPresent');
+    if (source === 'pod') clearDefault(actual, 'imagePullPolicy', 'Always');
     clearDefault(actual, 'terminationMessagePath', '/dev/termination-log');
     clearDefault(actual, 'terminationMessagePolicy', 'File');
     for (const port of actual.ports ?? []) clearDefault(port, 'protocol', 'TCP');
