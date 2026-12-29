@@ -6,10 +6,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { get as httpsGet, Agent as HttpsAgent } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { isReturn, mustFollow } from '../release-check/check.mjs';
-import { checkObject, checkPagesRelease, compatible, pagesRelease, pagesTrust, screenChecks } from './pages.mjs';
 
 export const CONTENT_TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -407,17 +407,44 @@ function s3FromEnv(env, fetchFn) {
     accessKey: env.SPA_S3_ACCESS_KEY_ID, secretKey: env.SPA_S3_SECRET_ACCESS_KEY, fetchFn });
 }
 
+// GitHub redirects release downloads to signed URLs. Never forward authorization,
+// even on a redirect back to the API, or expose a URL in an error.
+export function githubRead(fetchFn, token, api = 'https://api.github.com') {
+  return async (url, { headers } = {}) => {
+    try {
+      let next = new URL(url);
+      const request = new Headers(headers);
+      request.delete('authorization');
+      for (let hop = 0; hop <= 5; hop++) {
+        // The CLI's explicit loopback API is used by offline tests only.
+        const local = hop === 0 && next.origin === api && next.hostname === '127.0.0.1' && next.protocol === 'http:';
+        if (next.username || next.password || (next.protocol !== 'https:' && !local)) break;
+        const outgoing = new Headers(request);
+        if (hop === 0 && token && next.origin === 'https://api.github.com')
+          outgoing.set('authorization', `Bearer ${token}`);
+        const res = await fetchFn(next.href, { headers: outgoing, redirect: 'manual' });
+        if (![301, 302, 303, 307, 308].includes(res.status)) return res;
+        const location = res.headers.get('location');
+        await res.body?.cancel();
+        if (!location) break;
+        next = new URL(location, next);
+      }
+    } catch { fail('GitHub request failed'); }
+    fail('GitHub download redirect refused');
+  };
+}
+
 async function fetchJson(fetchFn, url) {
   const res = await fetchFn(url, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'spa-publish' } });
   if (res.status === 404) return null;
-  if (!res.ok) fail(`GitHub GET ${url}: HTTP ${res.status}`);
-  return res.json();
+  if (!res.ok) fail(`GitHub API returned HTTP ${res.status}`);
+  try { return await res.json(); } catch { fail('GitHub API response unreadable'); }
 }
 async function fetchBytes(fetchFn, url, headers = {}) {
   const res = await fetchFn(url, { headers: { 'user-agent': 'spa-publish', ...headers } });
   if (res.status === 404) return null;
-  if (!res.ok) fail(`GET ${url}: HTTP ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
+  if (!res.ok) fail(`GitHub download returned HTTP ${res.status}`);
+  try { return Buffer.from(await res.arrayBuffer()); } catch { fail('GitHub download unreadable'); }
 }
 function bundleOf(entry) {
   const b = entry?.bundle;
@@ -443,8 +470,8 @@ async function readPublic(fetchFn, url, host, resolveIp) {
 }
 
 /** What the bucket says of a release that release.txt names, as the site knows it: signature time and day of return. */
-async function onSite(s3, site, digest) {
-  const json = async (name) => { const data = await s3.get(`${site.folder}/releases/${digest}/${name}`); return data && JSON.parse(data.toString('utf8')); };
+async function onSite(get, site, digest) {
+  const json = async (name) => { const data = await get(`${site.folder}/releases/${digest}/${name}`); return data && JSON.parse(data.toString('utf8')); };
   const bundle = digest ? await json('bundle.json') : null;
   if (!bundle) return null;
   const receipt = await json('receipt.json');
@@ -458,11 +485,11 @@ async function onSite(s3, site, digest) {
  * The order of the site server (`../release-check`), asked before anything is written: a release that it would
  * refuse is not published. Returns since when this release is online, if a publication does not change that.
  */
-async function checkOrder(s3, site, digest, version, time, at) {
-  const [top, second] = String((await s3.get(`${site.folder}/release.txt`)) ?? '').split('\n');
-  const online = await onSite(s3, site, top);
+async function checkOrder(get, pointer, site, digest, version, time, at) {
+  const [top, second] = pointer.split('\n');
+  const online = await onSite(get, site, top);
   if (digest === top) return online?.since;
-  const former = await onSite(s3, site, second);
+  const former = await onSite(get, site, second);
   if (online && isReturn(digest, online, former, 0, at)) return former.since;
   for (const one of [online, former]) if (one) mustFollow(version, time, `${one.version}: sign it again`, one.time);
 }
@@ -476,20 +503,41 @@ export async function publishApp(opts) {
   const digest = normalizeDigest(opts.digest);
   const folder = site.folder;
   const pages = ['pages-preprod', 'pages-prod'].includes(site.app);
+  const games = ['stp-games', 'stp-games-preprod'].includes(site.app);
+  const dryRun = opts.dryRun;
+  const keepOnFailure = games && opts.keepLockOnFailure === true;
+  // The Games installer pins only this module, check.mjs and sites.json.
+  const { checkObject, checkPagesRelease, compatible, pagesRelease, pagesTrust, screenChecks } =
+    pages ? await import('./pages.mjs') : {};
   const server = pages && compatible(site.app, opts.commit, opts.compatibility);
   const tmpDir = mkdtempSync(join(tmpdir(), 'spa-publish-'));
-  let lockToken = null, s3 = null, receipt = null;
+  let lockToken = null, s3 = null, receipt = null, completed = false;
   const now = opts.now ?? (() => new Date());
   try {
     s3 = opts.s3 ?? s3FromEnv(env, fetchFn);
     const api = (opts.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '');
+    const readGitHub = games ? githubRead(fetchFn, env.SPA_GITHUB_READ_TOKEN, api) : fetchFn;
+    const tag = games ? opts.releaseTag : undefined;
     const pattern = archiveRegex(site);
     let archive = null, manifestBytes = null, archiveName = null, origin = null;
     let archiveBundles = [], manifestBundles = [];
-    // GitHub can refuse (rate limit) or fail: fall through to the signed S3 copy.
     let releases = null, githubError = null;
     if (!pages) {
-      try { releases = await fetchJson(fetchFn, `${api}/repos/${site.repository}/releases?per_page=100`); } catch (e) { githubError = e; }
+      const endpoint = `${api}/repos/${site.repository}/releases`;
+      if (tag !== undefined) {
+        if (typeof tag !== 'string' || !/^v\d+\.\d+\.\d+$/.test(tag)) fail('invalid Games release tag');
+        // Deploy constructs its site from environment settings and a discovered
+        // signing ref. The pinned registry remains authoritative for both.
+        const registered = loadSites(new URL('../sites.json', import.meta.url)).find((s) => s.app === site.app);
+        if (!isDeepStrictEqual(site, registered))
+          fail('target or signer differs from the registered Games site');
+        const release = await fetchJson(readGitHub, `${endpoint}/tags/${tag}`);
+        if (release?.tag_name !== tag || release.draft) fail('published GitHub release tag not found');
+        releases = [release];
+      } else {
+        // The ordinary digest-only command can fall back to its signed S3 copy.
+        try { releases = await fetchJson(readGitHub, `${endpoint}?per_page=100`); } catch (e) { githubError = e; }
+      }
     }
     const candidates = [];
     if (Array.isArray(releases)) {
@@ -498,6 +546,8 @@ export async function publishApp(opts) {
       }
     }
     if (candidates.length > 1) fail(`several release assets match digest ${digest}: refused`);
+    if (tag !== undefined && (!candidates.length || 'v' + archiveVersion(candidates[0].asset.name, site) !== tag))
+      fail('release tag does not contain the checked archive');
     if (pages) {
       const pair = await pagesRelease({ site, digest, commit: opts.commit, dir: opts.releaseDir, fetchFn, trust: opts.trust });
       ({ archive, manifestBytes, archiveName, origin } = pair);
@@ -505,12 +555,12 @@ export async function publishApp(opts) {
     } else if (candidates.length === 1) {
       const { rel, asset } = candidates[0];
       archiveName = asset.name;
-      archive = await fetchBytes(fetchFn, asset.url, { accept: 'application/octet-stream' });
+      archive = await fetchBytes(readGitHub, asset.url, { accept: 'application/octet-stream' });
       if (!archive) fail(`archive download failed for ${archiveName}`);
       const manifestName = manifestNameFor(archiveName);
       const manifests = (rel.assets ?? []).filter((a) => a.name === manifestName);
       if (manifests.length !== 1) fail(`manifest ${manifestName} must stand beside the archive in the same release (found ${manifests.length})`);
-      manifestBytes = await fetchBytes(fetchFn, manifests[0].url, { accept: 'application/octet-stream' });
+      manifestBytes = await fetchBytes(readGitHub, manifests[0].url, { accept: 'application/octet-stream' });
       if (!manifestBytes) fail(`manifest download failed for ${manifestName}`);
       origin = 'github-release';
     } else { // Way back: the signed copy kept in S3.
@@ -536,11 +586,13 @@ export async function publishApp(opts) {
     const actual = sha256(archive);
     if (actual !== digest) fail(`digest mismatch: expected ${digest}, got ${actual}`);
     const manifestDigest = sha256(manifestBytes);
+    if (games && opts.expectedManifestDigest !== undefined && manifestDigest !== normalizeDigest(opts.expectedManifestDigest))
+      fail('manifest digest differs from the checked release');
     // GitHub keeps every signature of a file. S3 holds the one published last, for when GitHub does not answer.
     const bundlesFor = async (subject, saved) => {
       if (pages) return saved; // Keep the same joint attestation across tiers.
       try {
-        const data = await fetchJson(fetchFn, `${api}/repos/${site.repository}/attestations/sha256:${subject}`);
+        const data = await fetchJson(readGitHub, `${api}/repos/${site.repository}/attestations/sha256:${subject}`);
         return [...saved, ...(data ? data.attestations ?? [data] : []).map((e) => bundleOf(e))];
       } catch (e) { if (saved.length) return saved; throw e; }
     };
@@ -548,6 +600,15 @@ export async function publishApp(opts) {
     manifestBundles = await bundlesFor(manifestDigest, manifestBundles);
     if (!archiveBundles.length) fail('attestation not found on GitHub for the archive');
     if (!manifestBundles.length) fail('attestation not found on GitHub for the manifest');
+    if (games && opts.expectedManifestDigest !== undefined) {
+      // The verifier consumes only the public archive bundle. A later signing
+      // of the same archive may refer to a different manifest.
+      archiveBundles = archiveBundles.filter((b) => {
+        const names = new Map(bundleInfo(b).subjects?.map((s) => [s.digest?.sha256, s.name]));
+        return names.get(digest) === archiveName && names.get(manifestDigest) === manifestNameFor(archiveName);
+      });
+      if (!archiveBundles.length) fail('Games archive and checked manifest must be signed together');
+    }
     const verifyAny = (bundles, bytes, fileName, subjectDigest, label) => {
       const usable = bundles.filter((b) => { const t = bundlePredicateType(b); return !t || t === SLSA_PREDICATE_TYPE; })
         .sort((a, b) => signedAt(b) - signedAt(a));
@@ -568,7 +629,7 @@ export async function publishApp(opts) {
     checkManifestAgainstFiles(manifest, files);
     let previousDigest = opts.previousDigest ?? null;
     let previousDigestTime = '';
-    if (!pages && !opts.dryRun) {
+    if (!pages && !dryRun) {
       try {
         for (const key of await s3.list(`${folder}/releases/`)) {
           if (key.endsWith('/receipt.json')) {
@@ -579,12 +640,29 @@ export async function publishApp(opts) {
       } catch { /* first publication */ }
     }
     const time = now().toISOString();
-    const since = await checkOrder(s3, site, digest, version, signedAt(bundle) * 1000, Date.parse(time));
+    // Anonymous Games preflight cannot distinguish a missing key from a
+    // private one. Keep checking the readable bundles even if receipts are private.
+    const unknown = new Set();
+    const inspect = async (key, asset = false) => {
+      try { return await s3.get(key); } catch (error) {
+        if (!games || dryRun !== true || error?.status !== 403 || typeof opts.onUnknownRead !== 'function') throw error;
+        unknown.add(key);
+        await opts.onUnknownRead(error, asset);
+        return null;
+      }
+    };
+    const pointerKey = `${folder}/release.txt`;
+    const pointer = String((await inspect(pointerKey)) ?? '');
+    // A CI baseline can veto a publication. It cannot authorize a return or
+    // choose the previous release for a fresh pod.
+    if (games && opts.servedDigest !== undefined && !unknown.has(pointerKey) &&
+        !pointer.split('\n', 2).includes(normalizeDigest(opts.servedDigest))) fail('checked baseline missing from release.txt');
+    const since = await checkOrder(inspect, pointer, site, digest, version, signedAt(bundle) * 1000, Date.parse(time));
     // Immutable assets pre-check, before any write.
     const skipped = new Set();
     for (const f of files) {
       if (!f.path.startsWith('assets/')) continue;
-      const existing = await s3.get(`${folder}/live/${f.path}`);
+      const existing = await inspect(`${folder}/live/${f.path}`, true);
       if (existing) {
         if (sha256(existing) !== f.sha256) fail(`assets/ name already published with other content: ${f.path}`);
         skipped.add(f.path);
@@ -594,10 +672,23 @@ export async function publishApp(opts) {
       ...(pages && { server, commit: manifest.commit, source: archiveName.startsWith('pages-pr-') ? 'pull-request' : 'main' }),
       time, since: since ?? time, ok: false, origin, archive: archiveName, version, manifest: manifestNameFor(archiveName),
       files: files.map((f) => ({ path: f.path, sha256: f.sha256, size: f.size, contentType: f.contentType,
-        cacheControl: cacheControlFor(f.path), action: pages ? 'archive' : skipped.has(f.path) ? 'skipped-identical' : 'publish' })) };
+        cacheControl: cacheControlFor(f.path), action: pages ? 'archive' : unknown.has(`${folder}/live/${f.path}`) ? 'unknown' :
+          skipped.has(f.path) ? 'skipped-identical' : 'publish' })) };
     const stage = pages && await checkPagesRelease(site, files, manifest, digest, fetchFn);
-    if (opts.dryRun) { receipt.ok = true; receipt.dryRun = true; return receipt; }
+    if (dryRun) {
+      if (unknown.size) receipt.unknownReads = [...unknown];
+      receipt.ok = true; receipt.dryRun = true; return receipt;
+    }
     if (pages) receipt.verification = stage ? 'staged-s3' : 'live-https';
+    const readPointer = async (requireUnchanged = games) => {
+      const current = String((await s3.get(pointerKey)) ?? '');
+      if (requireUnchanged && current !== pointer) fail('release pointer changed during publication');
+      return current;
+    };
+    if (games && opts.beforeWrite) {
+      await opts.beforeWrite();
+      await readPointer();
+    }
     // Best-effort lock: refuse when a fresh lock is held; verify we own it after writing.
     lockToken = randomUUID();
     const lockKey = `${folder}/publish.lock.json`;
@@ -611,11 +702,14 @@ export async function publishApp(opts) {
     // of silently mixing two versions in live/; it cannot prevent the interleaving itself.
     const assertStillLocked = async (stage) => {
       const cur = await s3.get(lockKey);
-      if (!cur || JSON.parse(cur.toString('utf8')).token !== lockToken)
+      const lock = cur && JSON.parse(cur.toString('utf8'));
+      if (lock?.token !== lockToken)
         fail(`concurrent publication detected ${stage} for ${site.app}: the lock is no longer ours, live/ may mix two versions; republish one digest at a time`);
+      if (games && !(new Date(lock.expiresAt) > now())) fail(`publication lock expired ${stage} for ${site.app}`);
     };
     await assertStillLocked('before writing live files');
-    const checks = [], written = [], bucket = pages && pagesTrust(site.app).bucket;
+    await readPointer(true);
+    const checks = [], bucket = pages && pagesTrust(site.app).bucket;
     const putPublic = async (path, bytes, contentType) => {
       await s3.put(`${folder}/${path}`, bytes, { contentType, cacheControl: 'no-store', acl: 'public-read' });
       if (pages) checks.push({ path, run: () => checkObject(fetchFn, bucket + '/' + path, bytes) });
@@ -629,11 +723,10 @@ export async function publishApp(opts) {
       for (const f of [...files].sort((x, y) => classify(x.path) - classify(y.path) || x.path.localeCompare(y.path))) {
         if (skipped.has(f.path)) continue;
         await s3.put(`${folder}/live/${f.path}`, f.bytes, { contentType: f.contentType, cacheControl: cacheControlFor(f.path), acl: 'public-read' });
-        written.push(f.path);
       }
     }
     // A failed Pages read-back can leave the last good release on the second line.
-    const [top, second = ''] = String((await s3.get(`${folder}/release.txt`)) ?? '').split('\n');
+    const [top, second = ''] = (await readPointer()).split('\n');
     let former = '';
     if (!manifest.alone) {
       if (!pages) former = top === digest ? second : top;
@@ -644,6 +737,7 @@ export async function publishApp(opts) {
       }
     }
     if (pages) receipt.previousDigest = former || null;
+    if (games) await assertStillLocked('before switching release.txt');
     await putPublic('release.txt', Buffer.from(`${digest}\n${former && `${former}\n`}`), 'text/plain; charset=utf-8');
     const publicBase = (opts.publicBaseUrl ?? `https://${site.host}`).replace(/\/+$/, '');
     const read = (url) => readPublic(fetchFn, url, site.host, opts.resolveIp);
@@ -657,8 +751,7 @@ export async function publishApp(opts) {
       for (;;) {
         try { await run(); break; } catch (error) {
           if (Date.now() >= deadline) {
-            if (pages) receipt.results.push({ path, readBack: 'mismatch' });
-            else receipt.results = written.map((p) => ({ path: p, readBack: p === path ? 'mismatch' : 'ok' }));
+            receipt.results.push({ path, readBack: 'mismatch' });
             await s3.put(`${folder}/${base}receipt.json`, Buffer.from(JSON.stringify(receipt)), { contentType: 'application/json', cacheControl: 'no-store' }).catch(() => {});
             if (pages) fail(`read-back ${error.message} for ${path}`);
             fail(`read-back ${error.message} for ${path}; the site says: ${await read(`${publicBase}/.release.json`).catch((e) => e.message)}`);
@@ -669,11 +762,17 @@ export async function publishApp(opts) {
       receipt.results.push({ path, readBack: stage && path.startsWith('/') ? 'backend' : 'ok' });
     }
     await assertStillLocked('at the final read-back');
+    // CI's activation and browser-facing checks supplement every built-in hash.
+    if (games && opts.readBack) {
+      await opts.readBack();
+      await assertStillLocked('after CI read-back');
+    }
     receipt.ok = true;
     await s3.put(`${folder}/releases/${digest}/receipt.json`, Buffer.from(JSON.stringify(receipt)), { contentType: 'application/json', cacheControl: 'no-store' });
+    completed = true;
     return receipt;
   } finally {
-    if (s3 && lockToken && !opts.dryRun) {
+    if (s3 && lockToken && !dryRun && (completed || !keepOnFailure)) {
       try {
         const cur = await s3.get(`${site.folder}/publish.lock.json`);
         if (cur && JSON.parse(cur.toString('utf8')).token === lockToken)

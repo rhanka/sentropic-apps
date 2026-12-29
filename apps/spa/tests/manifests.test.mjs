@@ -23,6 +23,12 @@ function documents(path) {
 }
 const fixtures = process.env.SPA_RENDERED_MANIFESTS;
 const rendered = (overlay = 'prod') => documents(join(fixtures, overlay + '.yaml'));
+function nginxFixture(app, data) {
+  if (!process.env.SPA_NGINX_FIXTURES) return;
+  const dir = join(fixtures, app);
+  mkdirSync(dir, { recursive: true });
+  for (const [file, content] of Object.entries(data)) writeFileSync(join(dir, file), content);
+}
 function find(docs, kind, name) {
   const doc = docs.find((entry) => entry.kind === kind && (!name || entry.metadata.name === name));
   assert.ok(doc, `missing ${kind} ${name ?? ''}`);
@@ -107,6 +113,53 @@ test('Ingress asks cert-manager for games.sent-tech.ca', () => {
     name: 'spa',
     port: { name: 'http' },
   });
+});
+
+test('Games preprod isolates the entire verified site and only changes its address, storage and indexing', () => {
+  const prod = rendered(), pre = rendered('games-preprod');
+  const host = 'games-preprod.sent-tech.ca', folder = 'stp-games-preprod';
+  const kinds = ['ConfigMap', 'ConfigMap', 'Deployment', 'Ingress', 'NetworkPolicy', 'Service'];
+  assert.deepEqual(pre.map((doc) => doc.kind).sort(), kinds);
+  for (const doc of pre) assert.equal(doc.metadata.namespace, 'sentropic-apps-spa-preprod', doc.kind);
+  for (const kind of ['Service', 'NetworkPolicy'])
+    assert.deepEqual(find(pre, kind, 'spa').spec, find(prod, kind, 'spa').spec);
+  const ingress = find(prod, 'Ingress', 'spa');
+  ingress.spec.rules[0].host = host;
+  ingress.spec.tls = [{ hosts: [host], secretName: 'spa-games-preprod-tls' }];
+  ingress.metadata.namespace = 'sentropic-apps-spa-preprod';
+  assert.deepEqual(find(pre, 'Ingress', 'spa'), ingress);
+
+  const deployment = (docs) => find(docs, 'Deployment', 'spa').spec;
+  const pod = (docs) => deployment(docs).template.spec;
+  const volume = (docs, name) => pod(docs).volumes.find((v) => v.name === name).configMap;
+  const config = (docs, name) => find(docs, 'ConfigMap', volume(docs, name).name).data;
+  const check = config(pre, 'release-check'), original = config(prod, 'release-check');
+  assert.equal(check['check.mjs'], readFileSync('apps/spa/release-check/check.mjs', 'utf8'));
+  const trust = JSON.parse(check['trust.json']);
+  assert.deepEqual(trust, { ...JSON.parse(original['trust.json']),
+    bucket: 'https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net/' + folder });
+  assert.deepEqual(trust.workflows, ['https://github.com/rhanka/stp-games/.github/workflows/release.yml@refs/heads/main']);
+  assert.equal(trust.asked, null);
+
+  // Compare every line so a moved directive in the shared config fails the render test.
+  const nginx = config(prod, 'nginx-conf');
+  const robots = 'add_header X-Robots-Tag "noindex, nofollow" always;';
+  assert.doesNotMatch(Object.values(nginx).join('\n'), /X-Robots-Tag/i);
+  const retarget = (text) => text.replaceAll('games.sent-tech.ca', host).replaceAll('stp-games/live', folder + '/live');
+  const preNginx = config(pre, 'nginx-conf');
+  assert.deepEqual(preNginx, {
+    '00-main.conf': retarget(nginx['00-main.conf']),
+    'spa.conf': retarget(nginx['spa.conf']).replace(`server_name ${host};`, `server_name ${host};\n    ${robots}`),
+    'proxy.inc': robots + '\n' + nginx['proxy.inc'],
+  });
+  assert.equal((preNginx['spa.conf'].match(/include \/etc\/nginx\/conf\.d\/proxy\.inc;/g) ?? []).length, 7);
+  for (const name of ['nginx-conf', 'release-check']) {
+    assert.notEqual(volume(prod, name).name, volume(pre, name).name);
+    volume(prod, name).name = volume(pre, name).name;
+  }
+  pod(prod).containers[0].readinessProbe.httpGet.httpHeaders[0].value = host;
+  assert.deepEqual(deployment(pre), deployment(prod));
+  nginxFixture('games-preprod', preNginx);
 });
 
 test('NetworkPolicy: Traefik in, DNS and HTTPS out, nothing else', () => {
@@ -277,11 +330,7 @@ for (const tier of ['preprod', 'prod']) test(`Pages ${tier} keeps routing separa
   assert.equal(nginx['proxy.inc'], readFileSync('apps/spa/release-check/static.inc', 'utf8'));
   assert.doesNotMatch(Object.values(nginx).join('\n'), /proxy_pass|Report-Only|games\.sent-tech/);
   assert.deepEqual([...nginx['spa.conf'].matchAll(/location = (\S+)/g)].map((m) => m[1]), ['/healthz', ...paths]);
-  if (process.env.SPA_NGINX_FIXTURES) {
-    const dir = join(fixtures, app);
-    mkdirSync(dir, { recursive: true });
-    for (const [file, content] of Object.entries(nginx)) writeFileSync(join(dir, file), content);
-  }
+  nginxFixture(app, nginx);
   const trust = JSON.parse(config('release-check')['trust.json']);
   assert.equal(trust.bucket, `https://sentropic-apps-spa.s3.bhs.io.cloud.ovh.net/${app}`);
   assert.equal(site.folder, app);

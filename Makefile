@@ -55,7 +55,7 @@ test-qualify: check-env
 .PHONY: test-spa-publish
 test-spa-publish: MOUNT_MODE := ,readonly
 test-spa-publish: check-env
-	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --test apps/spa/tests/publish.test.mjs apps/spa/release-check/check.test.mjs'
+	@$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); node --test --test-concurrency=2 apps/spa/tests/publish.test.mjs apps/spa/tests/github-read.test.mjs apps/spa/release-check/check.test.mjs'
 
 test-repo-policy: MOUNT_MODE := ,readonly
 test-repo-policy: check-env
@@ -406,7 +406,7 @@ pages-import-v0-dry-run pages-import-v0: TEST_ENV = --env DATABASE_URL --env PAG
 $(PAGES_V0_IMPORT_TARGETS):
 	@$(RUN_NODE) sh -ec 'cd apps/pages; npm ci >&2; exec node server/v1/import-v0/cli.ts "$$1"' sh "$(MIGRATION_MODE)"
 
-# Run Pages from its rendered config on loopback. Games keeps its fake S3 and disk listeners.
+# Run Pages and Games preprod from their rendered configs on loopback.
 SPA_WEB_IMAGE := ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70
 SPA_PAGES_SOURCE ?= $(REPO_ROOT)/.tmp/pages-source/packages/pages
 .PHONY: test-spa
@@ -433,17 +433,18 @@ test-spa: check-env
 	echo '{}' > "$$site/now/about.json"; echo '{}' > "$$site/now/said.json"; echo '{}' > "$$site/before/about.json"; site="$$site/now/files"; echo '{}' > "$$site/.release.json"; \
 	echo '<h1>games v1</h1>' > "$$site/index.html"; echo '/* sw */' > "$$site/sw.js"; echo '{"name":"games"}' > "$$site/manifest.webmanifest"; \
 	for i in $$(seq 64); do echo 'console.log("sentropic-apps-spa");'; done > "$$site/assets/app-abc123.js"; \
-	$(RUN_KUSTOMIZE) apps/spa/deploy/k8s/overlays/prod > .tmp/spa-test/render/prod.yaml; \
-	for app in pages-preprod pages-prod; do $(RUN_KUSTOMIZE) "apps/spa/deploy/k8s/overlays/$$app" > ".tmp/spa-test/render/$$app.yaml"; done; \
+	for app in prod games-preprod pages-preprod pages-prod; do $(RUN_KUSTOMIZE) "apps/spa/deploy/k8s/overlays/$$app" > ".tmp/spa-test/render/$$app.yaml"; done; \
 	$(RUN_NODE) sh -ec '$(RUN_LINTER_DEPS); SPA_RENDERED_MANIFESTS=/fixtures node --test apps/spa/tests/manifests.test.mjs'; \
-	for app in pages-preprod pages-prod; do \
+	for app in pages-preprod pages-prod games-preprod; do \
+		suite=pages; disk=render/site; \
+		if [ "$$app" = games-preprod ]; then suite=games-preprod; disk=site; fi; \
 		docker run -d --name "$$spa_c" --network none --read-only --tmpfs /tmp:size=256m,mode=1777 \
 			--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
 			--mount "type=bind,source=$(REPO_ROOT)/.tmp/spa-test/render/$$app,target=/etc/nginx/conf.d,readonly" \
-			--mount "type=bind,source=$(REPO_ROOT)/.tmp/spa-test/render/site,target=/site,readonly" "$(SPA_WEB_IMAGE)" >/dev/null; \
+			--mount "type=bind,source=$(REPO_ROOT)/.tmp/spa-test/$$disk,target=/site,readonly" "$(SPA_WEB_IMAGE)" >/dev/null; \
 		docker run --rm --network "container:$$spa_c" --env PAGES_APP="$$app" \
 			--memory $(TEST_TOOL_MEMORY) --memory-swap $(TEST_TOOL_MEMORY) --pids-limit $(TEST_PIDS_LIMIT) \
-			--mount "type=bind,source=$(REPO_ROOT),target=/repo,readonly" --workdir /repo "$(NODE_IMAGE)" node --test apps/spa/tests/pages.test.mjs; \
+			--mount "type=bind,source=$(REPO_ROOT),target=/repo,readonly" --workdir /repo "$(NODE_IMAGE)" node --test "apps/spa/tests/$$suite.test.mjs"; \
 		docker rm -f "$$spa_c" >/dev/null; \
 	done; \
 	docker network create "$$net" >/dev/null; \
