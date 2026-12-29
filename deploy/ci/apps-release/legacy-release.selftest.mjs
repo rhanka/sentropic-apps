@@ -29,15 +29,33 @@ test('an image without the provider route is reported, not refused', async () =>
   const f = fixture();
   f.onPatch = () => { f.providers = null; };
   await f.go();
-  assert.match(f.output.join(), /providers not served by this image/);
-  comparePublic({ keys: ['a'], providers: null }, { keys: ['a'], providers: ['google'] });
+  assert.match(f.output.join(), /NOT COMPARED .*: federation providers\. Now: .* federation providers not served/);
+  assert.match(f.output.at(-1), /EXCEPT federation providers: not compared/);
+  const [none, some] = [null, ['google']].map(providers => ({ keys: ['a'], providers, failed: [] }));
+  assert.deepEqual(comparePublic(none, some), ['federation providers']);
+  assert.deepEqual(comparePublic(none, none), []);
 });
 
 test('unavailable public addresses do not block a return to a recorded digest', async () => {
+  // Both services are down: api alone cannot bring the addresses of auth-idp back.
+  const f = fixture({ tier: 'prod' });
+  f.onRequest = () => f.live()[1] === before ? bad() : undefined;
+  assert.ok(await f.go());
+  assert.deepEqual(f.live(), [digest, digest]);
+  assert.match(f.output[0], /failing before this run in prod: api health, .*key ids/);
+  assert.match(f.output.at(-1), /EXCEPT key ids and federation providers: not compared/);
+});
+
+test('addresses down before and after keep the image, without success or proof', async () => {
   const f = fixture();
-  f.onRequest = url => url.endsWith('/healthz') && f.live()[1] === before ? bad() : undefined;
-  assert.ok(await f.go({ services: ['auth-idp'] }));
-  assert.match(f.output.join(), /cannot be compared/);
+  f.onRequest = url => url.endsWith('/healthz') ? bad() : undefined;
+  await assert.rejects(f.go(), /still fail in preprod\. The image is kept/);
+  assert.deepEqual(f.live(), [digest, digest]);
+  assert.match(f.output.at(-1), /NOT verified.*auth-idp health/);
+  const trial = fixture();
+  trial.onRequest = f.onRequest;
+  await assert.rejects(trial.go({ rehearse: true }), /failed/);
+  assert.deepEqual(trial.live(), [before, before]);
 });
 
 test('a dry run writes nothing and a trial returns. Neither gives a proof', async () => {
@@ -57,7 +75,11 @@ test('production needs the proof of the same run, services and digest before any
     { preprodProof: proof('7', ['api'], digest) }, { preprodProof: proof('7', order, before) }, { dryRun: true }, { rehearse: true }]) {
     await assert.rejects(f.go(extra), /Production requires/);
   }
-  await assert.rejects(f.go({ attempt: '2' }), /new run/);
+  // Every re-run, of one job or of all, raises the attempt. An old approval is no help.
+  for (const attempt of ['2', '3', '', undefined]) {
+    await assert.rejects(f.go({ attempt }), /new run/);
+    await assert.rejects(f.go({ attempt, tier: 'preprod', preprodProof: undefined }), /new run/);
+  }
   await assert.rejects(f.go({ services: ['ui'] }), /legacy_services/);
   await assert.rejects(f.go({ services: ['auth-idp', 'api'] }), /Invalid/);
 });

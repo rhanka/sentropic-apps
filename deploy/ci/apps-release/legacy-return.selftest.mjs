@@ -21,6 +21,48 @@ test('a failed auth-idp returns each service to its own recorded digest', async 
   assert.doesNotMatch(f.output.join(), /RETURN FAILED/);
 });
 
+test('a new pod that cannot start returns at once, whatever the reason', async () => {
+  const waiting = reason => s => { s.containerStatuses[0].state = { waiting: { reason } }; };
+  for (const change of [waiting('CreateContainerError'), waiting('RunContainerError'), waiting('CrashLoopBackOff'), waiting('ImagePullBackOff'),
+    s => { s.containerStatuses[0].state = { terminated: { exitCode: 1 } }; }, s => { s.phase = 'Failed'; delete s.containerStatuses; }]) {
+    const f = fixture();
+    let started, stopped;
+    f.onPatch = (name, to) => {
+      if (to.endsWith(digest)) {
+        started = f.clock;
+        change(f.pods[name].status);
+      } else stopped ??= f.clock;
+    };
+    await rejected(f);
+    assert.ok(stopped - started < 5000);
+    assert.match(f.output.join(), /new pod of api did not start/);
+    assert.deepEqual(f.live(), [before, before]);
+  }
+});
+
+test('a pod of an older generation with the same image is not the new pod', async () => {
+  for (const seen of [true, false]) {
+    const f = fixture();
+    const old = structuredClone(f.pods.api);
+    old.metadata.uid = 'older';
+    old.spec.containers[0].image = repository + '@' + digest;
+    if (seen) f.pods.old = old;
+    else old.metadata.deletionTimestamp = 'now';
+    f.onPatch = () => { f.pods.old = old; };
+    f.onPause = () => { delete f.pods.old; };
+    assert.ok(await f.go({ services: ['api'] }));
+    assert.deepEqual(f.live(), [digest, before]);
+  }
+});
+
+test('a check that recovers during the run must not fail again', async () => {
+  const f = fixture();
+  f.onRequest = url => url.endsWith('/healthz') && f.live()[0] === f.live()[1] ? bad() : undefined;
+  await rejected(f);
+  assert.deepEqual(f.live(), [before, before]);
+  assert.match(f.output.join(), /Public check failed: auth-idp health/);
+});
+
 test('a rollout is stopped after 300 seconds', async () => {
   const f = fixture();
   let started, stopped;

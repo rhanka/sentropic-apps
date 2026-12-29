@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { digest, fixture, other, reply } from './legacy-fixture.mjs';
+import { digest, fixture, other, page, reply } from './legacy-fixture.mjs';
 import { checkInputs, order, permissions, published, tiers } from './legacy-inputs.mjs';
 import { readPublic } from './legacy-public.mjs';
 
@@ -12,6 +12,12 @@ test('dispatch inputs select known services, one digest and one mode', () => {
     { legacy_services: 'api,ui' }, { legacy_services: 'api,api' }, { legacy_services: '' }, { ui_digest: digest },
     { preprod_run_id: '5' }, { production: 'true', dry_run: 'true' }, { production: true, rehearse_restore: true }]) {
     assert.throws(() => checkInputs({ ...inputs, ...change }));
+  }
+});
+
+test('legacy_services with another app is refused first, whatever the other inputs are', () => {
+  for (const app of ['remote', 'pages', 'instance', undefined]) {
+    assert.throws(() => checkInputs({ app, legacy_services: 'api', api_digest: 'keep' }), /requires app=sentropic-legacy/);
   }
 });
 
@@ -36,16 +42,24 @@ test('the offline role only reads and patches the two Deployments and lists pods
   assert.throws(() => permissions('other'));
 });
 
-test('public checks read fixed addresses and stop on an unexpected reply', async () => {
+test('public checks read fixed addresses and name each unexpected reply', async () => {
   const f = fixture();
-  assert.deepEqual(await readPublic(tiers.preprod, f.request), { keys: ['a', 'b'], providers: ['google'] });
+  assert.deepEqual(await readPublic(tiers.preprod, f.request), { keys: ['a', 'b'], providers: ['google'], failed: [] });
   assert.equal(f.urls.length, 7);
   assert.doesNotMatch(f.urls.join(), /register|email|magic|code|start$/);
-  for (const [path, body, message] of [
-    ['/api/v1/health', { status: 'degraded' }, /api health/], ['/.well-known/openid-configuration', { issuer: 'https://example.org' }, /openid/],
-    ['/.well-known/jwks.json', { keys: [] }, /key ids/], ['/auth/login', { screens: 'not_built' }, /sign-in page/],
+  for (const [path, body, name] of [
+    ['/api/v1/health', { status: 'degraded' }, 'api health'], ['/.well-known/openid-configuration', { issuer: 'https://example.org' }, 'openid-configuration'],
+    ['/.well-known/jwks.json', { keys: [] }, 'key ids'], ['/auth/login', { screens: 'not_built' }, 'sign-in page'],
   ]) {
     f.onRequest = url => url.endsWith(path) ? reply(body) : undefined;
-    await assert.rejects(readPublic(tiers.preprod, f.request), message);
+    assert.deepEqual((await readPublic(tiers.preprod, f.request)).failed, [name]);
+  }
+});
+
+test('a maintenance page with status 200 is a failed check, not an absent provider route', async () => {
+  const f = fixture();
+  for (const [body, providers, failed] of [[page, null, []], ['<h1>Maintenance</h1>', undefined, ['federation providers']]]) {
+    f.onRequest = url => url.endsWith('/providers') ? reply(body, 'text/html') : undefined;
+    assert.deepEqual(await readPublic(tiers.preprod, f.request), { keys: ['a', 'b'], providers, failed });
   }
 });
