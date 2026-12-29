@@ -2536,6 +2536,20 @@ for (const [reason, mutate] of Object.entries({
   });
 }
 
+test('only the Pages module, and only in preproduction, accepts the option of public pages', async t => {
+  for (const [tier, module, accepted] of [['preprod', 1, true], ['preprod', 0, false], ['prod', 1, false]]) {
+    const f = fixture(t, tier, 'generic');
+    f.setConfig(c => { c.modules[module].options.PAGES_PUBLIC_BASE = 'pages.example.org'; });
+    if (accepted) {
+      await f.go();
+      continue;
+    }
+    await failed(f);
+    assert.match(f.output.join(' '), /Unexpected module identity, hosts, options/);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
 test('module events bind the final state of each module to the exact configuration', () => {
   const hash = '1'.repeat(64);
   const control = line('control', 'locked', hash);

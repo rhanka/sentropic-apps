@@ -77,7 +77,8 @@ export function validateHost({ deployment, services, configs }, instance, tier) 
     need(fields(m, keys + (i || m?.requests ? ' requests' : '')) &&
       m.id === id && m.use === use && m.mode === (i ? 'worker' : 'local') && m.port === listener &&
       equal(m.hosts, instance[tier].hosts[id]) && m.mount === '/' && equal(m.bindings, expected.bindings) &&
-      m.options && Object.entries(m.options).every(([k, v]) => expected.options.includes(k) && typeof v === 'string' && v.trim()),
+      m.options && Object.entries(m.options).every(([k, v]) => typeof v === 'string' && v.trim() &&
+        (expected.options.includes(k) || instance[tier].options?.[id]?.includes(k))),
     'Unexpected module identity, hosts, options or Secret bindings.');
     const limits = m.limits;
     need(fields(limits, 'cpuMilli memoryMi oldMi' + (i ? ' connections bufferKiB' : '')) &&

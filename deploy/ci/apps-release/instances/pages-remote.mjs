@@ -59,6 +59,8 @@ function tier(name) {
     space: name === 'preprod' ? 'preproduction' : 'production',
     hosts: { control: [prefix + 'remote.sent-tech.ca'], site: [site, '{uuid}.' + site] },
     origin, health: origin + '/healthz', readiness: origin + '/readyz',
+    // Public pages are open in preproduction only.
+    options: name === 'preprod' ? { site: ['PAGES_PUBLIC_BASE'] } : {},
   };
 }
 
