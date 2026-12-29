@@ -76,7 +76,9 @@ binding for the production account. The platform owns grants, policies and route
 
 New releases pause from 02:50 through 04:19 Toronto time, all year.
 An uncertain migration leaves the serving pods untouched.
-Preserve the Job and checkpoint for inspection. After runner loss, confirm
+Preserve the Job and checkpoint for inspection. Both stop every later release.
+After a failed migration, read the log of the Job within one day, correct the
+cause, then delete the Job and the checkpoint. After runner loss, confirm
 the checkpoint `apps-release-restore`, migration outcome and stopped runner
 before using **Re-run failed jobs** on the original run. Recovery stays
 failed and issues no new release. Production records the verified run and

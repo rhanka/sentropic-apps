@@ -2388,6 +2388,51 @@ for (const [reason, message, change] of [
   });
 }
 
+test('a failed Pages migration keeps the server in place, its Job and the checkpoint until an inspection', async t => {
+  const f = fixture(t, 'prod', 'generic', 500, { next: true });
+  once(f, 'create job/pages-migration', () => { f.db['job/pages-migration'].status = condition('Failed'); });
+  await failed(f);
+  assert.match(f.output.join(' '), /did not change the serving deployments.*Migration outcome uncertain or failed/);
+  assert.ok(f.db[marker] && f.db['job/pages-migration']);
+  assert.ok(!f.writes.some(event => event.includes('deployment/')));
+  const writes = f.writes.length;
+  for (const options of [{ runId: '456' }, { attempt: '2', prepareOnly: true }]) await assert.rejects(f.go(options));
+  assert.equal(f.writes.length, writes);
+  for (const kept of ['job/pages-migration', marker]) delete f.db[kept];
+  await f.go();
+});
+
+for (const [form, next, change] of [
+  ['with the Pages Job', true, () => {}],
+  ['without it', false, () => {}],
+  ['written before this Job existed', false, saved => { delete saved.migrations; }],
+]) {
+  test('recovery reads the Jobs named by its checkpoint: ' + form, async t => {
+    const f = fixture(t, 'preprod', 'generic', 500, { next });
+    once(f, 'replace deployment/remote', () => { f.before = interrupted; interrupted(); }, 0);
+    await failed(f);
+    f.before = undefined;
+    const { data } = f.db[marker];
+    const saved = JSON.parse(data['restore.json']);
+    change(saved);
+    data['restore.json'] = JSON.stringify(saved);
+    const events = f.events.length;
+    await assert.rejects(f.go({ attempt: '2', prepareOnly: true }));
+    sameForm(f);
+    assert.match(f.output.join(' '), /Restoration verified/);
+    assert.equal(f.events.slice(events).includes('get job/pages-migration'), next);
+  });
+}
+
+test('recovery stops for an inspection when the Pages Job of its checkpoint never started', async t => {
+  const f = fixture(t, 'prod', 'generic', 500, { next: true });
+  once(f, 'create job/remote-migration', interrupted);
+  await failed(f);
+  await assert.rejects(f.go({ attempt: '2', prepareOnly: true }));
+  assert.match(f.output.join(' '), /Missing migration evidence/);
+  assert.ok(f.db[marker] && !f.writes.some(event => event.includes('deployment/')));
+});
+
 test('terminating Deployment drains before fallback and an existing fallback must finish rolling out', async t => {
   const f = fixture(t, 'prod');
   once(f, 'delete deployment/pages', () => {
