@@ -19,7 +19,7 @@ const verification = 'sentropic.dev/verified-release';
 const moduleLogSeconds = 90;
 // Minutes before the backup cutoff. After the last rollout guard, allow
 // ~19 min in preprod or 20 min 32 s for a production switch and split return, plus API overhead.
-const margins = { start: 50, pull: 47, backup: 43, migration: 36, stop: 25, rollout: 22 };
+export const margins = { start: 50, pull: 47, backup: 43, migration: 36, stop: 25, rollout: 22 };
 const imageOf = deployment => podSpec(deployment).containers[0].image;
 const refs = deployment => maps(podSpec(deployment));
 const podIds = state => state.pods.map(p => p.metadata.uid);
@@ -34,8 +34,10 @@ function torontoMinute(ms) {
   return value('hour') * 60 + value('minute');
 }
 
-function guardTime(now, margin, backupMinute) {
-  const hits = (lo, hi) => [0, margin * 60000].some(d => { const m = torontoMinute(now + d); return m >= lo && m < hi; });
+export function guardTime(now, margin, backupMinute) {
+  // Check every elapsed minute: the margin can be longer than the window, and clocks change at night.
+  const minutes = Array.from({ length: margin + 1 }, (_, d) => torontoMinute(now + d * 60000));
+  const hits = (lo, hi) => minutes.some(m => m >= lo && m < hi);
   need(!hits(3 * 60 + 40, 4 * 60 + 20),
     'Release refused in the Toronto backup window or its safety margin.');
   if (backupMinute !== undefined) {

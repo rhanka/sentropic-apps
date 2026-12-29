@@ -8,7 +8,7 @@ import { checkModuleLog, moduleEvent } from './host.mjs';
 import { checkApproval } from './approval.mjs';
 import { checkProduction } from './check-production.mjs';
 import { permissions } from './rbac.mjs';
-import { proof, release } from './release.mjs';
+import { guardTime, margins, proof, release } from './release.mjs';
 import { monitor } from './interruption.mjs';
 import { stage } from './render.mjs';
 import { loadInstance, verify } from './verify.mjs';
@@ -995,6 +995,7 @@ test('backup guards protect Toronto local windows across winter, summer, DST, an
     ['preprod', '2026-12-28T07:50:00Z', /Toronto backup window/], // winter 02:50 EST
     ['preprod', '2026-12-28T09:19:00Z', /Toronto backup window/], // winter 04:19 EST
     ['prod',    '2026-12-28T07:50:00Z', /Toronto backup window/], // winter 02:50 EST
+    ['prod',    '2026-12-28T08:30:00Z', /Toronto backup window/], // winter 03:30 EST (margin spans the whole window)
     ['prod',    '2026-12-28T09:19:00Z', /Toronto backup window/], // winter 04:19 EST
     ['preprod', '2026-07-28T06:50:00Z', /Toronto backup window/], // summer 02:50 EDT
     ['preprod', '2026-07-28T08:19:00Z', /Toronto backup window/], // summer 04:19 EDT
@@ -1009,6 +1010,8 @@ test('backup guards protect Toronto local windows across winter, summer, DST, an
   for (const [tier, iso] of allow) {
     const f = fixture(t, tier);
     f.clock = Date.parse(iso);
+    // Keep the saved activation valid on dates far from the fixture's start.
+    f.db['configmap/remote-config-live'].data.REMOTE_V1_EXPIRES_AT = new Date(f.clock + 7 * 86400000).toISOString();
     await f.go({ prepareOnly: true });
   }
   for (const [tier, iso, message] of refuse) {
@@ -1019,6 +1022,28 @@ test('backup guards protect Toronto local windows across winter, summer, DST, an
     assert.deepEqual(f.writes, []);
   }
 });
+
+for (const [night, opens] of Object.entries({
+  winter: '2026-12-28T08:40:00Z',
+  summer: '2026-07-28T07:40:00Z',
+  'spring clock change': '2027-03-14T07:40:00Z',
+  'autumn clock change': '2027-11-07T08:40:00Z',
+})) {
+  test('every margin refuses each real minute up to the end of the backup window: ' + night, () => {
+    const window = Date.parse(opens); // 03:40 in Toronto
+    for (const tier of ['preprod', 'prod']) {
+      for (const [name, margin] of Object.entries(margins)) {
+        const at = minute => () => guardTime(window + minute * 60000, margin, generic[tier].backupMinute);
+        assert.doesNotThrow(at(-margin - 1), name + ' before');
+        // For the start margin: 02:50 through 04:19 (from 01:50 EST on the spring night).
+        for (let minute = -margin; minute < 40; minute++) {
+          assert.throws(at(minute), /Toronto backup window/, tier + ' ' + name + ' at ' + minute);
+        }
+        assert.doesNotThrow(at(40), name + ' after');
+      }
+    }
+  });
+}
 
 test('a quota wait cannot cross the stop margin and still drain Pages', async t => {
   const f = fixture(t, 'prod');
@@ -1426,7 +1451,7 @@ test('production preserves the checkpoint if the verification record cannot be c
 });
 
 for (const [reason, change] of Object.entries({
-  'the window begins': f => { f.clock = Date.parse('2026-12-28T02:15:00Z'); },
+  'the window begins': f => { f.clock = Date.parse('2026-12-28T08:45:00Z'); },
   'preprod changes': f => { delete f.preprod['pod/remote']; },
   'quota shrinks': f => { f.quota.spec.hard['limits.cpu'] = '1999m'; },
   'a route changes': f => { f.db['ingressroute/pages-site'].spec.routes[0].match = 'other'; },
@@ -1820,7 +1845,7 @@ test('a lingering pod prevents a second writer and retains the checkpoint', asyn
 
 test('runner loss after deletion permits only recovery of the original run and digest', async t => {
   const f = fixture(t, 'prod');
-  f.db['configmap/remote-config-live'].data.REMOTE_V1_EXPIRES_AT = '2026-12-28T02:00:00Z';
+  f.db['configmap/remote-config-live'].data.REMOTE_V1_EXPIRES_AT = '2026-12-28T08:30:00Z';
   f.original = clone(f.db);
   once(f, 'delete deployment/pages', () => { f.before = interrupted; interrupted(); });
   await failed(f);
@@ -1835,7 +1860,7 @@ test('runner loss after deletion permits only recovery of the original run and d
   assert.equal(writes, f.writes.length);
   // Neither the safety window, a stale preprod proof nor an expiring old
   // activation may strand the stopped writer. Re-run only the recovery phase.
-  f.clock = Date.parse('2026-12-28T01:35:00Z');
+  f.clock = Date.parse('2026-12-28T08:05:00Z');
   delete f.preprod['pod/remote'];
   await assert.rejects(f.go({ attempt: '2', prepareOnly: true }));
   sameForm(f);
