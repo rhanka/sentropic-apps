@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 // Matches apps/sentropic-legacy/deploy/k8s/base/70-pgbackup-cronjob.yaml:
 //   image: peakcom/s5cmd:v2.2.2@sha256:6e551552f7c6ffde461e3cfe6fab82cd3345b574bd256193194081fd9022da4a
-//   upload key: s3://$S3_BUCKET/<db>/<YYYYMMDDTHHMMSSZ>.sql.gz (schedule "45 3 * * *", America/Toronto)
+//   upload key: s3://$S3_BUCKET/<db>/<YYYYMMDDTHHMMSSZ>.sql.gz (schedule "15 2 * * *")
 export const S5CMD_IMAGE =
   'peakcom/s5cmd:v2.2.2@sha256:6e551552f7c6ffde461e3cfe6fab82cd3345b574bd256193194081fd9022da4a';
 export const DEFAULT_MAX_AGE_HOURS = 36;
