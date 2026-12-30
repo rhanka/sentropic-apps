@@ -3107,6 +3107,34 @@ for (const [reason, value, message, module = 1, separate = true] of [
   });
 }
 
+for (const tier of ['preprod', 'prod']) {
+  for (const value of [undefined, 'off']) {
+    test(`${tier} accepts PAGES_FOLLOW_SENDING ${value ?? 'absent'} on the site module`, async t => {
+      const f = fixture(t, tier, 'generic');
+      if (value !== undefined) f.setConfig(c => { c.modules[1].options.PAGES_FOLLOW_SENDING = value; });
+      assert.ok(await f.go());
+    });
+  }
+
+  test(`${tier} refuses PAGES_FOLLOW_SENDING on the control module`, async t => {
+    const f = fixture(t, tier, 'generic');
+    f.setConfig(c => { c.modules[0].options.PAGES_FOLLOW_SENDING = 'off'; });
+    await failed(f);
+    assert.match(f.output.join(' '), /PAGES_FOLLOW_SENDING is allowed only on the site module/);
+    assert.deepEqual(f.writes, []);
+  });
+
+  for (const value of ['OFF', 'false', 'on', '', ' off ', false]) {
+    test(`${tier} refuses PAGES_FOLLOW_SENDING ${JSON.stringify(value)} on the site module`, async t => {
+      const f = fixture(t, tier, 'generic');
+      f.setConfig(c => { c.modules[1].options.PAGES_FOLLOW_SENDING = value; });
+      await failed(f);
+      assert.match(f.output.join(' '), /PAGES_FOLLOW_SENDING must be the exact string "off"/);
+      assert.deepEqual(f.writes, []);
+    });
+  }
+}
+
 test('four Pages hosts with the files sidecar refuse public content on pages-files:8082', async t => {
   const f = fixture(t, 'preprod', 'generic');
   const { configure, routes } = publicDomain(f.tier);

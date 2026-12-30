@@ -106,9 +106,16 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
     need(fields(m, keys + (i || m?.requests ? ' requests' : '')) &&
       m.id === id && m.use === use && m.mode === (i ? 'worker' : 'local') && m.port === listener &&
       (separate || equal(m.hosts, target.hosts[id])) && m.mount === '/' && equal(m.bindings, expected.bindings) &&
-      m.options && Object.entries(m.options).every(([k, v]) => k === 'PAGES_PUBLIC_READS_JSON' ?
-        checkPublicReads(v, separate && target.publicPages.publicReads) : typeof v === 'string' && v.trim() &&
-        (expected.options.includes(k) || target.options?.[id]?.includes(k) || Object.hasOwn(required, k))) &&
+      m.options && Object.entries(m.options).every(([k, v]) => {
+        if (k === 'PAGES_PUBLIC_READS_JSON') return checkPublicReads(v, separate && target.publicPages.publicReads);
+        if (k === 'PAGES_FOLLOW_SENDING') {
+          need(id === 'site', 'PAGES_FOLLOW_SENDING is allowed only on the site module.');
+          need(v === 'off', 'PAGES_FOLLOW_SENDING must be the exact string "off".');
+          return true;
+        }
+        return typeof v === 'string' && v.trim() &&
+          (expected.options.includes(k) || target.options?.[id]?.includes(k) || Object.hasOwn(required, k));
+      }) &&
       Object.entries(required).every(([k, v]) => m.options[k] === v),
     'Unexpected module identity, hosts, options or Secret bindings.');
     if (separate) publicPages = target.publicPages;
