@@ -9,6 +9,17 @@ const configPath = '/run/instance/config.json';
 const fields = (object, keys) => object && equal(Object.keys(object).sort(), keys.split(' ').sort());
 const positive = n => Number.isSafeInteger(n) && n > 0;
 
+function checkPublicReads(value, policy) {
+  need(policy, 'PAGES_PUBLIC_READS_JSON is allowed only on the site module with the separate public domain.');
+  need(typeof value === 'string', 'PAGES_PUBLIC_READS_JSON must be a JSON string.');
+  let parsed;
+  try { parsed = JSON.parse(value); } catch {
+    need(false, 'PAGES_PUBLIC_READS_JSON must contain valid JSON.');
+  }
+  need(equal(parsed, policy), 'PAGES_PUBLIC_READS_JSON must match the pinned public reads policy.');
+  return true;
+}
+
 function budget(limits, requests, resources) {
   const matches = (value, spec) => positive(value.cpuMilli) && positive(value.memoryMi) &&
     Math.abs(quantity(spec?.cpu) * 1000 - value.cpuMilli) < 1e-8 && quantity(spec?.memory) === value.memoryMi * 1048576;
@@ -95,7 +106,8 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
     need(fields(m, keys + (i || m?.requests ? ' requests' : '')) &&
       m.id === id && m.use === use && m.mode === (i ? 'worker' : 'local') && m.port === listener &&
       (separate || equal(m.hosts, target.hosts[id])) && m.mount === '/' && equal(m.bindings, expected.bindings) &&
-      m.options && Object.entries(m.options).every(([k, v]) => typeof v === 'string' && v.trim() &&
+      m.options && Object.entries(m.options).every(([k, v]) => k === 'PAGES_PUBLIC_READS_JSON' ?
+        checkPublicReads(v, separate && target.publicPages.publicReads) : typeof v === 'string' && v.trim() &&
         (expected.options.includes(k) || target.options?.[id]?.includes(k) || Object.hasOwn(required, k))) &&
       Object.entries(required).every(([k, v]) => m.options[k] === v),
     'Unexpected module identity, hosts, options or Secret bindings.');

@@ -2915,6 +2915,16 @@ function publicDomain(tier) {
 
 for (const tier of ['preprod', 'prod']) {
   const { configure, routes, url } = publicDomain(tier);
+  test(`${tier} accepts the pinned public reads policy`, async t => {
+    const f = fixture(t, tier, 'generic');
+    f.setConfig(c => {
+      configure(c);
+      c.modules[1].options.PAGES_PUBLIC_READS_JSON = JSON.stringify(generic.preprod.publicPages.publicReads);
+    });
+    routes(f);
+    assert.ok(await f.go());
+  });
+
   test(`${tier} releases four Pages hosts with the files sidecar`, async t => {
     const f = fixture(t, tier, 'generic');
     if (tier === 'prod') {
@@ -3056,6 +3066,47 @@ for (const tier of ['preprod', 'prod']) {
   });
 }
 
+test('public reads policy accepts reordered top-level and nested keys', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const { configure, routes } = publicDomain(f.tier);
+  const reverse = object => Object.fromEntries(Object.entries(object).reverse());
+  const policy = reverse(generic.preprod.publicPages.publicReads);
+  policy.all = reverse(policy.all);
+  f.setConfig(c => {
+    configure(c);
+    c.modules[1].options.PAGES_PUBLIC_READS_JSON = JSON.stringify(policy);
+  });
+  routes(f);
+  assert.ok(await f.go());
+});
+
+for (const [reason, value, message, module = 1, separate = true] of [
+  ['invalid JSON', () => 'private-invalid-policy', /must contain valid JSON/],
+  ['non-string policy', p => p, /must be a JSON string/],
+  ['non-object JSON', () => 'null', /must match the pinned/],
+  ['changed number', p => JSON.stringify({ ...p, all: { ...p.all, burst: p.all.burst + 1 } }), /must match the pinned/],
+  ['extra field', p => JSON.stringify({ ...p, all: { ...p.all, extra: true } }), /must match the pinned/],
+  ['missing field', ({ retrySeconds, ...p }) => JSON.stringify(p), /must match the pinned/],
+  ['address source enabled', p => JSON.stringify({ ...p, addressSource: 'verified' }), /must match the pinned/],
+  ['paused policy', p => JSON.stringify({ ...p, paused: true }), /must match the pinned/],
+  ['wrong module', JSON.stringify, /allowed only on the site module/, 0],
+  ['no separate domain', JSON.stringify, /allowed only on the site module/, 1, false],
+]) {
+  test(`refuses public reads policy with ${reason}`, async t => {
+    const f = fixture(t, 'preprod', 'generic');
+    const { configure, routes } = publicDomain(f.tier);
+    f.setConfig(c => {
+      if (separate) configure(c);
+      c.modules[module].options.PAGES_PUBLIC_READS_JSON = value(generic.preprod.publicPages.publicReads);
+    });
+    routes(f);
+    await failed(f);
+    assert.match(f.output.join(' '), /PAGES_PUBLIC_READS_JSON/);
+    assert.match(f.output.join(' '), message);
+    assert.deepEqual(f.writes, []);
+  });
+}
+
 test('four Pages hosts with the files sidecar refuse public content on pages-files:8082', async t => {
   const f = fixture(t, 'preprod', 'generic');
   const { configure, routes } = publicDomain(f.tier);
@@ -3113,6 +3164,40 @@ function writeSiteExample(source, tier, hosts) {
   const examples = join(source, 'apps/instance/examples');
   mkdirSync(examples, { recursive: true });
   writeFileSync(join(examples, generic[tier].space + '.json'), JSON.stringify({ modules: [{ id: 'site', hosts }] }));
+}
+
+for (const tier of ['preprod', 'prod']) {
+  for (const [reason, policyFile, option] of [
+    ['accepts omission with the old source', false, false],
+    ['refuses omission with the new source', true, false],
+    ['accepts the policy with the new source', true, true],
+  ]) {
+    test(`${tier} render ${reason}`, t => {
+      const f = fixture(t, tier, 'generic');
+      const source = join(f.dir, 'source');
+      const policy = JSON.stringify(generic.preprod.publicPages.publicReads);
+      writeSiteExample(source, tier, generic[tier].publicPages.hosts);
+      if (policyFile) {
+        const folder = join(source, 'apps/instance/deploy/public-reads');
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, 'pages-public-content.v1.json'), policy);
+      }
+      f.setConfig(c => {
+        publicDomain(tier).configure(c);
+        if (option) c.modules[1].options.PAGES_PUBLIC_READS_JSON = policy;
+      });
+      rmSync(join(f.dir, 'config'), { recursive: true });
+      writeFileSync(join(f.dir, 'values.json'), JSON.stringify(activation), { mode: 0o600 });
+      const render = () => stage(generic, tier, digest, source, f.dir, (_, args) => {
+        for (const [phase, objects] of Object.entries(f.bundle)) {
+          writeFileSync(join(args.at(-1), phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'), { mode: 0o600 });
+        }
+      });
+      if (policyFile && !option) assert.throws(render, /PAGES_PUBLIC_READS_JSON is required on the site module/);
+      else assert.doesNotThrow(render);
+      assert.ok(!readdirSync(f.dir).includes('values.json'));
+    });
+  }
 }
 
 for (const [tier, form, separate] of [['preprod', 'combined', false], ['preprod', 'generic', true],

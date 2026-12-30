@@ -51,6 +51,21 @@ const storage = {
   },
 };
 
+// Stp apps sets the anonymous public reads policy for both tiers.
+const publicReads = {
+  version: 1,
+  route: 'pages-public-content',
+  addressSource: 'off',
+  paused: false,
+  all: { perSecond: 120, burst: 300, inFlight: 48 },
+  page: { perSecond: 40, burst: 150, inFlight: 36 },
+  visitor: { perSecond: 20, burst: 100, inFlight: 40 },
+  visitorPauseSeconds: 2,
+  retrySeconds: 5,
+  maxKeysPerMap: 4096,
+  lookupTimeoutMs: 2000,
+};
+
 function tier(name) {
   const prefix = name === 'preprod' ? 'preprod.' : '';
   const site = prefix + 'pages.sent-tech.ca';
@@ -70,6 +85,7 @@ function tier(name) {
     publicPages: {
       hosts: [site, '{uuid}.' + site, publicBase, '{uuid}.' + publicBase],
       options: { PAGES_PUBLIC_BASE: publicBase, PAGES_REPORT_CONTACT: 'admin@sent-tech.ca' },
+      publicReads,
       routes: publicRoutes, url: 'https://' + publicBase + '/',
     },
   };
