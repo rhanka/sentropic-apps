@@ -2,9 +2,12 @@ import { execFileSync } from 'node:child_process';
 import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
+import { nameOf, podSpec } from './kube.mjs';
 import { digestPattern, loadInstance, ReleaseError, requireRelease as need, target } from './verify.mjs';
 
 const files = migrations => migrations.length ? ['migration.yaml', 'rollout.yaml'] : ['rollout.yaml'];
+const documentsIn = text => text.split(/^---[ \t]*\r?$/m).filter(doc => doc.trim());
+const publicReadsFile = 'apps/instance/deploy/public-reads/pages-public-content.v1.json';
 
 function siteHosts(source, tier) {
   const name = tier === 'preprod' ? 'preproduction' : 'production';
@@ -19,12 +22,29 @@ function siteHosts(source, tier) {
   throw new ReleaseError(`Cannot read site hosts from the pinned renderer example ${example}.`);
 }
 
+function checkPublicReads(folder, instance) {
+  let options;
+  try {
+    // The pinned renderer writes the rollout as JSON documents separated by YAML markers.
+    const objects = documentsIn(readFileSync(join(folder, 'rollout.yaml'), 'utf8')).map(doc => JSON.parse(doc));
+    const deployment = objects.find(o => o.kind === 'Deployment' && nameOf(o) === instance.deployment);
+    const name = podSpec(deployment).volumes.find(v => v.name === 'instance').configMap.name;
+    const map = objects.find(o => o.kind === 'ConfigMap' && nameOf(o) === name);
+    const config = JSON.parse(map.data['config.json']);
+    options = config.modules.find(m => m.id === 'site')?.options;
+  } catch {
+    throw new ReleaseError('Cannot read the rendered site options to check PAGES_PUBLIC_READS_JSON.');
+  }
+  need(options && Object.hasOwn(options, 'PAGES_PUBLIC_READS_JSON'),
+    'PAGES_PUBLIC_READS_JSON is required on the site module when the pinned source contains the public reads policy.');
+}
+
 // Preserve the exact config.json string. Older SQL manifests can also be YAML.
 export async function readBundle(folder, kubectl, migrations) {
   const documents = [];
   for (const file of files(migrations)) {
     const yaml = readFileSync(join(folder, file), 'utf8');
-    for (const input of yaml.split(/^---[ \t]*\r?$/m).filter(doc => doc.trim())) {
+    for (const input of documentsIn(yaml)) {
       const json = input.trimStart().startsWith('{') ? input :
         await kubectl(['create', '--dry-run=client', '--validate=false', '-f', '-', '-o', 'json'], input);
       documents.push(JSON.parse(json));
@@ -46,6 +66,7 @@ export function stage(instance, tier, digest, source, work, run = execFileSync) 
       input.PAGES_REPORT_CONTACT = publicPages.options.PAGES_REPORT_CONTACT;
       writeFileSync(values, JSON.stringify(input));
     }
+    const requiresPublicReads = lstatSync(join(source, publicReadsFile), { throwIfNoEntry: false });
     mkdirSync(folder, { mode: 0o700 });
     run(process.execPath, ['apps/instance/deploy/render.mjs', '--tier', tier, '--digest', digest,
       '--values', values, '--out', folder], { cwd: source, stdio: 'ignore', env: {} });
@@ -53,6 +74,7 @@ export function stage(instance, tier, digest, source, work, run = execFileSync) 
       const output = lstatSync(join(folder, file));
       need(output.isFile() && output.size && !(output.mode & 0o077), 'Expected private render files.');
     }
+    if (requiresPublicReads) checkPublicReads(folder, instance);
   } finally {
     rmSync(values, { force: true });
   }
