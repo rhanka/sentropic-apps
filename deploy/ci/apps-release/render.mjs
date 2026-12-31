@@ -7,6 +7,7 @@ import { digestPattern, loadInstance, ReleaseError, requireRelease as need, targ
 
 const files = migrations => migrations.length ? ['migration.yaml', 'rollout.yaml'] : ['rollout.yaml'];
 const documentsIn = text => text.split(/^---[ \t]*\r?$/m).filter(doc => doc.trim());
+const renderer = 'apps/instance/deploy/render.mjs';
 const publicReadsFile = 'apps/instance/deploy/public-reads/pages-public-content.v1.json';
 
 function siteHosts(source, tier) {
@@ -57,18 +58,24 @@ export function stage(instance, tier, digest, source, work, run = execFileSync) 
   const values = resolve(work, 'values.json');
   const folder = resolve(work, 'config');
   try {
-    const { publicPages } = target(instance, tier);
+    const { publicPages, ownDomains } = target(instance, tier);
     need(digestPattern.test(digest), 'Expected a pinned digest.');
     const info = lstatSync(values);
     need(info.isFile() && !(info.mode & 0o077), 'Expected private renderer settings.');
     if (publicPages && equal(siteHosts(source, tier), publicPages.hosts)) {
       const input = JSON.parse(readFileSync(values, 'utf8'));
       input.PAGES_REPORT_CONTACT = publicPages.options.PAGES_REPORT_CONTACT;
+      const path = join(source, renderer);
+      // Older renderers reject settings outside their list of accepted keys.
+      if (tier === 'preprod' && ownDomains && lstatSync(path, { throwIfNoEntry: false }) &&
+          /['"]PAGES_OWN_DOMAINS['"]/.test(readFileSync(path, 'utf8'))) {
+        input.PAGES_OWN_DOMAINS = ownDomains;
+      }
       writeFileSync(values, JSON.stringify(input));
     }
     const requiresPublicReads = lstatSync(join(source, publicReadsFile), { throwIfNoEntry: false });
     mkdirSync(folder, { mode: 0o700 });
-    run(process.execPath, ['apps/instance/deploy/render.mjs', '--tier', tier, '--digest', digest,
+    run(process.execPath, [renderer, '--tier', tier, '--digest', digest,
       '--values', values, '--out', folder], { cwd: source, stdio: 'ignore', env: {} });
     for (const file of files(instance.migrations)) {
       const output = lstatSync(join(folder, file));

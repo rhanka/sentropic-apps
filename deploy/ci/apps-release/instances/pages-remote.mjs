@@ -96,7 +96,7 @@ const home = 'https://' + preprod.hosts.control[0] + '/';
 const remote = { url: home, accept: 'text/html', ok: r => r.status === 302 &&
   new URL(r.headers.get('location'), home).href === home + 'auth/login' };
 export const generic = {
-  preprod: { ...preprod, remote, samples: [
+  preprod: { ...preprod, ownDomains: 'pages-domains-preprod', remote, samples: [
     { url: preprod.health, ok: r => r.status === 200 && !/text\/html/i.test(r.headers.get('content-type')) },
     remote,
   ] },

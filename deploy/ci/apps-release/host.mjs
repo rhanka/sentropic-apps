@@ -6,6 +6,14 @@ import { quantity } from './quota.mjs';
 import { requireRelease as need } from './verify.mjs';
 
 const configPath = '/run/instance/config.json';
+const domainMount = {
+  name: 'pages-domain-routes', mountPath: '/var/run/secrets/kubernetes.io/serviceaccount', readOnly: true,
+};
+const domainVolume = { name: domainMount.name, projected: { defaultMode: 0o440, sources: [
+  { serviceAccountToken: { expirationSeconds: 3600, path: 'token' } },
+  { configMap: { name: 'kube-root-ca.crt', items: [{ key: 'ca.crt', path: 'ca.crt' }] } },
+] } };
+const isDomainMount = mount => mount.name === domainMount.name || mount.mountPath === domainMount.mountPath;
 const fields = (object, keys) => object && equal(Object.keys(object).sort(), keys.split(' ').sort());
 const positive = n => Number.isSafeInteger(n) && n > 0;
 
@@ -85,6 +93,22 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
   'Private liveness and readiness must use /livez on the server only.');
   const files = {};
   const used = new Set(['instance', 'socket']);
+  const ownDomains = byName.has(domainMount.name) || containers.some(c => c.volumeMounts?.some(isDomainMount)) ||
+    modules.some(m => Array.isArray(m?.hosts) && m.hosts.includes('{domain}') ||
+      Object.hasOwn(m ?? {}, 'refusedDomains') || Object.hasOwn(m?.options ?? {}, 'PAGES_OWN_DOMAINS'));
+  if (ownDomains) {
+    need(tier === 'preprod' && target.ownDomains, 'Pages own domains are allowed only in preproduction.');
+    const site = modules[1];
+    need(site?.id === 'site' && equal(site.hosts, [...target.publicPages.hosts, '{domain}']) &&
+      equal(site.refusedDomains, ['sent-tech.ca']) && site.options?.PAGES_OWN_DOMAINS === target.ownDomains,
+    'Expected the five Pages hosts in order, the pinned refused domains and PAGES_OWN_DOMAINS.');
+    need(spec.serviceAccountName === 'remote' && equal(byName.get(domainMount.name), domainVolume),
+      'Expected the remote service account and the pinned Pages domain routes volume.');
+    need(worker.name === 'pages' && equal(worker.volumeMounts?.filter(isDomainMount), [domainMount]) &&
+      containers.every(c => c === worker || !c.volumeMounts?.some(isDomainMount)),
+    'Expected the read-only Pages domain routes mount in the pages container only.');
+    used.add(domainMount.name);
+  }
   let publicPages;
   if (filesSidecar) {
     need(deployment.spec.template.metadata.labels?.[label] === 'remote', 'The pod must match the pages-files selector.');
@@ -101,9 +125,13 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
     const { id, use, service, port: listener } = expected;
     const c = containers[i], m = modules[i];
     const keys = 'id use mode port hosts mount limits options bindings';
-    const separate = id === 'site' && target.publicPages && equal(m?.hosts, target.publicPages.hosts);
-    const required = separate ? target.publicPages.options : {};
-    need(fields(m, keys + (i || m?.requests ? ' requests' : '')) &&
+    const ownSite = id === 'site' && ownDomains;
+    const separate = id === 'site' && target.publicPages && (ownSite || equal(m?.hosts, target.publicPages.hosts));
+    const required = ownSite ? {
+      ...target.publicPages.options, PAGES_OWN_DOMAINS: target.ownDomains, PAGES_ARTIFACTS: 'on',
+      PAGES_UPLOAD_ATTEMPTS_PER_HOUR: '120', S3_PREFIX: 'preprod', OIDC_ISSUER: 'https://preprod.auth.sent-tech.ca',
+    } : separate ? target.publicPages.options : {};
+    need(fields(m, keys + (i || m?.requests ? ' requests' : '') + (ownSite ? ' refusedDomains' : '')) &&
       m.id === id && m.use === use && m.mode === (i ? 'worker' : 'local') && m.port === listener &&
       (separate || equal(m.hosts, target.hosts[id])) && m.mount === '/' && equal(m.bindings, expected.bindings) &&
       m.options && Object.entries(m.options).every(([k, v]) => {
@@ -116,7 +144,8 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
         return typeof v === 'string' && v.trim() &&
           (expected.options.includes(k) || target.options?.[id]?.includes(k) || Object.hasOwn(required, k));
       }) &&
-      Object.entries(required).every(([k, v]) => m.options[k] === v),
+      Object.entries(required).every(([k, v]) => m.options[k] === v) &&
+      (!ownSite || Object.hasOwn(m.options, 'PAGES_PUBLIC_READS_JSON')),
     'Unexpected module identity, hosts, options or Secret bindings.');
     if (separate) publicPages = target.publicPages;
     const limits = m.limits;
@@ -133,7 +162,7 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
     need(c.name === service && equal(c.command, ['node']) && equal(c.args, args) && !c.envFrom?.length &&
       c.env?.length === Object.keys(env).length && Object.entries(env).every(([k, v]) =>
         c.env.some(e => e.name === k && e.value === v && !e.valueFrom)) &&
-      mounts?.length === 2 + Object.keys(expected.bindings).length &&
+      mounts?.length === 2 + Object.keys(expected.bindings).length + Number(ownSite) &&
       mounts.some(v => v.name === 'instance' && v.mountPath === configPath && v.readOnly === true &&
         v.subPath === 'config.json' && !v.subPathExpr) &&
       mounts.some(v => v.name === 'socket' && v.mountPath === '/run/instance/slots/' + host.modules[1].id &&
