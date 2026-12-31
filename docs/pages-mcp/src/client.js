@@ -1,4 +1,4 @@
-// Language: ?lang=, then the choice made on this page, then the link, then the browser. Theme, copy and table of contents.
+// Language: ?lang=, then the choice made on this page, then the link, then the browser. Theme, copy and navigation.
 (() => {
   const h = document.documentElement, $ = s => document.querySelector(s);
   const read = k => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -7,9 +7,8 @@
   const sel = $("#language"), bt = $("#theme");
   function setLanguage(l) {
     const before = location.hash.slice(1); h.lang = l;
-    document.title = $(`[data-language="${l}"] h1`).textContent;
     if (sel) { sel.value = l; sel.setAttribute("aria-label", words[l].language); } bt.setAttribute("aria-label", words[l].theme);
-    if (/^(fr|en)-/.test(before) && !before.startsWith(l + "-")) { const id = l + before.slice(2); try { history.replaceState(null, "", "#" + id); } catch {} document.getElementById(id)?.scrollIntoView(); }
+    if (/^(fr|en)-/.test(before) && !before.startsWith(l + "-")) { const id = l + before.slice(2); try { history.replaceState(null, "", "#" + id); } catch {} }
   }
   const asked = new URLSearchParams(location.search).get("lang"), linked = /^#(fr|en)-/.exec(location.hash)?.[1];
   const nav = (navigator.languages?.[0] ?? navigator.language ?? "en").toLowerCase().startsWith("fr") ? "fr" : "en";
@@ -25,8 +24,16 @@
     catch { const r = document.createRange(); r.selectNodeContents(code); const s = getSelection(); s.removeAllRanges(); s.addRange(r); if (!document.execCommand("copy")) return; }
     const done = h.lang === "fr" ? "Copié" : "Copied"; if (word === done) return; lab.textContent = done; setTimeout(() => { lab.textContent = word; }, 1600);
   });
-  for (const b of document.querySelectorAll(".phone-toc .st-accordion__trigger")) { const panel = document.getElementById(b.getAttribute("aria-controls")), show = on => { b.setAttribute("aria-expanded", on); b.closest(".st-accordion__item").classList.toggle("st-accordion__item--open", on); panel.hidden = !on; }; b.addEventListener("click", () => show(panel.hidden)); panel.addEventListener("click", e => { if (e.target.closest("a")) show(false); }); }
-  const links = [...document.querySelectorAll("aside a[href^='#']")];
-  const follow = () => { const v = links.filter(a => a.closest("[data-language]").dataset.language === h.lang); let c = v[0]; for (const a of v) { const x = document.getElementById(a.hash.slice(1)); if (x && x.getBoundingClientRect().top < 140) c = a; } for (const a of links) a === c ? a.setAttribute("aria-current", "location") : a.removeAttribute("aria-current"); };
-  addEventListener("scroll", () => requestAnimationFrame(follow), { passive: true }); follow();
+  // One page at a time; without this script every page stays visible, one after the other.
+  const show = first => {
+    const box = $(`[data-language="${h.lang}"]`), all = [...box.querySelectorAll("main > section")], pane = box.querySelector(".pane"), s = all.find(x => "#" + x.id === location.hash) ?? all[0];
+    for (const x of document.querySelectorAll("main > section")) x.toggleAttribute("data-here", x === s);
+    for (const a of pane.querySelectorAll("a[href^='#']")) { const on = a.hash === "#" + s.id; a.classList.toggle("st-selectableRow--selected", on); on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"); }
+    const name = s === all[0] ? pane.querySelector("a").textContent.trim() : s.querySelector("h1").textContent; box.querySelector(".here").textContent = name;
+    document.title = s === all[0] ? s.querySelector("h1").textContent : name + " – " + all[0].querySelector("h1").textContent;
+    if (pane.matches(":popover-open")) pane.hidePopover();
+    if (!first) { scrollTo(0, 0); s.focus({ preventScroll: true }); }
+  };
+  sel?.addEventListener("change", () => show(true));
+  h.setAttribute("data-ready", ""); addEventListener("hashchange", () => show(false)); show(true);
 })();
