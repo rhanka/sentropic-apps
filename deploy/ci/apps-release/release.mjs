@@ -92,7 +92,8 @@ export function validateBundle(objects, instance, tier, expected, values, now) {
     const job = rendered.find(o => nameOf(o) === migration.name);
     const spec = podSpec(job);
     const [container] = spec.containers;
-    need(spec.containers.length === 1 && !spec.initContainers?.length && (job.spec.completions ?? 1) === 1 &&
+    need(spec.containers.length === 1 && !spec.initContainers?.length && !spec.ephemeralContainers?.length &&
+      (job.spec.completions ?? 1) === 1 &&
       (job.spec.parallelism ?? 1) === 1 && migration.command.length &&
       equal(container.command, migration.command) && container.image === (migration.image ?? expected),
     'Expected the configured migration command and image in a single container.');

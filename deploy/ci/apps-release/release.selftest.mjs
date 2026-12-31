@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import generic, { answers } from './instances/pages-remote.mjs';
-import { checkModuleLog, moduleEvent } from './host.mjs';
+import { checkModuleLog, moduleEvent, validateHost } from './host.mjs';
 import { checkApproval } from './approval.mjs';
 import { checkProduction } from './check-production.mjs';
 import { permissions } from './rbac.mjs';
@@ -3016,6 +3016,96 @@ for (const [reason, change] of [
     await failed(f);
     assert.match(f.output.join(' '), /Pages own domains are allowed only in preproduction/);
     assert.deepEqual(f.writes, []);
+  });
+}
+
+test('live observation refuses a pod with ephemeralContainers', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.db['pod/remote'].spec.ephemeralContainers = [{ name: 'debug', image: generic.image.repository + '@' + before }];
+  await failed(f);
+  assert.match(f.output.join(' '), /Expected one ready pod/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('bundle validation refuses a Deployment template with ephemeralContainers', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.next.spec.template.spec.ephemeralContainers = [{ name: 'debug', image: generic.image.repository + '@' + digest }];
+  await failed(f);
+  assert.match(f.output.join(' '), /immutable image/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('bundle validation refuses a Job template with ephemeralContainers', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.job.spec.template.spec.ephemeralContainers = [{ name: 'debug', image: generic.migrations[0].image }];
+  await failed(f);
+  assert.match(f.output.join(' '), /migration command and image in a single container/);
+  assert.deepEqual(f.writes, []);
+});
+
+for (const field of ['initContainers', 'ephemeralContainers']) {
+  test(`validateHost refuses ${field} on its own`, t => {
+    const f = fixture(t, 'preprod', 'generic');
+    const check = () => validateHost({ deployment: f.next, services: f.services, configs: [f.bundle.rollout[1]] },
+      f.instance, f.tier);
+    assert.doesNotThrow(check);
+    f.next.spec.template.spec[field] = [{ name: 'extra', image: generic.image.repository + '@' + digest }];
+    assert.throws(check, /Unexpected init or ephemeral containers/);
+  });
+}
+
+test('live observation requires the template serviceAccountName when set and accepts default otherwise', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const { routes } = publicDomain(f.tier);
+  f.db['deployment/remote'].spec.template.spec.volumes[0].configMap.defaultMode = 0o644;
+  f.db['pod/remote'].spec.volumes[0].configMap.defaultMode = 0o644;
+  f.db['pod/remote'].spec.serviceAccountName = 'default';
+  ownDomain(f);
+  routes(f);
+  assert.ok(await f.go());
+  f.writes.length = f.output.length = 0;
+  f.db['pod/remote'].spec.serviceAccountName = 'apps-release';
+  await failed(f);
+  assert.match(f.output.join(' '), /Expected one ready pod/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('live observation refuses a pod without automountServiceAccountToken false when the template sets false', async t => {
+  for (const value of [undefined, true]) {
+    const f = fixture(t, 'preprod', 'generic');
+    if (value === undefined) delete f.db['pod/remote'].spec.automountServiceAccountToken;
+    else f.db['pod/remote'].spec.automountServiceAccountToken = value;
+    await failed(f);
+    assert.match(f.output.join(' '), /Expected one ready pod/);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+for (const [reason, mutate, error] of [
+  ['a secret volume with an extra projected source', ({ volumes }) => {
+    volumes.find(v => v.name === 'pages-comments').projected.sources[0].serviceAccountToken = {
+      expirationSeconds: 3600, path: 'token',
+    };
+  }, /Unexpected Secret mount, name or key selection/],
+  ['a secret volume with an extra volume type', ({ volumes }) => {
+    volumes.find(v => v.name === 'pages-comments').emptyDir = {};
+  }, /Unexpected Secret mount, name or key selection/],
+  ['the configMap volume with an extra volume type', ({ volumes }) => {
+    volumes[0].configMap.defaultMode = 0o440;
+    volumes[0].projected = { defaultMode: 0o440, sources: [{ serviceAccountToken: { expirationSeconds: 3600, path: 'token' } }] };
+  }, /immutable instance file and a shared socket volume/],
+  ['the socket volume with an extra volume type', ({ volumes }) => {
+    volumes[1].projected = { defaultMode: 0o440, sources: [{ serviceAccountToken: { expirationSeconds: 3600, path: 'token' } }] };
+  }, /immutable instance file and a shared socket volume/],
+]) {
+  test('every tier refuses ' + reason, async t => {
+    for (const tier of ['preprod', 'prod']) {
+      const f = fixture(t, tier, 'generic');
+      mutate(f.next.spec.template.spec);
+      await failed(f);
+      assert.match(f.output.join(' '), error);
+      assert.deepEqual(f.writes, []);
+    }
   });
 }
 

@@ -15,6 +15,8 @@ const domainVolume = { name: domainMount.name, projected: { defaultMode: 0o440, 
 ] } };
 const isDomainMount = mount => mount.name === domainMount.name || mount.mountPath === domainMount.mountPath;
 const fields = (object, keys) => object && equal(Object.keys(object).sort(), keys.split(' ').sort());
+const onlyKeys = (object, keys) => Boolean(object) && typeof object === 'object' && !Array.isArray(object) &&
+  Object.keys(object).every(k => keys.split(' ').includes(k));
 const positive = n => Number.isSafeInteger(n) && n > 0;
 
 function checkPublicReads(value, policy) {
@@ -41,12 +43,18 @@ function bindings(mounts, volumes, expected, used) {
   const files = {};
   for (const [purpose, name] of Object.entries(expected.bindings)) {
     const mount = mounts.find(m => m.mountPath === '/run/instance/secrets/' + name);
-    const projection = volumes.get(mount?.name)?.projected;
-    const secret = projection?.sources?.[0]?.secret;
+    const volume = volumes.get(mount?.name);
+    const projection = volume?.projected;
+    const [source] = Array.isArray(projection?.sources) ? projection.sources : [];
+    const secret = source?.secret;
     const keys = expected.keys[purpose];
     need(mount?.readOnly === true && !mount.subPath && !mount.subPathExpr && !used.has(mount.name) &&
-      projection?.defaultMode === 0o440 && projection.sources?.length === 1 && secret?.name === name && !secret.optional &&
-      secret.items?.length === keys.length && keys.every(k => secret.items.some(i => i.key === k && i.path === k)),
+      fields(volume, 'name projected') && fields(projection, 'defaultMode sources') &&
+      projection.defaultMode === 0o440 && projection.sources.length === 1 && fields(source, 'secret') &&
+      onlyKeys(secret, 'name items optional') && secret.name === name && !secret.optional &&
+      Array.isArray(secret.items) && secret.items.length === keys.length &&
+      secret.items.every(i => fields(i, 'key path')) &&
+      keys.every(k => secret.items.some(i => i.key === k && i.path === k)),
     'Unexpected Secret mount, name or key selection.');
     used.add(mount.name);
     for (const key of keys) files[key] = name + '/' + key;
@@ -58,18 +66,24 @@ export function validateHost({ deployment, services, configs }, instance, tier, 
   const { host, migrations } = instance;
   const target = instance[tier];
   const spec = podSpec(deployment);
-  const { containers, volumes, hostNetwork, automountServiceAccountToken } = spec;
+  const { containers, initContainers, ephemeralContainers, volumes, hostNetwork, automountServiceAccountToken } = spec;
   const filesSidecar = instance.pagesFiles && hasFiles(deployment);
   need(automountServiceAccountToken === false, 'The instance must disable automatic service account token mounts.');
+  need(!initContainers?.length && !ephemeralContainers?.length, 'Unexpected init or ephemeral containers.');
   const [server, worker] = containers;
   const byName = new Map(volumes?.map(v => [v.name, v]));
-  const file = byName.get('instance')?.configMap;
+  const instanceVolume = byName.get('instance');
+  const socketVolume = byName.get('socket');
+  const file = instanceVolume?.configMap;
   const map = configs.find(c => nameOf(c) === file?.name);
   const text = map?.data?.['config.json'];
-  need(map?.immutable === true && !map.metadata.deletionTimestamp && !file.optional && !map.binaryData &&
+  need(fields(instanceVolume, 'name configMap') && onlyKeys(file, 'name items defaultMode optional') &&
+    (file.defaultMode === undefined || (Number.isSafeInteger(file.defaultMode) && file.defaultMode >= 0 && file.defaultMode <= 0o777)) &&
+    map?.immutable === true && !map.metadata.deletionTimestamp && !file.optional && !map.binaryData &&
     (!file.items || equal(file.items, [{ key: 'config.json', path: 'config.json' }])) &&
     typeof text === 'string' && fields(map.data, 'config.json') && containers.length === host.modules.length + Number(!!filesSidecar) &&
-    byName.size === volumes.length && byName.get('socket')?.emptyDir,
+    byName.size === volumes.length && fields(socketVolume, 'name emptyDir') &&
+    onlyKeys(socketVolume.emptyDir, 'medium sizeLimit') && Object.values(socketVolume.emptyDir).every(v => typeof v === 'string'),
   'Expected one immutable instance file and a shared socket volume.');
   const hash = createHash('sha256').update(text).digest('hex');
   let config;
