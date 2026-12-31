@@ -31,7 +31,7 @@
         <ol><li><p>{m.before1}</p><p><a class="link" href="https://pages.sent-tech.ca/">{m.open}</a></p></li>
           <li><p>{m.before2}</p><p class="name">{m.server}</p>{@render code(SERVER, m)}<p class="name">{m.client}</p>{@render code(CLIENT, m)}</li></ol>
       </section>
-      <ul class="statuses">{#each m.statuses as [s, text] (s)}<li><Badge tone={tones[s]}>{m[s]}</Badge> <span>{text}</span></li>{/each}</ul>
+      <ul class="statuses">{#each m.statuses.filter(([s]) => tools.some((o) => o.status === s)) as [s, text] (s)}<li><Badge tone={tones[s]}>{m[s]}</Badge> <span>{text}</span></li>{/each}</ul>
       {#each ["cli", "chat"] as g (g)}
         <section id={`${l}-${g}`}><h2>{m[g]}</h2>
           {#each tools.filter((o) => o.group === g) as o (o.id)}

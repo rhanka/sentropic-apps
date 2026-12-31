@@ -9,7 +9,7 @@ const listed = t("« pages » apparaît dans la liste.", "“pages” appears 
 
 // status: "ok" = sign-in tried to the end; "test" = accepted by our sign-in service, full try pending; "no" = not possible yet
 export const tools = [
-  { id: "claude-code", name: "Claude Code", group: "cli", status: "ok", steps: [
+  { id: "claude-code", name: "Claude Code", group: "cli", status: "test", steps: [
     { title: add, code: `claude mcp add --transport http --client-id ${CLIENT} --callback-port 33418 pages ${SERVER}`,
       text: t("Gardez le port 33418 : la connexion revient à l’outil par ce port. Ajoutez « --scope user » après « add » pour avoir Pages dans tous vos dossiers.", "Keep port 33418: the sign-in comes back to the tool through it. Add “--scope user” after “add” to have Pages in all your folders.") },
     { title: signIn, code: "/mcp", text: t("Tapez cette commande dans Claude Code, choisissez « pages », puis la connexion. Le navigateur s’ouvre : connectez-vous, puis choisissez « Autoriser ».", "Type this command in Claude Code, choose “pages”, then sign in. The browser opens: sign in, then choose “Approve”.") },
