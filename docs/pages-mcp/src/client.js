@@ -25,6 +25,7 @@
     catch { const r = document.createRange(); r.selectNodeContents(code); const s = getSelection(); s.removeAllRanges(); s.addRange(r); if (!document.execCommand("copy")) return; }
     const done = h.lang === "fr" ? "Copié" : "Copied"; if (word === done) return; lab.textContent = done; setTimeout(() => { lab.textContent = word; }, 1600);
   });
+  for (const b of document.querySelectorAll(".phone-toc .st-accordion__trigger")) { const panel = document.getElementById(b.getAttribute("aria-controls")), show = on => { b.setAttribute("aria-expanded", on); b.closest(".st-accordion__item").classList.toggle("st-accordion__item--open", on); panel.hidden = !on; }; b.addEventListener("click", () => show(panel.hidden)); panel.addEventListener("click", e => { if (e.target.closest("a")) show(false); }); }
   const links = [...document.querySelectorAll("aside a[href^='#']")];
   const follow = () => { const v = links.filter(a => a.closest("[data-language]").dataset.language === h.lang); let c = v[0]; for (const a of v) { const x = document.getElementById(a.hash.slice(1)); if (x && x.getBoundingClientRect().top < 140) c = a; } for (const a of links) a === c ? a.setAttribute("aria-current", "location") : a.removeAttribute("aria-current"); };
   addEventListener("scroll", () => requestAnimationFrame(follow), { passive: true }); follow();
