@@ -5,11 +5,10 @@
   let { logo } = $props();
   const tones = { ok: "success", test: "info", no: "neutral" };
   const say = (v, l) => (typeof v === "string" ? v : v?.[l]);
-  const ready = (g) => tools.filter((o) => o.group === g && o.status !== "no");
-  const later = (g) => tools.filter((o) => o.group === g && o.status === "no").map((o) => o.name).join(", ");
+  const of = (g) => tools.filter((o) => o.group === g);
   const links = (l) => [
     { id: `${l}-before`, label: words[l].before },
-    ...["cli", "chat"].flatMap((g) => [{ id: `${l}-${g}`, label: words[l][g] }, ...ready(g).map((o) => ({ id: `${l}-${o.id}`, label: o.name, level: 2 })), { id: `${l}-${g}-later`, label: words[l].no, level: 2 }]),
+    ...["chat", "cli"].flatMap((g) => [{ id: `${l}-${g}`, label: words[l][g] }, ...of(g).map((o) => ({ id: `${l}-${o.id}`, label: o.name, level: 2 }))]),
     { id: `${l}-first`, label: words[l].first }, { id: `${l}-help`, label: words[l].help }];
 </script>
 
@@ -33,22 +32,21 @@
         <ol><li><p>{m.before1}</p><p><a class="link" href="https://pages.sent-tech.ca/">{m.open}</a></p></li>
           <li><p>{m.before2}</p><p class="name">{m.server}</p>{@render code(SERVER, m)}<p class="name">{m.client}</p>{@render code(CLIENT, m)}</li></ol>
       </section>
-      <ul class="statuses">{#each m.statuses.filter(([s]) => s !== "no" && tools.some((o) => o.status === s)) as [s, text] (s)}<li><Badge tone={tones[s]}>{m[s]}</Badge> <span>{text}</span></li>{/each}</ul>
-      {#each ["cli", "chat"] as g (g)}
+      <ul class="statuses">{#each m.statuses.filter(([s]) => tools.some((o) => o.status === s)) as [s, text] (s)}<li><Badge tone={tones[s]}>{m[s]}</Badge> <span>{text}</span></li>{/each}</ul>
+      {#each ["chat", "cli"] as g (g)}
         <section id={`${l}-${g}`}><h2>{m[g]}</h2>
-          {#each ready(g) as o (o.id)}
+          {#each of(g) as o (o.id)}
             <article id={`${l}-${o.id}`}><h3>{o.name} <Badge tone={tones[o.status]}>{m[o.status]}</Badge></h3>
-              <ol>{#each o.steps as e, i (i)}<li><h4>{say(e.title, l)}</h4>
+              {#if !o.steps.length}<p>{m.empty}</p>{:else}<ol>{#each o.steps as e, i (i)}<li><h4>{say(e.title, l)}</h4>
                 {#if e.before}<p>{say(e.before, l)}</p>{/if}
                 {#if e.code}{@render code(say(e.code, l), m, e.language)}{/if}
                 {#if e.between}<p>{say(e.between, l)}</p>{/if}
                 {#if e.code2}{@render code(e.code2, m)}{/if}
                 {#if e.text}<p>{say(e.text, l)}</p>{/if}
                 {#each (images[o.id] ?? []).filter((x) => x.step === i) as x (x.file)}<figure><a href={`images/${x.file}`}><img src={`images/${x.file}`} alt={say(x.alt, l)} loading="lazy" /></a><figcaption>{say(x.alt, l)}</figcaption></figure>{/each}
-              </li>{/each}</ol>
+              </li>{/each}</ol>{/if}
             </article>
           {/each}
-          {#if later(g)}<article id={`${l}-${g}-later`}><h3>{m.no}</h3><p class="name">{later(g)}</p><p>{m.empty}</p></article>{/if}
         </section>
       {/each}
       <section id={`${l}-first`}><h2>{m.first}</h2><p>{m.firstText}</p>{@render code(m.example, m)}<p>{m.firstEnd}</p></section>
