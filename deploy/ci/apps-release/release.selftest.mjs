@@ -400,9 +400,11 @@ function once(f, event, action, replicas = 1) {
   };
 }
 
-function addFiles(deployment) {
-  const data = { 'installation.conf': 'installation\n', 'nginx.conf': 'nginx\n', 'private-files.conf': 'private files\n' };
-  const texts = [data['nginx.conf'], data['private-files.conf'], data['installation.conf']];
+function addFiles(deployment, four = false) {
+  const data = { 'installation.conf': 'installation\n', 'nginx.conf': 'nginx\n', 'private-files.conf': 'private files\n',
+    ...four && { 'private-object.conf': 'private object\n' } };
+  const texts = [data['nginx.conf'], data['private-files.conf'],
+    ...four ? [data['private-object.conf']] : [], data['installation.conf']];
   const hash = createHash('sha256').update(JSON.stringify(texts)).digest('hex').slice(0, 16);
   const name = 'pages-files-' + hash;
   const spec = deployment.spec.template.spec;
@@ -425,15 +427,15 @@ function addFiles(deployment) {
   return { kind: 'ConfigMap', apiVersion: 'v1', immutable: true, data, metadata: { name, namespace: deployment.metadata.namespace } };
 }
 
-function renderFiles(f) {
-  const map = addFiles(f.next);
+function renderFiles(f, four = false) {
+  const map = addFiles(f.next, four);
   f.bundle.rollout.push(map, filesObject('Service', f.ns, filesService), filesObject('NetworkPolicy', f.ns, filesPolicy));
 }
 
-function runFiles(f) {
+function runFiles(f, four = false) {
   const deployment = clone(f.next);
   deployment.spec.template.spec.containers.forEach(c => { c.image = generic.image.repository + '@' + before; });
-  const map = addFiles(deployment);
+  const map = addFiles(deployment, four);
   f.put(f.bundle.rollout.find(o => o.kind === 'ConfigMap' && o.data['config.json']));
   f.put(map);
   f.put(deployment);
@@ -533,6 +535,98 @@ test('form B refuses missing, extra and altered manifest parts', async t => {
       assert.throws(() => validate(objects));
     });
   }
+});
+
+test('form B accepts three or four nginx texts and refuses invalid key sets, values or hash orders', async t => {
+  const rehash = (map, source, texts) => {
+    map.metadata.name = source.name = 'pages-files-' +
+      createHash('sha256').update(JSON.stringify(texts)).digest('hex').slice(0, 16);
+  };
+  for (const four of [false, true]) {
+    const f = fixture(t, 'preprod', 'generic', 500, { next: true });
+    renderFiles(f, four);
+    const original = Object.values(f.bundle).flat();
+    const validate = objects => validateBundle(objects, f.instance, f.tier,
+      generic.image.repository + '@' + digest, activation, start);
+    assert.equal(validate(original).host.filesSidecar, true);
+    const configError = /Expected an immutable pages-files ConfigMap with three or four texts/;
+    const hashError = /Unexpected pages-files volumes or configuration hash/;
+    const cases = [
+      ['unknown key replacing installation.conf', configError, ({ map, source }) => {
+        delete map.data['installation.conf'];
+        map.data['other.conf'] = 'other\n';
+        rehash(map, source, [map.data['nginx.conf'], map.data['private-files.conf'],
+          ...four ? [map.data['private-object.conf']] : [], map.data['other.conf']]);
+      }],
+      [four ? 'fifth key' : 'unknown fourth key', configError, ({ map, source }) => {
+        map.data['extra.conf'] = 'extra\n';
+        rehash(map, source, [map.data['nginx.conf'], map.data['private-files.conf'],
+          ...four ? [map.data['private-object.conf']] : [], map.data['installation.conf'], map.data['extra.conf']]);
+      }],
+      ['non-string text', configError, ({ map, source }) => {
+        map.data[four ? 'private-object.conf' : 'private-files.conf'] = 42;
+        rehash(map, source, [map.data['nginx.conf'], map.data['private-files.conf'],
+          ...four ? [map.data['private-object.conf']] : [], map.data['installation.conf']]);
+      }],
+      ['deleted ConfigMap', configError, ({ map }) => { map.metadata.deletionTimestamp = '2026-12-31T00:00:00Z'; }],
+      ['missing immutable flag', configError, ({ map }) => { delete map.immutable; }],
+      ['alphabetical hash order', hashError, ({ map, source }) => {
+        rehash(map, source, Object.keys(map.data).sort().map(k => map.data[k]));
+      }],
+      ['wrong hash order', hashError, ({ map, source }) => {
+        rehash(map, source, four ?
+          [map.data['nginx.conf'], map.data['private-files.conf'], map.data['installation.conf'], map.data['private-object.conf']] :
+          [map.data['private-files.conf'], map.data['nginx.conf'], map.data['installation.conf']]);
+      }],
+    ];
+    if (!four) {
+      cases.push(['private-object.conf without installation.conf', configError, ({ map, source }) => {
+        delete map.data['installation.conf'];
+        map.data['private-object.conf'] = 'private object\n';
+        rehash(map, source, [map.data['nginx.conf'], map.data['private-files.conf'], map.data['private-object.conf']]);
+      }]);
+    }
+    for (const [reason, expected, change] of cases) {
+      await t.test(`${four ? 'four' : 'three'} texts: ${reason}`, () => {
+        const objects = clone(original);
+        const spec = objects.find(o => o.kind === 'Deployment').spec.template.spec;
+        const source = spec.volumes.find(v => v.name === 'pages-files').configMap;
+        const map = objects.find(o => o.kind === 'ConfigMap' && o.metadata.name.startsWith('pages-files-'));
+        change({ map, source });
+        assert.throws(() => validate(objects), expected);
+      });
+    }
+  }
+});
+
+for (const [fromFour, toFour, existingMap = false] of [
+  [false, true], [true, true], [true, false], [true, false, true],
+]) {
+  test(`release from ${fromFour ? 'four' : 'three'} to ${toFour ? 'four' : 'three'} nginx texts` +
+    (existingMap ? ' reusing the previous ConfigMap' : ''), async t => {
+    const f = fixture(t, 'preprod', 'generic');
+    runFiles(f, fromFour);
+    const liveMap = f.db['pod/remote'].spec.volumes.find(v => v.name === 'pages-files').configMap.name;
+    renderFiles(f, toFour);
+    const nextMap = f.bundle.rollout.find(o => o.kind === 'ConfigMap' && o.metadata.name.startsWith('pages-files-'));
+    if (existingMap) f.put(nextMap);
+    filesRoute(f);
+    await f.go();
+    assert.equal(f.db['pod/remote'].spec.volumes.find(v => v.name === 'pages-files').configMap.name, nextMap.metadata.name);
+    assert.equal(Object.keys(f.db['configmap/' + nextMap.metadata.name].data).length, toFour ? 4 : 3);
+    assert.ok(f.db['configmap/' + liveMap]);
+    assert.equal(f.writes.includes('create configmap/' + nextMap.metadata.name), fromFour !== toFour && !existingMap);
+  });
+}
+
+test('restore rehearsal from three to four nginx texts returns to the three-text deployment', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  runFiles(f, false);
+  renderFiles(f, true);
+  filesRoute(f);
+  await f.go({ rehearseRestore: true });
+  sameForm(f);
+  assert.ok(f.output.some(s => s.includes('Restore rehearsal succeeded')));
 });
 
 for (const [fromFiles, toFiles] of [[false, true], [true, true], [true, false]]) {
