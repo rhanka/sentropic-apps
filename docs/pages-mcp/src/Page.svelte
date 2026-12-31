@@ -34,7 +34,7 @@
       <main>
         <section id={`${l}-before`} tabindex="-1"><h1>{m.title}</h1><p class="intro">{m.intro}</p><h2>{m.before}</h2>
           <ol><li><p>{m.before1}</p><p><a class="link" href="https://pages.sent-tech.ca/">{m.open}</a></p></li>
-            <li><p>{m.before2}</p><p class="name">{m.server}</p>{@render code(SERVER, m)}<p class="name">{m.client}</p>{@render code(CLIENT, m)}</li>
+            <li><p>{m.before2}</p><div class="named"><p class="name">{m.server}</p>{@render code(SERVER, m)}</div><div class="named"><p class="name">{m.client}</p>{@render code(CLIENT, m)}</div></li>
             <li><p>{m.before3}</p></li></ol>
         </section>
         {#each tools as o (o.id)}
@@ -71,7 +71,7 @@
   :global(html .st-codeSnippet), :global(html .st-codeSnippet .st-codeSnippet__code) { white-space: pre-wrap; overflow-wrap: anywhere; } :global(html .st-codeSnippet__wrapper .st-codeSnippet) { padding-right: 6.5rem; max-height: none; }
   figure { margin: 1rem 0 0; } figure img { display: block; max-width: 100%; height: auto; border: 1px solid var(--st-semantic-border-subtle); } figcaption { color: var(--st-semantic-text-secondary); font-size: .875rem; margin-top: .5rem; }
   dt { font-weight: 600; margin-top: 1.25rem; } dd { margin: .25rem 0 0; }
-  @media (max-width: 600px) { :global(html .st-codeSnippet__wrapper) { display: flex; flex-direction: column; } :global(html .st-codeSnippet__wrapper .st-codeSnippet__copy) { order: -1; position: static; align-self: flex-end; margin-bottom: .25rem; } :global(html .st-codeSnippet__wrapper .st-codeSnippet) { padding-right: .875rem; } }
+  @media (max-width: 600px) { :global(html .st-codeSnippet__wrapper) { display: flex; flex-direction: column; } :global(html .st-codeSnippet__wrapper .st-codeSnippet__copy) { order: -1; position: static; align-self: flex-end; margin-bottom: .25rem; } .named .name { margin-bottom: -2rem; padding-right: 6rem; min-height: 2rem; } :global(html .st-codeSnippet__wrapper .st-codeSnippet) { padding-right: .875rem; } }
   .frame { display: grid; grid-template-columns: 17rem minmax(0, 46rem); gap: 3rem; max-width: 72rem; margin: 0 auto; padding: 0 1.5rem 4rem; }
   .bar, .close { display: none; }
   /* Desktop: the popover is an ordinary fixed pane. */
