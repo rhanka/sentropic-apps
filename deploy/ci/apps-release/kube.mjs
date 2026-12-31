@@ -40,12 +40,13 @@ function checkPlacement(deployment) {
 
 export function immutableImage(deployment, name, repo, separate = false, pagesFiles = false) {
   checkPlacement(deployment);
-  const { containers, initContainers } = podSpec(deployment);
+  const { containers, initContainers, ephemeralContainers } = podSpec(deployment);
   const ref = containers[0]?.image;
   const { type, rollingUpdate } = deployment.spec.strategy;
   need(deployment.kind === 'Deployment' && nameOf(deployment) === name && deployment.spec.replicas === 1 &&
     (type === 'Recreate' || (separate && type === 'RollingUpdate' && rollingUpdate?.maxSurge === 0 && rollingUpdate.maxUnavailable === 1)) &&
-    !initContainers?.length && (!separate || containers.length === 1) && (containers.length !== 1 || containers[0].name === name) &&
+    !initContainers?.length && !ephemeralContainers?.length &&
+    (!separate || containers.length === 1) && (containers.length !== 1 || containers[0].name === name) &&
     new Set(containers.map(c => c.name)).size === containers.length &&
     containers.every((c, i) => c.name && c.image === (pagesFiles && hasFiles(deployment) && i === 2 ? filesImage : ref)) &&
     ref?.startsWith(repo + '@') && digestPattern.test(ref.slice(repo.length + 1)),
@@ -71,7 +72,12 @@ export function observe(deployment, name, repo, pods, { fresh = false, separate 
   const statuses = pod?.status?.containerStatuses;
   const expected = podSpec(deployment);
   need(selected.length === 1 && !pod.metadata.deletionTimestamp && pod.status?.phase === 'Running' &&
-    !pod.spec.initContainers?.length && equal(pod.spec.volumes, expected.volumes) &&
+    !pod.spec.initContainers?.length && !pod.spec.ephemeralContainers?.length &&
+    !pod.status.ephemeralContainerStatuses?.length &&
+    (expected.serviceAccountName ? pod.spec.serviceAccountName === expected.serviceAccountName :
+      (pod.spec.serviceAccountName ?? 'default') === 'default') &&
+    (expected.automountServiceAccountToken !== false || pod.spec.automountServiceAccountToken === false) &&
+    equal(pod.spec.volumes, expected.volumes) &&
     pod.spec.containers.length === expected.containers.length && statuses?.length === expected.containers.length &&
     expected.containers.every((c, i) => {
       const actual = pod.spec.containers[i];

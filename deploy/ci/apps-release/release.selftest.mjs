@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import generic, { answers } from './instances/pages-remote.mjs';
-import { checkModuleLog, moduleEvent } from './host.mjs';
+import { checkModuleLog, moduleEvent, validateHost } from './host.mjs';
 import { checkApproval } from './approval.mjs';
 import { checkProduction } from './check-production.mjs';
 import { permissions } from './rbac.mjs';
@@ -3007,6 +3007,202 @@ function publicDomain(tier) {
   return { configure, routes, url: 'https://' + base + '/' };
 }
 
+function ownDomain(f, changeSite = () => {}, changePod = () => {}) {
+  f.setConfig(config => {
+    publicDomain(f.tier).configure(config);
+    const site = config.modules[1];
+    site.hosts.push('{domain}');
+    site.refusedDomains = ['sent-tech.ca'];
+    Object.assign(site.options, {
+      PAGES_OWN_DOMAINS: 'pages-domains-' + f.tier, PAGES_UPLOAD_ATTEMPTS_PER_HOUR: '120',
+      OIDC_ISSUER: 'https://' + (f.tier === 'preprod' ? 'preprod.' : '') + 'auth.sent-tech.ca',
+      PAGES_PUBLIC_READS_JSON: JSON.stringify(generic[f.tier].publicPages.publicReads),
+      ...f.tier === 'prod' && { PAGES_MAX_PAGES_PER_USER: '200' },
+    });
+    changeSite(site);
+  });
+  const spec = f.next.spec.template.spec;
+  const volume = { name: 'pages-domain-routes', projected: { defaultMode: 288, sources: [
+    { serviceAccountToken: { expirationSeconds: 3600, path: 'token' } },
+    { configMap: { name: 'kube-root-ca.crt', items: [{ key: 'ca.crt', path: 'ca.crt' }] } },
+  ] } };
+  const mount = { name: volume.name, mountPath: '/var/run/secrets/kubernetes.io/serviceaccount', readOnly: true };
+  spec.serviceAccountName = 'remote';
+  spec.volumes.push(volume);
+  spec.containers[1].volumeMounts.push(mount);
+  changePod(spec, volume, mount);
+}
+
+test('preprod releases the complete Pages own domains form', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const { routes, url } = publicDomain(f.tier);
+  ownDomain(f);
+  renderFiles(f);
+  routes(f);
+  assert.ok(await f.go());
+  const spec = f.db['pod/remote'].spec;
+  const map = f.db['configmap/' + spec.volumes[0].configMap.name];
+  assert.equal(JSON.parse(map.data['config.json']).modules[1].options.PAGES_OWN_DOMAINS, 'pages-domains-preprod');
+  assert.ok(f.events.includes(url));
+});
+
+for (const [reason, changeSite] of [
+  ['a missing host', s => { s.hosts.splice(2, 1); }],
+  ['a missing own domain host', s => { s.hosts.pop(); }],
+  ['an extra host', s => { s.hosts.push('extra.example'); }],
+  ['reordered hosts', s => { s.hosts.reverse(); }],
+  ['missing refused domains', s => { delete s.refusedDomains; }],
+  ['different refused domains', s => { s.refusedDomains = ['other.example']; }],
+  ['extra refused domains', s => { s.refusedDomains.push('extra.example'); }],
+  ['a different namespace', s => { s.options.PAGES_OWN_DOMAINS = 'pages-domains-prod'; }],
+  ['the volume without the option', s => { delete s.options.PAGES_OWN_DOMAINS; }],
+]) {
+  test('preprod refuses Pages own domains with ' + reason, async t => {
+    const f = fixture(t);
+    ownDomain(f, changeSite);
+    await failed(f);
+    assert.match(f.output.join(' '), /Expected the five Pages hosts in order/);
+    assert.deepEqual(f.writes, []);
+  });
+}
+
+for (const [reason, changePod, error] of [
+  ['the option without the volume', spec => { spec.volumes.pop(); }, /pinned Pages domain routes volume/],
+  ['the volume without the mount', spec => { spec.containers[1].volumeMounts.pop(); }, /mount in the pages container only/],
+  ['a mount in the remote container', (spec, _, mount) => { spec.containers[0].volumeMounts.push(mount); },
+    /mount in the pages container only/],
+  ['a mount in the files container', (spec, _, mount) => { spec.containers[2].volumeMounts.push(mount); },
+    /mount in the pages container only/],
+  ['a different token expiry', (_, v) => { v.projected.sources[0].serviceAccountToken.expirationSeconds = 600; },
+    /pinned Pages domain routes volume/],
+  ['an extra volume source', (_, v) => { v.projected.sources.push(clone(v.projected.sources[1])); },
+    /pinned Pages domain routes volume/],
+  ['a writable mount', (_, v, m) => { m.readOnly = false; }, /mount in the pages container only/],
+  ['a different service account', spec => { spec.serviceAccountName = 'default'; }, /remote service account/],
+  ['automatic token mounts', spec => { spec.automountServiceAccountToken = true; }, /disable automatic service account token mounts/],
+]) {
+  test('preprod refuses Pages own domains with ' + reason, async t => {
+    const f = fixture(t);
+    renderFiles(f);
+    ownDomain(f, undefined, changePod);
+    await failed(f);
+    assert.match(f.output.join(' '), error);
+    assert.deepEqual(f.writes, []);
+  });
+}
+
+for (const [reason, change] of [
+  ['the complete form', ownDomain],
+  ['the extra host alone', f => f.setConfig(c => { c.modules[1].hosts.push('{domain}'); })],
+  ['refused domains alone', f => f.setConfig(c => { c.modules[1].refusedDomains = ['sent-tech.ca']; })],
+  ['the namespace option alone', f => f.setConfig(c => { c.modules[1].options.PAGES_OWN_DOMAINS = 'pages-domains-prod'; })],
+  ['the volume alone', f => { f.next.spec.template.spec.volumes.push({ name: 'pages-domain-routes' }); }],
+  ['the mount alone', f => {
+    f.next.spec.template.spec.containers[1].volumeMounts.push({
+      name: 'pages-domain-routes', mountPath: '/var/run/secrets/kubernetes.io/serviceaccount', readOnly: true,
+    });
+  }],
+]) {
+  test('production refuses Pages own domains with ' + reason, async t => {
+    const f = fixture(t, 'prod', 'generic');
+    f.setConfig(publicDomain(f.tier).configure);
+    change(f);
+    await failed(f);
+    assert.match(f.output.join(' '), /Pages own domains are allowed only in preproduction/);
+    assert.deepEqual(f.writes, []);
+  });
+}
+
+test('live observation refuses a pod with ephemeralContainers', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.db['pod/remote'].spec.ephemeralContainers = [{ name: 'debug', image: generic.image.repository + '@' + before }];
+  await failed(f);
+  assert.match(f.output.join(' '), /Expected one ready pod/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('bundle validation refuses a Deployment template with ephemeralContainers', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.next.spec.template.spec.ephemeralContainers = [{ name: 'debug', image: generic.image.repository + '@' + digest }];
+  await failed(f);
+  assert.match(f.output.join(' '), /immutable image/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('bundle validation refuses a Job template with ephemeralContainers', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  f.job.spec.template.spec.ephemeralContainers = [{ name: 'debug', image: generic.migrations[0].image }];
+  await failed(f);
+  assert.match(f.output.join(' '), /migration command and image in a single container/);
+  assert.deepEqual(f.writes, []);
+});
+
+for (const field of ['initContainers', 'ephemeralContainers']) {
+  test(`validateHost refuses ${field} on its own`, t => {
+    const f = fixture(t, 'preprod', 'generic');
+    const check = () => validateHost({ deployment: f.next, services: f.services, configs: [f.bundle.rollout[1]] },
+      f.instance, f.tier);
+    assert.doesNotThrow(check);
+    f.next.spec.template.spec[field] = [{ name: 'extra', image: generic.image.repository + '@' + digest }];
+    assert.throws(check, /Unexpected init or ephemeral containers/);
+  });
+}
+
+test('live observation requires the template serviceAccountName when set and accepts default otherwise', async t => {
+  const f = fixture(t, 'preprod', 'generic');
+  const { routes } = publicDomain(f.tier);
+  f.db['deployment/remote'].spec.template.spec.volumes[0].configMap.defaultMode = 0o644;
+  f.db['pod/remote'].spec.volumes[0].configMap.defaultMode = 0o644;
+  f.db['pod/remote'].spec.serviceAccountName = 'default';
+  ownDomain(f);
+  routes(f);
+  assert.ok(await f.go());
+  f.writes.length = f.output.length = 0;
+  f.db['pod/remote'].spec.serviceAccountName = 'apps-release';
+  await failed(f);
+  assert.match(f.output.join(' '), /Expected one ready pod/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('live observation refuses a pod without automountServiceAccountToken false when the template sets false', async t => {
+  for (const value of [undefined, true]) {
+    const f = fixture(t, 'preprod', 'generic');
+    if (value === undefined) delete f.db['pod/remote'].spec.automountServiceAccountToken;
+    else f.db['pod/remote'].spec.automountServiceAccountToken = value;
+    await failed(f);
+    assert.match(f.output.join(' '), /Expected one ready pod/);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+for (const [reason, mutate, error] of [
+  ['a secret volume with an extra projected source', ({ volumes }) => {
+    volumes.find(v => v.name === 'pages-comments').projected.sources[0].serviceAccountToken = {
+      expirationSeconds: 3600, path: 'token',
+    };
+  }, /Unexpected Secret mount, name or key selection/],
+  ['a secret volume with an extra volume type', ({ volumes }) => {
+    volumes.find(v => v.name === 'pages-comments').emptyDir = {};
+  }, /Unexpected Secret mount, name or key selection/],
+  ['the configMap volume with an extra volume type', ({ volumes }) => {
+    volumes[0].configMap.defaultMode = 0o440;
+    volumes[0].projected = { defaultMode: 0o440, sources: [{ serviceAccountToken: { expirationSeconds: 3600, path: 'token' } }] };
+  }, /immutable instance file and a shared socket volume/],
+  ['the socket volume with an extra volume type', ({ volumes }) => {
+    volumes[1].projected = { defaultMode: 0o440, sources: [{ serviceAccountToken: { expirationSeconds: 3600, path: 'token' } }] };
+  }, /immutable instance file and a shared socket volume/],
+]) {
+  test('every tier refuses ' + reason, async t => {
+    for (const tier of ['preprod', 'prod']) {
+      const f = fixture(t, tier, 'generic');
+      mutate(f.next.spec.template.spec);
+      await failed(f);
+      assert.match(f.output.join(' '), error);
+      assert.deepEqual(f.writes, []);
+    }
+  });
+}
+
 for (const tier of ['preprod', 'prod']) {
   const { configure, routes, url } = publicDomain(tier);
   test(`${tier} accepts the pinned public reads policy`, async t => {
@@ -3286,6 +3482,26 @@ function writeSiteExample(source, tier, hosts) {
   const examples = join(source, 'apps/instance/examples');
   mkdirSync(examples, { recursive: true });
   writeFileSync(join(examples, generic[tier].space + '.json'), JSON.stringify({ modules: [{ id: 'site', hosts }] }));
+}
+
+for (const [tier, supported] of [['preprod', false], ['preprod', true], ['prod', true]]) {
+  test(`${tier} passes the own domains setting only to a supported preprod renderer (support: ${supported})`, t => {
+    const f = fixture(t, tier);
+    const source = join(f.dir, 'source');
+    const deploy = join(source, 'apps/instance/deploy');
+    writeSiteExample(source, tier, generic[tier].publicPages.hosts);
+    mkdirSync(deploy, { recursive: true });
+    writeFileSync(join(deploy, 'render.mjs'), supported ? "const domainsField = 'PAGES_OWN_DOMAINS';" : '');
+    rmSync(join(f.dir, 'config'), { recursive: true });
+    writeFileSync(join(f.dir, 'values.json'), JSON.stringify(activation), { mode: 0o600 });
+    stage(generic, tier, digest, source, f.dir, (_, args) => {
+      const values = JSON.parse(readFileSync(args.at(-3), 'utf8'));
+      assert.equal(values.PAGES_OWN_DOMAINS, tier === 'preprod' && supported ? 'pages-domains-preprod' : undefined);
+      assert.equal(values.PAGES_REPORT_CONTACT, 'admin@sent-tech.ca');
+      for (const name of ['migration', 'rollout']) writeFileSync(join(args.at(-1), name + '.yaml'), '{}', { mode: 0o600 });
+    });
+    assert.ok(!readdirSync(f.dir).includes('values.json'));
+  });
 }
 
 for (const tier of ['preprod', 'prod']) {
