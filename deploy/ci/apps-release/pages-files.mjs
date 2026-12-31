@@ -7,7 +7,8 @@ export const filesImage = 'ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742f
 export const filesCpu = 200;
 export const filesPort = 8082;
 const selector = { 'app.kubernetes.io/name': 'remote' };
-const keys = ['nginx.conf', 'private-files.conf', 'installation.conf'];
+const threeKeys = ['nginx.conf', 'private-files.conf', 'installation.conf'];
+const fourKeys = ['nginx.conf', 'private-files.conf', 'private-object.conf', 'installation.conf'];
 const probe = (periodSeconds, failureThreshold) => ({
   httpGet: { path: '/livez', port: 'files-health' }, timeoutSeconds: 2, periodSeconds, failureThreshold,
 });
@@ -52,10 +53,13 @@ export function checkFilesContainer(spec, source) {
 export function checkFilesVolumes(volumes, configs) {
   const volume = volumes.get(filesName);
   const config = configs.find(c => c.metadata.name === volume?.configMap?.name);
-  const texts = keys.map(key => config?.data?.[key]);
+  const data = config?.data;
+  const actual = data && typeof data === 'object' && !Array.isArray(data) ? Object.keys(data) : [];
+  const keys = actual.length === 4 ? fourKeys : threeKeys;
+  const texts = keys.map(key => actual.includes(key) ? data[key] : undefined);
   need(config?.immutable === true && !config.metadata.deletionTimestamp && !Object.hasOwn(config, 'binaryData') &&
-    Object.keys(config.data ?? {}).length === keys.length && texts.every(text => typeof text === 'string'),
-    'Expected an immutable pages-files ConfigMap with three texts.');
+    actual.length === keys.length && texts.every(text => typeof text === 'string'),
+    'Expected an immutable pages-files ConfigMap with three or four texts.');
   const hash = createHash('sha256').update(JSON.stringify(texts)).digest('hex').slice(0, 16);
   need(equal(volume, { name: filesName, configMap: { name: filesName + '-' + hash, defaultMode: 0o440 } }) &&
     equal(volumes.get(filesName + '-tmp'), { name: filesName + '-tmp', emptyDir: { medium: 'Memory', sizeLimit: '16Mi' } }),
