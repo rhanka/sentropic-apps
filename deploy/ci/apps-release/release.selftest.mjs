@@ -47,6 +47,7 @@ const scheduledNode = spec => spec.affinity?.nodeAffinity?.requiredDuringSchedul
 const activation = { REMOTE_OWNER_USER_ID: 'private-owner', REMOTE_AUTH_ALLOWED_USER_IDS: 'private-owner',
   REMOTE_PINNED_NODE_ID: 'private-node', REMOTE_UTC_ERROR_BOUND_MS: '100',
   REMOTE_V1_EXPIRES_AT: new Date(start + 7 * 86400000).toISOString() };
+const expiryKey = 'REMOTE_V1_EXPIRES_AT';
 const line = (id, state, hash) => JSON.stringify({ event: 'module', id, state, hash });
 const filesImage = 'ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70';
 const filesService = {
@@ -1495,7 +1496,6 @@ for (const [reason, change] of Object.entries({
   'expiring production activation': f => {
     f.db['configmap/remote-config-live'].data.REMOTE_V1_EXPIRES_AT = new Date(start + 3599999).toISOString();
   },
-  'missing production expiry': f => { delete f.db['configmap/remote-config-live'].data.REMOTE_V1_EXPIRES_AT; },
   'Toronto summer backup margin': f => { f.clock = Date.parse('2026-07-28T06:50:00Z'); },
   'copy Job': f => { f.put({ kind: 'Job', metadata: { name: 'pages-data-copy' } }); },
   'copy pod': f => { f.put({ kind: 'Pod', metadata: { name: 'pages-data-copy', labels: { [label]: 'pages-data-copy' } },
@@ -2950,6 +2950,7 @@ for (const [reason, mutate] of Object.entries({
   'request mismatch': (_, f) => f.setConfig(c => { c.modules[1].requests.memoryMi++; }),
   'old activation': (_, f) => f.setConfig(c => { c.modules[0].options.REMOTE_V1_EXPIRES_AT = new Date(start).toISOString(); }),
   'missing expiry': (_, f) => f.setConfig(c => { delete c.modules[0].options.REMOTE_V1_EXPIRES_AT; }),
+  'empty expiry': (_, f) => f.setConfig(c => { c.modules[0].options.REMOTE_V1_EXPIRES_AT = ''; }),
   'missing module': (_, f) => f.setConfig(c => { c.modules.pop(); }),
   'unlisted migration': (_, f) => f.setConfig(c => { c.migrations.push({ id: 'site', target: 'another' }); }),
 })) {
@@ -3591,13 +3592,68 @@ for (const [tier, form, separate, noLiveExpiry] of [
   });
 }
 
-test('preprod rejects an empty live expiry and any rendered expiry', async t => {
-  const f = fixture(t);
-  f.db['configmap/remote-config-live'].data.REMOTE_V1_EXPIRES_AT = '';
-  await assert.rejects(f.go({ prepareOnly: true }));
-  assert.match(f.output.join(' '), /Expected a valid activation expiry/);
-  assert.deepEqual(f.writes, []);
+for (const [tier, forms, values] of [
+  ['preprod', ['combined', 'generic'], ['']],
+  ['prod', ['separate', 'generic'], [undefined, '']],
+]) {
+  for (const form of forms) {
+    for (const value of values) {
+      test(`${tier} rejects a ${form} activation with a ${value === undefined ? 'missing' : 'blank'} live expiry`, async t => {
+        const change = options => {
+          if (value === undefined) delete options[expiryKey];
+          else options[expiryKey] = value;
+        };
+        const f = fixture(t, tier, form, undefined, {}, config => change(config.modules[0].options));
+        if (form !== 'generic') change(f.db['configmap/remote-config-live'].data);
+        await assert.rejects(f.go({ prepareOnly: true }));
+        assert.match(f.output.join(' '), /Expected a valid activation expiry/);
+        assert.ok(!readdirSync(f.dir).includes('values.json'));
+        assert.deepEqual(f.writes, []);
+      });
+    }
+  }
+}
 
+for (const form of ['combined', 'generic']) {
+  test(`preprod promotes an undated release from an undated ${form} activation`, async t => {
+    const f = fixture(t, 'preprod', form, undefined, {}, config => { delete config.modules[0].options[expiryKey]; });
+    if (form === 'combined') delete f.db['configmap/remote-config-live'].data[expiryKey];
+    await f.go();
+    const { name } = f.db['deployment/remote'].spec.template.spec.volumes[0].configMap;
+    const config = JSON.parse(f.db['configmap/' + name].data['config.json']);
+    assert.ok(!Object.hasOwn(config.modules[0].options, expiryKey));
+    assert.ok(!f.db[marker]);
+  });
+}
+
+test('preprod can release the previous image with a dated renderer after an undated release', async t => {
+  const f = fixture(t, 'preprod', 'generic', undefined, {}, config => { delete config.modules[0].options[expiryKey]; });
+  f.instance.preprod = { ...f.instance.preprod, writeExpiry: true };
+  const image = generic.image.repository + '@' + before;
+  for (const container of f.next.spec.template.spec.containers) container.image = image;
+  await f.go({ prepareOnly: true, digest: before });
+  const source = join(f.dir, 'source');
+  writeSiteExample(source, f.tier, generic.preprod.hosts.site);
+  rmSync(join(f.dir, 'config'), { recursive: true });
+  stage(f.instance, f.tier, before, source, f.dir, (_, args) => {
+    // The previous renderer requires a non-empty expiry and copies it into the control options.
+    const values = JSON.parse(readFileSync(args.at(-3), 'utf8'));
+    assert.equal(values[expiryKey], activation[expiryKey]);
+    f.setConfig(config => { config.modules[0].options[expiryKey] = values[expiryKey]; });
+    for (const [phase, objects] of Object.entries(f.bundle)) {
+      writeFileSync(join(args.at(-1), phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'), { mode: 0o600 });
+    }
+  });
+  await f.go({ digest: before });
+  const { containers, volumes } = f.db['deployment/remote'].spec.template.spec;
+  assert.ok(containers.every(container => container.image === image));
+  const config = JSON.parse(f.db['configmap/' + volumes[0].configMap.name].data['config.json']);
+  assert.equal(config.modules[0].options[expiryKey], activation[expiryKey]);
+  assert.ok(!f.db[marker]);
+});
+
+test('preprod rejects any rendered expiry', t => {
+  const f = fixture(t);
   const validate = () => validateBundle(Object.values(f.bundle).flat(), f.instance, f.tier,
     generic.image.repository + '@' + digest, activation, start);
   assert.doesNotThrow(validate);

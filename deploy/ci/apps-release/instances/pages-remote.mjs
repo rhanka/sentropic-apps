@@ -6,9 +6,8 @@ import { digestPattern, requireRelease as need, serverImage } from '../verify.mj
 
 const week = 7 * 86400000;
 const expiryKey = 'REMOTE_V1_EXPIRES_AT';
-const requiresExpiry = { preprod: false, prod: true };
-export function expiryValues(tier, now) {
-  return requiresExpiry[tier] ? { [expiryKey]: new Date(now + week).toISOString() } : {};
+export function expiryValues(writeExpiry, now) {
+  return writeExpiry ? { [expiryKey]: new Date(now + week).toISOString() } : {};
 }
 
 const activation = /^remote-config-[a-z0-9]+$/;
@@ -102,11 +101,17 @@ const home = 'https://' + preprod.hosts.control[0] + '/';
 const remote = { url: home, accept: 'text/html', ok: r => r.status === 302 &&
   new URL(r.headers.get('location'), home).href === home + 'auth/login' };
 export const generic = {
-  preprod: { ...preprod, ownDomains: 'pages-domains-preprod', remote, samples: [
-    { url: preprod.health, ok: r => r.status === 200 && !/text\/html/i.test(r.headers.get('content-type')) },
-    remote,
-  ] },
-  prod: { ...tier('prod'), backupMinute: 4 * 60,
+  preprod: { ...preprod,
+    // Keep accepting undated live activations once a tier has written one.
+    writeExpiry: false, allowUndatedLive: true,
+    ownDomains: 'pages-domains-preprod', remote, samples: [
+      { url: preprod.health, ok: r => r.status === 200 && !/text\/html/i.test(r.headers.get('content-type')) },
+      remote,
+    ],
+  },
+  prod: { ...tier('prod'),
+    writeExpiry: true, allowUndatedLive: false,
+    backupMinute: 4 * 60,
     async publicCheck(get) {
       const response = await get('https://remote.sent-tech.ca/api/v1/enrollment/site-connection');
       need(response.status === 401 && (await response.json()).code === 'session-required',
@@ -172,13 +177,14 @@ export const generic = {
       /^[\w.-]{1,36}$/.test(node ?? '') && data.REMOTE_AUTH_ALLOWED_USER_IDS === owner &&
       [owner, node].every(value => !/^(staged-|gate-)|-from-the-receipt$/.test(value)),
     'Expected an immutable activation with one allowed owner and pinned node.');
-    need((!hasExpiry && !requiresExpiry[tier]) || Number.isFinite(expiry), 'Expected a valid activation expiry.');
+    const { allowUndatedLive, writeExpiry } = this[tier];
+    need((!hasExpiry && allowUndatedLive) || Number.isFinite(expiry), 'Expected a valid activation expiry.');
     mask(owner);
     mask(node);
     return { expiry, values: {
       REMOTE_OWNER_USER_ID: owner, REMOTE_AUTH_ALLOWED_USER_IDS: owner, REMOTE_PINNED_NODE_ID: node,
       REMOTE_UTC_ERROR_BOUND_MS: tier === 'preprod' ? '100' : '200',
-      ...expiryValues(tier, now),
+      ...expiryValues(writeExpiry, now),
     } };
   },
 
@@ -192,7 +198,7 @@ export const generic = {
   validate({ host }, values, now, tier) {
     const options = host.modules.find(m => m.id === 'control').options;
     const lifetime = Date.parse(options[expiryKey]) - now;
-    const validExpiry = requiresExpiry[tier] ? lifetime > week - 3600000 && lifetime <= week :
+    const validExpiry = this[tier].writeExpiry ? lifetime > week - 3600000 && lifetime <= week :
       !Object.hasOwn(options, expiryKey);
     need(Object.entries(values).every(([k, v]) =>
       k === expiryKey || k === 'PAGES_REPORT_CONTACT' || options[k] === v) && validExpiry,

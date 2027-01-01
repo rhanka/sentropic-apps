@@ -15,7 +15,7 @@ export async function checkProduction(instance, digest, source, root, run) {
     const owner = randomUUID();
     const values = { REMOTE_OWNER_USER_ID: owner, REMOTE_AUTH_ALLOWED_USER_IDS: owner,
       REMOTE_PINNED_NODE_ID: randomUUID(), REMOTE_UTC_ERROR_BOUND_MS: '200',
-      ...expiryValues('prod', Date.now()) };
+      ...expiryValues(instance.prod.writeExpiry, Date.now()) };
     writeFileSync(join(work, 'values.json'), JSON.stringify(values), { mode: 0o600 });
     stage(instance, 'prod', digest, source, work, run);
     const require = createRequire(resolve('.tmp/repo-lint/package.json'));
