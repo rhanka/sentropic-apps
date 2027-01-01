@@ -117,7 +117,7 @@ export function validateBundle(objects, instance, tier, expected, values, now) {
     instance.validateCpu?.(bundle.host);
     need(equal(bundle.host.migrations, names), 'The Jobs and the configuration name different migrations.');
   }
-  instance.validate?.(bundle, values, now);
+  instance.validate?.(bundle, values, now, tier);
   return bundle;
 }
 
@@ -187,7 +187,7 @@ export async function release({
   const guard = margin => {
     interrupted();
     guardTime(now(), margin, config.backupMinute);
-    if (expiry - now() < 3600000) {
+    if (expiry !== undefined && expiry - now() < 3600000) {
       print('The saved configuration has less than one hour left. Restoration would reuse it.');
       need(tier !== 'prod', 'Production refused because the saved configuration is expiring.');
     }
