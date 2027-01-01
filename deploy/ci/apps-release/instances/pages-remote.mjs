@@ -108,7 +108,7 @@ export const generic = {
   preprod: { ...preprod,
     // Keep accepting undated live activations once a tier has written one.
     writeExpiry: false, allowUndatedLive: true,
-    writeWorkstationClient: false,
+    writeWorkstationClient: true,
     ownDomains: 'pages-domains-preprod', remote, samples: [
       { url: preprod.health, ok: r => r.status === 200 && !/text\/html/i.test(r.headers.get('content-type')) },
       remote,
