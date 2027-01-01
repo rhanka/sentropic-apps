@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { bad, before, digest, fixture } from './legacy-fixture.mjs';
 
 const name = 'OAUTH_CLIENT_DOCUMENTS_ALLOWLIST_JSON';
-const desired = { name, value: '[{"clientId":"https://chatgpt.com/oauth/client.json","label":"ChatGPT","redirectUris":["https://chatgpt.com/connector_platform_oauth_redirect"],"resource":"https://preprod.pages.sent-tech.ca/api/v1/mcp/apps/pages","scopes":["pages:artifacts:read","pages:artifacts:write"],"refresh":true,"requireTenant":false}]' };
+const desired = { name, value: '[{"clientId":"https://chatgpt.com/oauth/client.json","label":"ChatGPT","redirectUris":["https://chatgpt.com/connector_platform_oauth_redirect"],"resource":"https://preprod.pages.sent-tech.ca/api/v1/mcp/apps/pages","scopes":["pages:artifacts:read","pages:artifacts:write"],"refresh":true,"requireTenant":false},{"clientId":"https://claude.ai/oauth/mcp-oauth-client-metadata","label":"Claude","redirectUris":["https://claude.ai/api/mcp/auth_callback"],"resource":"https://preprod.pages.sent-tech.ca/api/v1/mcp/apps/pages","scopes":["pages:artifacts:read","pages:artifacts:write"],"refresh":true,"requireTenant":false}]' };
 const previous = { name, value: '[]' };
 const other = { name: 'OTHER', value: 'private-other-value' };
 const source = { secretRef: { name: 'existing' } };
