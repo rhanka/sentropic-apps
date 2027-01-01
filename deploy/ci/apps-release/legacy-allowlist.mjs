@@ -29,9 +29,9 @@ export function allowlistPatch(deployment, from, to) {
     const entry = path + '/' + env.indexOf(current);
     return [{ op: 'test', path: entry, value: from }, to ? { op: 'replace', path: entry, value: to } : { op: 'remove', path: entry }];
   }
-  // JSON Patch cannot test that a field or named array entry is absent.
+  if (env) return [{ op: 'test', path, value: env }, { op: 'add', path: path + '/-', value: to }];
+  // JSON Patch cannot test that the env field is absent.
   const { resourceVersion } = deployment.metadata;
   need(resourceVersion, 'The api Deployment has no resource version.');
-  return [{ op: 'test', path: '/metadata/resourceVersion', value: resourceVersion },
-    env ? { op: 'add', path: path + '/-', value: to } : { op: 'add', path, value: [to] }];
+  return [{ op: 'test', path: '/metadata/resourceVersion', value: resourceVersion }, { op: 'add', path, value: [to] }];
 }

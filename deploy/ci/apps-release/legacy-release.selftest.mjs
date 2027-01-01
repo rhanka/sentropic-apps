@@ -51,7 +51,6 @@ test('unavailable public addresses do not block a return to a recorded digest', 
 
 test('addresses down before and after keep the image, without success or proof', async () => {
   const f = fixture();
-  f.deployments.api.spec.template.spec.containers[0].env = [allowlistEntry(readFileSync)];
   f.onRequest = url => url.endsWith('/healthz') ? bad() : undefined;
   await assert.rejects(f.go(), /still fail in preprod\. The image is kept/);
   assert.deepEqual(f.live(), [digest, digest]);

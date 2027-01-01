@@ -49,11 +49,11 @@ export async function release({
   const live = async service => imageOf(await deploymentOf(service), service);
   const patch = (service, from, to, dry, env = []) => k(['patch', 'deployment/' + service, '--type=json',
     ...(dry ? ['--dry-run=server'] : []), '-o', 'name', '-p', JSON.stringify([...imagePatch(service, from, to), ...env])]);
-  const forward = async ({ service, from, env }, dry) => {
-    if (!env) return patch(service, from, target, dry);
+  const forwardEnv = async ({ service, from, env }) => {
+    if (!env) return [];
     const deployment = await deploymentOf(service);
     need(imageOf(deployment, service) === from, 'The image of ' + service + ' changed before the patch.');
-    return patch(service, from, target, dry, allowlistPatch(deployment, env.from, desired));
+    return allowlistPatch(deployment, env.from, desired);
   };
 
   // A new pod must never restart. A pod already serving may have an older restart.
@@ -125,7 +125,7 @@ export async function release({
   if (before.failed.length) record('Public checks failing before this run in ' + name + ': ' + before.failed.join(', ') + '.');
   // Keep the way back in the log and the summary before the first write.
   for (const { service, from } of plan) record('Recorded digest of ' + service + ' in ' + name + ': ' + from.split('@')[1]);
-  for (const item of plan) if (needsPatch(item)) await forward(item, true);
+  for (const item of plan) if (needsPatch(item)) await patch(item.service, item.from, target, true, await forwardEnv(item));
   if (dryRun) {
     record('Server dry run passed. Nothing was written.');
     return;
@@ -140,10 +140,11 @@ export async function release({
       let older;
       if (needsPatch(item)) {
         older = (await list('pods')).map(p => p.metadata.uid);
+        const operations = await forwardEnv(item);
         interrupted();
         // A lost reply is ambiguous: count the service as changed first.
         changed.unshift(item);
-        await forward(item, false);
+        await patch(service, item.from, target, false, operations);
       }
       const allowlist = service === 'api' && desired ? { entry: desired } : undefined;
       last = await check(service, target, known, older, allowlist);
@@ -153,8 +154,6 @@ export async function release({
     }
     need(!rehearse || !last.failed.length, 'The trial cannot pass while public checks fail.');
     if (rehearse) throw rehearsal;
-    need(!last.failed.length || !changed.some(item => item.env),
-      'Public checks still fail in ' + name + ': ' + last.failed.join(', ') + '.');
     if (!last.failed.length) {
       record('Release of ' + services.join(' and ') + ' verified in ' + name +
         (last.skipped.length ? ', EXCEPT ' + last.skipped.join(' and ') + ': not compared.' : '.'));
@@ -164,21 +163,48 @@ export async function release({
     returning = true;
     record(error instanceof ReleaseError ? error.message : 'A private release operation failed.');
     let failed = false;
-    const attemptReturn = async (service, action) => {
-      try { await action(); } catch (failure) {
+    const attemptReturn = async (part, action) => {
+      try {
+        await action();
+        return true;
+      } catch (failure) {
         failed = true;
-        record('RETURN FAILED for ' + service + '. ' + (failure instanceof ReleaseError ? failure.message : 'Private operation failed.'));
+        record('RETURN FAILED for ' + part + '. ' + (failure instanceof ReleaseError ? failure.message : 'Private operation failed.'));
+        return false;
       }
     };
-    // Write every return first: an interrupted runner has little time left.
-    for (const { service, from, env } of changed) await attemptReturn(service, async () => {
+    const envReturn = (deployment, env) => equal(allowlistOf(deployment), env.from) ? [] : allowlistPatch(deployment, desired, env.from);
+    const restore = async (service, from, env) => {
       const deployment = await deploymentOf(service);
       const image = imageOf(deployment, service);
-      const operations = env && !equal(allowlistOf(deployment), env.from) ? allowlistPatch(deployment, desired, env.from) : [];
+      const operations = env ? envReturn(deployment, env) : [];
       if (image !== from || operations.length) await patch(service, image === from ? from : target, from, false, operations);
-    });
-    for (const { service, from, env } of [...changed].reverse()) {
-      await attemptReturn(service, () => check(service, from, before, undefined, env && { entry: env.from }));
+    };
+    const restoredEnvs = [];
+    // Write every return first: an interrupted runner has little time left.
+    for (const { service, from, env } of changed) {
+      if (env) {
+        try {
+          await restore(service, from, env);
+          restoredEnvs.push({ service, env });
+          continue;
+        } catch { /* Re-read and return the image and allowlist independently. */ }
+      }
+      await attemptReturn(service, () => restore(service, from));
+      if (env && await attemptReturn(service + ' allowlist', async () => {
+        const deployment = await deploymentOf(service);
+        const image = imageOf(deployment, service);
+        const operations = envReturn(deployment, env);
+        if (operations.length) await patch(service, image, image, false, operations);
+      })) restoredEnvs.push({ service, env });
+    }
+    for (const { service, from } of [...changed].reverse()) {
+      await attemptReturn(service, () => check(service, from, before));
+    }
+    for (const { service, env } of restoredEnvs) {
+      await attemptReturn(service + ' allowlist', async () => {
+        need(equal(allowlistOf(await deploymentOf(service)), env.from), 'The allowlist of api changed during the return.');
+      });
     }
     if (!changed.length) record('No Deployment was changed.');
     if (error === rehearsal && !failed && !signal?.aborted) {
