@@ -48,6 +48,7 @@ const activation = { REMOTE_OWNER_USER_ID: 'private-owner', REMOTE_AUTH_ALLOWED_
   REMOTE_PINNED_NODE_ID: 'private-node', REMOTE_UTC_ERROR_BOUND_MS: '100',
   REMOTE_V1_EXPIRES_AT: new Date(start + 7 * 86400000).toISOString() };
 const expiryKey = 'REMOTE_V1_EXPIRES_AT';
+const workstationKey = 'REMOTE_WORKSTATION_CLIENT_ID';
 const line = (id, state, hash) => JSON.stringify({ event: 'module', id, state, hash });
 const filesImage = 'ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70';
 const filesService = {
@@ -95,6 +96,7 @@ function rendered(f, map, old = false, change = () => {}) {
         REMOTE_UTC_ERROR_BOUND_MS: f.tier === 'preprod' ? '100' : '200',
         ...old && { REMOTE_V1_EXPIRES_AT: new Date(start + 86400000).toISOString() } };
     if (!index && !old && f.tier === 'preprod') delete options.REMOTE_V1_EXPIRES_AT;
+    if (!index && !old && target.writeWorkstationClient) options[workstationKey] = 'remote-workstation';
     config.modules.push({ id, use, mode: index ? 'worker' : 'local', port, bindings: clone(bindings),
       hosts: clone(target.hosts[id]), mount: '/', options, limits, requests: clone(req) });
     return { name: use, image: generic.image.repository + '@' + digest, command: ['node'],
@@ -621,13 +623,28 @@ for (const [fromFour, toFour, existingMap = false] of [
   });
 }
 
-test('restore rehearsal from three to four nginx texts returns to the three-text deployment', async t => {
+test('restore rehearsal activates the workstation client and restores the previous three-text deployment', async t => {
   const f = fixture(t, 'preprod', 'generic');
+  f.setConfig(c => { delete c.modules[0].options[workstationKey]; });
   runFiles(f, false);
+  f.setConfig(c => { c.modules[0].options[workstationKey] = 'remote-workstation'; });
   renderFiles(f, true);
   filesRoute(f);
-  await f.go({ rehearseRestore: true });
+  const liveOptions = () => {
+    const { name } = f.db['pod/remote'].spec.volumes[0].configMap;
+    return JSON.parse(f.db['configmap/' + name].data['config.json']).modules[0].options;
+  };
+  assert.ok(!Object.hasOwn(liveOptions(), workstationKey));
+  let activated = false;
+  f.after = event => {
+    if (event === 'replace deployment/remote' && f.db['pod/remote']) {
+      activated ||= liveOptions()[workstationKey] === 'remote-workstation';
+    }
+  };
+  assert.equal(await f.go({ rehearseRestore: true }), undefined);
+  assert.ok(activated);
   sameForm(f);
+  assert.ok(!Object.hasOwn(liveOptions(), workstationKey));
   assert.ok(f.output.some(s => s.includes('Restore rehearsal succeeded')));
 });
 
@@ -810,6 +827,10 @@ for (const form of ['generic', 'combined', 'separate']) {
       instance[f.tier].health, instance[f.tier].readiness, 'logs pod/remote-1', 'delete configmap/apps-release-restore');
     assert.ok(!f.db['deployment/pages']);
     assert.equal(f.db['pod/remote'].spec.containers[0].image, instance.image.repository + '@' + digest);
+    const { name } = f.db['pod/remote'].spec.volumes[0].configMap;
+    const { options } = JSON.parse(f.db['configmap/' + name].data['config.json']).modules[0];
+    if (f.tier === 'preprod') assert.equal(options[workstationKey], 'remote-workstation');
+    else assert.ok(!Object.hasOwn(options, workstationKey));
     assert.equal(result, proof(f.db['deployment/remote'], f.db['pod/remote']));
     ordered(f.events, 'container logs remote', 'container logs pages');
   });
@@ -3560,7 +3581,10 @@ for (const [tier, form, separate, noLiveExpiry] of [
     const { hosts, publicPages } = generic[tier];
     writeSiteExample(source, tier, separate ? publicPages.hosts : hosts.site);
     const expected = { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' };
-    if (tier === 'preprod') delete expected.REMOTE_V1_EXPIRES_AT;
+    if (tier === 'preprod') {
+      delete expected[expiryKey];
+      expected[workstationKey] = 'remote-workstation';
+    }
     if (separate) expected.PAGES_REPORT_CONTACT = publicPages.options.PAGES_REPORT_CONTACT;
     rmSync(output, { recursive: true });
     stage(generic, tier, digest, source, f.dir, (cmd, args, options) => {
@@ -3626,9 +3650,12 @@ for (const form of ['combined', 'generic']) {
   });
 }
 
-test('preprod can release the previous image with a dated renderer after an undated release', async t => {
-  const f = fixture(t, 'preprod', 'generic', undefined, {}, config => { delete config.modules[0].options[expiryKey]; });
-  f.instance.preprod = { ...f.instance.preprod, writeExpiry: true };
+test('preprod can release the previous image with a dated renderer and the workstation client off', async t => {
+  const f = fixture(t, 'preprod', 'generic', undefined, {}, config => {
+    delete config.modules[0].options[expiryKey];
+    config.modules[0].options[workstationKey] = 'remote-workstation';
+  });
+  f.instance.preprod = { ...f.instance.preprod, writeExpiry: true, writeWorkstationClient: false };
   const image = generic.image.repository + '@' + before;
   for (const container of f.next.spec.template.spec.containers) container.image = image;
   await f.go({ prepareOnly: true, digest: before });
@@ -3639,7 +3666,11 @@ test('preprod can release the previous image with a dated renderer after an unda
     // The previous renderer requires a non-empty expiry and copies it into the control options.
     const values = JSON.parse(readFileSync(args.at(-3), 'utf8'));
     assert.equal(values[expiryKey], activation[expiryKey]);
-    f.setConfig(config => { config.modules[0].options[expiryKey] = values[expiryKey]; });
+    assert.ok(!Object.hasOwn(values, workstationKey));
+    f.setConfig(config => {
+      config.modules[0].options[expiryKey] = values[expiryKey];
+      delete config.modules[0].options[workstationKey];
+    });
     for (const [phase, objects] of Object.entries(f.bundle)) {
       writeFileSync(join(args.at(-1), phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'), { mode: 0o600 });
     }
@@ -3649,6 +3680,7 @@ test('preprod can release the previous image with a dated renderer after an unda
   assert.ok(containers.every(container => container.image === image));
   const config = JSON.parse(f.db['configmap/' + volumes[0].configMap.name].data['config.json']);
   assert.equal(config.modules[0].options[expiryKey], activation[expiryKey]);
+  assert.ok(!Object.hasOwn(config.modules[0].options, workstationKey));
   assert.ok(!f.db[marker]);
 });
 
@@ -3665,29 +3697,29 @@ test('preprod rejects any rendered expiry', t => {
 
 for (const tier of ['preprod', 'prod']) {
   test(`${tier} can enable or remove the workstation client from the live activation`, async t => {
-    const key = 'REMOTE_WORKSTATION_CLIENT_ID';
     const f = fixture(t, tier, 'generic', undefined, {}, config => {
-      config.modules[0].options[key] = 'remote-workstation';
+      config.modules[0].options[workstationKey] = 'remote-workstation';
     });
-    assert.equal(f.instance[tier].writeWorkstationClient, false);
+    assert.equal(f.instance[tier].writeWorkstationClient, tier === 'preprod');
+    f.instance[tier] = { ...f.instance[tier], writeWorkstationClient: false };
     await f.go({ prepareOnly: true });
     const input = join(f.dir, 'values.json');
     const disabled = JSON.parse(readFileSync(input, 'utf8'));
-    assert.ok(!Object.hasOwn(disabled, key));
+    assert.ok(!Object.hasOwn(disabled, workstationKey));
     const validate = values => validateBundle(Object.values(f.bundle).flat(), f.instance, tier,
       generic.image.repository + '@' + digest, values, start);
-    f.setConfig(c => { c.modules[0].options[key] = 'remote-workstation'; });
+    f.setConfig(c => { c.modules[0].options[workstationKey] = 'remote-workstation'; });
     assert.throws(() => validate(disabled), /Unexpected owner, workstation/);
-    f.setConfig(c => { delete c.modules[0].options[key]; });
+    f.setConfig(c => { delete c.modules[0].options[workstationKey]; });
     assert.doesNotThrow(() => validate(disabled));
 
     rmSync(input);
     f.instance[tier] = { ...f.instance[tier], writeWorkstationClient: true };
     await f.go({ prepareOnly: true });
     const enabled = JSON.parse(readFileSync(input, 'utf8'));
-    assert.equal(enabled[key], 'remote-workstation');
+    assert.equal(enabled[workstationKey], 'remote-workstation');
     assert.throws(() => validate(enabled), /Unexpected owner, workstation/);
-    f.setConfig(c => { c.modules[0].options[key] = enabled[key]; });
+    f.setConfig(c => { c.modules[0].options[workstationKey] = enabled[workstationKey]; });
     assert.doesNotThrow(() => validate(enabled));
   });
 }
