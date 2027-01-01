@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { allowlistEntry } from './legacy-allowlist.mjs';
 import { bad, before, digest, fixture } from './legacy-fixture.mjs';
 import { order, proof, repository } from './legacy-inputs.mjs';
 import { comparePublic } from './legacy-public.mjs';
@@ -20,6 +22,7 @@ test('one service can be released alone', async () => {
 
 test('a digest already installed is checked and never written', async () => {
   const f = fixture({ images: [digest, digest] });
+  f.deployments.api.spec.template.spec.containers[0].env = [allowlistEntry(readFileSync)];
   assert.ok(await f.go());
   assert.deepEqual(f.calls, []);
   await assert.rejects(f.go({ rehearse: true }), /nothing to try/);
@@ -48,6 +51,7 @@ test('unavailable public addresses do not block a return to a recorded digest', 
 
 test('addresses down before and after keep the image, without success or proof', async () => {
   const f = fixture();
+  f.deployments.api.spec.template.spec.containers[0].env = [allowlistEntry(readFileSync)];
   f.onRequest = url => url.endsWith('/healthz') ? bad() : undefined;
   await assert.rejects(f.go(), /still fail in preprod\. The image is kept/);
   assert.deepEqual(f.live(), [digest, digest]);
