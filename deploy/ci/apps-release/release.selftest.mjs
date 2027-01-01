@@ -47,6 +47,7 @@ const scheduledNode = spec => spec.affinity?.nodeAffinity?.requiredDuringSchedul
 const activation = { REMOTE_OWNER_USER_ID: 'private-owner', REMOTE_AUTH_ALLOWED_USER_IDS: 'private-owner',
   REMOTE_PINNED_NODE_ID: 'private-node', REMOTE_UTC_ERROR_BOUND_MS: '100',
   REMOTE_V1_EXPIRES_AT: new Date(start + 7 * 86400000).toISOString() };
+const expiryKey = 'REMOTE_V1_EXPIRES_AT';
 const line = (id, state, hash) => JSON.stringify({ event: 'module', id, state, hash });
 const filesImage = 'ghcr.io/rhanka/base/web@sha256:e57c04b74900e2d844742ff579429b2d0c1cc05d681d3d2ff1ccaf1c9b41df70';
 const filesService = {
@@ -93,6 +94,7 @@ function rendered(f, map, old = false, change = () => {}) {
         REMOTE_OIDC_CLIENT_ID: 'remote', REMOTE_OIDC_ISSUER: 'https://identity.example.org', ...activation,
         REMOTE_UTC_ERROR_BOUND_MS: f.tier === 'preprod' ? '100' : '200',
         ...old && { REMOTE_V1_EXPIRES_AT: new Date(start + 86400000).toISOString() } };
+    if (!index && !old && f.tier === 'preprod') delete options.REMOTE_V1_EXPIRES_AT;
     config.modules.push({ id, use, mode: index ? 'worker' : 'local', port, bindings: clone(bindings),
       hosts: clone(target.hosts[id]), mount: '/', options, limits, requests: clone(req) });
     return { name: use, image: generic.image.repository + '@' + digest, command: ['node'],
@@ -2947,6 +2949,8 @@ for (const [reason, mutate] of Object.entries({
   'tier field': (_, f) => f.setConfig(c => { c.tier = 'prod'; }),
   'request mismatch': (_, f) => f.setConfig(c => { c.modules[1].requests.memoryMi++; }),
   'old activation': (_, f) => f.setConfig(c => { c.modules[0].options.REMOTE_V1_EXPIRES_AT = new Date(start).toISOString(); }),
+  'missing expiry': (_, f) => f.setConfig(c => { delete c.modules[0].options.REMOTE_V1_EXPIRES_AT; }),
+  'empty expiry': (_, f) => f.setConfig(c => { c.modules[0].options.REMOTE_V1_EXPIRES_AT = ''; }),
   'missing module': (_, f) => f.setConfig(c => { c.modules.pop(); }),
   'unlisted migration': (_, f) => f.setConfig(c => { c.migrations.push({ id: 'site', target: 'another' }); }),
 })) {
@@ -3538,10 +3542,15 @@ for (const tier of ['preprod', 'prod']) {
   }
 }
 
-for (const [tier, form, separate] of [['preprod', 'combined', false], ['preprod', 'generic', true],
+for (const [tier, form, separate, noLiveExpiry] of [
+  ['preprod', 'combined', false], ['preprod', 'generic', true],
+  ['preprod', 'combined', false, true], ['preprod', 'generic', true, true],
   ['prod', 'separate', false], ['prod', 'generic', true]]) {
-  test(`${tier} ${form} activation is masked and passed privately to the pinned renderer`, async t => {
-    const f = fixture(t, tier, form);
+  test(`${tier} ${form} activation is passed privately to the renderer (live expiry ${noLiveExpiry ? 'absent' : 'present'})`, async t => {
+    const f = fixture(t, tier, form, undefined, {}, config => {
+      if (noLiveExpiry) delete config.modules[0].options.REMOTE_V1_EXPIRES_AT;
+    });
+    if (noLiveExpiry && form === 'combined') delete f.db['configmap/remote-config-live'].data.REMOTE_V1_EXPIRES_AT;
     const masked = [];
     await f.go({ prepareOnly: true, mask: value => masked.push(value) });
     assert.deepEqual(masked, ['private-owner', 'private-node']);
@@ -3551,6 +3560,7 @@ for (const [tier, form, separate] of [['preprod', 'combined', false], ['preprod'
     const { hosts, publicPages } = generic[tier];
     writeSiteExample(source, tier, separate ? publicPages.hosts : hosts.site);
     const expected = { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' };
+    if (tier === 'preprod') delete expected.REMOTE_V1_EXPIRES_AT;
     if (separate) expected.PAGES_REPORT_CONTACT = publicPages.options.PAGES_REPORT_CONTACT;
     rmSync(output, { recursive: true });
     stage(generic, tier, digest, source, f.dir, (cmd, args, options) => {
@@ -3581,6 +3591,77 @@ for (const [tier, form, separate] of [['preprod', 'combined', false], ['preprod'
     assert.deepEqual(f.writes, []);
   });
 }
+
+for (const [tier, forms, values] of [
+  ['preprod', ['combined', 'generic'], ['']],
+  ['prod', ['separate', 'generic'], [undefined, '']],
+]) {
+  for (const form of forms) {
+    for (const value of values) {
+      test(`${tier} rejects a ${form} activation with a ${value === undefined ? 'missing' : 'blank'} live expiry`, async t => {
+        const change = options => {
+          if (value === undefined) delete options[expiryKey];
+          else options[expiryKey] = value;
+        };
+        const f = fixture(t, tier, form, undefined, {}, config => change(config.modules[0].options));
+        if (form !== 'generic') change(f.db['configmap/remote-config-live'].data);
+        await assert.rejects(f.go({ prepareOnly: true }));
+        assert.match(f.output.join(' '), /Expected a valid activation expiry/);
+        assert.ok(!readdirSync(f.dir).includes('values.json'));
+        assert.deepEqual(f.writes, []);
+      });
+    }
+  }
+}
+
+for (const form of ['combined', 'generic']) {
+  test(`preprod promotes an undated release from an undated ${form} activation`, async t => {
+    const f = fixture(t, 'preprod', form, undefined, {}, config => { delete config.modules[0].options[expiryKey]; });
+    if (form === 'combined') delete f.db['configmap/remote-config-live'].data[expiryKey];
+    await f.go();
+    const { name } = f.db['deployment/remote'].spec.template.spec.volumes[0].configMap;
+    const config = JSON.parse(f.db['configmap/' + name].data['config.json']);
+    assert.ok(!Object.hasOwn(config.modules[0].options, expiryKey));
+    assert.ok(!f.db[marker]);
+  });
+}
+
+test('preprod can release the previous image with a dated renderer after an undated release', async t => {
+  const f = fixture(t, 'preprod', 'generic', undefined, {}, config => { delete config.modules[0].options[expiryKey]; });
+  f.instance.preprod = { ...f.instance.preprod, writeExpiry: true };
+  const image = generic.image.repository + '@' + before;
+  for (const container of f.next.spec.template.spec.containers) container.image = image;
+  await f.go({ prepareOnly: true, digest: before });
+  const source = join(f.dir, 'source');
+  writeSiteExample(source, f.tier, generic.preprod.hosts.site);
+  rmSync(join(f.dir, 'config'), { recursive: true });
+  stage(f.instance, f.tier, before, source, f.dir, (_, args) => {
+    // The previous renderer requires a non-empty expiry and copies it into the control options.
+    const values = JSON.parse(readFileSync(args.at(-3), 'utf8'));
+    assert.equal(values[expiryKey], activation[expiryKey]);
+    f.setConfig(config => { config.modules[0].options[expiryKey] = values[expiryKey]; });
+    for (const [phase, objects] of Object.entries(f.bundle)) {
+      writeFileSync(join(args.at(-1), phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'), { mode: 0o600 });
+    }
+  });
+  await f.go({ digest: before });
+  const { containers, volumes } = f.db['deployment/remote'].spec.template.spec;
+  assert.ok(containers.every(container => container.image === image));
+  const config = JSON.parse(f.db['configmap/' + volumes[0].configMap.name].data['config.json']);
+  assert.equal(config.modules[0].options[expiryKey], activation[expiryKey]);
+  assert.ok(!f.db[marker]);
+});
+
+test('preprod rejects any rendered expiry', t => {
+  const f = fixture(t);
+  const validate = () => validateBundle(Object.values(f.bundle).flat(), f.instance, f.tier,
+    generic.image.repository + '@' + digest, activation, start);
+  assert.doesNotThrow(validate);
+  for (const value of [activation.REMOTE_V1_EXPIRES_AT, '']) {
+    f.setConfig(c => { c.modules[0].options.REMOTE_V1_EXPIRES_AT = value; });
+    assert.throws(validate, /Unexpected (owner|module identity)/);
+  }
+});
 
 test('missing or unreadable site examples refuse rendering and delete the private values', async t => {
   for (const tier of ['preprod', 'prod']) {
@@ -3623,6 +3704,7 @@ test('offline production check renders without rehearsal and rejects an invalid 
     const values = JSON.parse(readFileSync(args[args.indexOf('--values') + 1], 'utf8'));
     assert.equal(values.REMOTE_UTC_ERROR_BOUND_MS, '200');
     assert.equal(values.REMOTE_OWNER_USER_ID, values.REMOTE_AUTH_ALLOWED_USER_IDS);
+    assert.ok(Date.parse(values.REMOTE_V1_EXPIRES_AT) > Date.now() + 6 * 86400000);
     f.setConfig(c => Object.assign(c.modules[0].options, values));
     for (const [phase, objects] of Object.entries(f.bundle)) {
       writeFileSync(join(args.at(-1), phase + '.yaml'), objects.map(o => JSON.stringify(o)).join('\n---\n'), { mode: 0o600 });

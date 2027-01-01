@@ -5,6 +5,11 @@ import { filesCpu } from '../pages-files.mjs';
 import { digestPattern, requireRelease as need, serverImage } from '../verify.mjs';
 
 const week = 7 * 86400000;
+const expiryKey = 'REMOTE_V1_EXPIRES_AT';
+export function expiryValues(writeExpiry, now) {
+  return writeExpiry ? { [expiryKey]: new Date(now + week).toISOString() } : {};
+}
+
 const activation = /^remote-config-[a-z0-9]+$/;
 const homeCheck = new URL('../../../../apps/pages/deploy/check-home.mjs', import.meta.url);
 const sqlImage = 'postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73';
@@ -96,11 +101,17 @@ const home = 'https://' + preprod.hosts.control[0] + '/';
 const remote = { url: home, accept: 'text/html', ok: r => r.status === 302 &&
   new URL(r.headers.get('location'), home).href === home + 'auth/login' };
 export const generic = {
-  preprod: { ...preprod, ownDomains: 'pages-domains-preprod', remote, samples: [
-    { url: preprod.health, ok: r => r.status === 200 && !/text\/html/i.test(r.headers.get('content-type')) },
-    remote,
-  ] },
-  prod: { ...tier('prod'), backupMinute: 4 * 60,
+  preprod: { ...preprod,
+    // Keep accepting undated live activations once a tier has written one.
+    writeExpiry: false, allowUndatedLive: true,
+    ownDomains: 'pages-domains-preprod', remote, samples: [
+      { url: preprod.health, ok: r => r.status === 200 && !/text\/html/i.test(r.headers.get('content-type')) },
+      remote,
+    ],
+  },
+  prod: { ...tier('prod'),
+    writeExpiry: true, allowUndatedLive: false,
+    backupMinute: 4 * 60,
     async publicCheck(get) {
       const response = await get('https://remote.sent-tech.ca/api/v1/enrollment/site-connection');
       need(response.status === 401 && (await response.json()).code === 'session-required',
@@ -160,17 +171,20 @@ export const generic = {
     const data = text ? JSON.parse(text).modules.find(m => m.id === 'control')?.options : config?.data;
     const owner = data?.REMOTE_OWNER_USER_ID;
     const node = data?.REMOTE_PINNED_NODE_ID;
-    const expiry = Date.parse(data?.REMOTE_V1_EXPIRES_AT);
+    const hasExpiry = Object.hasOwn(data ?? {}, expiryKey);
+    const expiry = hasExpiry ? Date.parse(data[expiryKey]) : undefined;
     need(config?.immutable === true && !config.metadata.deletionTimestamp && /^[\w][\w.:@-]{0,63}$/.test(owner ?? '') &&
       /^[\w.-]{1,36}$/.test(node ?? '') && data.REMOTE_AUTH_ALLOWED_USER_IDS === owner &&
-      [owner, node].every(value => !/^(staged-|gate-)|-from-the-receipt$/.test(value)) && Number.isFinite(expiry),
-    'Expected an immutable activation with one allowed owner, pinned node and expiry.');
+      [owner, node].every(value => !/^(staged-|gate-)|-from-the-receipt$/.test(value)),
+    'Expected an immutable activation with one allowed owner and pinned node.');
+    const { allowUndatedLive, writeExpiry } = this[tier];
+    need((!hasExpiry && allowUndatedLive) || Number.isFinite(expiry), 'Expected a valid activation expiry.');
     mask(owner);
     mask(node);
     return { expiry, values: {
       REMOTE_OWNER_USER_ID: owner, REMOTE_AUTH_ALLOWED_USER_IDS: owner, REMOTE_PINNED_NODE_ID: node,
       REMOTE_UTC_ERROR_BOUND_MS: tier === 'preprod' ? '100' : '200',
-      REMOTE_V1_EXPIRES_AT: new Date(now + week).toISOString(),
+      ...expiryValues(writeExpiry, now),
     } };
   },
 
@@ -181,12 +195,14 @@ export const generic = {
         'The combined application CPU limit must stay below one core.');
   },
 
-  validate({ host }, values, now) {
+  validate({ host }, values, now, tier) {
     const options = host.modules.find(m => m.id === 'control').options;
-    const lifetime = Date.parse(options.REMOTE_V1_EXPIRES_AT) - now;
+    const lifetime = Date.parse(options[expiryKey]) - now;
+    const validExpiry = this[tier].writeExpiry ? lifetime > week - 3600000 && lifetime <= week :
+      !Object.hasOwn(options, expiryKey);
     need(Object.entries(values).every(([k, v]) =>
-      k === 'REMOTE_V1_EXPIRES_AT' || k === 'PAGES_REPORT_CONTACT' || options[k] === v) &&
-      lifetime > week - 3600000 && lifetime <= week, 'Unexpected owner, workstation, clock bound or activation.');
+      k === expiryKey || k === 'PAGES_REPORT_CONTACT' || options[k] === v) && validExpiry,
+    'Unexpected owner, workstation, clock bound or activation.');
   },
 
   // Only the joint form uses the legacy health port and environment.
@@ -215,7 +231,7 @@ export const generic = {
         options: ['REMOTE_CLUSTER_PROFILE', 'REMOTE_MESH_ID', 'REMOTE_TENANT_ID', 'REMOTE_UTC_ERROR_BOUND_MS',
           'REMOTE_OIDC_ISSUER', 'REMOTE_OIDC_CLIENT_ID', 'REMOTE_MAX_ENROLMENT_AGE_DAYS', 'REMOTE_ENROLMENT_USAGES_ENABLED',
           'REMOTE_MAX_STEP_UP_PROOF_AGE', 'REMOTE_TRUNK_LINK_QUERY', 'REMOTE_AUTH_ALLOWED_STEP_UP_RETURN_PATHS',
-          'REMOTE_OWNER_USER_ID', 'REMOTE_AUTH_ALLOWED_USER_IDS', 'REMOTE_PINNED_NODE_ID', 'REMOTE_V1_EXPIRES_AT'],
+          'REMOTE_OWNER_USER_ID', 'REMOTE_AUTH_ALLOWED_USER_IDS', 'REMOTE_PINNED_NODE_ID', expiryKey],
       },
       { id: 'site', service: 'pages', use: 'pages', port: 8081,
         bindings: { database: 'pages-db', storage: 'pages-v1-s3', session: 'pages-session',
