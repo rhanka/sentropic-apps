@@ -7,7 +7,7 @@ const component = 'app.kubernetes.io/component';
 export function imagePatch(name, from, to) {
   const path = '/spec/template/spec/containers/0/';
   return [{ op: 'test', path: path + 'name', value: name }, { op: 'test', path: path + 'image', value: from },
-    { op: 'replace', path: path + 'image', value: to }];
+    ...(from === to ? [] : [{ op: 'replace', path: path + 'image', value: to }])];
 }
 
 export function imageOf(deployment, name) {

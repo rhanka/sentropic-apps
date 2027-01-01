@@ -12,7 +12,7 @@ export const page = '<script>import("/_app/immutable/entry/start.Ab-1.js")</scri
 // Two Deployments and their pods behind the kubectl argument contract.
 export function fixture({ tier = 'preprod', images = [before, before], ...options } = {}) {
   const { namespace, app, issuer } = tiers[tier];
-  const f = { tier, calls: [], urls: [], output: [], clock: 0, keys: ['b', 'a'], providers: ['google'], pods: {}, deployments: {},
+  const f = { tier, calls: [], patches: [], urls: [], output: [], clock: 0, keys: ['b', 'a'], providers: ['google'], pods: {}, deployments: {},
     onPatch: () => {}, onRequest: () => {}, onPause: () => {} };
   const start = (name, image) => {
     f.pods[name] = { metadata: { name, namespace, uid: name + '-' + ++f.clock, labels: {
@@ -22,7 +22,7 @@ export function fixture({ tier = 'preprod', images = [before, before], ...option
   };
   order.forEach((name, i) => {
     const image = repository + '@' + images[i];
-    f.deployments[name] = { kind: 'Deployment', metadata: { name, namespace, generation: 1 },
+    f.deployments[name] = { kind: 'Deployment', metadata: { name, namespace, generation: 1, resourceVersion: '1' },
       spec: { replicas: 1, template: { spec: { containers: [{ name, image }] } } },
       status: { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 } };
     start(name, image);
@@ -40,16 +40,26 @@ export function fixture({ tier = 'preprod', images = [before, before], ...option
     const operations = JSON.parse(rest[rest.indexOf('-p') + 1]);
     assert.equal(kind, 'deployment');
     assert.ok(rest.includes('--type=json'));
-    assert.deepEqual(operations.map(o => [o.op, o.path.replace('/spec/template/spec/containers/0/', '')]),
-      [['test', 'name'], ['test', 'image'], ['replace', 'image']]);
-    const deployment = f.deployments[name];
+    assert.deepEqual(operations.slice(0, 2).map(o => [o.op, o.path.replace('/spec/template/spec/containers/0/', '')]),
+      [['test', 'name'], ['test', 'image']]);
+    const deployment = structuredClone(f.deployments[name]);
+    for (const { op, path, value } of operations) {
+      const keys = path.slice(1).split('/');
+      const key = keys.pop();
+      const parent = keys.reduce((object, part) => object[part], deployment);
+      if (op === 'test') assert.deepEqual(parent[key], value);
+      else if (op === 'remove') parent.splice(Number(key), 1);
+      else if (key === '-') parent.push(value);
+      else parent[key] = value;
+    }
     const [container] = deployment.spec.template.spec.containers;
-    const to = operations[2].value;
-    if (operations[0].value !== container.name || operations[1].value !== container.image) throw Error('private-error');
+    const to = container.image;
+    f.patches.push({ name, dry, operations });
     f.calls.push((dry ? 'dry ' : '') + name + ' ' + to.split('@')[1]);
     if (dry) return '';
-    container.image = to;
     deployment.status.observedGeneration = ++deployment.metadata.generation;
+    deployment.metadata.resourceVersion = String(deployment.metadata.generation);
+    f.deployments[name] = deployment;
     start(name, to);
     f.onPatch(name, to);
     return '';
