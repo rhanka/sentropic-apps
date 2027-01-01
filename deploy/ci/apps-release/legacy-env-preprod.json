@@ -1,0 +1,8 @@
+{
+  "api": {
+    "OAUTH_CLIENT_DOCUMENTS_ALLOWLIST_JSON": null
+  },
+  "auth-idp": {
+    "OAUTH_ASSISTANT_PRODUCTS_JSON": "[{\"name\":\"Pages\",\"resource\":\"https://preprod.pages.sent-tech.ca/api/v1/mcp/apps/pages\",\"scopes\":[\"pages:artifacts:read\",\"pages:artifacts:write\"]}]"
+  }
+}

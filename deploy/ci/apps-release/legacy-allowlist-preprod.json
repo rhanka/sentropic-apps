@@ -1,1 +1,0 @@
-[{"clientId":"https://chatgpt.com/oauth/client.json","label":"ChatGPT","redirectUris":["https://chatgpt.com/connector_platform_oauth_redirect"],"resource":"https://preprod.pages.sent-tech.ca/api/v1/mcp/apps/pages","scopes":["pages:artifacts:read","pages:artifacts:write"],"refresh":true,"requireTenant":false}]
