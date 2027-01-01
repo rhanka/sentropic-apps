@@ -49,7 +49,7 @@ export function fixture({ tier = 'preprod', images = [before, before], ...option
       const parent = keys.reduce((object, part) => object[part], deployment);
       if (op === 'test') assert.deepEqual(parent[key], value);
       else if (op === 'remove') parent.splice(Number(key), 1);
-      else if (key === '-') parent.push(value);
+      else if (op === 'add' && Array.isArray(parent)) parent.splice(key === '-' ? parent.length : Number(key), 0, value);
       else parent[key] = value;
     }
     const [container] = deployment.spec.template.spec.containers;
