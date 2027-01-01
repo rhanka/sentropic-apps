@@ -26,7 +26,7 @@ export async function release({
     'Production requires the preproduction release of the same digest and services in this run.');
   const config = tiers[name];
   const target = repository + '@' + digest;
-  const desired = name === 'preprod' ? reviewedEnv(readEnv) : {};
+  const desired = hotfix ? {} : reviewedEnv(readEnv, name);
   let returning = false;
   const interrupted = () => need(returning || !signal?.aborted, 'Release interrupted.');
   const wait = async (seconds, check, failure, interval = 3000) => {

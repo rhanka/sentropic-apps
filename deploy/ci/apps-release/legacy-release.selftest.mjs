@@ -23,7 +23,7 @@ test('one service can be released alone', async () => {
 test('a digest already installed is checked and never written', async () => {
   const f = fixture({ images: [digest, digest] });
   f.deployments['auth-idp'].spec.template.spec.containers[0].env =
-    Object.entries(reviewedEnv(readFileSync)['auth-idp']).map(([name, value]) => ({ name, value }));
+    Object.entries(reviewedEnv(readFileSync, 'preprod')['auth-idp']).map(([name, value]) => ({ name, value }));
   assert.ok(await f.go());
   assert.deepEqual(f.calls, []);
   await assert.rejects(f.go({ rehearse: true }), /nothing to try/);

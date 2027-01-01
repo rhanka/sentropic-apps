@@ -4,10 +4,15 @@ import { bad, before, digest, fixture, rejected } from './legacy-fixture.mjs';
 
 const products = 'OAUTH_ASSISTANT_PRODUCTS_JSON';
 const assistants = 'OAUTH_ASSISTANTS';
+const workstation = 'OAUTH_WORKSTATION_CLIENTS_JSON';
 const allowlist = 'OAUTH_CLIENT_DOCUMENTS_ALLOWLIST_JSON';
 const product = { name: 'Pages', resource: 'https://preprod.pages.sent-tech.ca/api/v1/mcp/apps/pages',
   scopes: ['pages:artifacts:read', 'pages:artifacts:write'] };
 const desired = { name: products, value: JSON.stringify([product]) };
+const client = prefix => ({ name: workstation, value: JSON.stringify([
+  { clientId: 'remote-workstation', resource: 'https://' + prefix + 'remote.sent-tech.ca/enrolment/v1' },
+]) });
+const preprodClient = client('preprod.');
 const previous = { name: allowlist, value: 'private-old-allowlist' };
 const other = { name: 'OTHER', value: 'private-other-value' };
 const source = { secretRef: { name: 'private-env-source' } };
@@ -25,7 +30,7 @@ test('the reviewed env alone rolls out both services when the images are already
   const pods = Object.values(f.pods).map(pod => pod.metadata.uid);
   assert.ok(await f.go());
   assert.deepEqual(api(f).env, [other]);
-  assert.deepEqual(auth(f).env, [desired]);
+  assert.deepEqual(auth(f).env, [desired, preprodClient]);
   assert.deepEqual(api(f).envFrom, [source]);
   assert.deepEqual(auth(f).envFrom, [source]);
   Object.values(f.pods).forEach((pod, i) => assert.notEqual(pod.metadata.uid, pods[i]));
@@ -36,7 +41,7 @@ test('the reviewed env alone rolls out both services when the images are already
     assert.deepEqual(operations.slice(2), name === 'api' ? [
       { op: 'test', path: path + '/0', value: previous }, { op: 'remove', path: path + '/0' },
     ] : [
-      { op: 'test', path: '/metadata/resourceVersion', value: '1' }, { op: 'add', path, value: [desired] },
+      { op: 'test', path: '/metadata/resourceVersion', value: '1' }, { op: 'add', path, value: [desired, preprodClient] },
     ]);
   }
   assert.match(f.output.join(), /OAUTH_CLIENT_DOCUMENTS_ALLOWLIST_JSON is absent on api/);
@@ -52,11 +57,12 @@ test('a string replaces an existing entry and unlisted variables are preserved',
   auth(f).env = [other, old, toggle];
   assert.ok(await f.go());
   assert.deepEqual(api(f).env, [previous]);
-  assert.deepEqual(auth(f).env, [other, desired, toggle]);
+  assert.deepEqual(auth(f).env, [other, desired, toggle, preprodClient]);
   for (const { name, operations } of f.patches) {
     assert.equal(name, 'auth-idp');
-    assert.deepEqual(operations.slice(-2), [
-      { op: 'test', path: path + '/1', value: old }, { op: 'replace', path: path + '/1', value: desired },
+    assert.deepEqual(operations.slice(-3), [
+      { op: 'test', path, value: [other, old, toggle] }, { op: 'replace', path: path + '/1', value: desired },
+      { op: 'add', path: path + '/-', value: preprodClient },
     ]);
   }
   assert.doesNotMatch(f.output.join(), /private-source|closed/);
@@ -94,6 +100,10 @@ test('invalid reviewed config is refused before cluster access, including for an
     read(withProduct({ name: '' })), read(withProduct({ resource: 'http://example.org' })),
     read(withProduct({ resource: '/relative' })), read(withProduct({ scopes: [] })),
     read(withProduct({ scopes: [''] })), read(withProduct({ scopes: [1] })),
+    read({ api: { [workstation]: preprodClient.value } }), read({ api: { [workstation]: null } }),
+    ...['[]', '[null]', '[{"clientId":"","resource":"https://example.org"}]',
+      '[{"clientId":"remote-workstation","resource":"http://example.org"}]']
+      .map(value => read({ 'auth-idp': { [workstation]: value } })),
   ]) {
     const f = fixture({ services: ['api'], readEnv });
     f.run = () => assert.fail('Unexpected cluster access');
@@ -126,7 +136,7 @@ test('adding to an existing env array tolerates Deployment status updates', asyn
     return run(input, args);
   };
   assert.ok(await f.go());
-  assert.deepEqual(auth(f).env, [other, desired]);
+  assert.deepEqual(auth(f).env, [other, desired, preprodClient]);
 });
 
 test('an env array guard refuses a race during dry run or write', async () => {
@@ -217,7 +227,7 @@ test('public checks already down keep the env changes and images without proof',
   await assert.rejects(f.go(), /still fail in preprod\. The image is kept/);
   assert.deepEqual(f.live(), [digest, digest]);
   assert.deepEqual(api(f).env, []);
-  assert.deepEqual(auth(f).env, [desired]);
+  assert.deepEqual(auth(f).env, [desired, preprodClient]);
   assert.match(f.output.at(-1), /NOT verified.*auth-idp health/);
 });
 
@@ -229,7 +239,7 @@ test('an env-only rehearsal restores the old state and issues no proof', async (
   f.onPatch = name => observed.push([name, container(f, name).env]);
   assert.equal(await f.go({ rehearse: true }), undefined);
   assert.deepEqual(observed, [
-    ['api', [other]], ['auth-idp', [other, desired]], ['auth-idp', [other]], ['api', [previous, other]],
+    ['api', [other]], ['auth-idp', [other, desired, preprodClient]], ['auth-idp', [other]], ['api', [previous, other]],
   ]);
   assert.deepEqual(f.live(), [digest, digest]);
   assert.ok(f.patches.every(p => p.operations.every(o => !(o.op === 'replace' && o.path.endsWith('/image')))));
@@ -249,20 +259,44 @@ test('a lost removal reply restores the old variable and preserves unrelated edi
   assert.doesNotMatch(f.output.join(), /RETURN FAILED|private-error/);
 });
 
-test('production accepts the preprod proof, and production and hotfix patch only images', async () => {
+test('production accepts the preprod proof and sets the reviewed env only on auth-idp', async () => {
   const preprod = fixture();
-  api(preprod).env = [previous];
   const preprodProof = await preprod.go();
   assert.ok(preprodProof);
-  for (const options of [{ preprodProof }, { hotfix: { digest, replaces: before }, preprodProof: undefined }]) {
-    const f = fixture({ tier: 'prod', readEnv: () => assert.fail('Unexpected environment config read'), ...options });
-    api(f).env = [other, previous];
-    auth(f).envFrom = [source];
-    assert.ok(await f.go());
-    assert.deepEqual(f.live(), [digest, digest]);
-    assert.deepEqual(api(f).env, [other, previous]);
-    assert.equal(auth(f).env, undefined);
-    assert.deepEqual(auth(f).envFrom, [source]);
-    assert.ok(f.patches.every(p => p.operations.length === 3 && p.operations[2].path.endsWith('/image')));
-  }
+  const f = fixture({ tier: 'prod', preprodProof });
+  api(f).env = [other, previous];
+  auth(f).envFrom = [source];
+  assert.ok(await f.go());
+  assert.deepEqual(f.live(), [digest, digest]);
+  assert.deepEqual(api(f).env, [other, previous]);
+  assert.deepEqual(auth(f).env, [
+    { name: assistants, value: 'open' },
+    { name: products, value: JSON.stringify([{ ...product, resource: 'https://pages.sent-tech.ca/api/v1/mcp/apps/pages' }]) },
+    client(''),
+  ]);
+  assert.deepEqual(auth(f).envFrom, [source]);
+});
+
+test('a failed production rollout restores the previous auth-idp variables and both images', async () => {
+  const f = fixture({ tier: 'prod' });
+  const env = [{ name: assistants, value: 'closed' }, other,
+    { name: products, valueFrom: { secretKeyRef: { name: 'private-source', key: 'catalog' } } }];
+  auth(f).env = env;
+  f.onPatch = (name, to) => {
+    if (name === 'auth-idp' && to.endsWith(digest)) f.pods[name].status.containerStatuses[0].restartCount = 1;
+  };
+  await rejected(f);
+  assert.deepEqual(f.live(), [before, before]);
+  assert.deepEqual(auth(f).env, env);
+  assert.doesNotMatch(f.output.join(), /RETURN FAILED|private-/);
+});
+
+test('a production hotfix patches only images', async () => {
+  const f = fixture({ tier: 'prod', hotfix: { digest, replaces: before }, preprodProof: undefined,
+    readEnv: () => assert.fail('Unexpected environment config read') });
+  auth(f).env = [preprodClient];
+  assert.ok(await f.go());
+  assert.deepEqual(f.live(), [digest, digest]);
+  assert.deepEqual(auth(f).env, [preprodClient]);
+  assert.ok(f.patches.every(p => p.operations.length === 3 && p.operations[2].path.endsWith('/image')));
 });
