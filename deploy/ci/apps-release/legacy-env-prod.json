@@ -1,0 +1,7 @@
+{
+  "auth-idp": {
+    "OAUTH_ASSISTANTS": "open",
+    "OAUTH_ASSISTANT_PRODUCTS_JSON": "[{\"name\":\"Pages\",\"resource\":\"https://pages.sent-tech.ca/api/v1/mcp/apps/pages\",\"scopes\":[\"pages:artifacts:read\",\"pages:artifacts:write\"]}]",
+    "OAUTH_WORKSTATION_CLIENTS_JSON": "[{\"clientId\":\"remote-workstation\",\"resource\":\"https://remote.sent-tech.ca/enrolment/v1\"}]"
+  }
+}

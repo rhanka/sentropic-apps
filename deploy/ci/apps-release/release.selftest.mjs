@@ -3663,6 +3663,35 @@ test('preprod rejects any rendered expiry', t => {
   }
 });
 
+for (const tier of ['preprod', 'prod']) {
+  test(`${tier} can enable or remove the workstation client from the live activation`, async t => {
+    const key = 'REMOTE_WORKSTATION_CLIENT_ID';
+    const f = fixture(t, tier, 'generic', undefined, {}, config => {
+      config.modules[0].options[key] = 'remote-workstation';
+    });
+    assert.equal(f.instance[tier].writeWorkstationClient, false);
+    await f.go({ prepareOnly: true });
+    const input = join(f.dir, 'values.json');
+    const disabled = JSON.parse(readFileSync(input, 'utf8'));
+    assert.ok(!Object.hasOwn(disabled, key));
+    const validate = values => validateBundle(Object.values(f.bundle).flat(), f.instance, tier,
+      generic.image.repository + '@' + digest, values, start);
+    f.setConfig(c => { c.modules[0].options[key] = 'remote-workstation'; });
+    assert.throws(() => validate(disabled), /Unexpected owner, workstation/);
+    f.setConfig(c => { delete c.modules[0].options[key]; });
+    assert.doesNotThrow(() => validate(disabled));
+
+    rmSync(input);
+    f.instance[tier] = { ...f.instance[tier], writeWorkstationClient: true };
+    await f.go({ prepareOnly: true });
+    const enabled = JSON.parse(readFileSync(input, 'utf8'));
+    assert.equal(enabled[key], 'remote-workstation');
+    assert.throws(() => validate(enabled), /Unexpected owner, workstation/);
+    f.setConfig(c => { c.modules[0].options[key] = enabled[key]; });
+    assert.doesNotThrow(() => validate(enabled));
+  });
+}
+
 test('missing or unreadable site examples refuse rendering and delete the private values', async t => {
   for (const tier of ['preprod', 'prod']) {
     const f = fixture(t, tier);
@@ -3694,6 +3723,7 @@ test('failed rendering or an ineligible image deletes the private values', async
 
 test('offline production check renders without rehearsal and rejects an invalid bundle', async t => {
   const f = fixture(t, 'prod');
+  f.instance.prod = { ...f.instance.prod, writeWorkstationClient: true };
   const source = join(f.dir, 'pinned-source');
   writeSiteExample(source, 'prod', generic.prod.hosts.site);
   const render = (cmd, args, { cwd, env }) => {
@@ -3703,6 +3733,7 @@ test('offline production check renders without rehearsal and rejects an invalid 
     assert.ok(!args.includes('--rehearsal'));
     const values = JSON.parse(readFileSync(args[args.indexOf('--values') + 1], 'utf8'));
     assert.equal(values.REMOTE_UTC_ERROR_BOUND_MS, '200');
+    assert.equal(values.REMOTE_WORKSTATION_CLIENT_ID, 'remote-workstation');
     assert.equal(values.REMOTE_OWNER_USER_ID, values.REMOTE_AUTH_ALLOWED_USER_IDS);
     assert.ok(Date.parse(values.REMOTE_V1_EXPIRES_AT) > Date.now() + 6 * 86400000);
     f.setConfig(c => Object.assign(c.modules[0].options, values));
