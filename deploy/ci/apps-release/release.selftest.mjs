@@ -3506,7 +3506,10 @@ test('production stays blocked even if the candidate image is enabled before the
 function writeSiteExample(source, tier, hosts) {
   const examples = join(source, 'apps/instance/examples');
   mkdirSync(examples, { recursive: true });
-  writeFileSync(join(examples, generic[tier].space + '.json'), JSON.stringify({ modules: [{ id: 'site', hosts }] }));
+  const path = join(examples, generic[tier].space + '.json');
+  const options = tier === 'prod' ? { PAGES_MAX_PAGES_PER_USER: '200' } : {};
+  writeFileSync(path, JSON.stringify({ modules: [{ id: 'site', hosts, options }] }, null, 2));
+  return path;
 }
 
 for (const [tier, supported] of [['preprod', false], ['preprod', true], ['prod', true]]) {
@@ -3579,7 +3582,8 @@ for (const [tier, form, separate, noLiveExpiry] of [
     const input = resolve(f.dir, 'values.json');
     const output = resolve(f.dir, 'config');
     const { hosts, publicPages } = generic[tier];
-    writeSiteExample(source, tier, separate ? publicPages.hosts : hosts.site);
+    const example = writeSiteExample(source, tier, separate ? publicPages.hosts : hosts.site);
+    const original = readFileSync(example, 'utf8');
     const expected = { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' };
     if (tier === 'preprod') {
       delete expected[expiryKey];
@@ -3593,11 +3597,15 @@ for (const [tier, form, separate, noLiveExpiry] of [
         '--values', input, '--out', output]);
       assert.deepEqual(options, { cwd: source, stdio: 'ignore', env: {} });
       assert.deepEqual(JSON.parse(readFileSync(input, 'utf8')), expected);
+      const { options: siteOptions } = JSON.parse(readFileSync(example, 'utf8')).modules[0];
+      assert.equal(siteOptions.PAGES_MAX_PAGES_PER_USER, tier === 'prod' ? '1000' : undefined);
+      if (tier === 'preprod') assert.equal(readFileSync(example, 'utf8'), original);
       assert.equal(statSync(input).mode & 0o777, 0o600);
       assert.equal(statSync(output).mode & 0o777, 0o700);
       assert.deepEqual(readdirSync(output), []);
       for (const name of ['migration', 'rollout']) writeFileSync(join(output, name + '.yaml'), '{}', { mode: 0o600 });
     });
+    assert.equal(readFileSync(example, 'utf8'), original);
     assert.ok(!readdirSync(f.dir).includes('values.json'));
     if (separate) {
       f.setConfig(publicDomain(tier).configure);
@@ -3745,7 +3753,12 @@ test('failed rendering or an ineligible image deletes the private values', async
     await f.go({ prepareOnly: true });
     rmSync(join(f.dir, 'config'), { recursive: true });
     const source = join(f.dir, 'source');
-    writeSiteExample(source, tier, generic[tier].publicPages.hosts);
+    const example = writeSiteExample(source, tier, generic[tier].publicPages.hosts);
+    const original = readFileSync(example, 'utf8');
+    assert.throws(() => stage(generic, tier, digest, source, f.dir, interrupted), /private-error/);
+    assert.equal(readFileSync(example, 'utf8'), original);
+    await f.go({ prepareOnly: true });
+    rmSync(join(f.dir, 'config'), { recursive: true });
     const disabled = { ...generic, image: { ...generic.image, production: false } };
     assert.throws(() => stage(disabled, tier, digest, source, f.dir, interrupted),
       tier === 'prod' ? /Production is refused/ : /private-error/);
