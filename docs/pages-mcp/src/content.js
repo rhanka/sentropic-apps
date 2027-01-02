@@ -57,7 +57,17 @@ export const tools = [
 ];
 
 // Add screenshots here when they match the current steps.
-export const images = {};
+export const images = {
+  "claude-ai": [
+    { step: 1, file: "claude-ai-1.png", alt: t("L’écran d’autorisation : l’application demande à lire et à publier vos pages.", "The approval screen: the application asks to read and publish your pages.") },
+    { step: 2, file: "claude-ai-2.png", alt: t("Claude demande à utiliser un outil de Pages : « Autoriser une fois ».", "Claude asks to use a Pages tool: “Allow once”, shown in French.") }],
+  "chatgpt": [
+    { step: 0, file: "chatgpt-1.png", alt: t("La fenêtre « Add custom MCP server » de ChatGPT.", "The “Add custom MCP server” window in ChatGPT.") },
+    { step: 1, file: "chatgpt-2.png", alt: t("Le bouton « Continue » vers Pages.", "The “Continue” button to Pages.") }],
+  "vibe": [
+    { step: 0, file: "vibe-1.png", alt: t("La fenêtre « Ajouter un connecteur personnalisé » de Vibe.", "The “Add custom connector” window in Vibe, shown in French.") },
+    { step: 1, file: "vibe-2.png", alt: t("L’écran d’autorisation : l’assistant demande l’accès à Pages.", "The approval screen: the assistant asks for access to Pages.") }],
+};
 
 export const words = {
   fr: { title: "Connecter Pages à votre assistant", intro: "Votre assistant peut publier une page, la modifier et lire ses commentaires. Il suffit de le connecter à Pages avec votre compte.",
