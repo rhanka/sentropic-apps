@@ -4,7 +4,7 @@
   import { Menu, Moon, Sun, X } from "@lucide/svelte";
   import { tools, images, words, SERVER, CLIENT } from "./content.js";
   let { logo } = $props();
-  const tones = { ok: "success", signInOnly: "info", untried: "neutral", test: "info", no: "neutral" };
+  const tones = { ok: "success", untried: "neutral", test: "info", no: "neutral" };
   const say = (v, l) => (typeof v === "string" ? v : v?.[l]);
   const of = (g) => tools.filter((o) => o.group === g);
 </script>
