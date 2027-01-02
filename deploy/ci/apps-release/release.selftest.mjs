@@ -829,8 +829,7 @@ for (const form of ['generic', 'combined', 'separate']) {
     assert.equal(f.db['pod/remote'].spec.containers[0].image, instance.image.repository + '@' + digest);
     const { name } = f.db['pod/remote'].spec.volumes[0].configMap;
     const { options } = JSON.parse(f.db['configmap/' + name].data['config.json']).modules[0];
-    if (f.tier === 'preprod') assert.equal(options[workstationKey], 'remote-workstation');
-    else assert.ok(!Object.hasOwn(options, workstationKey));
+    assert.equal(options[workstationKey], 'remote-workstation');
     assert.equal(result, proof(f.db['deployment/remote'], f.db['pod/remote']));
     ordered(f.events, 'container logs remote', 'container logs pages');
   });
@@ -3584,11 +3583,9 @@ for (const [tier, form, separate, noLiveExpiry] of [
     const { hosts, publicPages } = generic[tier];
     const example = writeSiteExample(source, tier, separate ? publicPages.hosts : hosts.site);
     const original = readFileSync(example, 'utf8');
-    const expected = { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' };
-    if (tier === 'preprod') {
-      delete expected[expiryKey];
-      expected[workstationKey] = 'remote-workstation';
-    }
+    const expected = { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100',
+      [workstationKey]: 'remote-workstation' };
+    if (tier === 'preprod') delete expected[expiryKey];
     if (separate) expected.PAGES_REPORT_CONTACT = publicPages.options.PAGES_REPORT_CONTACT;
     rmSync(output, { recursive: true });
     stage(generic, tier, digest, source, f.dir, (cmd, args, options) => {
@@ -3708,7 +3705,8 @@ for (const tier of ['preprod', 'prod']) {
     const f = fixture(t, tier, 'generic', undefined, {}, config => {
       config.modules[0].options[workstationKey] = 'remote-workstation';
     });
-    assert.equal(f.instance[tier].writeWorkstationClient, tier === 'preprod');
+    const enabledTier = f.instance[tier];
+    assert.equal(enabledTier.writeWorkstationClient, true);
     f.instance[tier] = { ...f.instance[tier], writeWorkstationClient: false };
     await f.go({ prepareOnly: true });
     const input = join(f.dir, 'values.json');
@@ -3722,7 +3720,7 @@ for (const tier of ['preprod', 'prod']) {
     assert.doesNotThrow(() => validate(disabled));
 
     rmSync(input);
-    f.instance[tier] = { ...f.instance[tier], writeWorkstationClient: true };
+    f.instance[tier] = enabledTier;
     await f.go({ prepareOnly: true });
     const enabled = JSON.parse(readFileSync(input, 'utf8'));
     assert.equal(enabled[workstationKey], 'remote-workstation');
@@ -3768,7 +3766,6 @@ test('failed rendering or an ineligible image deletes the private values', async
 
 test('offline production check renders without rehearsal and rejects an invalid bundle', async t => {
   const f = fixture(t, 'prod');
-  f.instance.prod = { ...f.instance.prod, writeWorkstationClient: true };
   const source = join(f.dir, 'pinned-source');
   writeSiteExample(source, 'prod', generic.prod.hosts.site);
   const render = (cmd, args, { cwd, env }) => {
