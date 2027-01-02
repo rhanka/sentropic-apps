@@ -829,8 +829,7 @@ for (const form of ['generic', 'combined', 'separate']) {
     assert.equal(f.db['pod/remote'].spec.containers[0].image, instance.image.repository + '@' + digest);
     const { name } = f.db['pod/remote'].spec.volumes[0].configMap;
     const { options } = JSON.parse(f.db['configmap/' + name].data['config.json']).modules[0];
-    if (f.tier === 'preprod') assert.equal(options[workstationKey], 'remote-workstation');
-    else assert.ok(!Object.hasOwn(options, workstationKey));
+    assert.equal(options[workstationKey], 'remote-workstation');
     assert.equal(result, proof(f.db['deployment/remote'], f.db['pod/remote']));
     ordered(f.events, 'container logs remote', 'container logs pages');
   });
@@ -3506,7 +3505,10 @@ test('production stays blocked even if the candidate image is enabled before the
 function writeSiteExample(source, tier, hosts) {
   const examples = join(source, 'apps/instance/examples');
   mkdirSync(examples, { recursive: true });
-  writeFileSync(join(examples, generic[tier].space + '.json'), JSON.stringify({ modules: [{ id: 'site', hosts }] }));
+  const path = join(examples, generic[tier].space + '.json');
+  const options = tier === 'prod' ? { PAGES_MAX_PAGES_PER_USER: '200' } : {};
+  writeFileSync(path, JSON.stringify({ modules: [{ id: 'site', hosts, options }] }, null, 2));
+  return path;
 }
 
 for (const [tier, supported] of [['preprod', false], ['preprod', true], ['prod', true]]) {
@@ -3579,12 +3581,11 @@ for (const [tier, form, separate, noLiveExpiry] of [
     const input = resolve(f.dir, 'values.json');
     const output = resolve(f.dir, 'config');
     const { hosts, publicPages } = generic[tier];
-    writeSiteExample(source, tier, separate ? publicPages.hosts : hosts.site);
-    const expected = { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100' };
-    if (tier === 'preprod') {
-      delete expected[expiryKey];
-      expected[workstationKey] = 'remote-workstation';
-    }
+    const example = writeSiteExample(source, tier, separate ? publicPages.hosts : hosts.site);
+    const original = readFileSync(example, 'utf8');
+    const expected = { ...activation, REMOTE_UTC_ERROR_BOUND_MS: tier === 'prod' ? '200' : '100',
+      [workstationKey]: 'remote-workstation' };
+    if (tier === 'preprod') delete expected[expiryKey];
     if (separate) expected.PAGES_REPORT_CONTACT = publicPages.options.PAGES_REPORT_CONTACT;
     rmSync(output, { recursive: true });
     stage(generic, tier, digest, source, f.dir, (cmd, args, options) => {
@@ -3593,11 +3594,15 @@ for (const [tier, form, separate, noLiveExpiry] of [
         '--values', input, '--out', output]);
       assert.deepEqual(options, { cwd: source, stdio: 'ignore', env: {} });
       assert.deepEqual(JSON.parse(readFileSync(input, 'utf8')), expected);
+      const { options: siteOptions } = JSON.parse(readFileSync(example, 'utf8')).modules[0];
+      assert.equal(siteOptions.PAGES_MAX_PAGES_PER_USER, tier === 'prod' ? '1000' : undefined);
+      if (tier === 'preprod') assert.equal(readFileSync(example, 'utf8'), original);
       assert.equal(statSync(input).mode & 0o777, 0o600);
       assert.equal(statSync(output).mode & 0o777, 0o700);
       assert.deepEqual(readdirSync(output), []);
       for (const name of ['migration', 'rollout']) writeFileSync(join(output, name + '.yaml'), '{}', { mode: 0o600 });
     });
+    assert.equal(readFileSync(example, 'utf8'), original);
     assert.ok(!readdirSync(f.dir).includes('values.json'));
     if (separate) {
       f.setConfig(publicDomain(tier).configure);
@@ -3700,7 +3705,8 @@ for (const tier of ['preprod', 'prod']) {
     const f = fixture(t, tier, 'generic', undefined, {}, config => {
       config.modules[0].options[workstationKey] = 'remote-workstation';
     });
-    assert.equal(f.instance[tier].writeWorkstationClient, tier === 'preprod');
+    const enabledTier = f.instance[tier];
+    assert.equal(enabledTier.writeWorkstationClient, true);
     f.instance[tier] = { ...f.instance[tier], writeWorkstationClient: false };
     await f.go({ prepareOnly: true });
     const input = join(f.dir, 'values.json');
@@ -3714,7 +3720,7 @@ for (const tier of ['preprod', 'prod']) {
     assert.doesNotThrow(() => validate(disabled));
 
     rmSync(input);
-    f.instance[tier] = { ...f.instance[tier], writeWorkstationClient: true };
+    f.instance[tier] = enabledTier;
     await f.go({ prepareOnly: true });
     const enabled = JSON.parse(readFileSync(input, 'utf8'));
     assert.equal(enabled[workstationKey], 'remote-workstation');
@@ -3745,7 +3751,12 @@ test('failed rendering or an ineligible image deletes the private values', async
     await f.go({ prepareOnly: true });
     rmSync(join(f.dir, 'config'), { recursive: true });
     const source = join(f.dir, 'source');
-    writeSiteExample(source, tier, generic[tier].publicPages.hosts);
+    const example = writeSiteExample(source, tier, generic[tier].publicPages.hosts);
+    const original = readFileSync(example, 'utf8');
+    assert.throws(() => stage(generic, tier, digest, source, f.dir, interrupted), /private-error/);
+    assert.equal(readFileSync(example, 'utf8'), original);
+    await f.go({ prepareOnly: true });
+    rmSync(join(f.dir, 'config'), { recursive: true });
     const disabled = { ...generic, image: { ...generic.image, production: false } };
     assert.throws(() => stage(disabled, tier, digest, source, f.dir, interrupted),
       tier === 'prod' ? /Production is refused/ : /private-error/);
@@ -3755,7 +3766,6 @@ test('failed rendering or an ineligible image deletes the private values', async
 
 test('offline production check renders without rehearsal and rejects an invalid bundle', async t => {
   const f = fixture(t, 'prod');
-  f.instance.prod = { ...f.instance.prod, writeWorkstationClient: true };
   const source = join(f.dir, 'pinned-source');
   writeSiteExample(source, 'prod', generic.prod.hosts.site);
   const render = (cmd, args, { cwd, env }) => {

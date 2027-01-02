@@ -116,7 +116,7 @@ export const generic = {
   },
   prod: { ...tier('prod'),
     writeExpiry: true, allowUndatedLive: false,
-    writeWorkstationClient: false,
+    writeWorkstationClient: true,
     backupMinute: 4 * 60,
     async publicCheck(get) {
       const response = await get('https://remote.sent-tech.ca/api/v1/enrollment/site-connection');

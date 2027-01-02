@@ -10,13 +10,15 @@ const documentsIn = text => text.split(/^---[ \t]*\r?$/m).filter(doc => doc.trim
 const renderer = 'apps/instance/deploy/render.mjs';
 const publicReadsFile = 'apps/instance/deploy/public-reads/pages-public-content.v1.json';
 
-function siteHosts(source, tier) {
+function siteExample(source, tier) {
   const name = tier === 'preprod' ? 'preproduction' : 'production';
   const example = `apps/instance/examples/${name}.json`;
   try {
-    const { modules } = JSON.parse(readFileSync(join(source, example), 'utf8'));
-    const hosts = modules.find(module => module.id === 'site')?.hosts;
-    if (Array.isArray(hosts)) return hosts;
+    const path = join(source, example);
+    const text = readFileSync(path, 'utf8');
+    const config = JSON.parse(text);
+    const site = config.modules.find(module => module.id === 'site');
+    if (Array.isArray(site?.hosts)) return { path, text, config, site };
   } catch {
     // Report the example path without exposing file contents.
   }
@@ -62,7 +64,8 @@ export function stage(instance, tier, digest, source, work, run = execFileSync) 
     need(digestPattern.test(digest), 'Expected a pinned digest.');
     const info = lstatSync(values);
     need(info.isFile() && !(info.mode & 0o077), 'Expected private renderer settings.');
-    if (publicPages && equal(siteHosts(source, tier), publicPages.hosts)) {
+    const example = publicPages && siteExample(source, tier);
+    if (example && equal(example.site.hosts, publicPages.hosts)) {
       const input = JSON.parse(readFileSync(values, 'utf8'));
       input.PAGES_REPORT_CONTACT = publicPages.options.PAGES_REPORT_CONTACT;
       const path = join(source, renderer);
@@ -75,8 +78,18 @@ export function stage(instance, tier, digest, source, work, run = execFileSync) 
     }
     const requiresPublicReads = lstatSync(join(source, publicReadsFile), { throwIfNoEntry: false });
     mkdirSync(folder, { mode: 0o700 });
-    run(process.execPath, [renderer, '--tier', tier, '--digest', digest,
-      '--values', values, '--out', folder], { cwd: source, stdio: 'ignore', env: {} });
+    const production = tier === 'prod' ? example : undefined;
+    try {
+      if (production) {
+        // Both pinned renderers read the limit from the example and reject it in values.json.
+        production.site.options.PAGES_MAX_PAGES_PER_USER = '1000';
+        writeFileSync(production.path, JSON.stringify(production.config));
+      }
+      run(process.execPath, [renderer, '--tier', tier, '--digest', digest,
+        '--values', values, '--out', folder], { cwd: source, stdio: 'ignore', env: {} });
+    } finally {
+      if (production) writeFileSync(production.path, production.text);
+    }
     for (const file of files(instance.migrations)) {
       const output = lstatSync(join(folder, file));
       need(output.isFile() && output.size && !(output.mode & 0o077), 'Expected private render files.');
