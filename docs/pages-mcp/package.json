@@ -9,6 +9,6 @@
     "@sentropic/design-system-themes": "0.23.3",
     "@sveltejs/vite-plugin-svelte": "7.1.2",
     "svelte": "5.55.7",
-    "vite": "8.3.4"
+    "vite": "8.3.7"
   }
 }
